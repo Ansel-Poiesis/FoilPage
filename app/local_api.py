@@ -291,7 +291,7 @@ def _safe_failure_page_url(value: object) -> str:
         port = parsed.port
     except ValueError as exc:
         raise ValueError("失败记录视频链接无效") from exc
-    domains = ("douyin.com", "bilibili.com", "b23.tv", "youtube.com", "youtu.be")
+    domains = ("douyin.com", "bilibili.com", "b23.tv", "youtube.com", "youtu.be", "x.com", "twitter.com")
     if (
         parsed.scheme.lower() != "https" or not host or parsed.username or parsed.password
         or port is not None
@@ -299,8 +299,15 @@ def _safe_failure_page_url(value: object) -> str:
     ):
         raise ValueError("失败记录只接受已支持平台的视频页链接")
     safe_netloc = host
-    video_id = parse_qs(parsed.query).get("v", [""])[0] if host.endswith("youtube.com") else ""
-    query = f"?v={video_id}" if re.fullmatch(r"[A-Za-z0-9_-]{6,}", video_id) else ""
+    parsed_query = parse_qs(parsed.query)
+    if host.endswith("youtube.com"):
+        video_id = parsed_query.get("v", [""])[0]
+        query = f"?v={video_id}" if re.fullmatch(r"[A-Za-z0-9_-]{6,}", video_id) else ""
+    elif host == "bilibili.com" or host.endswith(".bilibili.com"):
+        part = parsed_query.get("p", [""])[0].strip()
+        query = f"?p={int(part)}" if part.isdigit() and int(part) > 1 else ""
+    else:
+        query = ""
     return urlsplit(f"https://{safe_netloc}{parsed.path}{query}").geturl()[:4096]
 
 
@@ -623,6 +630,7 @@ class LocalApiServer:
 
     def submit_douyin_link_from_desktop(
         self, url: str, *, title: str = "", transcribe: bool = True,
+        quality: str = "",
         timeout: float = 45.0,
     ) -> dict[str, Any]:
         """Ask the paired extension for a one-click, in-memory Douyin session."""
@@ -639,6 +647,7 @@ class LocalApiServer:
             "url": str(url)[:4096],
             "title": str(title or "").strip()[:240],
             "transcribe": bool(transcribe),
+            "quality": str(quality or "").strip(),
             "event": threading.Event(),
             "result": None,
             "status": "waiting",
@@ -848,14 +857,15 @@ class LocalApiServer:
             if not isinstance(media_candidates, list):
                 media_candidates = None
             options = {
-                "quality": "best-available",
-                "audio_only": pending["transcribe"],
+                "audio_only": False,
                 "browser_fallback": True,
                 "transcribe_after_download": pending["transcribe"],
                 "language": "zh",
                 "referer": pending["url"],
                 "user_agent": user_agent[:512],
             }
+            if pending.get("quality"):
+                options["quality"] = pending["quality"]
             job = self.coordinator.submit(
                 pending["url"], title=pending["title"], options=options,
                 session_cookies=body.get("browser_session"), mode="local",
@@ -980,14 +990,33 @@ class LocalApiServer:
                         limit = int(query.get("limit", ["100"])[0])
                         if not 1 <= limit <= 500:
                             raise ValueError
-                        jobs = owner.coordinator.list(
-                            statuses=statuses or None, limit=limit,
-                        )
-                        # 扩展提交前预检（先生 2026-10-08）：按规范 URL 精确
-                        # 过滤，供「同视频重复下载先确认」判定 active/done。
+                        # 扩展提交前预检（先生 2026-10-08）：URL 过滤下推至 SQLite，
+                        # 避免历史超过 limit 条时漏判已有任务；测试桩不支持 url 参数时自动回退内存过滤。
                         url_filter = (query.get("url", [""])[0] or "").strip()
                         if url_filter:
-                            jobs = [item for item in jobs if item.get("url") == url_filter]
+                            try:
+                                jobs = owner.coordinator.list(
+                                    statuses=statuses or None, url=url_filter, limit=limit,
+                                )
+                            except TypeError:
+                                from engine.downloader import normalize_platform_url
+                                try:
+                                    target_key = normalize_platform_url(url_filter)
+                                except Exception:
+                                    target_key = url_filter
+                                raw_jobs = owner.coordinator.list(statuses=statuses or None, limit=500)
+                                jobs = []
+                                for item in raw_jobs:
+                                    item_url = str(item.get("url") or "")
+                                    try:
+                                        item_key = normalize_platform_url(item_url)
+                                    except Exception:
+                                        item_key = item_url
+                                    if item_key == target_key or item_url == url_filter:
+                                        jobs.append(item)
+                                jobs = jobs[:limit]
+                        else:
+                            jobs = owner.coordinator.list(statuses=statuses or None, limit=limit)
                     except ValueError:
                         self._error(400, "invalid_limit", "limit 必须是 1 到 500 的整数")
                         return
@@ -1153,10 +1182,13 @@ class LocalApiServer:
                             matching_submission_receipt(receipt, body.get("url", ""),
                                 (download_options or {}).get("transcribe_after_download", bool(owner.controller.settings.get("transcribe_after_download", False))),
                                 accepted_transcribe=owner.controller.downloads.accepted_transcription_intent(request_id, receipt),
+                                request_options=download_options,
                                 allow_any_url=bool(owner.controller.settings.get("allow_any_url", False)))
                             item = owner.coordinator.get(receipt["id"]) or receipt
                             self._json(202, {"job": public_download_job(item)})
                             return
+                        if request_id and owner.controller.downloads.client_request_cancelled(request_id):
+                            raise DownloadAdapterError("cancelled", "任务已取消")
                         owner._require_work_account()
                         # TASK-8.17 封面云开关（client-config covers_enabled）：
                         # 关闭时不收扩展上送的封面地址，任务与现状完全一致。

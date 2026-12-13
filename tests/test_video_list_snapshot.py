@@ -17,7 +17,7 @@ def application(tmp_path, monkeypatch):
     controller = AppController(store)
     bridge = Bridge(controller, Mock(), store, lambda: None, lambda: None)
     monkeypatch.setattr(controller.video_catalog, "request_scan", Mock(return_value={"running": False}))
-    monkeypatch.setattr(bridge, "_preview_server", lambda: Mock(urls=lambda _id: {}))
+    monkeypatch.setattr(bridge, "_preview_server", lambda: Mock(thumbnail_url=lambda _id: ""))
     yield controller, bridge
     controller.close()
 
@@ -104,3 +104,25 @@ def test_historical_jobs_do_not_probe_paths_while_listing_videos(application, tm
     assert result["ok"] and result["total"] == 12
     assert all(item["deletable"] for item in result["items"])
     probe.assert_not_called()
+
+
+def test_missing_videos_skip_managed_download_resolution(application, tmp_path, monkeypatch):
+    controller, bridge = application
+    dl_dir = Path(controller.settings["download_dir"])
+    path = dl_dir / "gone.mp4"
+    item = registered(controller, path, b"synthetic-gone")
+    row = controller.downloads.create("https://www.bilibili.com/video/BV1gone", "video", "bilibili", {})
+    for status in ("resolving", "downloading"):
+        controller.downloads.transition(row["id"], status)
+    controller.downloads.transition(row["id"], "imported", downloaded_path=str(path), media_id=item["id"])
+    controller.downloads.transition(row["id"], "done")
+    path.unlink()
+
+    managed_check = Mock(side_effect=AssertionError("missing video must not call is_managed_download"))
+    monkeypatch.setattr(controller, "is_managed_download", managed_check)
+    result = bridge.get_downloaded_videos()
+    assert result["ok"] and result["total"] == 1
+    assert result["items"][0]["available"] is False
+    assert result["items"][0]["delete_label"] == "移除记录"
+    assert result["items"][0]["delete_file"] is False
+    managed_check.assert_not_called()

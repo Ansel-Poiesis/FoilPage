@@ -22,7 +22,7 @@
   } catch { /* ignore */ }
 
   const CONTROL_CLASS = "shengjian-player-control";
-  const EXTENSION_VERSION = "0.1.9";
+  const EXTENSION_VERSION = "0.1.10";
   const CAPTURE_RETRY_GUIDE = "若这次未完成：留在当前抖音视频页，按 F5 刷新；等待视频画面加载后，再点「下载」。";
   const captureRetryGuides = new Map();
   let syncQueued = false;
@@ -159,10 +159,19 @@
   }
 
   function visibleVideo() {
-    const candidates = Array.from(document.querySelectorAll("video")).filter((element) => {
+    const vw = window.innerWidth || 9999;
+    const vh = window.innerHeight || 9999;
+    const all = Array.from(document.querySelectorAll("video")).filter((element) => {
       const rect = element.getBoundingClientRect();
-      return rect.width > 160 && rect.height > 120 && rect.bottom > 0 && rect.top < window.innerHeight;
+      return rect.width > 160 && rect.height > 120 && rect.bottom > 0 && rect.top < vh;
     });
+    const substantiallyVisible = all.filter((element) => {
+      const rect = element.getBoundingClientRect();
+      const visW = Math.min(rect.right, vw) - Math.max(rect.left, 0);
+      const visH = Math.min(rect.bottom, vh) - Math.max(rect.top, 0);
+      return visW > 120 && visH > 120;
+    });
+    const candidates = substantiallyVisible.length ? substantiallyVisible : all;
     return candidates.sort((left, right) => videoScore(right) - videoScore(left))[0] || null;
   }
 
@@ -956,17 +965,21 @@
     if (host) return host.shadowRoot || null;
     host = document.createElement('div');
     host.className = 'shengjian-feedback-host';
-    host.style.cssText = 'position:fixed;top:16px;right:16px;z-index:2147483646;pointer-events:none;';
+    host.style.cssText = 'position:fixed;left:50%;bottom:88px;transform:translateX(-50%);z-index:2147483646;pointer-events:none;';
     const root = host.attachShadow({ mode: 'open' });
     root.innerHTML = `
       <style>
         .card{font:14px/1.55 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
           width:max-content;min-width:min(200px,calc(100vw - 16px));max-width:min(356px,calc(100vw - 16px));box-sizing:border-box;
-          background:var(--fp-content-bg);
+          background:#17382f;
           color:var(--fp-content-text);border:1px solid var(--fp-content-border);border-radius:12px;padding:11px 14px 12px;
-          box-shadow:0 10px 34px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.06);
+          box-shadow:0 6px 20px rgba(0,0,0,.2);
           visibility:hidden;opacity:0;transform:translateY(4px);transition:opacity .16s ease,transform .16s ease;
           cursor:pointer;pointer-events:none}
+        .card.done{background:#d4f4e1;border-color:#8accac}
+        .card.done :is(.main,.text,.x,.hint){color:#154933}
+        .card.done .dot{width:10px;height:5px;border:solid currentColor;border-width:0 0 2px 2px;
+          transform:rotate(-45deg);background:none;box-shadow:none;border-radius:0;margin-top:5px}
         .card.show{visibility:visible;opacity:1;transform:none;pointer-events:auto}
         .main{display:flex;align-items:flex-start;gap:9px;font-weight:600;color:var(--fp-content-text)}
         .dot{width:9px;height:9px;border-radius:50%;background:var(--fp-content-dot);flex:none;margin-top:6px;
@@ -1017,6 +1030,7 @@
       if (!root) return;
       const card = root.querySelector('.card');
       card.classList.toggle('error', Boolean(error));
+      card.classList.toggle('done', !error && /下载成功|转写成功|图文已保存|^已下载/.test(String(message || '').trim()));
       // 括号提示自动拆为弱化次行，主句保持一行（先生裁决的排版口径）。
       const match = String(message).match(/^(.+?)（(.+?)）$/);
       const mainText = root.querySelector('.text');
@@ -1052,9 +1066,39 @@
   }
 
   // 进度条上方居中定位（先生 2026-10-08 裁决）：showFeedbackWindow 与
-  // showConfirmWindow 共用；无可见播放器时退回右上角。
+  // showConfirmWindow 共用；优先锚定当前活跃播放器画面，无可见播放器时
+  // 居中停靠在视口底部安全区（不再退回右上角遮挡顶栏/评论抽屉）。
+  function feedbackAnchorRect() {
+    const vh = window.innerHeight || 9999;
+    const vw = window.innerWidth || 9999;
+    const pickVisibleRect = (el) => {
+      if (!el?.getBoundingClientRect) return null;
+      const r = el.getBoundingClientRect();
+      if (!r || r.width <= 160 || r.height <= 120) return null;
+      const visW = Math.min(r.right, vw) - Math.max(r.left, 0);
+      const visH = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+      if (visW <= 120 || visH <= 120) return null;
+      return {
+        left: Math.max(0, r.left),
+        right: Math.min(vw, r.right),
+        top: Math.max(0, r.top),
+        bottom: Math.min(vh, r.bottom),
+        width: visW,
+        height: visH,
+      };
+    };
+    const fromVideo = pickVisibleRect(visibleVideo());
+    if (fromVideo) return fromVideo;
+    const active = activeVideo();
+    const playerEl = findDouyinPlayerRoot(active.root?.querySelector?.("video"), active.root)
+      || document.querySelector?.(".xgplayer");
+    const fromPlayer = pickVisibleRect(playerEl);
+    if (fromPlayer) return fromPlayer;
+    return null;
+  }
+
   function positionFeedbackCard(root) {
-    const videoRect = visibleVideo()?.getBoundingClientRect();
+    const videoRect = feedbackAnchorRect();
     const host = root.host;
     if (!host) return;
     if (videoRect) {
@@ -1065,10 +1109,21 @@
       const hasActionableHint = root.querySelector('.hint')?.classList.contains('actionable');
       const bottomOffset = hasActionableHint ? 205 : 88;
       const offset = Math.max(bottomOffset, cardRect.height + (cardRect.height > 80 ? 118 : 36));
-      const top = Math.max(8, Math.min(Math.round(videoRect.bottom - offset), innerHeight - cardRect.height - 8));
+      let top = Math.max(8, Math.min(Math.round(videoRect.bottom - offset), innerHeight - cardRect.height - 8));
+      // Keep the bottom-centre anchor unless a visible subtitle or floating action occupies it.
+      const player = visibleVideo()?.closest?.(".xgplayer") || activeVideo().root;
+      const obstacles = player?.querySelectorAll?.(
+        ".caption, .xgplayer-subtitle, .xgplayer-subtitles, xg-subtitle, [data-e2e='video-subtitle'], .shengjian-floating-control",
+      ) || [];
+      for (const obstacle of obstacles) {
+        const rect = obstacle.getBoundingClientRect();
+        if (!rect.width || !rect.height || rect.left >= left + cardW || rect.right <= left
+            || rect.top >= top + cardRect.height + 6 || rect.bottom <= top - 6) continue;
+        top = Math.max(8, Math.floor(rect.top - cardRect.height - 8));
+      }
       host.style.cssText = `position:fixed;left:${left}px;top:${top}px;z-index:2147483646;pointer-events:none;`;
     } else {
-      host.style.cssText = 'position:fixed;top:8px;right:8px;z-index:2147483646;pointer-events:none;';
+      host.style.cssText = 'position:fixed;left:50%;bottom:88px;transform:translateX(-50%);z-index:2147483646;pointer-events:none;';
     }
   }
 
@@ -1097,7 +1152,7 @@
       const ok = actions.querySelector('.ok');
       const no = actions.querySelector('.no');
       clearTimeout(feedbackHideTimer);
-      card.classList.remove('error');
+      card.classList.remove('error', 'done');
       card.setAttribute('role', 'dialog');
       card.setAttribute('aria-labelledby', 'feedback-text');
       card.setAttribute('aria-describedby', 'feedback-hint');
@@ -1346,7 +1401,7 @@
           restore();
           showConfirmWindow(
             "该视频已下载完成",
-            "重新下载将新增一份文件；需要文稿请点「转写」",
+            "重新下载会多保存一份文件。需要文稿时请点「转写」。",
             "重新下载",
             beginSubmission,
             button,
@@ -1370,7 +1425,7 @@
     });
   }
 
-  function createControl(action, label, glyph) {
+  function createControl(action, label) {
     const control = document.createElement("xg-icon");
     control.className = `${CONTROL_CLASS} shengjian-${action}`;
     control.dataset.shengjianAction = action;
@@ -1382,7 +1437,8 @@
     button.setAttribute("aria-label", button.title);
     const icon = document.createElement("span");
     icon.className = "shengjian-player-glyph";
-    icon.textContent = glyph;
+    button.setAttribute("data-foilpage", action);
+    globalThis.FoilPageActions?.drawIcon(icon, action);
     const text = document.createElement("span");
     text.textContent = label;
     button.append(icon, text);
@@ -1395,9 +1451,8 @@
     return control;
   }
 
-  // 已判不可见的容器只做短冷却（而非本页永久黑名单）：滑动切视频动画或
-  // 控件栏淡出造成的瞬时不可见不再锁死整页，切换视频或冷却到期自动复检。
-  const CONTAINER_REJECT_TTL_MS = 4000;
+  // 避免窄屏宽度与视频未变时每 4 秒周期性重试触发闪烁：宽度变化与视频切换已主动解禁容器。
+  const CONTAINER_REJECT_TTL_MS = 60000;
   const rejectedContainers = new WeakMap();
 
   function isContainerRejected(element, videoId = "") {
@@ -1427,21 +1482,25 @@
         cur = cur.parentElement;
       }
     }
-    return video?.closest?.(".xgplayer") || root || video?.parentElement || null;
+    return video?.closest?.(".xgplayer")
+      || root?.querySelector?.(".xgplayer")
+      || root
+      || video?.parentElement
+      || null;
   }
 
-  function rectsOverlap(a, b, minOverlap = 4) {
+  function rectsOverlap(a, b, minX = 4, minY = minX) {
     if (!a || !b) return false;
     const xOverlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
     const yOverlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
-    return xOverlap > minOverlap && yOverlap > minOverlap;
+    return xOverlap > minX && yOverlap > minY;
   }
 
   function elementHasVisibleContent(el) {
     if (!el) return false;
     try {
       const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
-      if (cs && cs.display === "none") return false;
+      if (cs && (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity || 1) <= 0.05)) return false;
     } catch { /* ignore */ }
     const rect = el.getBoundingClientRect?.();
     if (!rect || rect.width <= 1 || rect.height <= 1) return false;
@@ -1453,43 +1512,149 @@
     });
   }
 
+  function isElementVisiblyRendered(el) {
+    if (!el) return false;
+    try {
+      const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+      if (cs && (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity || 1) <= 0.05)) return false;
+    } catch { /* ignore */ }
+    const rect = el.getBoundingClientRect?.();
+    if (!rect) return true;
+    return rect.width > 1 && rect.height > 1;
+  }
+
+  function resolveDouyinGridAnchor(grid) {
+    if (!grid?.querySelector) return null;
+    let candidate = grid.querySelector("xg-icon.xgplayer-autoplay-setting");
+    if (!candidate) return null;
+    while (candidate && candidate.parentElement && candidate.parentElement !== grid) {
+      candidate = candidate.parentElement;
+    }
+    if (candidate.parentElement && candidate.parentElement !== grid) return null;
+    if (!isElementVisiblyRendered(candidate)) return null;
+    try {
+      const gRect = grid.getBoundingClientRect?.();
+      const cRect = candidate.getBoundingClientRect?.();
+      if (gRect && cRect && gRect.height > 1 && cRect.bottom > gRect.bottom + 3) {
+        return null;
+      }
+    } catch { /* ignore */ }
+    // 在 row-reverse 栏里，若 autoplay-setting 之后仍有其它可见原生图标（如
+    // 窄屏折叠出的 xgplayer-setting-list），不要插在它们中间，交由 row-reverse
+    // 末尾挂载自然落到最左侧空白边。
+    let next = candidate.nextElementSibling;
+    while (next) {
+      if (!next.classList?.contains?.(CONTROL_CLASS) && isElementVisiblyRendered(next)) {
+        return null;
+      }
+      next = next.nextElementSibling;
+    }
+    return candidate;
+  }
+
+  function applyFloatingBottomOffset(host, download, transcribe) {
+    try {
+      const pRect = host && host !== document.body ? host.getBoundingClientRect?.() : null;
+      const vh = window.innerHeight || 0;
+      const extra = pRect && vh > 0 && pRect.top < vh - 120 && pRect.bottom > vh
+        ? Math.min(Math.round(pRect.bottom - vh), Math.max(0, Math.round(pRect.height - 110)))
+        : 0;
+      for (const node of [download, transcribe]) {
+        if (!node?.style) continue;
+        if (extra > 0) node.style.setProperty?.("bottom", `${52 + extra}px`, "important");
+        else node.style.removeProperty?.("bottom");
+      }
+    } catch { /* ignore */ }
+  }
+
+  function clearFloatingInlineOffsets(download, transcribe) {
+    for (const node of [download, transcribe]) {
+      try { node?.style?.removeProperty?.("bottom"); } catch { /* ignore */ }
+    }
+  }
+
+  function collectLeftGridObstacles(leftGrid) {
+    const kids = Array.from(leftGrid.children || []);
+    if (!kids.length) {
+      return elementHasVisibleContent(leftGrid) ? [leftGrid] : [];
+    }
+    const visibleKids = kids.filter((child) => {
+      try {
+        const cs = typeof getComputedStyle === "function" ? getComputedStyle(child) : null;
+        if (cs && (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity || 1) <= 0.05)) return false;
+        if (cs && (cs.position === "absolute" || cs.position === "fixed")) return false;
+      } catch { /* ignore */ }
+      return elementHasVisibleContent(child);
+    });
+    return visibleKids.length ? visibleKids : (elementHasVisibleContent(leftGrid) ? [leftGrid] : []);
+  }
+
   function controlBarHasCollision(container, download, transcribe, player) {
     try {
       const style = typeof getComputedStyle === "function" ? getComputedStyle(container) : null;
       // 控件栏处于自动隐藏态（visibility:hidden / opacity≈0）时不做遮挡判定，保留原位。
       if (style && (style.visibility === "hidden" || Number(style.opacity || 1) <= 0.05)) return false;
+      const vh = window.innerHeight || 9999;
       const cRect = container.getBoundingClientRect?.();
-      if (!cRect || cRect.width <= 0 || cRect.height <= 0 || cRect.bottom <= 0 || cRect.top >= (window.innerHeight || 9999)) {
+      if (!cRect || cRect.width <= 0 || cRect.height <= 0 || cRect.bottom <= 0 || cRect.top >= vh) {
         return false;
       }
       const dRect = download.getBoundingClientRect?.();
       const tRect = transcribe.getBoundingClientRect?.();
       if (!dRect || !tRect || dRect.width < 8 || tRect.width < 8) return false;
-      // 1) 与同栏兄弟原生图标发生重叠（如站点定位异常或负边距）
+      // 0) 按钮被挤换到控件栏下方第二行或向底边溢出（包含容器自身高度被撑高或掉出视口底部）
+      if (dRect.top >= cRect.bottom - 4 || tRect.top >= cRect.bottom - 4
+          || dRect.bottom > cRect.bottom + 3 || tRect.bottom > cRect.bottom + 3
+          || dRect.top < cRect.top - 6 || tRect.top < cRect.top - 6) {
+        return true;
+      }
+      if (cRect.bottom <= vh + 2 && (dRect.bottom > vh + 1 || tRect.bottom > vh + 1)) {
+        return true;
+      }
+      // 1) 与同栏兄弟原生图标发生实质重叠，或相对原生首行发生纵向下掉（换行）
+      let nativeRowTop = null;
       for (const sibling of Array.from(container.children || [])) {
         if (sibling === download || sibling === transcribe) continue;
         const sStyle = typeof getComputedStyle === "function" ? getComputedStyle(sibling) : null;
-        if (sStyle && (sStyle.display === "none" || sStyle.visibility === "hidden")) continue;
+        if (sStyle && (sStyle.display === "none" || sStyle.visibility === "hidden"
+            || Number(sStyle.opacity || 1) <= 0.05
+            || sStyle.position === "absolute" || sStyle.position === "fixed")) {
+          continue;
+        }
         const sRect = sibling.getBoundingClientRect?.();
         if (!sRect || sRect.width <= 1 || sRect.height <= 1) continue;
-        if (rectsOverlap(dRect, sRect) || rectsOverlap(tRect, sRect)) return true;
+        if (nativeRowTop === null && sRect.top >= cRect.top - 4 && sRect.bottom <= cRect.bottom + 4) {
+          nativeRowTop = sRect.top;
+        }
+        if (rectsOverlap(dRect, sRect, 14, 12) || rectsOverlap(tRect, sRect, 14, 12)) return true;
       }
-      // 2) 向左挤占并遮挡 .xg-left-grid（播放/时间）或非空 .xg-center-grid（弹幕条）
+      if (nativeRowTop !== null && (Math.abs(dRect.top - nativeRowTop) > 10 || Math.abs(tRect.top - nativeRowTop) > 10)) {
+        return true;
+      }
+      // 2) 向左挤占并遮挡 .xg-left-grid（播放/时间/弹幕输入条）。
+      // 实机取证：抖音 .xg-center-grid 是横跨整栏上方的进度条（bottom 覆盖
+      // .xg-right-grid 顶部约 7px），绝不可把它当作同排横向障碍误判！
       const bar = container.closest?.(".xg-inner-controls, .xgplayer-controls, xg-controls") || container.parentElement;
       if (bar?.querySelectorAll) {
-        const neighbors = bar.querySelectorAll(".xg-left-grid, .xg-center-grid");
-        for (const neighbor of neighbors) {
-          if (neighbor === container || neighbor.contains?.(container)) continue;
-          if (!elementHasVisibleContent(neighbor)) continue;
-          const nRect = neighbor.getBoundingClientRect?.();
-          if (rectsOverlap(dRect, nRect) || rectsOverlap(tRect, nRect)) return true;
+        const leftGrids = bar.querySelectorAll(".xg-left-grid");
+        for (const leftGrid of leftGrids) {
+          if (leftGrid === container || leftGrid.contains?.(container)) continue;
+          for (const obstacle of collectLeftGridObstacles(leftGrid)) {
+            const nRect = obstacle.getBoundingClientRect?.();
+            if (rectsOverlap(dRect, nRect, 10, 12) || rectsOverlap(tRect, nRect, 10, 12)) return true;
+          }
         }
       }
-      // 3) 按钮溢出播放器左右边界
+      // 3) 按钮溢出播放器左右或上下边界
       const pRect = player?.getBoundingClientRect?.();
       if (pRect && pRect.width >= 160) {
         if (dRect.left < pRect.left - 4 || tRect.left < pRect.left - 4
             || dRect.right > pRect.right + 4 || tRect.right > pRect.right + 4) {
+          return true;
+        }
+        if (pRect.height >= 120
+            && (dRect.bottom > pRect.bottom + 3 || tRect.bottom > pRect.bottom + 3
+                || dRect.top < pRect.top - 4 || tRect.top < pRect.top - 4)) {
           return true;
         }
       }
@@ -1497,11 +1662,29 @@
     return false;
   }
 
+  const lastPlayerWidths = new WeakMap();
+  function clearRejectedOnWidthChange(player) {
+    if (!player?.getBoundingClientRect) return;
+    try {
+      const width = Math.round(player.getBoundingClientRect().width || 0);
+      if (width < 120) return;
+      const prev = lastPlayerWidths.get(player);
+      lastPlayerWidths.set(player, width);
+      if (prev && Math.abs(width - prev) > 20) {
+        rejectedContainers.delete(player);
+        for (const g of Array.from(player.querySelectorAll?.(".xg-right-grid") || [])) {
+          rejectedContainers.delete(g);
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
   function playerControlTarget() {
     const active = activeVideo();
     const root = active.root;
     const video = root?.querySelector("video") || visibleVideo();
     const player = findDouyinPlayerRoot(video, root);
+    clearRejectedOnWidthChange(player);
     const inPlayer = Array.from(player?.querySelectorAll?.(".xg-right-grid") || []);
     const inRoot = !inPlayer.length && root && root !== player
       ? Array.from(root.querySelectorAll?.(".xg-right-grid") || [])
@@ -1526,7 +1709,7 @@
       return false;
     };
     const grid = grids.find(isGridUsable);
-    if (grid) return { container: grid, anchor: grid.querySelector("xg-icon.xgplayer-autoplay-setting"), floating: false, player };
+    if (grid) return { container: grid, anchor: resolveDouyinGridAnchor(grid), floating: false, player };
     const host = player || video?.parentElement || root;
     if (host && !isContainerRejected(host, active.videoId)) return { container: host, anchor: null, floating: true, player: host };
     // 先生 2026-10-19：视频页绝不能没有入口——结构识别失败（如长视频页
@@ -1670,6 +1853,13 @@
       }
     });
   }
+  function syncFeedbackCardPosition() {
+    try {
+      const root = document.querySelector?.(".shengjian-feedback-host")?.shadowRoot;
+      if (root?.querySelector?.(".card.show")) positionFeedbackCard(root);
+    } catch { /* ignore */ }
+  }
+
   function syncControls() {
     syncQueued = false;
     // Release previous fallback positioning before selecting the current player.
@@ -1679,6 +1869,7 @@
     });
     restoreTaskFeedback(activeVideo().videoId);
     scanCapturedSources();
+    syncFeedbackCardPosition();
     if (shouldHideControls()) {
       document.querySelectorAll(`.${CONTROL_CLASS}`).forEach((node) => node.remove());
       reportControlsHiddenOnce("live_or_ad");
@@ -1696,8 +1887,8 @@
     });
     let download = container.querySelector(`.${CONTROL_CLASS}.shengjian-download`);
     let transcribe = container.querySelector(`.${CONTROL_CLASS}.shengjian-transcribe`);
-    if (!download) download = createControl("download", "下载", "↓");
-    if (!transcribe) transcribe = createControl("transcribe", "转写", "文");
+    if (!download) download = createControl("download", "下载");
+    if (!transcribe) transcribe = createControl("transcribe", "转写");
     const placeControls = (targetContainer, pageLevel) => {
       download.classList.toggle("shengjian-page-floating", pageLevel);
       transcribe.classList.toggle("shengjian-page-floating", pageLevel);
@@ -1712,10 +1903,14 @@
     };
     if (floating) {
       placeControls(container, container === document.body);
+      if (container !== document.body) applyFloatingBottomOffset(container, download, transcribe);
+      else clearFloatingInlineOffsets(download, transcribe);
       verifyControlsVisible(container, download, transcribe, player);
       return;
     }
     container.dataset.shengjianGrid = "true";
+    try { container.style?.setProperty?.("flex-wrap", "nowrap", "important"); } catch { /* ignore */ }
+    clearFloatingInlineOffsets(download, transcribe);
     download.classList.remove("shengjian-page-floating", "shengjian-floating-control");
     transcribe.classList.remove("shengjian-page-floating", "shengjian-floating-control");
     if (anchor) {
@@ -1729,8 +1924,9 @@
       } catch { /* ignore */ }
       if (isRowReverse) {
         // row-reverse 栏末尾即视觉最左端（面向空白区，不挤占右侧全屏/音量图标）。
-        if (transcribe.parentElement !== container) container.append(transcribe);
-        if (download.previousElementSibling !== transcribe) transcribe.insertAdjacentElement("afterend", download);
+        if (container.lastElementChild !== download || download.previousElementSibling !== transcribe) {
+          container.append(transcribe, download);
+        }
       } else {
         if (!container.contains(download)) container.prepend(download);
         if (!container.contains(transcribe)) container.insertBefore(transcribe, download.nextSibling);
@@ -1739,9 +1935,13 @@
     verifyControlsVisible(container, download, transcribe, player);
   }
 
+  // 滑切新视频时容器在过渡动画期间可能短暂位于视口之外（~250ms）；
+  // 仅纵向越界且尺寸正常时宽容一次短复检，避免把可用播放器误踢到 body。
+  const offscreenGrace = new WeakMap();
+
   // 先生 2026-11-19「信息流部分视频无按钮」：容器存在但被折叠/遮挡时按
   // 钮既看不见也点不到，此前无任何诊断。放置后校验可见性与防遮挡，失败即
-  // 把该容器记入短冷却并迁到右上角非遮挡浮动位；非可视环境跳过校验。
+  // 把该容器记入短冷却并迁到播放器内非遮挡浮动位；非可视环境跳过校验。
   function verifyControlsVisible(container, download, transcribe, player = null) {
     if (container === document.body) return;
     let measurable = false;
@@ -1751,14 +1951,18 @@
     if (!measurable) return;
     // 原生底栏 .xg-right-grid 在播放器自动隐藏控件或暂停时可能瞬时滚出/收起；
     // 只要容器本身仍参与布局（非 display:none 且宽度 > 0）且未与原生控件发生重叠，
-    // 保留原位随底栏自然显隐；一旦发生真实遮挡/溢出则自动迁至播放器右上角安全位。
+    // 保留原位随底栏自然显隐；一旦发生真实遮挡/溢出则自动迁至播放器内底栏上方安全位。
     if (container.matches?.(".xg-right-grid")) {
       try {
         const style = typeof getComputedStyle === "function" ? getComputedStyle(container) : null;
         const cRect = container.getBoundingClientRect();
         if ((!style || style.display !== "none") && cRect.width > 0) {
-          if (!controlBarHasCollision(container, download, transcribe, player)) return;
+          if (!controlBarHasCollision(container, download, transcribe, player)) {
+            offscreenGrace.delete(container);
+            return;
+          }
           delete container.dataset?.shengjianGrid;
+          try { container.style?.removeProperty?.("flex-wrap"); } catch { /* ignore */ }
           rejectContainer(container, activeVideo().videoId);
           reportControlsHiddenOnce("controls_overlap");
           const safeHost = player && player !== container && !isContainerRejected(player, activeVideo().videoId)
@@ -1776,18 +1980,36 @@
             safeHost.classList.add("shengjian-player-host");
           }
           safeHost.append(download, transcribe);
+          if (!pageLevel) applyFloatingBottomOffset(safeHost, download, transcribe);
+          else clearFloatingInlineOffsets(download, transcribe);
           return;
         }
       } catch { /* 继续走常规 rect 校验 */ }
     }
     try {
       const rect = download.getBoundingClientRect();
-      if (rect.width >= 8 && rect.height >= 8 && rect.bottom > 0 && rect.top < window.innerHeight) return;
+      if (rect.width >= 8 && rect.height >= 8) {
+        if (rect.bottom > 0 && rect.top < window.innerHeight) {
+          offscreenGrace.delete(container);
+          return;
+        }
+        // 尺寸正常但正在上下滑入/滑出视口：宽容过渡窗口，复检仍离屏才降级。
+        const now = Date.now();
+        const firstSeen = offscreenGrace.get(container);
+        if (!firstSeen) {
+          offscreenGrace.set(container, now);
+          setTimeout(queueSync, 280);
+          return;
+        }
+        if (now - firstSeen < 450) return;
+      }
     } catch { /* 校验失败按不可见处理 */ }
+    offscreenGrace.delete(container);
     rejectContainer(container, activeVideo().videoId);
     reportControlsHiddenOnce("invisible_container");
     download.remove();
     transcribe.remove();
+    clearFloatingInlineOffsets(download, transcribe);
     download.classList.remove("shengjian-floating-control");
     transcribe.classList.remove("shengjian-floating-control");
     download.classList.add("shengjian-page-floating");
@@ -1813,9 +2035,13 @@
     chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
   };
   const onResize = () => {
+    try {
+      for (const el of Array.from(document.querySelectorAll?.(".xg-right-grid, .xgplayer") || [])) {
+        rejectedContainers.delete(el);
+      }
+    } catch { /* ignore */ }
     queueSync();
-    const root = document.querySelector(".shengjian-feedback-host")?.shadowRoot;
-    if (root?.querySelector(".card.show")) positionFeedbackCard(root);
+    syncFeedbackCardPosition();
   };
   const onVisibilityChange = () => {
     if (!document.hidden) queueSync();
@@ -2075,6 +2301,8 @@
     rootSignalsLiveOrAd,
     shouldHideControls,
     playerControlTarget,
+    resolveDouyinGridAnchor,
+    controlBarHasCollision,
     isContainerRejected,
     rejectContainer,
     verifyControlsVisible,

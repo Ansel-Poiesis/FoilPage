@@ -26,6 +26,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Python tests failed' }
     & npm.cmd test
     if ($LASTEXITCODE -ne 0) { throw 'JavaScript/onboarding tests failed' }
+    & npm.cmd run test:language
+    if ($LASTEXITCODE -ne 0) { throw 'UI language tests failed' }
     & npm.cmd run test:ui
     if ($LASTEXITCODE -ne 0) { throw 'Product UI smoke failed' }
     Write-Output 'All verification gates passed.'

@@ -68,8 +68,18 @@ class StructuredDoc(TypedDict):
     mode: ContentMode
 
 
+DOWNLOAD_QUALITIES: tuple[str, ...] = (
+    "best-available",
+    "1080p",
+    "720p",
+    "480p",
+    "audio-only",
+)
+DownloadQuality = Literal["best-available", "1080p", "720p", "480p", "audio-only"]
+
+
 class DownloadOptions(TypedDict):
-    quality: Literal["best-available"]
+    quality: DownloadQuality
     client_request_id: NotRequired[str]
     audio_only: bool
     transcribe_after_download: bool
@@ -219,6 +229,10 @@ class Manifest(TypedDict):
     distill_source_revision: NotRequired[str]
     distill_prompt_version: NotRequired[str]
     distill_error: NotRequired[str]
+    distill_actual_chars: NotRequired[int]
+    distill_instruction: NotRequired[str]
+    distill_created_at: NotRequired[str]
+    distill_versions: NotRequired[list[dict]]
     body_enabled_snapshot: NotRequired[bool]
     title_enabled_snapshot: NotRequired[bool]
     body_status: NotRequired[str]
@@ -234,6 +248,16 @@ class Manifest(TypedDict):
     asr_avg_logprob: NotRequired[Optional[float]]
     asr_no_speech_prob: NotRequired[Optional[float]]
     asr_low_confidence: NotRequired[bool]
+    # Agent 转写二次核验：对照原始转写检查疑似幻听、错词、漏段与编造，不覆盖正文。
+    verify_status: NotRequired[str]
+    verify_verdict: NotRequired[str]
+    verify_score: NotRequired[int]
+    verify_summary: NotRequired[str]
+    verify_issues: NotRequired[list[dict]]
+    verify_model: NotRequired[str]
+    verify_checked_at: NotRequired[str]
+    verify_prompt_version: NotRequired[str]
+    verify_error: NotRequired[str]
 
 
 class EngineError(Exception):

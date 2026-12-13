@@ -254,3 +254,56 @@ def test_batched_failure_after_segments_produced_does_not_replay() -> None:
     with mock.patch.dict(sys.modules, {"faster_whisper": fake_module}):
         with pytest.raises(RuntimeError, match="device lost"):
             transcribe_audio("sample.wav", model, model_name="tiny", language="zh", use_batched=True)
+
+
+@pytest.mark.parametrize("scenario", ["before_first", "after_first", "cancel"])
+def test_worker_device_fallback_observes_segments_and_gpu_lifetime(monkeypatch, scenario):
+    import weakref
+    from app import run_engine
+
+    devices, runs = [], []
+    gpu = None
+    cancelled = False
+
+    class Model:
+        def __init__(self, device):
+            self.device = device
+
+        def transcribe(self, *args, **kwargs):
+            def segments():
+                nonlocal cancelled
+                runs.append(self.device)
+                if self.device == "cpu":
+                    yield _segment("finished", 4.0)
+                    return
+                if scenario == "after_first":
+                    yield _segment("partial", 2.0)
+                cancelled = scenario == "cancel"
+                raise RuntimeError("device lost")
+            return segments(), _info()
+
+    def load(name, device, directory):
+        nonlocal gpu
+        model = Model(device)
+        devices.append(device)
+        if device == "cuda":
+            gpu = weakref.ref(model)
+        else:
+            assert gpu() is None
+        return model, device
+
+    run_engine.clear_model_cache()
+    monkeypatch.setattr(run_engine.asr, "load_whisper_model", load)
+    args = ("sample.wav", "tiny", "cuda", "en", "", lambda: cancelled)
+    try:
+        if scenario == "before_first":
+            result, device = run_engine._transcribe_with_device_fallback(*args)
+            assert device == "cpu" and result["text"] == "finished"
+            assert devices == runs == ["cuda", "cpu"]
+        else:
+            with pytest.raises(EngineError) as failure:
+                run_engine._transcribe_with_device_fallback(*args)
+            assert failure.value.code == ("cancelled" if scenario == "cancel" else "transcription_failed")
+            assert devices == runs == ["cuda"]
+    finally:
+        run_engine.clear_model_cache()

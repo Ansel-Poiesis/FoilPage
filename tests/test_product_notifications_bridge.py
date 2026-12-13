@@ -95,7 +95,7 @@ def test_directory_picker_is_read_only_and_update_links_are_repository_scoped(de
     with patch('webbrowser.open', return_value=True) as opened:
         assert bridge.open_url('https://evil.example/file')['ok'] is False
         opened.assert_not_called()
-        assert bridge.open_url('https://github.com/Ansel-Poiesis/FoilPage-source/releases/tag/v1.0.0')['ok'] is True
+        assert bridge.open_url('https://github.com/Ansel-Poiesis/FoilPage/releases/tag/v1.0.0')['ok'] is True
         opened.assert_called_once()
 
 

@@ -67,6 +67,12 @@ def _transcribe_with_device_fallback(
 ) -> tuple[TranscriptionResult, str]:
     """Run CUDA when requested, retrying once on CPU for CUDA-only failures."""
     # 批量推理只随 CUDA 主路径启用：CPU 回退路径追求内存 footprint 最小。
+    started = False
+
+    def mark_started() -> None:
+        nonlocal started
+        started = True
+
     try:
         model_obj, actual_device = _load_model_cached(
             model, requested_device, model_dir or ""
@@ -78,15 +84,20 @@ def _transcribe_with_device_fallback(
             initial_prompt=initial_prompt,
             hotwords=hotwords,
             use_batched=use_batched,
+            on_first_segment=mark_started,
         )
         return result, actual_device
     except EngineError as exc:
-        if requested_device != "cuda" or exc.code not in (
+        if started or requested_device != "cuda" or exc.code not in (
             "cuda_unavailable", "model_load_failed",
         ):
             raise
         reason = f"{exc.code}: {exc.message}"
     except Exception as exc:
+        if cancel_check is not None and cancel_check():
+            raise EngineError("cancelled", "作业已取消") from exc
+        if started:
+            raise EngineError("transcription_failed", f"转写在分段输出后中断，请重试：{exc}") from exc
         if requested_device != "cuda":
             raise
         reason = f"{type(exc).__name__}: {exc}"
@@ -94,7 +105,10 @@ def _transcribe_with_device_fallback(
     print(f"[GPU] CUDA 不可用，自动回退 CPU: {reason}", flush=True)
     # A CUDA model may have loaded before inference failed. Release it before
     # allocating the CPU model so retries do not retain VRAM indefinitely.
+    model_obj = None
     clear_model_cache()
+    if cancel_check is not None and cancel_check():
+        raise EngineError("cancelled", "作业已取消")
     model_obj, actual_device = _load_model_cached(model, "cpu", model_dir or "")
     result = asr.transcribe_audio(
         wav, model_obj, model_name=model, language=language,

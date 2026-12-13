@@ -269,6 +269,32 @@ class Worker:
                 manifest = apply_title_optimization(manifest, agent_settings,
                     cancel_check=interrupt_check)
                 persist_stages(manifest)
+            body_failed = (
+                stage_state["body_enabled_snapshot"]
+                and stage_state.get("body_status") not in ("done", "disabled")
+            )
+            if (
+                agent_settings.get("agent_enabled")
+                and agent_settings.get("agent_verify_enabled")
+                and not body_failed
+                and not manifest.get("body_quota_exceeded")
+                and not interrupt_check()
+            ):
+                from app.agent_service import apply_agent_verification
+                try:
+                    manifest = apply_agent_verification(
+                        manifest, agent_settings, cancel_check=interrupt_check, write_manifest_file=False,
+                    )
+                except EngineError:
+                    if interrupt_check():
+                        raise
+                    manifest["verify_status"] = "skipped"
+                    manifest["verify_error"] = "转写核验未完成"
+                except Exception:
+                    if interrupt_check():
+                        raise EngineError("cancelled", "作业已取消") from None
+                    manifest["verify_status"] = "skipped"
+                    manifest["verify_error"] = "转写核验未完成"
             manifest.update(stage_state)
             if (manifest.get("title_status") == "done" and agent_settings.get("update_title_after_transcribe", True)
                     and manifest.get("source_title")):
@@ -279,9 +305,13 @@ class Worker:
             from engine.agent_client import settle_agent_stages
             billing_metadata = settle_agent_stages(settlements, success=True)
             if billing_metadata:
-                manifest.update(billing_metadata)
                 try:
-                    self.store.replace_manifest(manifest)
+                    # Re-read the latest manifest before writing billing metadata so concurrent
+                    # postprocessing (distill/translate/verify) published during settlement is never clobbered.
+                    current_manifest = self.store.get_manifest(job["id"])
+                    if current_manifest and current_manifest.get("final_path") == manifest.get("final_path"):
+                        current_manifest.update(billing_metadata)
+                        self.store.replace_manifest(current_manifest)
                 except queue_store.QueueStoreError:
                     print(f"[agent] 结算结果待账户同步 {job['id']}", flush=True)
             if agent_settings.get("delete_video_after_transcribe"):

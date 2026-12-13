@@ -32,6 +32,12 @@ class _Controller:
         self.settings = {"database_path": str(database_path), "task_notifications": True}
         self.media_action_lock = threading.Lock()
         self.failed_task_retention = _Retention()
+        self.storage_retention = _StorageRetention()
+
+
+class _StorageRetention:
+    def run_if_due(self, controller, settings, *, preview_server=None):
+        return None
 
 
 class _Bridge:

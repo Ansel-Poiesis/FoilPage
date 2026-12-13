@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 import ctypes
 import ctypes.wintypes
 import hashlib
@@ -35,13 +36,14 @@ from app.process_manager import SingleInstance, WorkerProcessManager, worker_com
 from app.resource_guard import ResourceGuard
 from app.tray import TrayController
 from app.task_notifications import TaskNotifications
-from app.native_notifications import APP_NAME, register_identity, show_toast
+from app.native_notifications import APP_NAME, register_identity, show_toast, shutdown_notifier
 from app.window_chrome import NativeDragController, install_resize_frame
 from app.windows_icons import NativeWindowIcons
 from app.webview_api import expose_bridge
 from engine import service_http
 from engine.settings import SettingsError, SettingsStore, default_logs_dir
 from engine.library_location import LibraryLocationError, validate_storage_path
+from engine.storage_slimmer import StorageRetentionScheduler
 
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -214,6 +216,7 @@ class WebDesktopApp:
         self._notification_stop = threading.Event()
         self._notification_thread: threading.Thread | None = None
         self._notification_events: list[dict] = []
+        self._notification_events_lock = threading.Lock()
         self._quit_watchdog_armed = False
         _init_theme = settings.get("theme")
         self._native_theme = "light" if _init_theme == "paper" else "dark"
@@ -247,6 +250,7 @@ class WebDesktopApp:
             launch_context_provider=lambda: self._launch_context,
             native_drag_provider=lambda: bool(self._native_drag and self._native_drag.enabled),
             postprocess_store=PostprocessStore(settings["database_path"]),
+            beeper=self._notify_beep,
         )
         self._notifications = TaskNotifications(self._notify_bubble, beep=self._notify_beep)
         self._notifications.update(self.bridge.get_notification_tasks())
@@ -617,7 +621,8 @@ class WebDesktopApp:
             guard = getattr(self, "resource_guard", None)
             try:
                 if not hidden:
-                    events, self._notification_events = self._notification_events, []
+                    with (getattr(self, "_notification_events_lock", None) or nullcontext()):
+                        events, self._notification_events = self._notification_events, []
                     self.bridge.push_state(events)
             finally:
                 if not self._closed:
@@ -684,19 +689,48 @@ class WebDesktopApp:
                 with self._close_lock:
                     if self._closed or self._notification_stop.is_set():
                         return
-                    events = self._notifications.update(
-                        self.bridge.get_notification_tasks(),
-                        enabled=self.controller.settings.get("task_notifications", True),
-                    )
+                    tasks_snapshot = self.bridge.get_notification_tasks()
+                    if isinstance(self._notifications, TaskNotifications):
+                        # Windows banners and sounds can be muted without losing in-app results.
+                        external = self.controller.settings.get("task_notifications", True)
+                        events = self._notifications.update(
+                            tasks_snapshot,
+                            notify_download=external and self.controller.settings.get("notify_on_download_complete", True),
+                            notify_transcribe=external and self.controller.settings.get("notify_on_transcribe_complete", True),
+                        )
+                    else:
+                        events = self._notifications.update(
+                            tasks_snapshot,
+                            enabled=self.controller.settings.get("task_notifications", True),
+                        )
                     self.bridge.sync_subscription_in_background()
                     self.bridge.sync_product_notifications_in_background()
                     with self.controller.media_action_lock:
                         self.controller.failed_task_retention.run_if_due(self.controller.settings)
+                    # StorageRetentionScheduler acquires its own lock BEFORE controller._writable_action()
+                    # (media_action_lock). Never wrap it in media_action_lock here or manual
+                    # run_auto_cleanup_now() triggers an AB-BA deadlock.
+                    retention = self.controller.storage_retention
+                    if isinstance(retention, StorageRetentionScheduler):
+                        retention.run_if_due(
+                            self.controller,
+                            self.controller.settings,
+                            preview_server=getattr(self.bridge, "_media_preview", None),
+                            busy_document_check=getattr(self.bridge, "is_document_busy_for_deletion", None),
+                            busy_media_ids=getattr(self.bridge, "active_deinterlace_media_ids", lambda: frozenset())(),
+                        )
+                    else:
+                        retention.run_if_due(
+                            self.controller,
+                            self.controller.settings,
+                            preview_server=getattr(self.bridge, "_media_preview", None),
+                        )
                     self._plan_expiry_notice_once()
                     if guard is not None:
                         guard.tick()
-                self._notification_events.extend(events)
-                self._notification_events[:] = self._notification_events[-10:]
+                with (getattr(self, "_notification_events_lock", None) or nullcontext()):
+                    self._notification_events.extend(events)
+                    self._notification_events[:] = self._notification_events[-10:]
                 db_error_delay = 1.0
             except sqlite3.OperationalError as error:
                 if db_error_delay <= 1.0:
@@ -735,7 +769,13 @@ class WebDesktopApp:
             try:
                 self._window.hide()
                 self._window_hidden = True
-                self._notify_bubble("FoilPage 仍在运行", "任务会在后台继续。右键托盘图标可退出或收束占用。")
+                if not self.controller.settings.get("tray_hide_notified", False):
+                    self._notify_bubble("FoilPage 已转入后台托盘", "任务会在后台继续，右键托盘图标可退出或收束占用。")
+                    threading.Thread(
+                        target=lambda: self.controller.save_settings({"tray_hide_notified": True}),
+                        name="foilpage-tray-flag",
+                        daemon=True,
+                    ).start()
             except Exception:
                 return None
             return False
@@ -764,7 +804,8 @@ class WebDesktopApp:
         if not self._closed:
             def _push_after_show() -> None:
                 try:
-                    events, self._notification_events = self._notification_events, []
+                    with (getattr(self, "_notification_events_lock", None) or nullcontext()):
+                        events, self._notification_events = self._notification_events, []
                     self.bridge.push_state(events)
                 except Exception:
                     pass
@@ -938,6 +979,7 @@ class WebDesktopApp:
                 cleanups.append(bridge.close_postprocessing)
                 cleanups.append(bridge.close_media_preview)
             cleanups.append(self.controller.close)
+            cleanups.append(shutdown_notifier)
             if tray is not None:
                 cleanups.append(tray.stop)
             for cleanup in cleanups:
@@ -1101,7 +1143,7 @@ def _main(argv: list[str] | None = None) -> int:
         if not getattr(yt_dlp, "version", None):
             raise RuntimeError("yt-dlp 打包验证失败")
         with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as downloader:
-            for extractor in ("Youtube", "BiliBili", "Douyin"):
+            for extractor in ("Youtube", "BiliBili", "Douyin", "Twitter"):
                 downloader.get_info_extractor(extractor)
     instance = None
     if not args.smoke and not args.demo:

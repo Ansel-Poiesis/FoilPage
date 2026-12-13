@@ -32,40 +32,7 @@
   pointer-events: auto !important;
 }
 
-.shengjian-yt-button {
-  display: inline-flex !important;
-  align-items: center !important;
-  gap: 6px !important;
-  padding: 7px 14px !important;
-  border: 1px solid rgba(255, 255, 255, 0.18) !important;
-  border-radius: 18px !important;
-  background: rgba(15, 15, 15, 0.88) !important;
-  color: #f1f1f1 !important;
-  font-size: 13px !important;
-  line-height: 1 !important;
-  cursor: pointer !important;
-  pointer-events: auto !important;
-  transition: background 0.15s ease, border-color 0.15s ease !important;
-}
 
-.shengjian-yt-button:hover {
-  background: rgba(36, 36, 36, 0.95) !important;
-  border-color: rgba(255, 255, 255, 0.32) !important;
-}
-
-.shengjian-yt-button.is-busy {
-  opacity: 0.55 !important;
-  cursor: default !important;
-}
-
-.shengjian-yt-glyph {
-  font-size: 14px !important;
-  line-height: 1 !important;
-}
-
-/* 反馈 pill：与 B 站脚本同一状态语言与动效（百分比只留数字/完成勾划入/
-   错误整底变红/入场浮起/淡出下坠），配色贴合 YouTube 深色界面；
-   完成转绿 tint 与 B 站粉底同一「底色变化」语言。 */
 .shengjian-yt-pill {
   display: none !important;
   align-items: center !important;

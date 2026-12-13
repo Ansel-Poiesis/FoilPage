@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import http.client
 import json
-import time
+import threading
 
 import pytest
 
@@ -14,6 +15,7 @@ from app.controller import AppController
 from app.download_coordinator import DownloadCoordinator
 from app.local_api import LocalApiServer
 from engine.downloader import DownloadAdapterError
+from engine.download_store import DownloadReceiptError, DownloadStore
 from engine.settings import SettingsStore
 from account_auth_fixtures import grant_account
 
@@ -64,6 +66,67 @@ def test_active_url_dedup_binds_every_receipt_even_after_terminal(receipt_coordi
     assert coordinator.submit(SOURCE,options={'client_request_id':REQUEST_B})['id']==first['id']
     assert len(coordinator.store.list())==1
 
+
+def test_deleting_download_blocks_replay_of_every_receipt(receipt_coordinator):
+    coordinator = receipt_coordinator
+    first = coordinator.submit(SOURCE, options={"client_request_id": REQUEST_A})
+    alias = coordinator.submit(SOURCE, options={"client_request_id": REQUEST_B})
+    assert alias["id"] == first["id"]
+    assert coordinator.controller.delete_download_tasks([first["id"]]) == [first["id"]]
+    for key in (REQUEST_A, REQUEST_B):
+        assert coordinator.store.find_by_client_request_id(key) is None
+        with pytest.raises(DownloadAdapterError) as replay:
+            coordinator.submit(SOURCE, options={"client_request_id": key})
+        assert replay.value.code == "cancelled"
+        with pytest.raises(DownloadReceiptError) as direct:
+            coordinator.store.create(SOURCE, "", "bilibili", {"client_request_id": key})
+        assert direct.value.code == "cancelled"
+    assert not coordinator.store.list()
+    fresh = coordinator.submit(SOURCE, options={"client_request_id": "new-request-000001"})
+    assert fresh["id"] != first["id"]
+    with pytest.raises(DownloadReceiptError) as bind:
+        coordinator.store.remember_client_request(REQUEST_B, fresh["id"], False)
+    assert bind.value.code == "cancelled"
+
+
+def test_cancellation_between_lookup_and_create_is_a_submission_error(receipt_coordinator, monkeypatch):
+    coordinator = receipt_coordinator
+    create = coordinator.store.create_or_replay
+
+    def cancel_before_create(*args):
+        coordinator.store.cancel_client_request(REQUEST_A)
+        return create(*args)
+
+    monkeypatch.setattr(coordinator.store, "create_or_replay", cancel_before_create)
+    with pytest.raises(DownloadAdapterError) as replay:
+        coordinator.submit(SOURCE, options={"client_request_id": REQUEST_A})
+    assert replay.value.code == "cancelled"
+    assert not coordinator.store.list()
+
+
+@pytest.mark.parametrize("mode", ["local", "browser"])
+def test_racing_submission_leaves_the_winners_task_and_session_alone(receipt_coordinator, monkeypatch, mode):
+    coordinator = receipt_coordinator
+    create = coordinator.store.create_or_replay
+    original_session = ({"name": "sessionid", "value": "synthetic-original"},)
+    with closing(DownloadStore(coordinator.store.db_path)) as winner:
+        def create_after_winner(url, title, platform, options):
+            first = winner.create(url, "原始标题", platform, options)
+            coordinator._transient_sessions[first["id"]] = original_session
+            return create(url, title, platform, options)
+
+        monkeypatch.setattr(coordinator.store, "create_or_replay", create_after_winner)
+        monkeypatch.setattr(coordinator, "_resolve_browser_job", lambda *a, **kw: pytest.fail("duplicate resolver"))
+        row = coordinator.submit(
+            "https://www.douyin.com/video/1234567890", mode=mode,
+            options={"client_request_id": REQUEST_A},
+            session_cookies=[{"name": "sessionid", "value": "synthetic-late", "domain": ".douyin.com"}],
+        )
+        assert row["status"] == "received" and row["title"] == "原始标题"
+        assert coordinator._transient_sessions[row["id"]] is original_session
+        assert not coordinator._wake.is_set()
+        assert winner.list() == [row]
+
 def test_concurrent_replayed_receipts_create_one_durable_task(receipt_coordinator):
     coordinator=receipt_coordinator
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -108,7 +171,7 @@ def test_cancel_ambiguous_submission_reuses_receipt_and_never_restarts(receipt_c
     assert caught.value.code=='cancelled'
     assert len(coordinator.store.list())==1
 
-def test_handoff_disconnection_waits_but_pends_past_the_configured_window_fail(receipt_coordinator):
+def test_handoff_disconnection_waits_but_pends_past_the_configured_window_fail(receipt_coordinator, monkeypatch):
     # 先生 2026-10-25 裁决：短暂断连仍等待（旧契约），但悬挂超过设置时限
     # （默认 120 分钟）自动判失败并给出收藏→刷新→重新下载指引。
     coordinator=receipt_coordinator
@@ -122,24 +185,33 @@ def test_handoff_disconnection_waits_but_pends_past_the_configured_window_fail(r
     minutes_ago=(datetime.now()-_td(minutes=5)).isoformat(timespec='seconds')
     with coordinator.store._lock,coordinator.store._conn:
         coordinator.store._conn.execute("UPDATE download_jobs SET updated_at=? WHERE id=?",(minutes_ago,item['id']))
+    swept_once = threading.Event()
+    sweep = coordinator.sweep_stale_pending
+
+    def sweep_and_notify():
+        result = sweep()
+        swept_once.set()
+        return result
+
+    monkeypatch.setattr(coordinator, "sweep_stale_pending", sweep_and_notify)
     coordinator.start()
-    time.sleep(.15)
+    assert swept_once.wait(5)
     assert coordinator.get(item['id'])['status']=='awaiting_browser'
     # 悬挂超过窗口（默认 120 分钟）：判失败＋指引＋可重试。
     ancient=(datetime.now()-_td(minutes=200)).isoformat(timespec='seconds')
     with coordinator.store._lock,coordinator.store._conn:
         coordinator.store._conn.execute("UPDATE download_jobs SET updated_at=? WHERE id=?",(ancient,item['id']))
-    deadline=time.monotonic()+5
-    while time.monotonic()<deadline:
-        swept=coordinator.get(item['id'])
-        if swept['status']=='failed': break
-        time.sleep(.2)
+    # Advance the worker's sweep deadline along with the persisted task age.
+    swept_once.clear()
+    coordinator._stale_sweep_at = 0
+    coordinator._wake.set()
+    assert swept_once.wait(5)
     swept=coordinator.get(item['id'])
     assert swept['status']=='failed'
     assert swept['error']['code']=='download_pending_timeout'
     assert swept['error']['retryable'] is True
 
-def test_http_submission_receipt_and_cancel_tombstone_contract(receipt_coordinator):
+def test_http_submission_receipt_and_cancel_tombstone_contract(receipt_coordinator, monkeypatch):
     coordinator=receipt_coordinator
     settings=coordinator.controller.settings_store
     coordinator.controller.settings=grant_account(settings,settings.base_dir)
@@ -162,6 +234,11 @@ def test_http_submission_receipt_and_cancel_tombstone_contract(receipt_coordinat
         status,empty=post({'cancel_request_id':REQUEST_B});assert status==202 and empty['job'] is None
         status,rejected=post({'url':SOURCE,'client_request_id':REQUEST_B});assert status==400 and rejected['error']['code']=='cancelled'
         assert len(coordinator.store.list())==1
+        assert coordinator.controller.delete_download_tasks([first["job"]["id"]]) == [first["job"]["id"]]
+        monkeypatch.setattr(server, "_require_work_account", lambda: pytest.fail("replay must resolve locally"))
+        status, deleted = post(payload)
+        assert status == 400 and deleted["error"]["code"] == "cancelled"
+        assert coordinator.store.list() == []
     finally:server.stop()
 
 

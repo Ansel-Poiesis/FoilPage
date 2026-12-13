@@ -66,7 +66,7 @@ def _bridge(controller):
     bridge = Bridge(controller, SimpleNamespace(running=False, pid=None),
                     controller.settings_store, lambda: None, lambda: None)
     # No local server, network, real model or user process is involved.
-    bridge._media_preview = SimpleNamespace(urls=lambda _: {})
+    bridge._media_preview = SimpleNamespace(thumbnail_url=lambda _: "")
     return bridge
 
 

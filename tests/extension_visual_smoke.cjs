@@ -31,9 +31,11 @@ async function verifyDouyinFeedbackStartup(browser) {
         }}};
       });
       await page.goto(url);await page.addStyleTag({path:path.join(root,'brand.css')});await page.addStyleTag({path:path.join(root,'content.css')});
+      await page.addStyleTag({path:path.join(root,'page-actions.css')});
       const delivered=`\nfixtureMessage({type:'shengjian-toast',taskUrl:${JSON.stringify(url)},taskId:'fixture-download',stage:'download',message:'下载成功',error:false},{},()=>{});`;
       // Deliver in the same script turn, before the scheduled first frame.
       await page.addScriptTag({content:hosts});
+      await page.addScriptTag({path:path.join(root,'page-actions.js')});
       await page.addScriptTag({content:source+(timing==='before-first-frame'?delivered:'')});
       if(timing==='pending-history'){
         await page.waitForFunction(()=>window.fixtureHistoryReplies.length>0);
@@ -104,8 +106,10 @@ async function verifyCompactPlayerFeedback(browser, [id, label, url, script, sty
     await page.addStyleTag({ content: '.layout{margin-inline:12px}.caption{white-space:normal;width:max-content;max-width:calc(100% - 44px)}' });
     await page.addStyleTag({ path: path.join(root, 'brand.css') });
     await page.addStyleTag({ path: path.join(root, stylesheet) });
+    await page.addStyleTag({path:path.join(root,'page-actions.css')});
     if (id === 'douyin') await page.addScriptTag({ path: path.join(root, 'douyin-hosts.js') });
     else await page.addScriptTag({ path: path.join(root, 'ui-contract.js') });
+    await page.addScriptTag({path:path.join(root,'page-actions.js')});
     await page.addScriptTag({ path: path.join(root, script) });
     const message = '正文转写成功，标题处理失败。文稿仍已保留，请在 FoilPage 任务页打开这条记录，核对原稿和整理稿，查看标题处理失败的具体原因。';
     await page.evaluate(({ message, url }) => fixtureMessage({
@@ -190,7 +194,9 @@ async function verifyDouyinPlayerLayout(browser) {
     await page.goto(url);
     await page.addStyleTag({ path: path.join(root, 'brand.css') });
     await page.addStyleTag({ path: path.join(root, 'content.css') });
+    await page.addStyleTag({path:path.join(root,'page-actions.css')});
     await page.addScriptTag({ path: path.join(root, 'douyin-hosts.js') });
+    await page.addScriptTag({path:path.join(root,'page-actions.js')});
     await page.addScriptTag({ path: path.join(root, 'content.js') });
     await page.locator('.shengjian-floating-control').first().waitFor();
     const geometry = () => page.evaluate(() => {
@@ -343,8 +349,10 @@ async function verifyPlayerLaunch(browser, [id, label, url, script, stylesheet])
     await page.goto(url);
     await page.addStyleTag({path:path.join(root,'brand.css')});
     await page.addStyleTag({path:path.join(root,stylesheet)});
+    await page.addStyleTag({path:path.join(root,'page-actions.css')});
     if (id === 'douyin') await page.addScriptTag({path:path.join(root,'douyin-hosts.js')});
     else await page.addScriptTag({path:path.join(root,'ui-contract.js')});
+    await page.addScriptTag({path:path.join(root,'page-actions.js')});
     await page.addScriptTag({path:path.join(root,script)});
     for (const action of ['download','transcribe']) {
       const selector = `[data-shengjian-action="${action}"]`;
@@ -364,6 +372,73 @@ async function verifyPlayerLaunch(browser, [id, label, url, script, stylesheet])
   } finally { await page.close(); }
 }
 
+async function verifyManifestActions(browser) {
+  const manifest = JSON.parse(await fs.readFile(path.join(root, "manifest.json"), "utf8"));
+  for (const [platform, url, body, expected] of [
+    ["x", "https://x.com/original/status/123456",
+      '<article id="original" data-testid="tweet"><a href="/original/status/123456"><time>主帖</time></a><div role="group">主帖互动</div></article>'
+      + '<article id="reply" data-testid="tweet"><a href="/reply/status/222222"><time>其他回复</time></a><video></video><div role="group">回复互动</div></article>',
+      "https://x.com/original/status/123456"],
+    ["bili", "https://www.bilibili.com/video/BV1234567890?p=2&from=fixture",
+      '<div id="playerWrap"><div id="bilibili-player"><video></video></div></div>',
+      "https://www.bilibili.com/video/BV1234567890?p=2"],
+    ["youtube", "https://www.youtube.com/watch?v=abcdef12345&list=fixture",
+      '<div id="player-container-outer"><video></video></div>', "https://www.youtube.com/watch?v=abcdef12345"],
+  ]) {
+    const page = await browser.newPage({ viewport: {width: 536, height: 640}, reducedMotion: "reduce", offline: true });
+    const errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    page.setDefaultTimeout(4000);
+    try {
+      const entry = manifest.content_scripts.find(item => item.js.includes(`content-${platform}.js`));
+      await page.route("**/*", route => route.request().url() === url ? route.fulfill({contentType:"text/html; charset=utf-8",
+        body:'<style>body{background:#f6f9f7;color:#183c32;margin:18px;font:14px system-ui}article{border-bottom:1px solid #aac4b4;padding-block:10px}div[role=group]{padding-block:8px}video{display:block;width:100%;height:184px;background:#243932}a{display:block;color:#174a34;margin-bottom:8px}</style>'+body}) : route.abort());
+      await page.addInitScript(() => {
+        window.sent = [];
+        globalThis.chrome = {runtime:{id:"fixture", onMessage:{addListener(fn){window.dispatchFixture=fn;}},
+          sendMessage(message, callback) {
+            sent.push(message);
+            if (message.type === "shengjian-check-existing") callback({ok:true, done:true});
+            else if (message.type === "shengjian-page-submit") callback({ok:true, job:{id:"fixture",status:"downloading"}});
+            else callback({ok:true});
+          }}};
+      });
+      await page.goto(url);
+      for (const css of entry.css) await page.addStyleTag({path:path.join(root, css)});
+      for (const js of entry.js) await page.addScriptTag({path:path.join(root, js)});
+      if (platform === "x") {
+        assert.equal(await page.locator(".shengjian-x-host").count(), 0);
+        assert.equal(await page.evaluate(()=>sent.length), 0, "never query the original based on media in a reply");
+        await page.evaluate(() => document.querySelector("#original a").after(document.createElement("video")));
+        await page.locator("#original .shengjian-x-host").waitFor();
+        assert.equal(await page.locator("#reply .shengjian-x-host").count(), 0);
+      }
+      const button = page.locator('[data-shengjian-action="download"]');
+      await button.click();
+      await page.getByRole("dialog").waitFor();
+      assert.equal(await page.evaluate(()=>document.activeElement.textContent), "取消");
+      if (platform === "x") await page.screenshot({path:path.join(output,"x-confirm.png")});
+      await page.keyboard.press("Escape");
+      await page.getByText("已取消提交", {exact:true}).waitFor();
+      assert.equal(await page.evaluate(()=>sent.some(m=>m.type==="shengjian-page-submit")),false);
+      await button.click();
+      await page.getByRole("button",{name:"重新下载", exact:true}).click();
+      await page.getByText("已提交下载", {exact:true}).waitFor();
+      assert.deepEqual(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-page-submit").map(m=>m.url)),[expected]);
+      await page.evaluate(url => dispatchFixture({type:"shengjian-toast",taskUrl:url,message:"正在下载 42%"},{},()=>{}), expected);
+      await page.locator('[role="progressbar"][aria-valuenow="42"]').waitFor();
+      if (platform === "bili") {
+        await page.evaluate(() => dispatchFixture({type:"shengjian-toast", taskUrl:"https://www.bilibili.com/video/BV1234567890?p=3", message:"下载成功"},{},()=>{}));
+        assert.equal(await page.locator('[role="progressbar"]').isVisible(), true);
+      }
+      await page.waitForTimeout(550);
+      await page.screenshot({path:path.join(output,platform+"-manifest-progress.png")});
+      assert.deepEqual(errors, []);
+      results.push({surface:platform+"-manifest", inline:true, duplicateConfirmation:true, expected});
+    } finally { await page.close(); }
+  }
+}
+
 async function main(){
   await fs.mkdir(output,{recursive:true});
   const server = http.createServer(async(req,res)=>{
@@ -376,6 +451,7 @@ async function main(){
   const browser = await chromium.launch({headless:true});
   try {
     await verifyPopupPairing(browser,`http://127.0.0.1:${server.address().port}/popup.html`);
+    await verifyManifestActions(browser);
     await verifyDouyinPlayerLayout(browser);
     await verifyDouyinFeedbackStartup(browser);
     for(const theme of ['light','dark']){
@@ -430,8 +506,10 @@ async function main(){
       await page.goto(url);
       await page.addStyleTag({path:path.join(root,'brand.css')});
       await page.addStyleTag({path:path.join(root,css)});
+      await page.addStyleTag({path:path.join(root,'page-actions.css')});
       if (js==='content.js') await page.addScriptTag({path:path.join(root,'douyin-hosts.js')});
       else await page.addScriptTag({path:path.join(root,'ui-contract.js')});
+      await page.addScriptTag({path:path.join(root,'page-actions.js')});
       await page.addScriptTag({path:path.join(root,js)});
       await page.evaluate(()=>fixtureMessage({type:'shengjian-toast',message:'下载成功',error:false}, {},()=>{}));
       await page.waitForTimeout(100);
@@ -446,8 +524,9 @@ async function main(){
         // 先生 2026-10-08 裁决：抖音反馈固定在播放器进度条上方居中（允许
         // 短暂覆盖画面下缘），不再做「页面空白处」自适应。
         assert.ok(geometry.feedback, 'douyin feedback card must render');
-        assert.ok(Math.abs(geometry.feedback.top - (geometry.video.bottom - 88)) < 24,
-          `douyin feedback card top must anchor ~88px above the progress bar: ${JSON.stringify(geometry)}`);
+        const caption = await page.locator(".caption").boundingBox();
+        assert.ok(geometry.feedback.bottom <= caption.y && geometry.feedback.bottom >= caption.y - 20,
+          `douyin feedback should clear the visible caption while staying near the controls: ${JSON.stringify(geometry)}`);
       } else {
         assert.equal(geometry.intersects,false,`${id} feedback must stay outside the picture`);
       }

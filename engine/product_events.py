@@ -16,7 +16,8 @@ import threading
 from urllib.parse import urlparse
 from engine.local_file_lock import metadata_lock
 
-RELEASE_REPOSITORY = 'Ansel-Poiesis/FoilPage-source'
+RELEASE_REPOSITORY = 'Ansel-Poiesis/FoilPage'
+LEGACY_RELEASE_REPOSITORIES = ('Ansel-Poiesis/FoilPage-source',)
 
 
 def release_url(value) -> bool:
@@ -24,11 +25,17 @@ def release_url(value) -> bool:
         return False
     try:
         target = urlparse(value)
-        suffix = target.path.removeprefix('/' + RELEASE_REPOSITORY)
-        path_valid = re.fullmatch(r'/releases/(?:latest|tag/v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?|download/v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?/[A-Za-z0-9_-]+\.[A-Za-z0-9.]+)', suffix)
-        return bool(target.scheme == 'https' and target.netloc == 'github.com'
-                and not target.query and not target.fragment
-                and target.path.startswith('/' + RELEASE_REPOSITORY + '/releases/') and path_valid)
+        if target.scheme != 'https' or target.netloc != 'github.com' or target.query or target.fragment:
+            return False
+        for repo in (RELEASE_REPOSITORY, *LEGACY_RELEASE_REPOSITORIES):
+            prefix = '/' + repo
+            if target.path.startswith(prefix + '/releases/'):
+                suffix = target.path.removeprefix(prefix)
+                return bool(re.fullmatch(
+                    r'/releases/(?:latest|tag/v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?|download/v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?/[A-Za-z0-9_-]+\.[A-Za-z0-9.]+)',
+                    suffix,
+                ))
+        return False
     except ValueError:
         return False
 

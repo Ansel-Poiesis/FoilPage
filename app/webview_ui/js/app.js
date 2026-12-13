@@ -3,7 +3,7 @@
 /* FoilPage 应用壳：导航、路由、状态流、Toast、Modal、删除确认、顶栏操作 */
 'use strict';
 
-window.APP_VERSION = "0.1.9";
+window.APP_VERSION = "0.1.10";
 window.BASE_FONT_SIZE = 15;
 
 window.AppState = {
@@ -125,17 +125,224 @@ PAGES.push(
 // 先生 2026-10-19：新手引导不再常驻左侧导航（再入口：设置 → 关于 →
 // 「重新阅读新手引导」；首用引导流程不受影响）。
 
-function toast(message, kind) {
-  const el = document.getElementById("toast");
-  el.textContent = message;
-  el.className = "toast" + (kind === "error" ? " err" : "");
-  // 可访问性（00-待办 #9）：常规 toast 以 status 语义礼貌播报，错误用
-  // alert 立即播报；与扩展端信息窗（role=status aria-live=polite）对齐。
-  el.setAttribute("role", kind === "error" ? "alert" : "status");
-  el.setAttribute("aria-live", kind === "error" ? "assertive" : "polite");
-  el.hidden = false;
-  clearTimeout(el._timer);
-  el._timer = setTimeout(() => { el.hidden = true; }, 6000);
+const TOAST_ICONS = {
+  success: '<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.8 12.2 2.2 2.2 4.2-4.6"/></svg>',
+  error: '<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.01"/></svg>',
+  info: '<svg class="toast-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7.5v.01"/></svg>',
+  close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg>',
+};
+
+const toastManager = (() => {
+  const shortWindow = matchMedia("(max-height: 650px)");
+  const clocks = new WeakMap();
+
+  function ensureStack() {
+    let stack = document.getElementById("toastStack");
+    if (!stack) {
+      stack = document.createElement("div");
+      stack.id = "toastStack";
+      stack.className = "toast-stack";
+      stack.setAttribute("aria-label", "应用内通知");
+      document.body.appendChild(stack);
+    }
+    return stack;
+  }
+
+  function syncPrimaryId(stack) {
+    const active = [...stack.querySelectorAll(".toast-item:not([hidden])")];
+    const placeholder = stack.querySelector(".toast-placeholder");
+    stack.querySelectorAll("#toast, .toast").forEach((node) => {
+      if (node !== active[active.length - 1]) {
+        if (node.id === "toast") node.removeAttribute("id");
+        node.classList.remove("toast");
+      }
+    });
+    if (active.length) {
+      if (placeholder) placeholder.remove();
+      const latest = active[active.length - 1];
+      latest.id = "toast";
+      latest.classList.add("toast");
+    } else if (!document.getElementById("toast")) {
+      const idle = placeholder || document.createElement("div");
+      idle.id = "toast";
+      idle.className = "toast toast-placeholder";
+      idle.setAttribute("role", "status");
+      idle.setAttribute("aria-live", "polite");
+      idle.hidden = true;
+      idle.textContent = "";
+      if (!idle.isConnected) stack.appendChild(idle);
+    }
+  }
+
+  function schedule(item, reset = false) {
+    const clock = clocks.get(item);
+    if (!clock) return;
+    const now = performance.now();
+    if (clock.timer) {
+      clearTimeout(clock.timer);
+      clock.remaining -= now - clock.started;
+      clock.timer = null;
+    }
+    if (reset) clock.remaining = clock.duration;
+    if (item.hidden || document.hidden || item.matches(':hover, :focus-within')) return;
+    clock.started = now;
+    clock.timer = setTimeout(() => dismiss(item), Math.max(0, clock.remaining));
+  }
+
+  function isDialogOpen() {
+    if (document.querySelector('#modalRoot .modal')) return true;
+    for (const el of document.querySelectorAll('[aria-modal="true"]')) {
+      if (!el.hidden && !el.closest('[aria-hidden="true"], [hidden]')) return true;
+    }
+    return false;
+  }
+
+  function layout() {
+    const stack = document.getElementById("toastStack");
+    if (!stack) return;
+    const modal = isDialogOpen();
+    const items = [...stack.querySelectorAll('.toast-item')];
+    // Keep an action reachable while a person is using it. Background results
+    // wait for the current dialog to close and do not use up their timeout.
+    const held = items.filter(node => node.matches(':focus-within, :hover'));
+    const results = items.filter(node => node.classList.contains('is-actionable'));
+    const feedback = items.filter(node => !node.classList.contains('is-actionable')).at(-1);
+    const slots = shortWindow.matches ? 2 : 3;
+    const visible = new Set(modal ? [] : held);
+    if (feedback) visible.add(feedback);
+    if (!modal) for (const result of results) {
+      if (visible.size >= slots) break;
+      visible.add(result);
+    }
+    for (const item of items) {
+      item.hidden = !visible.has(item);
+      schedule(item);
+    }
+    syncPrimaryId(stack);
+  }
+  shortWindow.addEventListener('change', layout);
+  document.addEventListener('visibilitychange', layout);
+
+  function dismiss(item) {
+    if (!item?.isConnected) return;
+    clearTimeout(clocks.get(item)?.timer);
+    clocks.delete(item);
+    item.remove();
+    layout();
+  }
+
+  function show(message, kind, options = null) {
+    const stack = ensureStack();
+    const opts = options && typeof options === "object" ? options : {};
+    const tone = kind === "error" ? "error" : kind === "success" ? "success" : "info";
+    const text = String(message ?? "");
+    const titleText = opts.title ? String(opts.title) : "";
+    const dedupeKey = JSON.stringify([opts.targetKey, tone, titleText, text]);
+    const existing = [...stack.querySelectorAll('.toast-item')].find(n => n.dataset.dedupe === dedupeKey);
+    if (existing && (opts.targetKey || !opts.onAction)) {
+      schedule(existing, true);
+      return existing;
+    }
+    if (!opts.onAction) dismissTransient();
+
+    // Remove the idle placeholder if present
+    stack.querySelector(".toast-placeholder")?.remove();
+
+    const item = document.createElement("div");
+    item.className = "toast-item" + (tone === "error" ? " err" : tone === "success" ? " ok" : "");
+    item.dataset.dedupe = dedupeKey;
+    item.setAttribute("role", kind === "error" ? "alert" : "status");
+    item.setAttribute("aria-live", kind === "error" ? "assertive" : "polite");
+
+    const hasRich = Boolean(titleText || typeof opts.onAction === "function");
+    if (hasRich) item.classList.add("is-rich");
+
+    const iconHost = document.createElement("span");
+    iconHost.className = "toast-icon-wrap";
+    iconHost.setAttribute("aria-hidden", "true");
+    iconHost.innerHTML = opts.symbol && tone !== 'error' ? AppIcons(opts.symbol) : TOAST_ICONS[tone];
+
+    const body = document.createElement("div");
+    body.className = "toast-body";
+    if (titleText) {
+      const head = document.createElement("div");
+      head.className = "toast-title";
+      head.textContent = titleText;
+      body.appendChild(head);
+    }
+    const msgNode = document.createElement("div");
+    msgNode.className = "toast-msg";
+    if (hasRich) msgNode.dataset.i18nSkip = '';
+    msgNode.textContent = text;
+    msgNode.title = text;
+    body.appendChild(msgNode);
+
+    item.append(iconHost, body);
+
+    if (typeof opts.onAction === "function") {
+      item.classList.add("is-actionable");
+      const invokeAction = () => {
+        const result = opts.onAction();
+        if (result !== false) dismiss(item);
+      };
+      if (opts.actionLabel) {
+        const actionBtn = document.createElement("button");
+        actionBtn.type = "button";
+        actionBtn.className = "toast-action";
+        actionBtn.textContent = I18n.t(opts.actionLabel);
+        actionBtn.onclick = (event) => {
+          event.stopPropagation();
+          invokeAction();
+        };
+        item.appendChild(actionBtn);
+      }
+      item.onclick = () => {
+        invokeAction();
+      };
+    }
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "toast-close";
+    closeBtn.setAttribute("aria-label", I18n.t("关闭通知"));
+    closeBtn.innerHTML = TOAST_ICONS.close;
+    closeBtn.onclick = (event) => {
+      event.stopPropagation();
+      dismiss(item);
+    };
+    item.appendChild(closeBtn);
+
+    const duration = Number(opts.duration) || (tone === "error" ? 9500 : hasRich ? 7600 : 3400);
+    clocks.set(item, {duration, remaining:duration});
+    item.addEventListener("pointerenter", () => schedule(item));
+    item.addEventListener("pointerleave", () => schedule(item));
+    item.addEventListener("focusin", () => schedule(item));
+    item.addEventListener("focusout", () => queueMicrotask(() => schedule(item)));
+    item.addEventListener("keydown", event => {
+      if (event.key === "Escape") { event.stopPropagation(); dismiss(item); }
+    });
+
+    item.hidden = true;
+    stack.appendChild(item);
+    layout();
+    const waiting = stack.querySelectorAll('.toast-item[hidden]');
+    if (waiting.length > 12) dismiss(waiting[0]);
+    return item;
+  }
+
+  function dismissTransient() {
+    const stack = document.getElementById("toastStack");
+    if (!stack) return;
+    const items = [...stack.querySelectorAll(".toast-item:not(.is-actionable)")];
+    items.forEach((item) => dismiss(item));
+  }
+
+  return { show, dismiss, dismissTransient, layout };
+})();
+window.toastManager = toastManager;
+
+function toast(message, kind, options = null) {
+  return toastManager.show(message, kind, options);
 }
 
 let modalReturnFocus = null;
@@ -150,13 +357,13 @@ document.addEventListener('keydown', event => {
 window.addEventListener('blur', () => { document.body.dataset.keyboardNavigation = 'false'; });
 document.addEventListener('pointerdown', (event) => {
   document.body.dataset.keyboardNavigation = 'false';
-  const notice = document.getElementById('toast');
-  if (notice && !notice.hidden && !notice.contains(event.target)) {
-    notice.hidden = true; clearTimeout(notice._timer);
+  const stack = document.getElementById('toastStack');
+  if (stack && !stack.contains(event.target)) {
+    toastManager.dismissTransient();
   }
 });
 function openModal(title, bodyHtml, footHtml) {
-  if (document.getElementById("modalRoot").firstElementChild) closeModal();
+  if (document.getElementById("modalRoot").firstElementChild) closeModal({ skipLayout: true });
   const root = document.getElementById("modalRoot");
   modalReturnFocus = document.activeElement;
   root.innerHTML = `<div class="modal-mask"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
@@ -167,7 +374,7 @@ function openModal(title, bodyHtml, footHtml) {
   mask.querySelector(".t").textContent = title;
   mask.querySelector(".modal-body").innerHTML = bodyHtml;
   if (footHtml) mask.querySelector(".modal-foot").innerHTML = footHtml;
-  mask.querySelector(".modal-x").onclick = closeModal;
+  mask.querySelector(".modal-x").onclick = () => closeModal();
   mask.addEventListener("mousedown", (e) => { if (e.target === mask) closeModal(); });
   const app = document.querySelector(".app");
   if (app) app.inert = true;
@@ -184,11 +391,14 @@ function openModal(title, bodyHtml, footHtml) {
   });
   const initial = dialog.querySelector("#dlgCancel, [autofocus], .modal-foot button:not(:disabled)") || dialog;
   initial.focus({ preventScroll:true });
+  toastManager.layout();
   return mask;
 }
-function closeModal() {
+function closeModal(options = null) {
+  const skipLayout = Boolean(options && typeof options === "object" && options.skipLayout);
   const root = document.getElementById("modalRoot");
   const onClose = root.firstElementChild?._onClose;
+  const savedReturnFocus = modalReturnFocus;
   root.querySelectorAll("video").forEach(video => {
     video.pause(); video.removeAttribute("src"); video.load();
   });
@@ -196,10 +406,16 @@ function closeModal() {
   if (typeof onClose === "function") {
     try { onClose(); } catch (_) {}
   }
-  const app = document.querySelector(".app");
-  if (app) app.inert = false;
-  if (modalReturnFocus && modalReturnFocus.isConnected) modalReturnFocus.focus({ preventScroll:true });
-  modalReturnFocus = null;
+  // Only restore inert/focus/toasts if onClose() did not immediately open a replacement modal.
+  if (!root.firstElementChild) {
+    const app = document.querySelector(".app");
+    if (app) app.inert = false;
+    if (savedReturnFocus && savedReturnFocus.isConnected && modalReturnFocus === savedReturnFocus) {
+      savedReturnFocus.focus({ preventScroll:true });
+    }
+    if (modalReturnFocus === savedReturnFocus) modalReturnFocus = null;
+    if (!skipLayout) toastManager.layout();
+  }
 }
 
 function copyText(text, tip) {
@@ -354,7 +570,7 @@ function switchView(key, navigation = null) {
   if (!page) return;
   if (AppState.currentView === 'library' && key === 'library' && !navigation) { window.Library.refreshLight(); return; }
   if (AppState.currentView === 'library' && window.Library?.canLeave
-      && !window.Library.canLeave(() => switchView(key, navigation))) return;
+      && !window.Library.canLeave(() => switchView(key, navigation))) return false;
   if (AppState.currentView === "subscription" && key !== "subscription") window.Subscription.leave();
   if (AppState.currentView === "setup" && key !== "setup") window.Setup.leave();
   window.MaterialNavigation.entered(key, navigation);
@@ -487,7 +703,6 @@ function bindTopbar() {
       AppApi.windowChrome().then(state => { if (state) renderWindowChrome(state); }).catch(() => {});
     }, 180);
   });
-  document.getElementById('toast').onclick = () => { document.getElementById('toast').hidden = true; };
   new MutationObserver(syncWindowDragRegion).observe(document.querySelector(".app"), {attributes:true, attributeFilter:["inert"]});
   syncWindowDragRegion();
   new ResizeObserver(syncWindowChromeGeometry).observe(document.querySelector(".topbar"));
@@ -499,8 +714,36 @@ window.__onState = (payload) => {
   if (payload.agent_settings_revision) window.Settings?.observeRevision?.(payload.agent_settings_revision);
   if (payload.product_notifications) window.dispatchEvent(new CustomEvent('shengjian:product-notifications', {detail:payload.product_notifications}));
   for (const event of payload.notifications || []) {
-    const isFail = event.title && String(event.title).includes("失败");
-    toast(event.title + "：" + event.message, isFail ? "error" : "");
+    const isFail = event.failed === true || Boolean(event.title && String(event.title).includes("失败"));
+    const targetView = event.target_view || "";
+    const targetIds = Array.isArray(event.task_ids) && event.task_ids.length
+      ? event.task_ids
+      : event.task_id ? [event.task_id] : null;
+    const targetTab = (event.kind === 'verify' && !isFail) ? 'verify' : event.target_tab || "";
+    const symbol = ({distill:'tidy', verify:'verify', translation:'translate', deinterlace:'video'})[event.kind]
+      || (event.task_kind === 'download' ? 'download' : 'document');
+    const actionLabel = targetView === "library"
+      ? ({distill:"查看精简稿", translation:"查看译文", verify:"查看核验"}[targetTab] || "查看文稿")
+      : targetView === "workbench" ? "查看任务"
+      : targetView === "videos" ? "查看视频" : "";
+    const onAction = targetView ? () => {
+      const target = {};
+      if (targetView === 'videos' && targetIds) target.videoId = targetIds[0];
+      else if (targetIds) target.taskIds = targetIds;
+      if (targetTab) target.tab = targetTab;
+      if (window.MaterialNavigation && typeof MaterialNavigation.go === "function") {
+        return MaterialNavigation.go(targetView, target);
+      }
+      return switchView(targetView, { target });
+    } : null;
+    const message = String(event.message || "");
+    toast(targetView === "workbench" && isFail ? message.replace(/，请在任务页查看详情$/, "") : message, isFail ? "error" : "success", {
+      title: event.title || "",
+      symbol,
+      targetKey: [targetView, targetTab, targetIds, event.kind],
+      actionLabel,
+      onAction,
+    });
   }
   if (payload.launch_context) AppState.launchContext = payload.launch_context;
   if (payload.tasks) AppState.tasks = payload.tasks;
@@ -592,7 +835,7 @@ function initialView() {
 window.showShortcutsModal = function showShortcutsModal() {
   if (document.getElementById('modalRoot')?.firstElementChild) return;
   const rows = [
-    ['Ctrl + K', '跳转到文本库并聚焦搜索框'],
+    ['Ctrl + K', '跳转到文本库并聚焦筛选'],
     ['Alt + 1 / 2 / 3', '快速切换 任务 / 视频 / 文本库'],
     ['Alt + 4 / 5', '快速切换 浏览器连接 / 链接下载'],
     ['Shift + F10', '打开当前卡片或文稿的右键菜单'],
@@ -618,7 +861,7 @@ document.addEventListener('keydown', (event) => {
     if (modalOpen) return;
     event.preventDefault();
     switchView('library');
-    requestAnimationFrame(() => document.getElementById('libSearch')?.focus());
+    requestAnimationFrame(() => (document.getElementById('libSearch') || document.getElementById('libTagFilter'))?.focus());
     return;
   }
   if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !modalOpen && !inEditable) {

@@ -249,28 +249,19 @@ test('a delayed video lookup never navigates away from a newly selected document
   } finally { await page.close(); }
 });
 
-test('video availability filter defaults to playable, isolates missing in dropdown, and supports batch cleanup', async () => {
+test('video wall directly displays playable videos without filter bar or batch controls', async () => {
   const page = await open({width: 560, height: 500});
   try {
     await page.locator('[data-page=videos]').click(); await page.locator('.video-card').first().waitFor();
     assert.equal(await page.locator('#videoSearch').count(), 0);
-    assert.equal(await page.locator('#videoAvailabilityFilter').inputValue(), 'available');
+    assert.equal(await page.locator('#videoAvailabilityFilter').count(), 0);
+    assert.equal(await page.locator('#videoBatchToggle').count(), 0);
     assert.equal(await page.locator('.video-card').count(), 2);
-    await page.locator('#videoAvailabilityFilter').selectOption('missing');
-    assert.equal(await page.locator('.video-grid.is-missing-list .video-card').count(), 1);
-    assert.equal(await page.locator('.video-path').textContent(), 'D:\\原目录\\course.mp4');
-    assert(await page.locator('#cleanMissingVideosBtn').isVisible());
     await page.locator('#refreshVideos').click();
-    assert.equal(await page.locator('.video-grid.is-missing-list .video-card').count(), 1);
-    await page.locator('[data-page=workbench]').click(); await page.locator('[data-page=videos]').click();
-    assert.equal(await page.locator('#videoAvailabilityFilter').inputValue(), 'missing');
-    assert.equal(await page.locator('.video-grid.is-missing-list .video-card').count(), 1);
-    await page.evaluate(() => { __MOCK__.get_downloaded_videos = () => ({ok: true, items: __workflowVideos.filter(item => item.available === true)}); });
-    await page.locator('#refreshVideos').click();
-    await page.getByText('没有匹配的视频', {exact: true}).waitFor();
-    await page.getByRole('button', {name: '查看全部视频', exact: true}).click();
     assert.equal(await page.locator('.video-card').count(), 2);
-    assert.equal(await page.locator('#videoAvailabilityFilter option[value="missing"]').count(), 0, '0 missing items hides missing option');
+    await page.evaluate(() => { __MOCK__.get_downloaded_videos = () => ({ok: true, items: __workflowVideos.filter(item => item.available !== true)}); });
+    await page.locator('#refreshVideos').click();
+    await page.getByRole('button', {name: '清理失效记录', exact: true}).waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
@@ -407,16 +398,15 @@ test('missing linked text stays explicit when unrelated documents update', async
   } finally { await page.close(); }
 });
 
-test('video filters entered during initial reading apply to the eventual catalog', async () => {
+test('initial reading state settles cleanly into the playable video catalog', async () => {
   const page = await open();
   try {
     await page.evaluate(() => { __MOCK__.get_downloaded_videos = () => new Promise(resolve => window.__finishCatalog = resolve); });
     await page.locator('[data-page=videos]').click();
-    await page.locator('#videoAvailabilityFilter').selectOption('missing');
     assert(await page.locator('#videosReadState').isVisible());
     await page.evaluate(() => __finishCatalog({ok: true, items: __workflowVideos}));
-    await page.locator('.video-card[data-video-id=video-missing]').waitFor();
-    assert.equal(await page.locator('.video-card').count(), 1);
+    await page.locator('.video-card').first().waitFor();
+    assert.equal(await page.locator('.video-card').count(), 2);
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
 });

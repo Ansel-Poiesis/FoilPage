@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Ansel-Poiesis/FoilPage-source/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%2010%2F11-245539?style=for-the-badge&logo=windows11&logoColor=white" alt="Download for Windows"></a>
+  <a href="https://github.com/Ansel-Poiesis/FoilPage/releases/latest"><img src="https://img.shields.io/badge/Download-Windows%2010%2F11-245539?style=for-the-badge&logo=windows11&logoColor=white" alt="Download for Windows"></a>
   <a href="https://foilpage.keeppoiesis.com"><img src="https://img.shields.io/badge/Website-foilpage.keeppoiesis.com-326a45?style=for-the-badge" alt="FoilPage Website"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MPL--2.0-4a6b54?style=for-the-badge" alt="MPL-2.0 License"></a>
   <a href="https://www.bestpractices.dev/en/projects/16657/baseline-1"><img src="https://www.bestpractices.dev/projects/16657/baseline" alt="OpenSSF OSPS Baseline Level 1"></a>
@@ -29,13 +29,13 @@
 
 **FoilPage（声笺）** 是一款本地优先的 Windows 视频转写与文稿工作台：下载视频、本机 Whisper 转写、保留原话与整理稿、按需用 AI 提炼精华或控字改写，并通过浏览器扩展与 Agent CLI / MCP 融入你的个人工作流。
 
-源码版本 **0.1.9**，自有源码采用 **MPL-2.0** 开源许可。
+源码版本 **0.1.10**，自有源码采用 **MPL-2.0** 开源许可。
 
 ## 核心能力
 
 | 本地优先 · 免登录无限 | 三层文稿 · 二次精简 | 生态伴侣 · 随时接管 |
 | --- | --- | --- |
-| 游客模式开箱即用，无需登录即可本地导入音视频、下载公开链接、本机 Whisper（CPU / 可选 NVIDIA GPU）无限次转写，媒体与正文不出本机；支持闲置与限时自动收束本地服务与内存/显存占用。 | 同一条视频保留 **原始转写 / 整理稿 / 精简稿** 三层视图；支持 **AI 提炼精华**、**按目标字数改写（100–10,000 字）**、一键复制纯文本与批量导出 ZIP。 | 配套 Chrome / Edge 本地扩展（抖音、B 站、YouTube 一键送入队列）、视频瀑布流批量管理与原文件重连，以及开放的 **Agent CLI / MCP** 控制接口。 |
+| 游客模式开箱即用，无需登录即可本地导入音视频、按画质或仅音频下载公开链接、本机 Whisper（CPU / 可选 NVIDIA GPU）无限次转写，媒体与正文不出本机；支持闲置与限时自动收束、存储瘦身、定时清理与回收站保护。 | 同一条视频保留 **原始转写 / 整理稿 / 精简稿（含历史版本）** 三层视图；支持 **AI 提炼精华**、**按目标字数改写（100–10,000 字）**、按需 **转写二次核验**、一键复制纯文本与批量导出 ZIP。 | 配套 Chrome / Edge 本地扩展（抖音、B 站、YouTube、X 一键送入队列）、视频瀑布流空间清理与去拉丝副本修复，以及开放的 **Agent CLI / MCP** 控制接口。 |
 
 ## 界面预览
 
@@ -64,7 +64,7 @@
 
 ## 快速开始（Windows 用户）
 
-1. **下载安装**：前往 [Releases 最新版](https://github.com/Ansel-Poiesis/FoilPage-source/releases/latest) 下载 `FoilPage-Setup-*.exe`（自带 CPU 运行时，无需安装 Python 或 Node.js；NVIDIA 显卡用户可按需加装同版本 GPU 加速包）。
+1. **下载安装**：前往 [Releases 最新版](https://github.com/Ansel-Poiesis/FoilPage/releases/latest) 下载 `FoilPage-Setup-*.exe`（自带 CPU 运行时，无需安装 Python 或 Node.js；NVIDIA 显卡用户可按需加装同版本 GPU 加速包）。
 2. **首次准备**：启动后可在准备页直接点击 **「以游客模式继续（仅本地）」**，检查环境并下载一个 Whisper 本地模型即可开始转写；如需云端托管整理、卡密兑换或订阅额度，再随时登录账户。
 3. **开始收集**：直接拖入本地音视频、粘贴视频链接，或在「浏览器」页按两步清单加载本地扩展（仅本地加载已解压目录，无需商店上架），完成后在「文本库」阅读、提炼、复制纯文本或导出。
 
@@ -74,7 +74,7 @@
 开源发行包暂未购买商业代码签名证书，Windows 首次运行时可能提示「Windows 已保护你的电脑」。建议先核对发布页同版本的 `SHA256SUMS.txt`：
 
 ```powershell
-Get-FileHash .\FoilPage-Setup-0.1.9.exe -Algorithm SHA256
+Get-FileHash .\FoilPage-Setup-0.1.10.exe -Algorithm SHA256
 ```
 
 确认哈希与官方发行页一致后，在 SmartScreen 窗口点击 **「更多信息」→「仍要运行」** 即可完成安装。也可以直接在下方按步骤从公开源码自行构建。
@@ -83,7 +83,7 @@ Get-FileHash .\FoilPage-Setup-0.1.9.exe -Algorithm SHA256
 
 ### 常用快捷键
 
-- `Ctrl + K`：快速跳转并聚焦文本库搜索
+- `Ctrl + K`：快速跳转并聚焦文本库筛选
 - `Alt + 1 ~ 5`：在 任务 / 视频 / 文本库 / 浏览器连接 / 链接下载 间切换
 - `?`：随时打开快捷键速查表
 
@@ -97,9 +97,9 @@ Get-FileHash .\FoilPage-Setup-0.1.9.exe -Algorithm SHA256
 环境要求为 Windows 10/11、Python 3.11、Microsoft Edge WebView2 Runtime；Node.js 22 用于开发验证；GPU 模式需兼容的 NVIDIA 驱动与运行库。
 
 ```powershell
-git clone https://github.com/Ansel-Poiesis/FoilPage-source.git
-cd FoilPage-source
-git checkout v0.1.9
+git clone https://github.com/Ansel-Poiesis/FoilPage.git
+cd FoilPage
+git checkout v0.1.10
 
 py -3.11 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-base.lock.txt

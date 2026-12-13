@@ -784,6 +784,8 @@ window.Settings = (() => {
       return save({ agent_vision_frame_count: n });
     }, { number: true });
     g.appendChild(row("视觉帧数", "每条任务最多发送的字幕候选帧，越高越容易覆盖字幕变化", visionFrames));
+    const verifyToggle = toggleEl(s().agent_verify_enabled === true, () => save({ agent_verify_enabled: s().agent_verify_enabled !== true }), "agent_verify_enabled");
+    g.appendChild(row("启用转写二次核验", "转写与整理完成后自动核查疑似幻听、错词、漏段与编造（额外发起一次模型请求，托管模式计正文积分；超长文稿按头中尾抽样核验），结果标注在文本库，不覆盖原稿", verifyToggle));
     const delSrc = toggleEl(!!s().delete_source_after_translation, () => save({ delete_source_after_translation: !s().delete_source_after_translation }), "delete_source_after_translation");
     g.appendChild(row("整理完成后删除视频", "", delSrc));
     const titleRules = document.createElement('details');
@@ -1269,6 +1271,330 @@ window.Settings = (() => {
     return mib.toFixed(0) + " MB";
   }
 
+  function fmtSize(bytes) {
+    const value = Number(bytes) || 0;
+    if (value <= 0) return "0 B";
+    const gib = value / (1024 * 1024 * 1024);
+    if (gib >= 1) return gib.toFixed(2) + " GB";
+    const mib = value / (1024 * 1024);
+    if (mib >= 1) return mib.toFixed(1) + " MB";
+    const kib = value / 1024;
+    if (kib >= 1) return Math.round(kib) + " KB";
+    return value + " B";
+  }
+
+  function fmtCleanupStamp(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (!Number.isFinite(d.getTime())) return "";
+    return d.toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  }
+
+  let storageSlimSeq = 0;
+  /* ---------------- 存储与软件瘦身 ---------------- */
+  async function renderStorageSlimBox(box) {
+    const seq = ++storageSlimSeq;
+    box.replaceChildren();
+    const loading = document.createElement("div");
+    loading.className = "set-hint";
+    loading.textContent = "正在盘点本地存储占用…";
+    box.appendChild(loading);
+    let data;
+    try {
+      data = await AppApi.storageOverview();
+    } catch (e) {
+      if (seq !== storageSlimSeq || !box.isConnected || !inSection("data")) return;
+      loading.textContent = "无法读取存储占用：" + ((e && e.message) || e);
+      return;
+    }
+    if (seq !== storageSlimSeq || !box.isConnected || !inSection("data")) return;
+    if (!data || !data.ok) {
+      loading.textContent = (data && data.error) || "无法读取存储占用";
+      return;
+    }
+    box.replaceChildren();
+
+    const dl = data.downloads || {};
+    const compat = data.video_compat || {};
+    const covers = data.video_covers || {};
+    const wv = data.webview_cache || {};
+    const db = data.database || {};
+    const models = data.models || {};
+    const missingCount = Number(data.missing_videos_count) || 0;
+    const failedCount = Number(data.failed_tasks_count) || 0;
+    const emptyShellCount = Number(data.empty_shell_jobs_count) || 0;
+    const reclaimable = Number(data.reclaimable_now_bytes) || 0;
+    const totalAppData = Number(data.total_app_data_bytes) || 0;
+    const diskFree = Number(data.disk_free_bytes) || 0;
+
+    const hero = document.createElement("div");
+    hero.className = "storage-hero";
+    const stats = document.createElement("div");
+    stats.className = "storage-hero-stats";
+    const main = document.createElement("div");
+    main.className = "storage-hero-main";
+    main.textContent = `数据总占用 ${fmtSize(totalAppData)} · 可安全瘦身 ${fmtSize(reclaimable)}`;
+    const sub = document.createElement("div");
+    sub.className = "storage-hero-sub";
+    const subParts = [
+      `磁盘剩余 ${fmtSize(diskFree)}`,
+      `已安装模型 ${fmtSize(models.bytes || 0)}`,
+    ];
+    const lastRan = fmtCleanupStamp(data.last_auto_cleanup?.ran_at);
+    if (lastRan) subParts.push(`上次定时清理 ${lastRan}`);
+    sub.textContent = subParts.join(" · ");
+    stats.append(main, sub);
+
+    const actions = document.createElement("div");
+    actions.className = "storage-hero-actions";
+
+    const slimButtons = [];
+    let slimInFlight = false;
+    const lockSlimButtons = (activeBtn) => {
+      const prevDisabled = slimButtons.map((b) => [b, b.disabled]);
+      slimButtons.forEach((b) => { b.disabled = true; });
+      if (activeBtn) activeBtn.disabled = true;
+      return () => {
+        for (const [b, wasDisabled] of prevDisabled) {
+          if (b.isConnected) b.disabled = wasDisabled;
+        }
+      };
+    };
+
+    const slimAllBtn = document.createElement("button");
+    slimAllBtn.type = "button";
+    slimAllBtn.id = "slimStorageAllBtn";
+    slimAllBtn.className = "btn primary small";
+    slimAllBtn.textContent = "一键瘦身";
+    slimButtons.push(slimAllBtn);
+    slimAllBtn.onclick = async () => {
+      if (slimAllBtn.disabled || slimInFlight) return;
+      slimInFlight = true;
+      const unlock = lockSlimButtons(slimAllBtn);
+      slimAllBtn.textContent = "正在瘦身…";
+      try {
+        const res = await AppApi.slimStorage({
+          clean_temp_and_logs: true,
+          clean_video_compat: true,
+          clean_video_covers: true,
+          clean_webview_cache: true,
+          vacuum_database: true,
+          clean_missing_videos: true,
+        });
+        if (!box.isConnected || !inSection("data")) return;
+        if (!res || !res.ok) {
+          toast((res && res.error) || "瘦身失败", "error");
+        } else {
+          const parts = [];
+          if ((res.freed_bytes || 0) > 0) parts.push(`释放 ${fmtSize(res.freed_bytes)}`);
+          if ((res.removed_missing_videos || 0) > 0) parts.push(`移除 ${res.removed_missing_videos} 条失效索引`);
+          const warn = Array.isArray(res.warnings) && res.warnings.length ? `（${res.warnings[0]}）` : "";
+          toast(parts.length ? `瘦身完成：${parts.join("，")}${warn}` : `当前空间已很干净${warn}`, "success");
+          renderStorageSlimBox(box);
+          return;
+        }
+      } catch (e) {
+        if (box.isConnected && inSection("data")) toast("瘦身失败：" + ((e && e.message) || e), "error");
+      } finally {
+        slimInFlight = false;
+        unlock();
+        if (slimAllBtn.isConnected) {
+          slimAllBtn.textContent = "一键瘦身";
+        }
+      }
+    };
+
+    const cleanerBtn = document.createElement("button");
+    cleanerBtn.type = "button";
+    cleanerBtn.id = "openSpaceCleanerFromSettings";
+    cleanerBtn.className = "btn small";
+    cleanerBtn.textContent = "清理大视频…";
+    cleanerBtn.onclick = () => {
+      if (window.Videos && typeof window.Videos.openSpaceCleaner === "function") {
+        window.Videos.openSpaceCleaner(() => {
+          if (box.isConnected && inSection("data")) renderStorageSlimBox(box);
+        });
+      }
+    };
+
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.id = "refreshStorageOverviewBtn";
+    refreshBtn.className = "btn ghost small";
+    refreshBtn.textContent = "刷新";
+    refreshBtn.onclick = () => renderStorageSlimBox(box);
+
+    actions.append(slimAllBtn, cleanerBtn, refreshBtn);
+    hero.append(stats, actions);
+    box.appendChild(hero);
+
+    const list = document.createElement("div");
+    list.className = "storage-breakdown";
+    const addItemRow = (label, hint, btnText, enabled, onClick, btnId) => {
+      const r = document.createElement("div");
+      r.className = "set-row";
+      const left = document.createElement("div");
+      left.className = "set-left";
+      const lab = document.createElement("div");
+      lab.className = "set-label";
+      lab.textContent = label;
+      const h = document.createElement("div");
+      h.className = "set-hint";
+      h.textContent = hint;
+      left.append(lab, h);
+      const c = document.createElement("div");
+      c.className = "set-ctrl";
+      const b = document.createElement("button");
+      b.type = "button";
+      if (btnId) b.id = btnId;
+      b.className = "btn small" + (enabled ? "" : " ghost");
+      b.textContent = btnText;
+      b.disabled = !enabled;
+      b.onclick = onClick;
+      slimButtons.push(b);
+      c.appendChild(b);
+      r.append(left, c);
+      list.appendChild(r);
+    };
+
+    const runPartialSlim = async (btn, payload, successLabel) => {
+      if (btn.disabled || slimInFlight) return;
+      slimInFlight = true;
+      const prev = btn.textContent;
+      const unlock = lockSlimButtons(btn);
+      btn.textContent = "处理中…";
+      try {
+        const res = await AppApi.slimStorage(payload);
+        if (!box.isConnected || !inSection("data")) return;
+        if (!res || !res.ok) {
+          toast((res && res.error) || "清理失败", "error");
+        } else {
+          const warn = Array.isArray(res.warnings) && res.warnings.length ? `（${res.warnings[0]}）` : "";
+          const detail = (res.freed_bytes || 0) > 0 ? `，释放 ${fmtSize(res.freed_bytes)}` : "";
+          toast(`${successLabel}${detail}${warn}`, "success");
+          renderStorageSlimBox(box);
+          return;
+        }
+      } catch (e) {
+        if (box.isConnected && inSection("data")) toast("操作失败：" + ((e && e.message) || e), "error");
+      } finally {
+        slimInFlight = false;
+        unlock();
+        if (btn.isConnected) {
+          btn.textContent = prev;
+        }
+      }
+    };
+
+    addItemRow(
+      "托管下载视频与音频",
+      `${dl.managed_count || 0} 个文件 · ${fmtSize(dl.managed_bytes || 0)}（已转写 ${dl.transcribed_count || 0} 个 / ${fmtSize(dl.transcribed_bytes || 0)}）`,
+      "空间清理…",
+      true,
+      () => {
+        if (window.Videos && typeof window.Videos.openSpaceCleaner === "function") {
+          window.Videos.openSpaceCleaner(() => {
+            if (box.isConnected && inSection("data")) renderStorageSlimBox(box);
+          });
+        }
+      },
+      "slimOpenVideosBtn",
+    );
+
+    const mediaCacheBytes = (compat.bytes || 0) + (covers.bytes || 0);
+    addItemRow(
+      "预览转码与封面缓存",
+      `可随时再生 · 转码 ${fmtSize(compat.bytes || 0)} / 封面 ${fmtSize(covers.bytes || 0)}`,
+      "清理",
+      mediaCacheBytes > 0,
+      (ev) => runPartialSlim(ev.currentTarget, { clean_video_compat: true, clean_video_covers: true }, "预览与封面缓存已清理"),
+      "slimMediaCacheBtn",
+    );
+
+    addItemRow(
+      "内置浏览器缓存",
+      `WebView2 网页与渲染缓存（保留登录态与设置）· ${fmtSize(wv.bytes || 0)}`,
+      "清理",
+      (wv.bytes || 0) > 0,
+      (ev) => runPartialSlim(ev.currentTarget, { clean_webview_cache: true }, "内置浏览器缓存已清理"),
+      "slimWebviewCacheBtn",
+    );
+
+    addItemRow(
+      "数据库空间",
+      `library.db ${fmtSize(db.bytes || 0)}（可压缩碎片 ${fmtSize(db.reclaimable_bytes || 0)}）`,
+      "压缩数据库",
+      (db.bytes || 0) > 0,
+      (ev) => runPartialSlim(ev.currentTarget, { vacuum_database: true }, "数据库已完成压缩"),
+      "slimVacuumDbBtn",
+    );
+
+    addItemRow(
+      "失效视频索引",
+      `源文件已不存在的记录 · ${missingCount} 条`,
+      "清理索引",
+      missingCount > 0,
+      (ev) => runPartialSlim(ev.currentTarget, { clean_missing_videos: true }, "失效视频索引已清理"),
+      "slimMissingVideosBtn",
+    );
+
+    const recordsTotal = failedCount + emptyShellCount;
+    addItemRow(
+      "失败任务与空壳记录",
+      `失败/取消 ${failedCount} 条 · 无正文空壳 ${emptyShellCount} 条`,
+      "清理记录",
+      recordsTotal > 0,
+      (ev) => {
+        const targetBtn = ev.currentTarget;
+        ConfirmDelete.run({
+          message: `确定清理 ${failedCount} 条失败/取消任务与 ${emptyShellCount} 条无正文空壳记录？仅移除记录，不删除有效文稿。`,
+          onConfirm: () => runPartialSlim(
+            targetBtn,
+            { clean_failed_tasks: failedCount > 0, clean_empty_shells: emptyShellCount > 0 },
+            "任务与空壳记录已清理",
+          ),
+        });
+      },
+      "slimStaleRecordsBtn",
+    );
+
+    box.appendChild(list);
+  }
+
+  function renderAutoCleanupPreview(box, res) {
+    box.hidden = false;
+    box.replaceChildren();
+    if (!res || !res.ok) {
+      box.textContent = (res && res.error) || "无法预览定时清理结果";
+      return;
+    }
+    if (!res.enabled) {
+      box.textContent = "定时清理当前尚未开启（所有天数与上限均为 0 且孤儿清理关闭）。填写任意规则后再预览。";
+      return;
+    }
+    const modeNote = res.delete_to_recycle_bin ? "移入系统回收站" : "永久删除";
+    const head = document.createElement("div");
+    head.textContent = `按当前规则预计清理 ${res.total_items || 0} 项，释放 ${fmtSize(res.total_bytes || 0)}（视频与文稿将${modeNote}）：`;
+    box.appendChild(head);
+    const items = [
+      `托管视频与音频：${res.videos?.count || 0} 个（${fmtSize(res.videos?.bytes || 0)}）`,
+      `可再生缓存与日志：${res.cache?.count || 0} 个（${fmtSize(res.cache?.bytes || 0)}）`,
+      `孤儿残留与过程文件：${res.orphans?.count || 0} 项（${fmtSize(res.orphans?.bytes || 0)}）`,
+      `旧文稿正文：${res.documents?.count || 0} 篇（${fmtSize(res.documents?.bytes || 0)}）`,
+    ];
+    for (const line of items) {
+      const p = document.createElement("div");
+      p.textContent = "• " + line;
+      box.appendChild(p);
+    }
+    if (res.last_run?.ran_at) {
+      const foot = document.createElement("div");
+      foot.className = "set-hint";
+      foot.textContent = `上次执行：${fmtCleanupStamp(res.last_run.ran_at)}，释放 ${fmtSize(res.last_run.freed_bytes || 0)}`;
+      box.appendChild(foot);
+    }
+  }
+
   /* ---------------- 数据 ---------------- */
   function renderReconcile(box, res, checkBtn, selection) {
     if (!box.isConnected || !inSection("data")) return;
@@ -1584,6 +1910,38 @@ window.Settings = (() => {
     g.appendChild(row("Chrome 下载目录", "", dirCtrl(browserDl, "browser_download_dir", browserDl)));
     pane.appendChild(g);
 
+    g = group("存储与软件瘦身");
+    g.id = "storageSlimGroup";
+    const useRecycle = () => s().delete_to_recycle_bin !== false;
+    const invalidateAutoPreview = () => {
+      const boxEl = document.getElementById("autoCleanupPreviewBox");
+      if (boxEl) {
+        boxEl.hidden = true;
+        boxEl.replaceChildren();
+      }
+    };
+    const recycleToggle = toggleEl(
+      useRecycle(),
+      async () => {
+        const res = await save({ delete_to_recycle_bin: !useRecycle() });
+        invalidateAutoPreview();
+        return res;
+      },
+      useRecycle,
+      false,
+    );
+    g.appendChild(row(
+      "删除文件时优先移入回收站",
+      "开启后删除托管视频与文稿会送入系统回收站便于找回；可再生缓存与临时文件始终直接清理",
+      recycleToggle,
+    ));
+    const slimBox = document.createElement("div");
+    slimBox.className = "storage-overview";
+    slimBox.id = "storageSlimBox";
+    g.appendChild(slimBox);
+    pane.appendChild(g);
+    renderStorageSlimBox(slimBox);
+
     const fold=(title,content)=>{
       const details=document.createElement('details');details.className='set-advanced settings-section-fold';
       const summary=document.createElement('summary');summary.textContent=title;content.querySelector('h3')?.remove();details.append(summary,content);return details;
@@ -1631,7 +1989,211 @@ window.Settings = (() => {
     g.appendChild(row('保留天数','0 为关闭；只清理无正文、无文件的空失败记录',retentionDays));
     g.appendChild(row('检查间隔（小时）','',cleanupHours));pane.appendChild(fold('失败记录清理',g));
 
+    g = group("定时清理旧文件");
+    const saveAutoRule = async (patch) => {
+      const res = await save(patch);
+      invalidateAutoPreview();
+      return res;
+    };
+    const autoVideosDays = inputEl(String(s().auto_clean_videos_days ?? 0), (value) => {
+      const n = Number(value);
+      if (!value.trim() || !Number.isSafeInteger(n) || n < 0 || n > 3650) {
+        toast("旧下载视频保留天数需为 0–3650 的整数", "error");
+        return false;
+      }
+      return saveAutoRule({ auto_clean_videos_days: n });
+    }, { number: true });
+    autoVideosDays.min = "0"; autoVideosDays.max = "3650"; autoVideosDays.step = "1";
+    g.appendChild(row(
+      "旧下载视频保留天数",
+      "0 为关闭；仅清理 FoilPage 下载目录中的托管视频与音频，绝不触碰手动导入的外部文件",
+      autoVideosDays,
+    ));
+
+    const autoVideosScope = selectEl(s().auto_clean_videos_scope || "transcribed_only", [
+      { value: "transcribed_only", label: "仅已转写完成（保留文稿，默认）" },
+      { value: "all_managed", label: "全部托管下载文件" },
+    ], (value) => saveAutoRule({ auto_clean_videos_scope: value }), "auto_clean_videos_scope");
+    g.appendChild(row("视频自动清理范围", "推荐保持默认，仅在文稿已留存后回收原视频", autoVideosScope));
+
+    const autoMaxGib = inputEl(String(s().auto_clean_downloads_max_gib ?? 0), (value) => {
+      const n = Number(value);
+      if (!value.trim() || !Number.isFinite(n) || n < 0 || n > 4096) {
+        toast("下载目录容量上限需为 0–4096 的数值（GiB）", "error");
+        return false;
+      }
+      return saveAutoRule({ auto_clean_downloads_max_gib: n });
+    }, { number: true });
+    autoMaxGib.min = "0"; autoMaxGib.max = "4096"; autoMaxGib.step = "1";
+    g.appendChild(row(
+      "下载目录容量上限（GiB）",
+      "0 为不限；超出上限时按最旧优先清理符合范围的托管下载",
+      autoMaxGib,
+    ));
+
+    const autoCacheDays = inputEl(String(s().auto_clean_cache_days ?? 0), (value) => {
+      const n = Number(value);
+      if (!value.trim() || !Number.isSafeInteger(n) || n < 0 || n > 365) {
+        toast("可再生缓存保留天数需为 0–365 的整数", "error");
+        return false;
+      }
+      return saveAutoRule({ auto_clean_cache_days: n });
+    }, { number: true });
+    autoCacheDays.min = "0"; autoCacheDays.max = "365"; autoCacheDays.step = "1";
+    g.appendChild(row(
+      "可再生缓存保留天数",
+      "0 为关闭；定时清理超过天数的预览转码、封面、临时文件与轮转日志",
+      autoCacheDays,
+    ));
+
+    const orphansEnabled = () => s().auto_clean_orphans_enabled === true;
+    const autoOrphansToggle = toggleEl(
+      orphansEnabled(),
+      () => saveAutoRule({ auto_clean_orphans_enabled: !orphansEnabled() }),
+      orphansEnabled,
+      false,
+    );
+    g.appendChild(row(
+      "自动清理孤儿残留与过程文件",
+      "清理无对应任务的孤立输出目录与中断下载残留，保留有效文稿",
+      autoOrphansToggle,
+    ));
+
+    const autoDocsDays = inputEl(String(s().auto_clean_documents_days ?? 0), (value) => {
+      const n = Number(value);
+      if (!value.trim() || !Number.isSafeInteger(n) || n < 0 || n > 3650) {
+        toast("旧文稿保留天数需为 0–3650 的整数", "error");
+        return false;
+      }
+      return saveAutoRule({ auto_clean_documents_days: n });
+    }, { number: true });
+    autoDocsDays.min = "0"; autoDocsDays.max = "3650"; autoDocsDays.step = "1";
+    g.appendChild(row(
+      "旧文稿正文保留天数",
+      "0 为关闭（默认不自动删文稿）；开启后仅清理超过天数的旧文稿正文并遵循回收站设置",
+      autoDocsDays,
+    ));
+
+    const autoInterval = inputEl(String(s().auto_cleanup_interval_hours ?? 24), (value) => {
+      const n = Number(value);
+      if (!value.trim() || !Number.isSafeInteger(n) || n < 1 || n > 720) {
+        toast("自动清理间隔需为 1–720 的整数小时", "error");
+        return false;
+      }
+      return saveAutoRule({ auto_cleanup_interval_hours: n });
+    }, { number: true });
+    autoInterval.min = "1"; autoInterval.max = "720"; autoInterval.step = "1";
+    g.appendChild(row("自动清理间隔（小时）", "后台定时巡检周期，支持 1–720 小时", autoInterval));
+
+    const previewBox = document.createElement("div");
+    previewBox.className = "cleanup-preview-box";
+    previewBox.id = "autoCleanupPreviewBox";
+    previewBox.hidden = true;
+
+    const previewBtn = document.createElement("button");
+    previewBtn.type = "button";
+    previewBtn.id = "previewAutoCleanupBtn";
+    previewBtn.className = "btn small";
+    previewBtn.textContent = "预览本次将清理";
+    previewBtn.onclick = async () => {
+      if (previewBtn.disabled) return;
+      previewBtn.disabled = true;
+      previewBtn.textContent = "正在计算…";
+      try {
+        const res = await AppApi.autoCleanupPreview();
+        if (!previewBox.isConnected || !inSection("data")) return;
+        renderAutoCleanupPreview(previewBox, res);
+      } catch (e) {
+        if (previewBox.isConnected && inSection("data")) {
+          previewBox.hidden = false;
+          previewBox.textContent = "预览失败：" + ((e && e.message) || e);
+        }
+      } finally {
+        if (previewBtn.isConnected) {
+          previewBtn.disabled = false;
+          previewBtn.textContent = "预览本次将清理";
+        }
+      }
+    };
+
+    const runNowBtn = document.createElement("button");
+    runNowBtn.type = "button";
+    runNowBtn.id = "runAutoCleanupNowBtn";
+    runNowBtn.className = "btn danger small";
+    runNowBtn.textContent = "立即执行一次";
+    runNowBtn.onclick = () => {
+      ConfirmDelete.run({
+        message: "确定立即按当前规则执行一次定时清理？托管视频与文稿将遵循回收站设置，外部导入文件不会被触碰。",
+        onConfirm: async () => {
+          if (runNowBtn.disabled) return;
+          runNowBtn.disabled = true;
+          runNowBtn.textContent = "正在清理…";
+          try {
+            const res = await AppApi.runAutoCleanupNow();
+            if (!previewBox.isConnected || !inSection("data")) return;
+            if (!res || !res.ok) {
+              toast((res && res.error) || "执行失败", "error");
+            } else if (!res.enabled) {
+              toast("定时清理尚未开启，请先配置至少一条清理规则", "info");
+            } else {
+              const parts = [];
+              if (res.removed_videos) parts.push(`${res.removed_videos} 个视频`);
+              if (res.removed_cache_files) parts.push(`${res.removed_cache_files} 个缓存`);
+              if (res.removed_orphans) parts.push(`${res.removed_orphans} 项残留`);
+              if (res.removed_documents) parts.push(`${res.removed_documents} 篇文稿`);
+              const failed = Number(res.failed_count) || 0;
+              const freed = Number(res.freed_bytes) || 0;
+              const recycledBytes = Number(res.recycled_bytes) || 0;
+              const spaceNote = freed > 0
+                ? `，释放 ${fmtSize(freed)}`
+                : recycledBytes > 0 ? `，约 ${fmtSize(recycledBytes)} 已移入回收站` : "";
+              if (parts.length) {
+                toast(
+                  failed > 0
+                    ? `已清理 ${parts.join("、")}${spaceNote}，另有 ${failed} 项未能移入回收站已保留`
+                    : `已清理 ${parts.join("、")}${spaceNote}`,
+                  failed > 0 ? "info" : "success",
+                );
+              } else if (failed > 0) {
+                toast(`${failed} 项旧文件未能移入回收站，已保留原文件`, "error");
+              } else {
+                toast("当前没有符合清理条件的旧文件", "success");
+              }
+              renderStorageSlimBox(slimBox);
+              const nextPreview = await AppApi.autoCleanupPreview().catch(() => null);
+              if (nextPreview && previewBox.isConnected && inSection("data")) {
+                renderAutoCleanupPreview(previewBox, nextPreview);
+              }
+            }
+          } catch (e) {
+            if (previewBox.isConnected && inSection("data")) toast("执行失败：" + ((e && e.message) || e), "error");
+          } finally {
+            if (runNowBtn.isConnected) {
+              runNowBtn.disabled = false;
+              runNowBtn.textContent = "立即执行一次";
+            }
+          }
+        },
+      });
+    };
+
+    const cleanupActions = document.createElement("div");
+    cleanupActions.className = "cleanup-preview-actions";
+    cleanupActions.append(previewBtn, runNowBtn);
+    g.append(cleanupActions, previewBox);
+    const autoFold = fold("定时清理旧文件", g);
+    autoFold.id = "autoCleanupFold";
+    pane.appendChild(autoFold);
+
     g = group("下载");
+    const dlQuality = selectEl(s().download_quality || "best-available", [
+      { value: "best-available", label: "原画最高（YouTube 开放 2K/4K）" },
+      { value: "1080p", label: "1080p 优先（MP4 兼容）" },
+      { value: "720p", label: "720p 省流" },
+      { value: "480p", label: "480p 轻量" },
+      { value: "audio-only", label: "仅下载音频" },
+    ], (value) => save({ download_quality: value }), "download_quality");
+    g.appendChild(row("默认下载画质", "按平台可用档位向下就近匹配；B 站未登录上限常为 480p/720p，抖音按页面可用流保存；浏览器扩展一键下载同步遵循此项", dlQuality));
     const dlCovers = toggleEl(s().download_covers !== false, () => save({ download_covers: s().download_covers === false }), "download_covers");
     g.appendChild(row("下载封面", "下载视频时同步保存平台封面，任务列表与详情显示缩略图；封面获取失败不影响下载", dlCovers));
     const rate = inputEl(String(s().download_rate_limit_kib ?? 0), (v) => {
@@ -1829,8 +2391,36 @@ window.Settings = (() => {
     g.appendChild(row("开机静默启动", "", launchToggle));
     const trayToggle = toggleEl(!!s().close_to_tray, () => save({ close_to_tray: !s().close_to_tray }), "close_to_tray");
     g.appendChild(row("关闭窗口后驻留托盘", "", trayToggle));
-    const notifyToggle = toggleEl(s().task_notifications !== false, () => save({ task_notifications: s().task_notifications === false }), "task_notifications");
-    g.appendChild(row("任务完成通知", "下载、转写完成或失败时提醒", notifyToggle));
+    const notifySubRows = [];
+    const syncNotifySubRows = () => {
+      const masterOn = s().task_notifications !== false;
+      notifySubRows.forEach((r) => {
+        r.style.display = masterOn ? "" : "none";
+      });
+    };
+    const notifyToggle = toggleEl(s().task_notifications !== false, async () => {
+      const saved = await save({ task_notifications: s().task_notifications === false });
+      syncNotifySubRows();
+      return saved;
+    }, "task_notifications");
+    notifyToggle.syncConfirmedDisplay = syncNotifySubRows;
+    g.appendChild(row("任务完成通知", "系统桌面通知与提示音总开关，关闭后仍在应用内显示结果", notifyToggle));
+    const notifyDlToggle = toggleEl(s().notify_on_download_complete !== false, () => save({ notify_on_download_complete: s().notify_on_download_complete === false }), "notify_on_download_complete");
+    const notifyDlRow = row("下载完成系统提醒", "关闭后下载结束不再单独弹系统通知，适合开启下载后自动转写时减噪", notifyDlToggle);
+    notifyDlRow.classList.add("set-row-sub");
+    notifySubRows.push(notifyDlRow);
+    g.appendChild(notifyDlRow);
+    const notifyTrToggle = toggleEl(s().notify_on_transcribe_complete !== false, () => save({ notify_on_transcribe_complete: s().notify_on_transcribe_complete === false }), "notify_on_transcribe_complete");
+    const notifyTrRow = row("转写完成系统提醒", "语音转写与 AI 整理完成或失败时发送系统通知", notifyTrToggle);
+    notifyTrRow.classList.add("set-row-sub");
+    notifySubRows.push(notifyTrRow);
+    g.appendChild(notifyTrRow);
+    const notifyPpToggle = toggleEl(s().notify_on_postprocess_complete !== false, () => save({ notify_on_postprocess_complete: s().notify_on_postprocess_complete === false }), "notify_on_postprocess_complete");
+    const notifyPpRow = row("二次改写、翻译与核验提醒", "AI 提炼改写、翻译与转写核验完成或失败时发送系统通知", notifyPpToggle);
+    notifyPpRow.classList.add("set-row-sub");
+    notifySubRows.push(notifyPpRow);
+    g.appendChild(notifyPpRow);
+    syncNotifySubRows();
     /* 提示音（1.3.12）：预设音频组 + 自定义 WAV */
     const SOUND_PACKS = [
       { value: "system", label: "系统提示音" },
@@ -2152,7 +2742,7 @@ window.Settings = (() => {
     const stamp=value=>typeof value==='number' ? value<1e12?value*1000:value : Date.parse(value);
     const context=notificationContext();let pending=false,renderedSignature=null;
     const visible=()=>details.isConnected && inSection('about') && notificationContext()===context;
-    const safeUrl=value=>{try{const url=new URL(value);return typeof value==='string' && value.length<=2048 && url.protocol==='https:' && url.host==='github.com' && url.pathname.startsWith('/Ansel-Poiesis/FoilPage-source/releases/') && !url.search && !url.hash && !url.username && !url.password && !/[\x00-\x1f]/.test(value)?url.href:null;}catch(_){return null;}};
+    const safeUrl=value=>{try{const url=new URL(value);return typeof value==='string' && value.length<=2048 && url.protocol==='https:' && url.host==='github.com' && (url.pathname.startsWith('/Ansel-Poiesis/FoilPage/releases/') || url.pathname.startsWith('/Ansel-Poiesis/FoilPage-source/releases/')) && !url.search && !url.hash && !url.username && !url.password && !/[\x00-\x1f]/.test(value)?url.href:null;}catch(_){return null;}};
     const render=()=>{
       if(!visible())return;
       const snapshot=productNotificationSnapshot?.context===context?productNotificationSnapshot.value:null;
@@ -2199,7 +2789,7 @@ window.Settings = (() => {
   function buildAbout() {
     const pane = document.createElement("div");
       let g = group("FoilPage");
-      const version = valueEl("v" + (window.APP_VERSION || "0.1.9"));
+      const version = valueEl("v" + (window.APP_VERSION || "0.1.10"));
       g.appendChild(row("版本", "", version));
       g.appendChild(row("产品", "", valueEl("FoilPage")));
       const updateBtn = document.createElement("button");

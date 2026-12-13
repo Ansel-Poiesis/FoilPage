@@ -156,7 +156,7 @@ export async function request(path, options = {}) {
 export function supportedUrl(value) {
   try {
     const host = new URL(value).hostname.toLowerCase();
-    return ["bilibili.com", "b23.tv", "douyin.com", "youtube.com", "youtu.be"]
+    return ["bilibili.com", "b23.tv", "douyin.com", "youtube.com", "youtu.be", "x.com", "twitter.com"]
       .some((domain) => host === domain || host.endsWith(`.${domain}`));
   } catch {
     return false;

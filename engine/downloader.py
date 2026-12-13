@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import io
+import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -21,6 +23,7 @@ from .dns_fallback import install_dns_fallback
 
 SUPPORTED_HOSTS = (
   "bilibili.com", "b23.tv", "douyin.com", "youtube.com", "youtu.be",
+  "x.com", "twitter.com",
   "douyinvod.com", "douyinpic.com", "byteimg.com", "bytecdn.cn",
   "ibytedtos.com", "pstatp.com", "snssdk.com", "amemv.com",
 )
@@ -28,6 +31,7 @@ MEDIA_EXTENSIONS = frozenset({
     ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v",
     ".mp3", ".m4a", ".aac", ".wav", ".flac", ".ogg", ".opus",
 })
+_HEIGHT_CAPS = {"1080p": 1080, "720p": 720, "480p": 480}
 _COOKIE_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 MAX_BROWSER_SESSION_COOKIES = 64
@@ -201,6 +205,7 @@ def sanitize_download_filename(value: str, fallback: str = "douyin-video") -> st
 COVER_IMAGE_HOST_SUFFIXES = ("douyinpic.com", "byteimg.com", "pstatp.com")
 EXTRACTOR_THUMBNAIL_HOST_SUFFIXES = (
     "douyinpic.com", "byteimg.com", "pstatp.com", "hdslb.com", "ytimg.com",
+    "twimg.com",
 )
 MAX_COVER_BYTES = 8 * 1024 * 1024
 
@@ -243,7 +248,6 @@ def download_cover_image(
     if not is_douyin_cover_url(url) and not is_extractor_thumbnail_url(url):
         raise DownloadAdapterError("invalid_cover_url", "封面地址不受支持", retryable=False)
     destination = destination.resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
     headers = {
         "User-Agent": user_agent.strip()[:512]
         or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
@@ -256,7 +260,19 @@ def download_cover_image(
         data = response.read(MAX_COVER_BYTES + 1)
     if not data or len(data) > MAX_COVER_BYTES:
         raise DownloadAdapterError("cover_download_failed", "封面内容为空或超出大小限制")
-    destination.write_bytes(data)
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".cover-", suffix=".tmp", dir=destination.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, destination)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    except OSError as exc:
+        raise DownloadAdapterError("cover_download_failed", "无法保存封面图片") from exc
     return destination
 
 
@@ -388,6 +404,64 @@ def _open_media(url: str, headers: dict[str, str], *, proxy_route: str | None = 
         return _no_proxy_opener().open(retry, timeout=30)
 
 
+def prepare_download_output(
+    source: Path, staging: Path, quality: str, cancel_check: Callable[[], bool],
+    *, ffmpeg_path: str = "", allow_single_stream_fallback: bool = False,
+) -> Path:
+    """Handle combined streams in private staging, never modify the input."""
+    from .audio import FFMPEG_EXTRACT_TIMEOUT_SEC, FFMPEG_PROBE_TIMEOUT_SEC, get_ffmpeg
+    from .contracts import EngineError
+
+    cap = _HEIGHT_CAPS.get(quality)
+    if not cap and quality != "audio-only":
+        return source
+    if cap and allow_single_stream_fallback:
+        return source
+    try:
+        if cancel_check():
+            raise DownloadCancelled()
+        exe = get_ffmpeg(ffmpeg_path)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        args = [exe, "-nostdin", "-hide_banner", "-i", str(source)]
+        if cap:
+            # Signed single-file URLs have no format list. Check the short edge so
+            # portrait videos (e.g. 1080x1920, 720x1280) match their nominal tier,
+            # and anchor after a comma so hex codec tags like 0x0020 never match.
+            probe = subprocess.run(
+                [*args, "-map", "0:v:0", "-t", "0", "-c", "copy", "-f", "null", "-"],
+                capture_output=True, timeout=FFMPEG_PROBE_TIMEOUT_SEC, creationflags=flags,
+            )
+            size = re.search(rb"Video:[^\r\n]*?,\s*(\d{2,5})x(\d{2,5})\b", probe.stderr)
+            if probe.returncode or not size or min(int(size[1]), int(size[2])) > cap:
+                raise DownloadAdapterError(
+                    "quality_unavailable", f"当前视频没有可用的 {quality} 或更低画质，请改选其他档位。",
+                )
+            return source
+        target = staging / "audio-only.m4a"
+        # Prefer lossless remux. Convert codecs that MP4 cannot contain to AAC.
+        for codec in (["-c:a", "copy"], ["-c:a", "aac", "-b:a", "192k"]):
+            with subprocess.Popen(
+                [*args, "-v", "error", "-map", "0:a:0", "-vn", *codec, "-y", str(target)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags,
+            ) as process:
+                deadline = time.monotonic() + FFMPEG_EXTRACT_TIMEOUT_SEC
+                try:
+                    while process.poll() is None:
+                        if cancel_check():
+                            raise DownloadCancelled()
+                        if time.monotonic() >= deadline:
+                            raise DownloadAdapterError("audio_extract_failed", "提取音轨超时，请稍后重试。")
+                        time.sleep(0.1)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                if process.returncode == 0 and target.is_file() and target.stat().st_size:
+                    return target
+        raise DownloadAdapterError("audio_extract_failed", "无法提取音频，请确认视频包含可用音轨。")
+    except (OSError, EngineError, subprocess.TimeoutExpired) as exc:
+        raise DownloadAdapterError("media_processing_failed", "处理下载文件失败，请检查 FFmpeg 与可用磁盘空间。") from exc
+
+
 def download_direct_media(
     url: str,
     destination: Path,
@@ -400,6 +474,9 @@ def download_direct_media(
     cancel_check: Callable[[], bool],
     attempts: int = 3,
     proxy_route: str | None = None,
+    quality: str = "best-available",
+    ffmpeg_path: str = "",
+    allow_single_stream_fallback: bool = False,
 ) -> Path:
     """Download one signed player URL with browser-like headers and retries."""
     if not is_direct_media_url(url):
@@ -485,7 +562,14 @@ def download_direct_media(
                                 time.sleep(len(chunk) / rate_limit_bps)
                     if done <= 0:
                         raise DownloadAdapterError("media_empty", "媒体服务器返回空文件", retryable=True)
-                    part.replace(target)
+                    output = prepare_download_output(
+                        part, staging, quality, cancel_check,
+                        ffmpeg_path=ffmpeg_path,
+                        allow_single_stream_fallback=allow_single_stream_fallback,
+                    )
+                    if output != part:
+                        target = target.with_suffix(output.suffix)
+                    output.replace(target)
                     progress(done, done if total is None else max(done, total))
                     return target
             except DownloadCancelled:
@@ -567,6 +651,32 @@ def normalized_download_error(
 ) -> DownloadAdapterError:
     message = str(exc)
     lowered = message.casefold()
+    # X (Twitter) 专用错误必须在通用网络 429 与通用登录匹配之前优先拦截，
+    # 避免 429 误判为可清空代理直连的网络错误，或登录受限帖误导走免 Cookie 扩展。
+    if platform == "x":
+        if any(marker in lowered for marker in (
+            "no video could be found in this tweet", "no video could be found",
+        )):
+            return DownloadAdapterError(
+                "source_unavailable", "这条 X 推文不包含可下载的视频", retryable=False,
+            )
+        if any(marker in lowered for marker in (
+            "guest token", "rate limit", "too many requests", "http error 429", "429",
+        )):
+            return DownloadAdapterError(
+                "source_rate_limited",
+                "X 暂时限流或访客令牌获取失败，请检查代理节点后稍后重试",
+                retryable=True,
+            )
+        if any(marker in lowered for marker in (
+            "nsfw", "age-restricted", "protected", "not authorized",
+            "login required", "log in to access", "sensitive content", "censored",
+        )):
+            return DownloadAdapterError(
+                "authorization_required",
+                "该 X 推文受登录、年龄或私密保护限制，暂无法免登录下载",
+                retryable=False,
+            )
     # 网络层/瞬时错误必须与授权类错误分开归类：网络抖动、超时、DNS、
     # 平台 5xx/429 都只是「暂时不可用」，重试可能成功；把它们归为
     # authorization_required 会误导用户去刷新登录，且 retryable=False
@@ -639,8 +749,31 @@ def normalized_download_error(
             retryable=True,
         )
     if any(marker in lowered for marker in (
+        "no video could be found in this tweet", "no video could be found",
+    )):
+        return DownloadAdapterError(
+            "source_unavailable", "这条 X 推文不包含可下载的视频", retryable=False,
+        )
+    if platform == "x" and any(marker in lowered for marker in (
+        "guest token", "rate limit", "too many requests", "429",
+    )):
+        return DownloadAdapterError(
+            "source_rate_limited",
+            "X 暂时限流或访客令牌获取失败，请检查代理节点后稍后重试",
+            retryable=True,
+        )
+    if platform == "x" and any(marker in lowered for marker in (
+        "nsfw", "age-restricted", "protected", "not authorized",
+        "login required", "sensitive content", "censored",
+    )):
+        return DownloadAdapterError(
+            "authorization_required",
+            "该 X 推文受登录、年龄或私密保护限制，暂无法免登录下载",
+            retryable=False,
+        )
+    if any(marker in lowered for marker in (
         "private video", "video is unavailable", "稿件不存在", "视频不存在",
-        "该视频已失效", "视频已被删除",
+        "该视频已失效", "视频已被删除", "this tweet is unavailable",
     )):
         return DownloadAdapterError(
             "source_unavailable", "该视频不存在、已被删除或设为私密，暂时无法下载", retryable=False,
@@ -674,6 +807,7 @@ class DownloadAdapter(Protocol):
         js_runtime_path: str = "",
         proxy_policy: str = "auto",
         proxy_url: str = "",
+        quality: str = "best-available",
     ) -> dict[str, str]: ...
 
     def download(
@@ -692,6 +826,8 @@ class DownloadAdapter(Protocol):
         proxy_policy: str = "auto",
         proxy_url: str = "",
         with_cover: bool = False,
+        quality: str = "best-available",
+        ffmpeg_path: str = "",
     ) -> Path: ...
 
 
@@ -709,6 +845,8 @@ def detect_platform(url: str) -> str:
         return "douyin"
     if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
         return "youtube"
+    if host == "x.com" or host.endswith(".x.com") or host == "twitter.com" or host.endswith(".twitter.com"):
+        return "x"
     return "unknown"
 
 
@@ -749,15 +887,43 @@ def proxy_route_for_platform(
 
 _BILI_LIST_PATH_RE = re.compile(r"^/(?:list|medialist/play)/", re.I)
 _BILI_BVID_RE = re.compile(r"^BV[0-9A-Za-z]{10}$")
+_X_STATUS_PATH_RE = re.compile(
+    r"^/(?:i/web|i|[A-Za-z0-9_]{1,32})/status(?:es)?/(\d{5,24})(?:/video/(\d{1,2}))?/?$",
+    re.I,
+)
 _BILI_CDN_LOCK = threading.Lock()
 _BILI_CDN_INSTALLED = False
 
 
 def normalize_platform_url(url: str) -> str:
-    """Normalize Bilibili playlist/watchlater/medialist URLs to single-video
-    canonical /video/<id> URLs when bvid/aid/oid is present."""
+    """Normalize Bilibili playlist URLs and X/Twitter status URLs to canonical
+    single-video URLs without tracking query parameters."""
     raw = str(url or "").strip()
-    if not raw or detect_platform(raw) != "bilibili":
+    if not raw:
+        return raw
+    platform = detect_platform(raw)
+    if platform == "x":
+        try:
+            parsed = urlparse(raw)
+        except ValueError:
+            return raw
+        match = _X_STATUS_PATH_RE.match(parsed.path or "")
+        if not match:
+            return raw
+        parts = [seg for seg in (parsed.path or "").split("/") if seg]
+        if len(parts) >= 4 and parts[0].lower() == "i" and parts[1].lower() == "web":
+            prefix = "i/web"
+        elif parts and parts[0].lower() == "i":
+            prefix = "i"
+        elif parts:
+            prefix = parts[0]
+        else:
+            prefix = "i"
+        tweet_id = match.group(1)
+        video_index = match.group(2)
+        suffix = f"/video/{video_index}" if video_index else ""
+        return f"https://x.com/{prefix}/status/{tweet_id}{suffix}"
+    if platform != "bilibili":
         return raw
     try:
         parsed = urlparse(raw)
@@ -1002,15 +1168,46 @@ class WarningCollector:
 
 class YtDlpAdapter:
     @staticmethod
-    def _format_selector(url: str, *, audio_only: bool) -> str:
-        """Return a selector that keeps B 站 DASH audio instead of a silent video track."""
-        if audio_only:
+    def _format_selector(url: str, *, audio_only: bool, quality: str = "best-available") -> str:
+        """Return a platform-aware yt-dlp format selector honoring quality ceilings."""
+        if audio_only or quality == "audio-only":
             return "bestaudio/best"
-        if detect_platform(url) in ("bilibili", "youtube"):
-            # 两个平台都以 DASH（音轨分离）为主：优先兼容的 MP4+M4A 组合
-            # （YouTube 最高画质只有分离轨），退到渐进式 MP4，最后交回
-            # yt-dlp 兜底。合并依赖 ffmpeg，download() 会传入 ffmpeg_location。
+        platform = detect_platform(url)
+        cap = _HEIGHT_CAPS.get(quality)
+        if cap and platform in {"youtube", "bilibili"}:
+            return (
+                f"bv*[height<={cap}][ext=mp4]+ba[ext=m4a]"
+                f"/bv*[width<={cap}][ext=mp4]+ba[ext=m4a]"
+                f"/b[height<={cap}][ext=mp4]"
+                f"/b[width<={cap}][ext=mp4]"
+                f"/bv*[height<={cap}]+ba"
+                f"/bv*[width<={cap}]+ba"
+                f"/b[height<={cap}]"
+                f"/b[width<={cap}]"
+            )
+        if platform == "youtube":
+            # 原画最高档放开 2K/4K（允许 VP9/AV1 轨），优先配 M4A 音轨再合流为 MP4。
+            return "bv*+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
+        if platform == "bilibili":
+            # B 站以 DASH（音轨分离）为主：优先兼容的 MP4+M4A 组合，退到渐进式 MP4。
             return "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+        if platform == "x":
+            if cap is not None:
+                return (
+                    f"b[height<={cap}][ext=mp4]"
+                    f"/b[width<={cap}][ext=mp4]"
+                    f"/bv*[height<={cap}][ext=mp4]+ba[ext=mp4]"
+                    f"/bv*[width<={cap}][ext=mp4]+ba[ext=mp4]"
+                    f"/bv*[height<={cap}]+ba"
+                    f"/bv*[width<={cap}]+ba"
+                    f"/b[height<={cap}]"
+                    f"/b[width<={cap}]"
+                )
+            # X 优先单轨渐进式 HTTPS MP4（实机码率高于 HLS 分片且免合并）；
+            # 若推文仅提供音视频分离的 HLS 流，再回退 ffmpeg 合并轨。
+            return "b[ext=mp4]/bv*[ext=mp4]+ba[ext=mp4]/bv*+ba/b"
+        if cap is not None:
+            return f"best[height<={cap}][ext=mp4]/best[width<={cap}][ext=mp4]/best[height<={cap}]/best[width<={cap}]"
         return "best[ext=mp4]/best"
 
     def resolve(
@@ -1023,6 +1220,7 @@ class YtDlpAdapter:
         js_runtime_path: str = "",
         proxy_policy: str = "auto",
         proxy_url: str = "",
+        quality: str = "best-available",
     ) -> dict[str, str]:
         """Extract one direct player URL without downloading media."""
         try:
@@ -1039,7 +1237,7 @@ class YtDlpAdapter:
             install_bilibili_cdn_fallback()
         staging = Path(tempfile.mkdtemp(prefix=".resolve-"))
         options = {
-            "format": self._format_selector(url, audio_only=False),
+            "format": self._format_selector(url, audio_only=False, quality=quality),
             "skip_download": True,
             "noplaylist": True,
             "quiet": True,
@@ -1059,9 +1257,6 @@ class YtDlpAdapter:
             options["proxy"] = proxy_route
         session_cookie_items = tuple(session_cookies or ())
         cookie_stream: _EphemeralCookieStream | None = None
-        if session_cookie_items:
-            cookie_stream = self._write_cookie_stream(session_cookie_items)
-            options["cookiefile"] = cookie_stream
         headers: dict[str, str] = {}
         if user_agent.strip():
             headers["User-Agent"] = user_agent.strip()[:512]
@@ -1077,6 +1272,9 @@ class YtDlpAdapter:
         if headers:
             options["http_headers"] = headers
         try:
+            if session_cookie_items:
+                cookie_stream = self._write_cookie_stream(session_cookie_items)
+                options["cookiefile"] = cookie_stream
             try:
                 warnings = WarningCollector()
                 options["logger"] = warnings
@@ -1161,6 +1359,8 @@ class YtDlpAdapter:
         proxy_policy: str = "auto",
         proxy_url: str = "",
         with_cover: bool = False,
+        quality: str = "best-available",
+        ffmpeg_path: str = "",
     ) -> Path:
         try:
             import yt_dlp
@@ -1188,7 +1388,7 @@ class YtDlpAdapter:
             # Prefer a single progressive MP4. Douyin commonly offers one;
             # selecting separate tracks adds a second transfer and FFmpeg merge
             # before the user can see the downloaded file.
-            "format": self._format_selector(url, audio_only=audio_only),
+            "format": self._format_selector(url, audio_only=audio_only, quality=quality),
             "outtmpl": str(staging / "%(title).80s-%(id)s.%(ext)s"),
             "windowsfilenames": True,
             "noplaylist": True,
@@ -1211,9 +1411,6 @@ class YtDlpAdapter:
             options["proxy"] = proxy_route
         session_cookie_items = tuple(session_cookies or ())
         cookie_stream: _EphemeralCookieStream | None = None
-        if session_cookie_items:
-            cookie_stream = self._write_cookie_stream(session_cookie_items)
-            options["cookiefile"] = cookie_stream
         headers: dict[str, str] = {}
         if user_agent.strip():
             headers["User-Agent"] = user_agent.strip()[:512]
@@ -1230,17 +1427,14 @@ class YtDlpAdapter:
             options["http_headers"] = headers
         if rate_limit_bps:
             options["ratelimit"] = int(rate_limit_bps)
-        # DASH/HLS 音视频分离轨（B 站/YouTube 高画质、抖音 HLS 主清单）需要
-        # ffmpeg 合并。打包后 ffmpeg 不在系统 PATH，显式把 audio.get_ffmpeg
-        # 的解析链交给 yt-dlp；找不到时保持缺省（纯渐进式格式仍可下载，
-        # 合并轨由 yt-dlp 报错）。
-        if detect_platform(url) in ("bilibili", "youtube", "douyin"):
-            try:
-                from . import audio as audio_engine
+        # DASH/HLS 音视频分离轨需要 ffmpeg 合并。始终尊重用户配置的 ffmpeg_path，
+        # 并且对所有启用站（含 allow_any_url）一视同仁。
+        try:
+            from . import audio as audio_engine
 
-                options["ffmpeg_location"] = audio_engine.get_ffmpeg()
-            except Exception:
-                pass
+            options["ffmpeg_location"] = audio_engine.get_ffmpeg(ffmpeg_path)
+        except Exception:
+            pass
         last_warnings: WarningCollector | None = None
         def extract(outtmpl: str) -> object:
             nonlocal last_warnings
@@ -1251,6 +1445,9 @@ class YtDlpAdapter:
                 return client.extract_info(url, download=True)
 
         try:
+            if session_cookie_items:
+                cookie_stream = self._write_cookie_stream(session_cookie_items)
+                options["cookiefile"] = cookie_stream
             # 策略已强制直连时，直连重试分支自然跳过（重复设置无意义）。
             used_direct = proxy_route == ""
             used_combined = False
@@ -1269,10 +1466,14 @@ class YtDlpAdapter:
                 except Exception as exc:
                     classified = normalized_download_error(exc, browser_session_supplied=bool(session_cookie_items), platform=platform)
                     format_failure = any(value in str(exc).lower() for value in ("requested format is not available", "ffmpeg is not installed", "ffmpeg not found", "unable to merge"))
-                    # Bilibili can reject a proxy exit with HTTP 412 while
-                    # the same public video remains available over direct access.
-                    direct_route_failure = classified.code == "network_error" or (
-                        platform == "bilibili" and classified.code == "source_rate_limited"
+                    # X requires the user's proxy; stripping it on X triggers direct hangs or
+                    # blocks. Other platforms can still fall back to direct when a proxy fails.
+                    direct_route_failure = (
+                        platform != "x"
+                        and (
+                            classified.code == "network_error"
+                            or (platform == "bilibili" and classified.code == "source_rate_limited")
+                        )
                     )
                     if direct_route_failure and not used_direct and urllib.request.getproxies():
                         options["proxy"] = ""
@@ -1280,10 +1481,15 @@ class YtDlpAdapter:
                     elif (
                         (format_failure or (platform == "bilibili" and classified.code == "network_error"))
                         and not used_combined
-                        and platform in {"bilibili", "youtube"}
+                        and platform in {"bilibili", "youtube", "x"}
                     ):
-                        options["format"] = "bestaudio/best" if audio_only else "best[ext=mp4]/best"
+                        options["format"] = self._format_selector("", audio_only=audio_only, quality=quality)
                         used_combined = True
+                    elif (not audio_only and quality in _HEIGHT_CAPS
+                          and "requested format is not available" in str(exc).lower()):
+                        raise DownloadAdapterError(
+                            "quality_unavailable", f"当前视频没有可用的 {quality} 或更低画质，请改选其他档位。",
+                        ) from exc
                     elif self._is_invalid_filename_error(exc) and not used_safe_filename:
                         used_safe_filename = True
                         shutil.rmtree(staging, ignore_errors=True)
@@ -1299,8 +1505,15 @@ class YtDlpAdapter:
                 raise DownloadAdapterError("download_failed", "下载完成但未找到媒体文件", retryable=True)
             source = candidates[0]
             target = destination / source.name
+            if (audio_only or quality == "audio-only") and source.suffix.lower() not in {
+                ".m4a", ".aac", ".mp3", ".opus", ".wav", ".flac", ".ogg",
+            }:
+                source = prepare_download_output(
+                    source, staging, "audio-only", cancel_check, ffmpeg_path=ffmpeg_path,
+                )
+                target = target.with_suffix(source.suffix)
             if target.exists():
-                target = destination / f"{source.stem}-{staging.name[-8:]}{source.suffix}"
+                target = destination / f"{target.stem}-{staging.name[-8:]}{target.suffix}"
             source.replace(target)
             if with_cover:
                 # TASK-8.17：缩略图与媒体同名落位（<stem>.jpg）。任何失败都
@@ -1361,21 +1574,25 @@ class YtDlpAdapter:
         session_cookies: Iterable[Mapping[str, object]],
     ) -> _EphemeralCookieStream:
         stream = _EphemeralCookieStream()
-        stream.write("# Netscape HTTP Cookie File\n# This file is generated by yt-dlp.  Do not edit.\n\n")
-        for item in session_cookies:
-            domain = str(item["domain"])
-            expires = item.get("expirationDate")
-            fields = (
-                domain,
-                "TRUE" if domain.startswith(".") else "FALSE",
-                str(item["path"]),
-                "TRUE" if bool(item.get("secure", False)) else "FALSE",
-                str(int(expires)) if isinstance(expires, (int, float)) else "",
-                str(item["name"]),
-                str(item["value"]),
-            )
-            stream.write("\t".join(fields) + "\n")
-        stream.seek(0)
+        try:
+            stream.write("# Netscape HTTP Cookie File\n# This file is generated by yt-dlp.  Do not edit.\n\n")
+            for item in session_cookies:
+                domain = str(item["domain"])
+                expires = item.get("expirationDate")
+                fields = (
+                    domain,
+                    "TRUE" if domain.startswith(".") else "FALSE",
+                    str(item["path"]),
+                    "TRUE" if bool(item.get("secure", False)) else "FALSE",
+                    str(int(expires)) if isinstance(expires, (int, float)) else "",
+                    str(item["name"]),
+                    str(item["value"]),
+                )
+                stream.write("\t".join(fields) + "\n")
+            stream.seek(0)
+        except Exception:
+            stream.erase()
+            raise DownloadAdapterError("invalid_browser_session", "浏览器登录信息格式无效") from None
         return stream
 
     @staticmethod

@@ -87,17 +87,18 @@ test('delete failures preserve the media and allow a later retry; open errors ar
     await page.keyboard.press('Escape');assert.equal(await page.locator('.modal').count(),0);assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
-test('active video protection disables deletion while missing and imported media use explicit removal wording',async()=>{
+test('active video protection disables deletion while imported media uses explicit removal wording',async()=>{
   const items=[
     {id:'active',title:'转写中的视频',available:true,deletable:false,delete_label:'删除视频',deletion_note:'视频正在转写，任务结束后再删除。'},
     {id:'imported',title:'手动导入',available:true,deletable:true,delete_label:'从视频库移除',deletion_note:'仅从视频库移除记录，保留原文件、转写任务与文本结果。'},
     {id:'missing',title:'文件已清理',available:false,deletable:true,delete_label:'移除记录',deletion_note:'文件已不存在，仅移除记录，保留转写任务与文本结果。'},
   ];
   const page=await open({videoItems:items});try{
-    await page.locator('#videoAvailabilityFilter').selectOption('all');
+    assert.equal(await page.locator('#videoAvailabilityFilter').count(),0);
+    assert.equal(await page.locator('#videoBatchToggle').count(),0);
+    assert.equal(await page.locator('.video-card').count(),2,'only playable videos are shown on the video wall');
     await page.locator('.video-card').nth(0).locator('.video-menu-trigger').click();assert(await page.getByRole('menuitem',{name:'删除视频',exact:true}).isDisabled());assert(await page.getByText('视频正在转写，任务结束后再删除。',{exact:true}).isVisible());await page.keyboard.press('Escape');
     await page.locator('.video-card').nth(1).locator('.video-menu-trigger').click();await page.getByRole('menuitem',{name:'从视频库移除',exact:true}).click();assert.equal(await page.locator('#modalTitle').textContent(),'从视频库移除');assert.match(await page.locator('.video-delete-note').textContent(),/保留原文件/);await page.keyboard.press('Escape');
-    await page.locator('.video-card').nth(2).locator('.video-menu-trigger').click();assert(await page.getByRole('menuitem',{name:'打开所在位置',exact:true}).isDisabled());assert(await page.getByRole('menuitem',{name:'重新定位文件…',exact:true}).isEnabled());await page.getByRole('menuitem',{name:'移除记录',exact:true}).click();assert.equal(await page.locator('#videoDeleteConfirm').textContent(),'移除记录');assert.match(await page.locator('.video-delete-note').textContent(),/仅移除记录/);
     assert.equal(await calls(page,'delete_video'),0);assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
@@ -189,16 +190,16 @@ test('refresh button lives in the topbar beside the page title',async()=>{
   }finally{await page.close();}
 });
 
-test('missing and failed covers keep titles and file availability visible',async()=>{
+test('missing and failed covers keep titles visible on playable cards',async()=>{
   const page=await open({videoItems:[
     {id:'cover:none',title:'保留没有封面的本地视频',source:'本地视频',available:true,deletable:true},
     {id:'cover:broken',title:'封面读取失败仍可识别',source:'B站',available:true,deletable:true,thumbnail_url:'data:image/png;base64,AAAA'},
     {id:'file:missing',title:'已经移走的视频',available:false,deletable:true},
   ]});
   try{
-    await page.locator('#videoAvailabilityFilter').selectOption('all');
     await page.waitForSelector('.video-card[data-video-id="cover:broken"].has-no-cover');
     await page.mouse.move(0,0);
+    assert.equal(await page.locator('.video-card').count(),2,'unavailable entries are omitted from the wall');
     const layout=await page.locator('.video-card').evaluateAll(cards=>cards.map(node=>{
       const cover=node.querySelector('.video-cover'), info=node.querySelector('.video-info');
       const bounds=cover.getBoundingClientRect(), label=info.getBoundingClientRect();
@@ -207,10 +208,6 @@ test('missing and failed covers keep titles and file availability visible',async
     assert(layout.every(item=>item.opacity==='1' && item.position==='static' && item.below),'fallback text is always readable below the cover '+JSON.stringify(layout));
     assert(layout.every(item=>Math.abs(item.ratio-16/9)<0.04),'fallbacks reserve the landscape cover area');
     assert.equal(await page.locator('.video-cover-note:visible').count(),2);
-    assert(await page.locator('.video-card[data-video-id="file:missing"] .video-cover').isDisabled());
-    assert.equal(await page.locator('.video-card[data-video-id="file:missing"] .video-meta').textContent(),'文件不可用');
-    await page.locator('.video-card[data-video-id="file:missing"] .video-menu-trigger').click();
-    assert(await page.getByRole('menuitem',{name:'删除',exact:true}).isEnabled());
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
@@ -261,52 +258,15 @@ test('player modal sizes to the video instead of a full-width black frame',async
   }finally{await page.close();}
 });
 
-test('video batch mode toggles checkboxes, selects items, and runs batch transcribe',async()=>{
+test('video page removes availability dropdown and batch controls while keeping direct playback',async()=>{
   const page=await open();try{
-    assert.equal(await page.locator('#videoBatchBar').isHidden(),true);
-    await page.locator('#videoBatchToggle').click();
-    assert.equal(await page.locator('#videoBatchBar').isVisible(),true);
-    await page.locator('#videoBatchAllBtn').click();
-    assert.match(await page.locator('#videoBatchCount').textContent(),/已选 2 项/);
-    await page.locator('#videoBatchTranscribeBtn').click();
-    await page.waitForFunction(()=>__fixtureCalls.includes('batch_transcribe_videos'));
-    assert.equal(await page.locator('#videoBatchBar').isHidden(),true);
+    assert.equal(await page.locator('#videoAvailabilityFilter').count(),0);
+    assert.equal(await page.locator('#videoBatchToggle').count(),0);
+    assert.equal(await page.locator('#videoBatchBar').count(),0);
+    assert.equal(await page.locator('.video-select-check').count(),0);
+    assert.equal(await page.locator('.video-card').count(),2);
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
-});
-
-test('batch management expands inline on the same toolbar row without shifting the video grid',async()=>{
-  for(const viewport of [{width:1280,height:800},{width:960,height:640}]){
-    const page=await open({},viewport);try{
-      const before=await page.evaluate(()=>({
-        gridTop:Math.round(document.getElementById('videoGrid').getBoundingClientRect().top),
-        toolsHeight:Math.round(document.querySelector('.video-browse-tools').getBoundingClientRect().height),
-      }));
-      await page.locator('#videoBatchToggle').click();
-      await page.locator('#videoBatchBar').waitFor({state:'visible'});
-      const after=await page.evaluate(()=>{
-        const tools=document.querySelector('.video-browse-tools');
-        const toggle=document.getElementById('videoBatchToggle').getBoundingClientRect();
-        const bar=document.getElementById('videoBatchBar').getBoundingClientRect();
-        const grid=document.getElementById('videoGrid').getBoundingClientRect();
-        return {
-          gridTop:Math.round(grid.top),
-          toolsHeight:Math.round(tools.getBoundingClientRect().height),
-          toggleTop:Math.round(toggle.top),
-          barTop:Math.round(bar.top),
-          barLeft:Math.round(bar.left),
-          toggleRight:Math.round(toggle.right),
-          overflowX:document.documentElement.scrollWidth>window.innerWidth,
-        };
-      });
-      assert.ok(Math.abs(after.gridTop-before.gridTop)<=1,`grid must not shift down at ${viewport.width}x${viewport.height}: ${before.gridTop} -> ${after.gridTop}`);
-      assert.ok(Math.abs(after.toolsHeight-before.toolsHeight)<=1,`toolbar height must stay single-row at ${viewport.width}x${viewport.height}: ${before.toolsHeight} -> ${after.toolsHeight}`);
-      assert.ok(Math.abs(after.barTop-after.toggleTop)<=6,`batch bar must align on the same row as toggle (${after.toggleTop} vs ${after.barTop})`);
-      assert.ok(after.barLeft>=after.toggleRight-1,'batch bar expands inline to the right of toggle');
-      assert.equal(after.overflowX,false,'no horizontal overflow when inline batch bar is expanded');
-      assert.deepEqual(page.errors,[]);
-    }finally{await page.close();}
-  }
 });
 
 test('borderless player adapts cleanly to vertical 9:16 and horizontal 16:9 videos without scrollbars and refits on resize',async()=>{
@@ -404,4 +364,16 @@ test('player proactively uses compat_url when needs_compat is true and falls bac
     await p3.waitForFunction(()=>__fixtureCalls.includes('play_media'));
     assert.deepEqual(p3.errors,[]);
   }finally{await p3.close();}
+});
+
+test('video context menu exposes on-demand deinterlace copy repair action',async()=>{
+  const page=await open();try{
+    await card(page).locator('.video-menu-trigger').click();
+    const item=page.getByRole('menuitem',{name:'去拉丝修复（导出副本）',exact:true});
+    assert.equal(await item.isVisible(),true);
+    await item.click();
+    await page.waitForFunction(()=>__fixtureCalls.includes('deinterlace_video'));
+    assert.match(await page.locator('#toast').textContent(),/去拉丝修复/);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
 });

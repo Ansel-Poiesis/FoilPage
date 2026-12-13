@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: MPL-2.0
 'use strict';
 window.Tools = (() => {
-  const drafts = { url: '', title: '', transcribe: true };
+  const drafts = { url: '', title: '', transcribe: true, quality: '' };
+  const QUALITY_LABELS = {
+    'best-available': '原画最高',
+    '1080p': '1080p 优先',
+    '720p': '720p 省流',
+    '480p': '480p 轻量',
+    'audio-only': '仅下载音频',
+  };
   let linkBusy = false, linkMessage = '', linkError = false, pairingBusy = false;
   let browserPollTimer = null, browserCountdownTimer = null, browserPairingDeadline = 0;
   function stopBrowserTimers() {
@@ -12,7 +19,7 @@ window.Tools = (() => {
   function paintLinks() {
     const form = document.getElementById('linkForm'); if (!form) return;
     form.setAttribute('aria-busy', String(linkBusy));
-    form.querySelectorAll('button,input,textarea').forEach(control => control.disabled = linkBusy);
+    form.querySelectorAll('button,input,textarea,select').forEach(control => control.disabled = linkBusy);
     const state = form.querySelector('#linkState'); state.textContent = linkMessage;
     state.setAttribute('role', linkError ? 'alert' : 'status');
   }
@@ -94,14 +101,28 @@ window.Tools = (() => {
     stopBrowserTimers();
     const host = document.getElementById('page-' + key);
     if (key === 'links') {
-      host.innerHTML = `<div class="tool-page"><div class="tool-intro"><span class="tool-symbol">${AppIcons('link')}</span><div class="tool-intro-copy"><h2>粘贴链接下载</h2><p>支持 B 站、YouTube 与抖音链接，可同时加入本地转写队列。</p></div></div>
-        <form id="linkForm" class="tool-card"><label for="linkUrl">视频链接</label><textarea id="linkUrl" rows="3" placeholder="粘贴 B 站、YouTube 或抖音链接（Ctrl+Enter 快速提交）" required>${esc(drafts.url)}</textarea>
+      const globalQuality = QUALITY_LABELS[AppState.settings?.download_quality || 'best-available'] || '原画最高';
+      const qualityOptions = [
+        ['', `跟随默认（当前：${globalQuality}）`],
+        ['best-available', '原画最高（YouTube 开放 2K/4K）'],
+        ['1080p', '1080p 优先（MP4 兼容）'],
+        ['720p', '720p 省流'],
+        ['480p', '480p 轻量'],
+        ['audio-only', '仅下载音频'],
+      ].map(([val, lbl]) => `<option value="${val}"${drafts.quality === val ? ' selected' : ''}>${esc(lbl)}</option>`).join('');
+      host.innerHTML = `<div class="tool-page"><div class="tool-intro"><span class="tool-symbol">${AppIcons('link')}</span><div class="tool-intro-copy"><h2>粘贴链接下载</h2><p>支持 B 站、YouTube、X 与抖音链接，可同时加入本地转写队列。</p></div></div>
+        <form id="linkForm" class="tool-card"><label for="linkUrl">视频链接</label><textarea id="linkUrl" rows="3" placeholder="粘贴 B 站、YouTube、X 或抖音链接（Ctrl+Enter 快速提交）" required>${esc(drafts.url)}</textarea>
         <details class="tool-details"><summary>自定义标题</summary><input id="linkTitle" aria-label="自定义标题" value="${esc(drafts.title)}" placeholder="留空自动获取标题" maxlength="240"></details>
-        <label class="check-row"><input id="linkTranscribe" type="checkbox" ${drafts.transcribe ? 'checked' : ''}>下载后转写</label>
+        <div class="tool-options-bar">
+          <div class="tool-quality-field"><label for="linkQuality">下载画质</label><select id="linkQuality" class="ctrl" aria-label="下载画质">${qualityOptions}</select></div>
+          <label class="check-row"><input id="linkTranscribe" type="checkbox" ${drafts.transcribe ? 'checked' : ''}>下载后转写</label>
+        </div>
         <div class="tool-footer"><p id="linkState" role="status" aria-live="polite"></p><button class="btn primary" type="submit">开始下载</button></div></form>
-        <p class="tool-note">抖音建议从浏览器视频页添加，识别更稳定。</p></div>`;
+        <p class="tool-note">抖音建议从浏览器视频页添加，识别更稳定；默认画质可在「设置 → 数据」调整。</p></div>`;
       const form = host.querySelector('form');
-      form.oninput = () => { drafts.url = host.querySelector('#linkUrl').value; drafts.title = host.querySelector('#linkTitle').value; drafts.transcribe = host.querySelector('#linkTranscribe').checked; linkMessage = ''; linkError = false; paintLinks(); };
+      const syncDrafts = () => { drafts.url = host.querySelector('#linkUrl').value; drafts.title = host.querySelector('#linkTitle').value; drafts.quality = host.querySelector('#linkQuality').value; drafts.transcribe = host.querySelector('#linkTranscribe').checked; linkMessage = ''; linkError = false; paintLinks(); };
+      form.oninput = syncDrafts;
+      form.onchange = syncDrafts;
       host.querySelector('#linkUrl').addEventListener('keydown', e => {
         if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
       });
@@ -114,7 +135,7 @@ window.Tools = (() => {
           ? '正在请求已配对浏览器提供一次性抖音授权…'
           : '正在提交…';
         paintLinks();
-        try { const res = await AppApi.downloadFromUrl(request.url.trim(), request.title.trim(), request.transcribe);
+        try { const res = await AppApi.downloadFromUrl(request.url.trim(), request.title.trim(), request.transcribe, request.quality || '');
           if (!res?.ok) {
             linkError = true; linkMessage = `${res?.error || '提交失败'}${res?.task_id ? `；失败诊断已写入任务列表（${res.task_id}）` : ''}`;
             return;
@@ -185,7 +206,7 @@ window.Tools = (() => {
           <div class="browser-install-head">
             <div class="browser-head-copy">
               <h2>连接浏览器</h2>
-              <p class="browser-head-sub">安装本地扩展并完成一次配对，即可在 B 站、抖音、YouTube 视频页一键下载与转写。</p>
+              <p class="browser-head-sub">安装本地扩展并完成一次配对，即可在 B 站、抖音、YouTube、X 视频页一键下载与转写。</p>
             </div>
             <div class="connection-line">
               <span class="worker-dot" id="browserDot"></span>

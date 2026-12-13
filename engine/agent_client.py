@@ -96,9 +96,10 @@ class AgentStage:
     settle only after the caller has durably written and validated its output.
     """
 
-    def __init__(self, settings, stage, text, operation_id, cancel_check=None):
+    def __init__(self, settings, stage, text, operation_id, cancel_check=None, *, metadata_prefix: str = ""):
         self.settings = dict(settings)
         self.stage = stage
+        self.metadata_prefix = str(metadata_prefix or stage)
         self.cancel_check = cancel_check
         self.mode = str(settings.get("agent_billing_mode") or "byok")
         if self.mode not in ("byok", "hosted"):
@@ -150,7 +151,7 @@ class AgentStage:
         if exc_type is not None:
             self.abort()
             if exc is not None:
-                exc.stage_metadata = {**self.metadata(), self.stage + "_usage_units": 0}
+                exc.stage_metadata = {**self.metadata(), self.metadata_prefix + "_usage_units": 0}
             return False
         try:
             _check_cancel(self.cancel_check)
@@ -166,9 +167,10 @@ class AgentStage:
         return False
 
     def metadata(self):
-        return {self.stage + "_billing_mode": self.mode,
-                self.stage + "_request_count": self.request_count,
-                self.stage + "_usage_units": self.units if self.charge == "credits" else 0}
+        prefix = self.metadata_prefix
+        return {prefix + "_billing_mode": self.mode,
+                prefix + "_request_count": self.request_count,
+                prefix + "_usage_units": self.units if self.charge == "credits" else 0}
 
     def _configure_hosted(self):
         self.base = str(self.settings.get("subscription_server_url") or "").strip().rstrip("/")
@@ -268,7 +270,7 @@ def settle_agent_stages(stages: list, *, success: bool) -> dict[str, object]:
     report zero units only after a confirmed refund; unknown pending credits
     remain subject to server-side expiry/recovery and account refresh.
     """
-    metadata = {}
+    metadata: dict[str, object] = {}
     for stage in stages:
         status = "unknown"
         if success:
@@ -278,11 +280,17 @@ def settle_agent_stages(stages: list, *, success: bool) -> dict[str, object]:
                 status = stage.abort()
         else:
             status = stage.abort()
-        metadata.update(stage.metadata())
+        prefix = getattr(stage, "metadata_prefix", stage.stage)
+        stage_meta = stage.metadata()
         if status == "refunded":
-            metadata[stage.stage + "_usage_units"] = 0
+            stage_meta[prefix + "_usage_units"] = 0
+        for key, value in stage_meta.items():
+            if (key.endswith("_usage_units") or key.endswith("_request_count")) and key in metadata:
+                metadata[key] = int(metadata[key] or 0) + int(value or 0)
+            else:
+                metadata[key] = value
         if not success:
-            metadata[stage.stage + "_status"] = "cancelled"
+            metadata[prefix + "_status"] = "cancelled"
     stages.clear()
     return metadata
 
@@ -470,6 +478,216 @@ def rewrite_transcript(
         fidelity_fallback=fidelity_fallback,
         fidelity_fallback_reason=fallback_reason,
         editing_level=level,
+    )
+
+
+VERIFY_PROMPT_VERSION = "verify-v1"
+_VERIFY_VERDICTS = frozenset({"pass", "warning", "fail"})
+_VERIFY_SEVERITIES = frozenset({"high", "medium", "low"})
+_VERIFY_CATEGORIES = frozenset({"hallucination", "homophone", "omission", "fabrication", "language", "garbled"})
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    verdict: str
+    score: int
+    summary: str
+    issues: tuple[dict[str, str], ...] = ()
+    model: str = ""
+    prompt_version: str = VERIFY_PROMPT_VERSION
+
+
+def _bounded_verify_excerpt(text: str, limit: int = 9000) -> str:
+    """Keep verification prompts compact on very long recordings by sampling head/mid/tail."""
+    value = str(text or "").strip()
+    if len(value) <= limit:
+        return value
+    head_len = int(limit * 0.45)
+    mid_len = int(limit * 0.25)
+    tail_len = limit - head_len - mid_len
+    mid_start = max(head_len, (len(value) - mid_len) // 2)
+    return (
+        value[:head_len].rstrip()
+        + "\n\n[…… 中间节选 ……]\n\n"
+        + value[mid_start:mid_start + mid_len].strip()
+        + "\n\n[…… 末尾节选 ……]\n\n"
+        + value[-tail_len:].lstrip()
+    )
+
+
+def verify_transcript(
+    raw_text: str,
+    final_text: str,
+    settings: Mapping[str, object],
+    *,
+    title: str = "",
+    segments: Sequence[Mapping[str, object]] | None = None,
+    asr_metrics: Mapping[str, object] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> VerificationResult:
+    """Run an independent Agent secondary verification pass on transcription accuracy."""
+    clean_raw = str(raw_text or "").strip()
+    clean_final = str(final_text or "").strip()
+    if not clean_raw and not clean_final:
+        raise AgentError("缺少可供核验的转写文本")
+    api_key = str(settings.get("agent_api_key") or "").strip()
+    if not api_key and settings.get("agent_billing_mode") != "hosted":
+        raise AgentError("尚未配置 Agent API Key")
+    _check_cancel(cancel_check)
+
+    timestamped = _timestamped_source(clean_raw, segments) if clean_raw else ""
+    has_distinct_final = bool(clean_final and clean_raw and clean_final.strip() != clean_raw.strip())
+    fabricated = _fabricated_numbers(clean_raw, clean_final) if has_distinct_final else []
+    metrics = dict(asr_metrics or {})
+    asr_low_conf = bool(metrics.get("asr_low_confidence"))
+    signals: list[str] = []
+    if metrics.get("asr_avg_logprob") is not None:
+        signals.append(f"ASR 平均对数概率：{float(metrics['asr_avg_logprob']):.3f}")
+    if metrics.get("asr_no_speech_prob") is not None:
+        signals.append(f"ASR 最高无语音概率：{float(metrics['asr_no_speech_prob']):.3f}")
+    if asr_low_conf:
+        signals.append("ASR 置信度偏低，请重点核查幻听或噪声误识别。")
+    if fabricated:
+        signals.append(f"代码前置核查发现整理稿出现原始转写中未出现的数字：{', '.join(fabricated[:6])}")
+
+    system_prompt = (
+        "你是 FoilPage 的转写质量核验员。请严格核查语音转写结果（及可选整理稿）是否准确可信，"
+        "重点排查六类问题：\n"
+        "1. hallucination（疑似幻听）：Whisper 重复循环、无中生有的片尾套话（如字幕组署名/关注订阅）或纯噪声乱词；\n"
+        "2. homophone（同音错词）：结合上下文明显识别错误的常用词、专有名词、人名、品牌或数字；\n"
+        "3. omission（疑似漏段）：整理稿相对原始转写丢失关键论点、数据、案例或限定条件；\n"
+        "4. fabrication（疑似编造）：整理稿引入了原始转写中并不存在的数字、型号、结论或事实；\n"
+        "5. language（语种异常）：识别成错误语言或混入异常外文乱码；\n"
+        "6. garbled（文本乱码）：严重断句错乱导致整句语义不通。\n"
+        "必须只输出严格 JSON（不要加 markdown 代码块或额外文字）：\n"
+        '{"verdict":"pass|warning|fail","score":0到100整数,"summary":"一句简洁结论（<=80字）",'
+        '"issues":[{"severity":"high|medium|low","category":"hallucination|homophone|omission|fabrication|language|garbled",'
+        '"timestamp":"mm:ss或空串","quote":"原文或整理稿中的问题片段（<=60字）","issue":"问题说明（<=100字）","suggestion":"建议修正或复核方式（<=100字）"}]}\n'
+        "判定标准：内容准确、仅轻微口语瑕疵判 pass（85-100分，issues可为空数组）；存在若干错词/存疑点/轻微遗漏判 warning（60-84分）；"
+        "存在严重幻听、大段乱码、关键编造或大面积失真判 fail（0-59分）。issues 最多 8 条，只列有依据的真实问题，不要吹毛求疵。"
+    )
+    user_parts = []
+    if title.strip():
+        user_parts.append(f"素材标题：{title.strip()}")
+    if signals:
+        user_parts.append("客观检测信号：\n- " + "\n- ".join(signals))
+    sampled = False
+    if timestamped:
+        if len(timestamped) > 7500:
+            sampled = True
+        user_parts.append("【原始转写】\n" + _bounded_verify_excerpt(timestamped, 7500))
+    if has_distinct_final:
+        if len(clean_final) > 7500:
+            sampled = True
+        user_parts.append("【AI 整理稿】\n" + _bounded_verify_excerpt(clean_final, 7500))
+    elif clean_final and not timestamped:
+        if len(clean_final) > 9000:
+            sampled = True
+        user_parts.append("【待核验文稿】\n" + _bounded_verify_excerpt(clean_final, 9000))
+
+    effective = dict(settings)
+    effective["agent_temperature"] = 0.2
+    reply = _chat(
+        effective,
+        api_key,
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": "\n\n".join(user_parts)},
+        ],
+        cancel_check=cancel_check,
+        json_mode=True,
+    )
+    _check_cancel(cancel_check)
+    try:
+        parsed = json.loads(_json_object(reply))
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise AgentError("Agent 核验结果格式无效") from exc
+    if not isinstance(parsed, dict):
+        raise AgentError("Agent 核验结果格式无效")
+
+    verdict = str(parsed.get("verdict") or "pass").strip().lower()
+    if verdict not in _VERIFY_VERDICTS:
+        verdict = "warning"
+    raw_score = parsed.get("score")
+    try:
+        score = int(round(float(raw_score)))
+    except (TypeError, ValueError):
+        score = 92 if verdict == "pass" else 72 if verdict == "warning" else 40
+    score = max(0, min(100, score))
+
+    normalized_issues: list[dict[str, str]] = []
+    raw_issues = parsed.get("issues")
+    if isinstance(raw_issues, list):
+        for entry in raw_issues[:10]:
+            if not isinstance(entry, dict):
+                continue
+            issue_text = " ".join(str(entry.get("issue") or "").split()).strip()[:160]
+            if not issue_text:
+                continue
+            severity = str(entry.get("severity") or "medium").strip().lower()
+            if severity not in _VERIFY_SEVERITIES:
+                severity = "medium"
+            category = str(entry.get("category") or "homophone").strip().lower()
+            if category not in _VERIFY_CATEGORIES:
+                category = "homophone"
+            timestamp = " ".join(str(entry.get("timestamp") or "").split()).strip()[:24]
+            quote = " ".join(str(entry.get("quote") or "").split()).strip()[:80]
+            suggestion = " ".join(str(entry.get("suggestion") or "").split()).strip()[:160]
+            normalized_issues.append({
+                "severity": severity,
+                "category": category,
+                "timestamp": timestamp,
+                "quote": quote,
+                "issue": issue_text,
+                "suggestion": suggestion,
+            })
+
+    # Deterministic floor: never silently pass when code-level checks detected fabricated numerals or low ASR confidence.
+    if len(fabricated) >= 2 and not any(item["category"] == "fabrication" for item in normalized_issues):
+        normalized_issues.insert(0, {
+            "severity": "high",
+            "category": "fabrication",
+            "timestamp": "",
+            "quote": "、".join(fabricated[:4]),
+            "issue": "整理稿中出现了原始转写未提及的多组数字，请核对是否误改或新增数据",
+            "suggestion": "切至「对照改动」或「原始转写」核对原数字",
+        })
+        if verdict == "pass":
+            verdict = "warning"
+            score = min(score, 74)
+    if asr_low_conf and verdict == "pass":
+        verdict = "warning"
+        score = min(score, 78)
+        if not normalized_issues:
+            normalized_issues.append({
+                "severity": "low",
+                "category": "hallucination",
+                "timestamp": "",
+                "quote": "",
+                "issue": "语音识别置信度偏低（背景音较强或人声较弱），建议抽查关键段落",
+                "suggestion": "可结合原视频复核关键专名与数据",
+            })
+
+    summary = " ".join(str(parsed.get("summary") or "").split()).strip()[:160]
+    if not summary:
+        if verdict == "pass":
+            summary = "已核验转写与整理内容，未发现明显幻听、错词或事实偏差。"
+        elif verdict == "warning":
+            summary = f"核验发现 {len(normalized_issues)} 处待确认问题，建议重点抽查。"
+        else:
+            summary = "核验发现较多疑似幻听、错漏或失真，建议对照原视频复核。"
+    if sampled and "抽样" not in summary:
+        suffix = "（长文已按头中尾抽样核验）"
+        summary = summary[: max(0, 160 - len(suffix))] + suffix
+
+    model = str(effective.get("agent_model") or "deepseek-chat")
+    return VerificationResult(
+        verdict=verdict,
+        score=score,
+        summary=summary,
+        issues=tuple(normalized_issues[:12]),
+        model=model,
+        prompt_version=VERIFY_PROMPT_VERSION,
     )
 
 

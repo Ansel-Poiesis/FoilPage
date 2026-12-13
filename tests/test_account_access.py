@@ -106,6 +106,7 @@ def test_background_push_relocks_revoked_account_without_exposing_identity(monke
     script = []
     bridge = Bridge.__new__(Bridge)
     bridge._lock = threading.RLock()
+    bridge._push_lock = threading.Lock()
     bridge._account_revision = 2
     bridge.controller = SimpleNamespace(settings=settings,task_rows=lambda:[])
     bridge.settings_store = SimpleNamespace(base_dir='fixture')

@@ -48,12 +48,30 @@ a = Analysis(
         "onnxruntime", "av", "flet", "numpy", "imageio_ffmpeg", "opencc",
         "hf_xet",
         "PyInstaller", "pytest", "_pytest", "setuptools", "fontTools",
+        "tkinter", "_tkinter", "pydoc_data", "lib2to3", "test",
+        "PIL._avif", "PIL._webp", "PIL._imagingft", "PIL._imagingcms",
+        "PIL._imagingtk", "PIL._imagingmath", "PIL._imagingmorph",
+        "PIL.ImageTk", "PIL.ImageQt", "PIL.ImageCms", "PIL.ImageFont",
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
     noarchive=False,
 )
+
+# 桌面端仅在 app/tray.py 使用 PIL.Image 读取 PNG/ICO 图标；
+# 剔除未用到的 AVIF/FreeType/WebP/CMS/Tk 等重型 Pillow 扩展（约 10 MB）。
+_UNUSED_PIL_BINARIES = (
+    "_avif", "_webp", "_imagingft", "_imagingcms",
+    "_imagingtk", "_imagingmath", "_imagingmorph",
+)
+a.binaries = [
+    entry for entry in a.binaries
+    if not (
+        ("pil/" in entry[0].replace("\\", "/").lower() or "pil\\" in entry[0].lower())
+        and any(tok in os.path.basename(entry[0]).lower() for tok in _UNUSED_PIL_BINARIES)
+    )
+]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

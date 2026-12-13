@@ -159,3 +159,97 @@ def test_cancelled_hash_never_registers_media(tmp_path):
         assert store.list_media() == []
     finally:
         store.close()
+
+
+def test_cancel_during_8000_row_refresh_allows_concurrent_read(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+
+    store = MediaStore(str(tmp_path / "library.db"))
+    catalog = VideoCatalog(store)
+    root = tmp_path / "empty"
+    root.mkdir()
+    entered, release = threading.Event(), threading.Event()
+    probes = []
+    original = Path.is_file
+
+    def blocked(path):
+        if path.suffix == ".mp4":
+            probes.append(path)
+            entered.set()
+            assert release.wait(5)
+            return False
+        return original(path)
+
+    try:
+        with store._conn as db:
+            db.executemany(
+                "INSERT INTO media (id,canonical_path,source_path,filename,extension,media_type,"
+                "size_bytes,modified_ns,content_sha256,created_at,updated_at) "
+                "VALUES (?,?,?,'fixture.mp4','.mp4','video',1,1,?,'','')",
+                [(str(i), str(i), str(tmp_path / f"{i}.mp4"), str(i)) for i in range(8000)],
+            )
+        monkeypatch.setattr(Path, "is_file", blocked)
+        catalog.request_scan({"download_dir": str(root)})
+        assert entered.wait(3)
+        with ThreadPoolExecutor() as pool:
+            assert len(pool.submit(store.list_media).result(3)) == 8000
+        catalog.cancel_scan()
+        release.set()
+        assert catalog.close()
+        assert catalog.snapshot()["state"] == "cancelled"
+        assert len(probes) == 1
+
+        checked = 0
+        def check_unlocked(path):
+            nonlocal checked
+            assert not store._lock._is_owned()
+            assert not store._conn.in_transaction
+            checked += 1
+            return False
+
+        monkeypatch.setattr(Path, "is_file", check_unlocked)
+        assert store.refresh_missing() == checked == 8000
+    finally:
+        release.set()
+        catalog.close()
+        store.close()
+
+
+def test_cold_rescan_uses_preloaded_index_and_tracks_changed_flag(tmp_path, monkeypatch):
+    root = tmp_path / "downloads"
+    first = video(root / "a.mp4", b"video-a")
+    video(root / "b.mp4", b"video-b")
+    store = MediaStore(str(tmp_path / "library.db"))
+    settings = {"download_dir": str(root)}
+    catalog = VideoCatalog(store)
+    try:
+        catalog.request_scan(settings)
+        first_state = done(catalog)
+        assert first_state["created"] == 2 and first_state["changed"] is True
+        catalog.close()
+
+        # Fresh cold VideoCatalog instance (empty _seen) must skip import_file for unchanged files
+        # and avoid re-statting already-seen present files inside refresh_missing.
+        catalog = VideoCatalog(store)
+        real_import = store.import_file
+        import_calls = []
+        monkeypatch.setattr(
+            store, "import_file",
+            lambda *args, **kwargs: (import_calls.append(args), real_import(*args, **kwargs))[1],
+        )
+        catalog.request_scan(settings, force=True)
+        second_state = done(catalog)
+        assert second_state["unchanged"] == 2
+        assert second_state["changed"] is False
+        assert import_calls == []
+
+        # Removing a file marks changed=True via refresh_missing.
+        first.unlink()
+        catalog.request_scan(settings, force=True)
+        third_state = done(catalog)
+        assert third_state["changed"] is True
+    finally:
+        catalog.close()
+        store.close()

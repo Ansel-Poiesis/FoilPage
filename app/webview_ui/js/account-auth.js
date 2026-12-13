@@ -187,13 +187,14 @@ window.AccountAuth = (() => {
       if (remaining > 0) state.timer = setTimeout(refresh, 1000);
     };
     MicroModal.show(modalId, {disableFocus:true, disableScroll:true, awaitOpenAnimation:false, awaitCloseAnimation:false,
-      onShow:() => { if (app) app.inert = true; session.refresh(); focusStep(); },
+      onShow:() => { if (app) app.inert = true; session.refresh(); focusStep(); window.toastManager?.layout?.(); },
       onClose:() => {
         if (active === session) active = null;
         clearTimeout(state.timer); state.code = ''; state.error = ''; code.value = '';
         if (app) app.inert = previousInert;
         root.classList.remove('is-open');
         MicroModal.removeModal(modalId); root.remove();
+        window.toastManager?.layout?.();
         const target = returnFocus?.isConnected ? returnFocus : document.getElementById(options.returnFocusId || 'accountEmailLoginBtn');
         if (target && !target.disabled) target.focus({preventScroll:true});
       },
@@ -311,11 +312,12 @@ window.AccountProfile = (() => {
       finally { session.busy = false; refresh(); }
     };
     MicroModal.show(modalId, {disableFocus:true, disableScroll:true, awaitOpenAnimation:false, awaitCloseAnimation:false,
-      onShow:() => { if (app) app.inert = true; refresh(); name.focus({preventScroll:true}); name.select(); },
+      onShow:() => { if (app) app.inert = true; refresh(); name.focus({preventScroll:true}); name.select(); window.toastManager?.layout?.(); },
       onClose:() => {
         if (active === session) active = null; session.generation++;
         if (app) app.inert = previousInert;
         root.classList.remove('is-open'); MicroModal.removeModal(modalId); root.remove();
+        window.toastManager?.layout?.();
         const target = trigger?.isConnected ? trigger : document.getElementById(trigger?.id || 'accountProfileBtn');
         if (target && !target.disabled) target.focus({preventScroll:true});
       },

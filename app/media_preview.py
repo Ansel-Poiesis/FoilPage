@@ -11,6 +11,7 @@ import secrets
 import struct
 import subprocess
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -202,6 +203,7 @@ class MediaPreviewServer:
         self._decode_slots = threading.BoundedSemaphore(2)
         self._failed_covers: set[str] = set()
         self._failed_compat: set[str] = set()
+        self._media_fingerprints: dict[str, set[str]] = {}
         self._nvenc_available: bool | None = None
         # TASK-8.17 工作台平台封面 / TASK-8.18 图集网格：仅登记桌面下载落位
         # 的图片文件（id → 文件列表），handler 只按登记表取路径，不解析任何
@@ -336,23 +338,41 @@ class MediaPreviewServer:
             self._probe_cache[key] = info
         return info
 
+    def thumbnail_url(self, media_id: str) -> str:
+        self._source(media_id)
+        return self._media_urls(media_id)["thumbnail_url"]
+
+    def thumbnail_url_for_verified_video(self, media_id: str) -> str:
+        """Issue a cover URL without re-querying SQLite or re-statting a verified video."""
+        if not re.fullmatch(r"[a-f0-9]{12,64}", media_id):
+            raise FileNotFoundError
+        return self._media_urls(media_id)["thumbnail_url"]
+
     def urls(self, media_id: str) -> dict:
         item, source = self._source(media_id)
         info = self._inspect_cached(item, source)
-        self.start()
-        port = self._server.server_address[1]
-        base = f"http://127.0.0.1:{port}"
-        payload = {
-            "preview_url": f"{base}/video/{media_id}?key={self._token}",
-            "compat_url": f"{base}/video/{media_id}?key={self._token}&compat=1",
-            "thumbnail_url": f"{base}/cover/{media_id}?key={self._token}",
+        payload = self._media_urls(media_id)
+        payload.update({
             "needs_compat": bool(info.get("needs_compat")),
             "video_codec": str(info.get("codec") or ""),
-        }
+        })
         if info.get("width") and info.get("height"):
             payload["width"] = int(info["width"])
             payload["height"] = int(info["height"])
         return payload
+
+    def _media_urls(self, media_id: str) -> dict:
+        server = self._server
+        if server is None:
+            self.start()
+            server = self._server
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        return {
+            "preview_url": f"{base}/video/{media_id}?key={self._token}",
+            "compat_url": f"{base}/video/{media_id}?key={self._token}&compat=1",
+            "thumbnail_url": f"{base}/cover/{media_id}?key={self._token}",
+        }
 
     def _register_task_files(self, download_id: str, paths: list[Path]) -> str:
         if not re.fullmatch(r"[a-f0-9]{12,64}", download_id):
@@ -393,6 +413,7 @@ class MediaPreviewServer:
             if fingerprint not in self._covers and len(self._covers) >= 512:
                 self._covers.pop(next(iter(self._covers)))
             lock = self._covers.setdefault(fingerprint, threading.Lock())
+            self._media_fingerprints.setdefault(str(item["id"]), set()).add(fingerprint)
         with lock:
             if target.is_file():
                 return target
@@ -451,7 +472,12 @@ class MediaPreviewServer:
 
     def _run_compat_ffmpeg(self, ffmpeg: str, source: Path, target: Path, *, use_nvenc: bool) -> bool:
         # 预览转码上限 1440px 长边：兼顾桌面高分屏清晰度与 4K HEVC 首播转码速度（实测 4K 40s ~5s）。
-        vf = "scale='min(1440,iw)':'min(1440,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        # yadif deint=1 仅对带隔行标记的帧做反交错，正常逐行片零损耗，避免缩放把隔行拉丝焊死。
+        vf = (
+            "yadif=mode=0:parity=-1:deint=1,"
+            "scale='min(1440,iw)':'min(1440,ih)':force_original_aspect_ratio=decrease,"
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+        )
         encoder = (
             ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "24"]
             if use_nvenc
@@ -487,7 +513,7 @@ class MediaPreviewServer:
         """On-demand H.264/yuv420p MP4 transcode cache for HEVC/non-WebView2 codecs."""
         stat = source.stat()
         fingerprint = hashlib.sha256(
-            f"compat-v2:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
+            f"compat-v3:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
         ).hexdigest()
         target = self.compat_cache_dir / f"{fingerprint}.mp4"
         with self._lock:
@@ -536,11 +562,24 @@ class MediaPreviewServer:
                 self._failed_compat.add(fingerprint)
             return None
 
+    def evict(self, media_id: str) -> None:
+        key_id = str(media_id)
+        prefix = f"{key_id}:"
+        with self._lock:
+            for key in [k for k in self._probe_cache if k.startswith(prefix)]:
+                self._probe_cache.pop(key, None)
+            for fp in self._media_fingerprints.pop(key_id, ()):
+                self._covers.pop(fp, None)
+                self._failed_covers.discard(fp)
+            self._covers.pop(key_id, None)
+            self._failed_covers.discard(key_id)
+
     def stop(self) -> None:
         with self._lock:
             server, self._server = self._server, None
             self._task_covers.clear()
             self._covers.clear()
+            self._media_fingerprints.clear()
             self._compat_locks.clear()
             self._probe_cache.clear()
             self._failed_covers.clear()
@@ -548,3 +587,139 @@ class MediaPreviewServer:
         if server:
             server.shutdown()
             server.server_close()
+
+
+_DEINT_NVENC_AVAILABLE: bool | None = None
+_DEINT_NVENC_LOCK = threading.Lock()
+
+
+def deinterlace_video_file(
+    source: Path,
+    target: Path,
+    *,
+    ffmpeg_path: str = "",
+    use_nvenc: bool = True,
+    timeout: int = 600,
+    cancel_check=None,
+) -> bool:
+    """Create a deinterlaced MP4 copy using bwdif (fixes both flagged and baked combing).
+
+    Never modifies ``source``; writes atomically to a sibling temp file and
+    replaces ``target`` only on clean FFmpeg exit.
+    """
+    global _DEINT_NVENC_AVAILABLE
+    source = Path(source).expanduser()
+    target = Path(target).expanduser()
+    if not source.is_file():
+        return False
+    if callable(cancel_check) and cancel_check():
+        return False
+    try:
+        ffmpeg = get_ffmpeg(ffmpeg_path)
+    except Exception:
+        return False
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_target = target.parent / f".deinterlace-{target.stem[:40]}.{os.getpid()}.{threading.get_ident()}.tmp"
+    vf = "bwdif=mode=0:parity=-1:deint=0,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    limit = max(30, int(timeout))
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+    def _attempt(nvenc: bool, copy_audio: bool) -> str:
+        """Return 'ok', 'failed', 'timeout', or 'cancelled'."""
+        encoder = (
+            ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19"]
+            if nvenc
+            else ["-c:v", "libx264", "-preset", "medium", "-crf", "18"]
+        )
+        audio_args = ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+        cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(source),
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-vf", vf,
+            *encoder,
+            "-pix_fmt", "yuv420p",
+            *audio_args,
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            str(tmp_target),
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "failed"
+        deadline = time.monotonic() + limit
+        try:
+            while proc.poll() is None:
+                if callable(cancel_check) and cancel_check():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    return "cancelled"
+                if time.monotonic() >= deadline:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    return "timeout"
+                time.sleep(0.15)
+            if proc.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
+                return "ok"
+            return "failed"
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return "failed"
+
+    ok = False
+    try:
+        try_nvenc = use_nvenc
+        if try_nvenc:
+            with _DEINT_NVENC_LOCK:
+                if _DEINT_NVENC_AVAILABLE is False:
+                    try_nvenc = False
+        attempts = (
+            [(True, True), (True, False), (False, True), (False, False)]
+            if try_nvenc
+            else [(False, True), (False, False)]
+        )
+        nvenc_failed_all = try_nvenc
+        for nvenc_flag, copy_audio_flag in attempts:
+            tmp_target.unlink(missing_ok=True)
+            status = _attempt(nvenc_flag, copy_audio_flag)
+            if status == "ok":
+                if nvenc_flag:
+                    nvenc_failed_all = False
+                    with _DEINT_NVENC_LOCK:
+                        _DEINT_NVENC_AVAILABLE = True
+                ok = True
+                break
+            if status in ("cancelled", "timeout"):
+                nvenc_failed_all = False
+                break
+        if not ok and try_nvenc and nvenc_failed_all:
+            with _DEINT_NVENC_LOCK:
+                _DEINT_NVENC_AVAILABLE = False
+        if ok:
+            os.replace(tmp_target, target)
+            return True
+        return False
+    except OSError:
+        return False
+    finally:
+        tmp_target.unlink(missing_ok=True)

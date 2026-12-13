@@ -894,3 +894,36 @@ test('faq lives above subscription in the sidebar and renders contact info at th
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
+
+test('download quality persists in data settings and forwards per-link override on links page',async()=>{
+  const page=await open('settings','data');try{
+    const select=page.getByRole('combobox',{name:'默认下载画质',exact:true});
+    assert.equal(await select.inputValue(),'best-available');
+    await select.selectOption('720p');
+    await page.waitForFunction(()=>AppState.settings.download_quality==='720p');
+
+    await page.evaluate(()=>{
+      window.__submittedDownloads=[];
+      __MOCK__.download_from_url=(url,title,transcribe,quality)=>{
+        window.__submittedDownloads.push({url,title,transcribe,quality});
+        return {ok:true};
+      };
+      switchView('links');
+    });
+    const linkQuality=page.locator('#linkQuality');
+    await linkQuality.waitFor();
+    assert.equal(await linkQuality.inputValue(),'');
+    assert.match(await linkQuality.locator('option[value=""]').textContent(),/720p 省流/);
+    await linkQuality.selectOption('1080p');
+    await page.locator('#linkUrl').fill('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+    await page.locator('#linkForm button[type="submit"]').click();
+    await page.waitForFunction(()=>window.__submittedDownloads.length===1);
+    assert.deepEqual(await page.evaluate(()=>window.__submittedDownloads[0]),{
+      url:'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      title:'',
+      transcribe:true,
+      quality:'1080p',
+    });
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});

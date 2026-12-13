@@ -8,9 +8,11 @@ import json
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import types
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO, StringIO
 from pathlib import Path
 
@@ -19,7 +21,7 @@ import pytest
 from app.controller import AppController
 from app.download_coordinator import DownloadCoordinator
 from engine.downloader import (
-    DownloadAdapterError, YtDlpAdapter, detect_platform,
+    DownloadAdapterError, DownloadCancelled, YtDlpAdapter, detect_platform,
     download_direct_media, is_browser_download_url, is_direct_media_url,
     is_hls_media_url, is_play_endpoint_url, HlsRedirectError,
     normalized_download_error, sanitize_download_filename,
@@ -308,6 +310,109 @@ def test_authorized_douyin_session_is_transient_and_never_persisted() -> None:
         finally:
             coordinator.stop()
             controller.close()
+
+
+def test_worker_erases_credentials_after_timed_out_stop(tmp_path, monkeypatch):
+    controller = AppController(SettingsStore(base_dir=tmp_path / "data"))
+    coordinator = DownloadCoordinator(controller, adapter=FakeAdapter())
+    entered, release = threading.Event(), threading.Event()
+    held = []
+    hint = "https://v3-web.douyinvod.com/video/tos/example.mp4?token=test"
+
+    def blocking_download(_url, _destination, *, session_cookies, **_kwargs):
+        held.extend(session_cookies)
+        entered.set()
+        release.wait(5)
+        raise DownloadCancelled()
+
+    monkeypatch.setattr("app.download_coordinator.download_direct_media", blocking_download)
+    monkeypatch.setattr(coordinator, "_probe_vpn_state", lambda: None)
+    try:
+        item = coordinator.submit(
+            "https://www.douyin.com/video/1234567890", media_url=hint,
+            session_cookies=[{"name": "sessionid", "value": "synthetic", "domain": ".douyin.com"}],
+        )
+        coordinator.start()
+        assert entered.wait(3)
+        coordinator.stop(timeout=0)
+        old_worker = coordinator._thread
+        assert old_worker.is_alive()
+        with pytest.raises(OSError, match="正在停止"):
+            coordinator.start()
+        assert held[0]["value"] == "synthetic"
+        assert coordinator._transient_media_hints_for(item["id"]) == (hint,)
+        release.set()
+        old_worker.join(3)
+        assert not old_worker.is_alive()
+        assert held == [{}]
+        assert coordinator._transient_session(item["id"]) == ()
+        assert coordinator._transient_media_hints_for(item["id"]) == ()
+        assert coordinator.get(item["id"])["status"] == "received"
+        coordinator.start()
+        assert coordinator._thread is not old_worker
+        restarted = coordinator.submit("https://youtu.be/after-stop")
+        assert wait_for(coordinator, restarted["id"], {"done", "failed"})["status"] == "done"
+    finally:
+        release.set()
+        coordinator.stop()
+        controller.close()
+
+
+@pytest.mark.parametrize("pause_before_resolve", [True, False])
+def test_browser_resolver_owns_credentials_until_request_finishes(tmp_path, monkeypatch, pause_before_resolve):
+    controller = AppController(SettingsStore(base_dir=tmp_path / "data"))
+    adapter = FakeAdapter()
+    coordinator = DownloadCoordinator(controller, adapter=adapter)
+    entered, release = threading.Event(), threading.Event()
+    held = []
+    seen_values = []
+
+    def pause_request():
+        entered.set()
+        assert release.wait(5)
+
+    def blocking_resolve(_url, *, session_cookies, **_kwargs):
+        held.extend(session_cookies)
+        if not pause_before_resolve:
+            pause_request()
+        seen_values.extend(cookie["value"] for cookie in session_cookies)
+        return {"download_url": adapter.resolve_url}
+
+    if pause_before_resolve:
+        resolve_job = coordinator._resolve_browser_job
+
+        def delayed_handoff(item, **kwargs):
+            pause_request()
+            return resolve_job(item, **kwargs)
+
+        monkeypatch.setattr(coordinator, "_resolve_browser_job", delayed_handoff)
+    monkeypatch.setattr(adapter, "resolve", blocking_resolve)
+    monkeypatch.setattr(coordinator, "_probe_vpn_state", lambda: None)
+    coordinator.start()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            request = executor.submit(
+                coordinator.submit, "https://www.douyin.com/video/1234567890", mode="browser",
+                session_cookies=[{"name": "sessionid", "value": "synthetic", "domain": ".douyin.com"}],
+            )
+            try:
+                assert entered.wait(3)
+                coordinator.stop()
+                assert not coordinator._thread.is_alive()
+                with pytest.raises(OSError, match="正在解析"):
+                    coordinator.start()
+                rows = coordinator.store.list(("resolving",))
+                assert len(rows) == 1 and rows[0]["options"]["mode"] == "browser"
+            finally:
+                release.set()
+            assert request.result(timeout=3)["status"] == "awaiting_browser"
+            assert seen_values == ["synthetic"]
+            assert held == [{}]
+            coordinator.start()
+            assert coordinator._thread.is_alive()
+    finally:
+        coordinator.stop()
+        controller.close()
 
 
 def test_douyin_local_download_prefers_captured_media_hint(monkeypatch) -> None:
@@ -1548,14 +1653,28 @@ def test_youtube_bot_check_and_js_runtime_errors_are_actionable() -> None:
 def test_youtube_uses_dash_preferring_format_selector() -> None:
     adapter = YtDlpAdapter()
     url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-    # YouTube 高画质只有 DASH 分离轨：与 B 站同构，优先 MP4+M4A 组合。
+    # YouTube 原画最高档放开 2K/4K（允许 VP9/AV1 轨 + M4A 合流为 MP4）。
     assert adapter._format_selector(url, audio_only=False) == (
-        "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+        "bv*+ba[ext=m4a]/bv*+ba/b[ext=mp4]/b"
     )
+    # 1080p / 720p / 480p 档位坚持 MP4 兼容优先，并按上限向下就近匹配。
+    assert adapter._format_selector(url, audio_only=False, quality="1080p").startswith(
+        "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
+    )
+    assert adapter._format_selector(url, audio_only=False, quality="720p").startswith(
+        "bv*[height<=720][ext=mp4]+ba[ext=m4a]/"
+    )
+    assert adapter._format_selector(url, audio_only=False, quality="480p").startswith(
+        "bv*[height<=480][ext=mp4]+ba[ext=m4a]/"
+    )
+    assert adapter._format_selector(url, audio_only=False, quality="audio-only") == "bestaudio/best"
     # 转写意图仍然只要音轨。
     assert adapter._format_selector(url, audio_only=True) == "bestaudio/best"
     # 抖音维持渐进式单文件优先（避免额外合并等待）。
     assert adapter._format_selector("https://www.douyin.com/video/123", audio_only=False) == "best[ext=mp4]/best"
+    assert adapter._format_selector("https://www.douyin.com/video/123", audio_only=False, quality="720p").startswith(
+        "best[height<=720][ext=mp4]/"
+    )
 
 
 def test_submit_dedupes_active_job_for_same_url() -> None:
@@ -1766,3 +1885,160 @@ def test_bilibili_list_url_normalization_and_winerror_10061_classification() -> 
     assert err.code == "network_error"
     assert err.retryable is True
     assert "网络" in err.message
+
+
+@pytest.mark.parametrize("stop_while_locked", [True, False])
+def test_claim_loop_survives_sqlite_contention(tmp_path, monkeypatch, stop_while_locked):
+    controller = AppController(SettingsStore(base_dir=tmp_path / "data"))
+    coordinator = DownloadCoordinator(controller)
+    coordinator.store._conn.execute("PRAGMA busy_timeout=1")
+    item = coordinator.store.create("https://youtu.be/example", "", "youtube", {})
+    other = sqlite3.connect(coordinator.store.db_path)
+    waiting = threading.Event()
+    processed = []
+    original_wait = coordinator._stop.wait
+
+    def backoff(delay):
+        waiting.set()
+        return original_wait(delay)
+
+    def run_one(row):
+        processed.append(row["id"])
+        coordinator._stop.set()
+
+    monkeypatch.setattr(coordinator._stop, "wait", backoff)
+    monkeypatch.setattr(coordinator, "_probe_vpn_state", lambda: None)
+    monkeypatch.setattr(coordinator, "_run_one", run_one)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        coordinator.start()
+        assert waiting.wait(3)
+        if stop_while_locked:
+            coordinator.stop()
+        else:
+            other.rollback()
+        coordinator._thread.join(3)
+        assert not coordinator._thread.is_alive()
+        assert processed == ([] if stop_while_locked else [item["id"]])
+        assert coordinator.store.get(item["id"])["attempts"] == len(processed)
+    finally:
+        other.close()
+        coordinator.stop()
+        controller.close()
+
+
+def test_x_url_validation_normalization_proxy_thumbnail_and_errors() -> None:
+    from app.local_api import _safe_failure_page_url
+    from engine.downloader import (
+        detect_platform,
+        is_extractor_thumbnail_url,
+        normalized_download_error,
+        proxy_route_for_platform,
+        validate_supported_url,
+    )
+
+    video_url = "https://x.com/PatrickZhengCHN/status/2128821339586990514/video/1?s=20&t=abc"
+    normalized = validate_supported_url(video_url)
+    assert normalized == "https://x.com/PatrickZhengCHN/status/2128821339586990514/video/1"
+    assert detect_platform(normalized) == "x"
+    assert proxy_route_for_platform("x", policy="auto") is None
+
+    twitter_url = "https://mobile.twitter.com/PatrickZhengCHN/status/2128821339586990514?s=46"
+    assert validate_supported_url(twitter_url) == "https://x.com/PatrickZhengCHN/status/2128821339586990514"
+
+    with pytest.raises(DownloadAdapterError):
+        validate_supported_url("https://x.com.evil.example/PatrickZhengCHN/status/123456789")
+
+    assert is_extractor_thumbnail_url(
+        "https://pbs.twimg.com/amplify_video_thumb/2128821288831700992/img/5C5vLbEg_UucMotA.jpg?name=orig",
+    )
+    assert _safe_failure_page_url(video_url) == "https://x.com/PatrickZhengCHN/status/2128821339586990514/video/1"
+
+    adapter = YtDlpAdapter()
+    assert adapter._format_selector(normalized, audio_only=False) == "b[ext=mp4]/bv*[ext=mp4]+ba[ext=mp4]/bv*+ba/b"
+    assert adapter._format_selector(normalized, audio_only=True) == "bestaudio/best"
+
+    no_video = normalized_download_error(
+        RuntimeError("ERROR: [twitter] 123: No video could be found in this tweet"), platform="x",
+    )
+    assert no_video.code == "source_unavailable" and no_video.retryable is False
+    guest_err = normalized_download_error(
+        RuntimeError("ERROR: Unable to extract guest token"), platform="x",
+    )
+    assert guest_err.code == "source_rate_limited" and guest_err.retryable is True
+    protected = normalized_download_error(
+        RuntimeError("ERROR: NSFW tweet requires login"), platform="x",
+    )
+    assert protected.code == "authorization_required" and protected.retryable is False
+
+
+def test_download_quality_settings_inheritance_and_override() -> None:
+    class QualityRecordingAdapter(FakeAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.recorded: list[tuple[bool, str]] = []
+
+        def download(
+            self, _url, destination, *, audio_only, rate_limit_bps, referer="", user_agent="",
+            session_cookies=None, progress, cancel_check, js_runtime_path="",
+            proxy_policy="auto", proxy_url="", with_cover=False, quality="best-available",
+        ):
+            self.recorded.append((bool(audio_only), str(quality)))
+            target = Path(destination) / f"q-{len(self.recorded)}.mp4"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"quality-video-" + str(len(self.recorded)).encode("ascii"))
+            progress(target.stat().st_size, target.stat().st_size)
+            return target
+
+    with tempfile.TemporaryDirectory(prefix="download_quality_") as temp:
+        store = SettingsStore(base_dir=Path(temp) / "data")
+        store.update(download_quality="720p")
+        controller = AppController(store)
+        adapter = QualityRecordingAdapter()
+        coordinator = DownloadCoordinator(controller, adapter=adapter)
+        coordinator.start()
+        try:
+            # 1) Omitting quality inherits global download_quality="720p".
+            j1 = coordinator.submit(
+                "https://www.youtube.com/watch?v=qualtest001",
+                options={"transcribe_after_download": False},
+            )
+            done1 = wait_for(coordinator, j1["id"], {"done", "failed"})
+            assert done1["status"] == "done"
+            assert done1["options"]["quality"] == "720p"
+
+            # 2) Explicit per-task override beats global default.
+            j2 = coordinator.submit(
+                "https://www.youtube.com/watch?v=qualtest002",
+                options={"quality": "1080p", "transcribe_after_download": False},
+            )
+            done2 = wait_for(coordinator, j2["id"], {"done", "failed"})
+            assert done2["status"] == "done"
+            assert done2["options"]["quality"] == "1080p"
+
+            # 3) audio-only tier flips audio_only=True automatically.
+            j3 = coordinator.submit(
+                "https://www.youtube.com/watch?v=qualtest003",
+                options={"quality": "audio-only", "audio_only": False, "transcribe_after_download": False},
+            )
+            done3 = wait_for(coordinator, j3["id"], {"done", "failed"})
+            assert done3["status"] == "done"
+            assert done3["options"]["quality"] == "audio-only"
+            assert done3["options"]["audio_only"] is True
+
+            assert adapter.recorded == [
+                (False, "720p"),
+                (False, "1080p"),
+                (True, "audio-only"),
+            ]
+
+            # 4) Unknown quality is rejected cleanly.
+            with pytest.raises(DownloadAdapterError) as exc_info:
+                coordinator.submit(
+                    "https://www.youtube.com/watch?v=qualtest004",
+                    options={"quality": "8k-invalid"},
+                )
+            assert exc_info.value.code == "invalid_options"
+        finally:
+            coordinator.stop()
+            controller.close()

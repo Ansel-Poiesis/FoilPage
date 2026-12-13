@@ -248,6 +248,7 @@ def transcribe_audio(
     hotwords: str = "",
     use_batched: bool = False,
     batch_size: int = 8,
+    on_first_segment: Callable[[], None] | None = None,
 ) -> TranscriptionResult:
     """用更快 whisper 转写音频，返回 `TranscriptionResult`。
 
@@ -296,6 +297,8 @@ def transcribe_audio(
                 raise EngineError("cancelled", "作业已取消")
             out.append(segment)
             consumed += 1
+            if consumed == 1 and on_first_segment is not None:
+                on_first_segment()
             if progress is not None and duration > 0:
                 segment_end = float(getattr(segment, "end", 0.0) or 0.0)
                 progress(min(1.0, max(0.0, segment_end / duration)))
@@ -308,7 +311,9 @@ def transcribe_audio(
     except EngineError:
         raise
     except Exception as exc:
-        if not use_batched or consumed > 0:
+        if cancel_check is not None and cancel_check():
+            raise EngineError("cancelled", "作业已取消") from exc
+        if runner is model or consumed > 0:
             raise
         print(
             f"[ASR] 批量推理不可用，退回逐段推理: {type(exc).__name__}: {exc}",

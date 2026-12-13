@@ -15,7 +15,7 @@ window.Library = (() => {
     const saved = JSON.parse(localStorage.getItem(readingStorageKey));
     if (saved && typeof saved.documents === 'object' && saved.documents && !Array.isArray(saved.documents)) reading = saved;
   } catch (_) { /* Reading remains available when browser storage is unavailable. */ }
-  let renderedReading = null, saveReadingTimer = null, savedContext = null, targetIds = null;
+  let renderedReading = null, saveReadingTimer = null, savedContext = null, targetIds = null, targetTab = '';
   let readingFrame = 0;
   let readerObserver = null;
   let tagIndexRequest = 0;
@@ -32,6 +32,7 @@ window.Library = (() => {
     readerText: "",
     readerRevision: null,
     readerTruncated: false,
+    readerFullOverLimit: false,
     editing: false,
     readerReady: false,
     comparing: false,
@@ -41,9 +42,58 @@ window.Library = (() => {
     translationData: null,
     translationNotice: "",
     distillMeta: null,
+    distillVersionId: "",
+    readerVersionParam: "",
+    verifyMeta: null,
+    verifyOpen: false,
   };
+  const VERIFY_CATEGORY_LABELS = {
+    hallucination: '疑似幻听',
+    homophone: '同音错词',
+    omission: '疑似漏段',
+    fabrication: '疑似编造',
+    language: '语种异常',
+    garbled: '文本乱码',
+  };
+  const VERIFY_SEVERITY_LABELS = { high: '高', medium: '中', low: '低' };
+  const distillPrefsKey = 'foilpage.distillPrefs.v1';
+  const DISTILL_STYLE_LABELS = {
+    knowledge: '知识干货',
+    consulting: '专业咨询',
+    emotional_copy: '情绪叙事',
+  };
+  const DISTILL_QUICK_CHIPS = ['适合口播', '保留数字案例', '结构分点', '通俗直白'];
+
+  function loadDistillPrefs() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(distillPrefsKey) || '{}');
+      return saved && typeof saved === 'object' ? saved : {};
+    } catch (_) { return {}; }
+  }
+  function saveDistillPrefs(prefs) {
+    try { localStorage.setItem(distillPrefsKey, JSON.stringify(prefs)); } catch (_) {}
+  }
+  function readableCharCount(text) {
+    return String(text || '').replace(/^\s*# [^\n]+\n*/m, '').replace(/[#*_`>\[\]\(\)\-\s]+/g, '').length;
+  }
+  function distillProfileLabel(profile, settings = AppState.settings || {}) {
+    if (!profile || profile === 'auto') return '';
+    if (DISTILL_STYLE_LABELS[profile]) return DISTILL_STYLE_LABELS[profile];
+    if (profile.startsWith('custom:')) {
+      const id = profile.slice(7);
+      const found = (Array.isArray(settings.agent_custom_profiles) ? settings.agent_custom_profiles : [])
+        .find(p => p && String(p.id) === id);
+      return found?.name ? String(found.name) : '自定义风格';
+    }
+    return '';
+  }
+  function shortTimestamp(raw) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}:\d{2})/.exec(String(raw || ''));
+    return m ? `${m[2]}/${m[3]} ${m[4]}` : '';
+  }
   const translationActivity = new Map(), translationWatches = new Map();
   const distillActivity = new Map(), distillWatches = new Map();
+  const verifyActivity = new Map(), verifyWatches = new Map();
   let translationViewTask = "";
   let translationViewRequest = 0;
 
@@ -112,12 +162,21 @@ window.Library = (() => {
       : {blocks: body.children, start: 1};
   }
 
-  function chooseDocument(doc) {
+  function chooseDocument(doc, preferredTab = '') {
     targetIds = null;
     state.selectedId = doc.task_id;
     state.activeDoc = doc;
     const saved = reading.documents[doc.task_id];
     ({tab: state.tab, translationView: state.translationView} = documentView(doc, saved));
+    if (preferredTab === 'distill' && doc.has_distill) {
+      state.tab = 'distill'; state.translationView = 'off';
+    } else if (preferredTab === 'translation' && doc.has_translation) {
+      state.translationView = 'page';
+    } else if (preferredTab === 'raw' && doc.has_raw) {
+      state.tab = 'raw'; state.translationView = 'off';
+    } else if (preferredTab === 'final' && doc.has_final) {
+      state.tab = 'final'; state.translationView = 'off';
+    }
     translationViewTask = doc.task_id;
   }
 
@@ -129,6 +188,7 @@ window.Library = (() => {
     subtitles: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 14h8M8 18h5"/></svg>`,
     folder: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`,
     spark: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9Z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8Z"/></svg>`,
+    verify: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v6c0 4.6 3 8.1 7 9 4-0.9 7-4.4 7-9V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>`,
   };
 
   function hasDraft() {
@@ -205,26 +265,38 @@ window.Library = (() => {
       const allTags = I18n.t('标签：') + tags.join('、');
       tagGroup.title = allTags;
       tagGroup.querySelector('.doc-tag-label').textContent = allTags;
-      const visibleTags = tags.slice(0, 2);
-      for (const tag of visibleTags) {
+      for (const tag of tags) {
         const chip = document.createElement('span');
         chip.className = 'doc-tag';
         chip.textContent = tag;
         chip.setAttribute('aria-hidden', 'true');
         tagGroup.appendChild(chip);
       }
-      const remaining = tags.length - visibleTags.length;
-      if (remaining) {
-        const more = document.createElement('span');
-        more.className = 'doc-tag-more';
-        more.textContent = '+' + remaining;
-        more.setAttribute('aria-hidden', 'true');
-        tagGroup.appendChild(more);
-      }
     }
     const status = row.querySelector('.doc-status');
     status.hidden = doc.has_final || !doc.has_raw;
-    row.querySelector('.doc-meta').hidden = tagGroup.hidden && status.hidden && date.hidden;
+    const verifyBadge = row.querySelector('.doc-verify-flag');
+    if (verifyBadge) {
+      const verdict = doc.verify_status === 'done' ? doc.verify_verdict : '';
+      const count = Number(doc.verify_issue_count) || 0;
+      if (verdict === 'fail') {
+        verifyBadge.hidden = false;
+        verifyBadge.className = 'doc-verify-flag is-fail';
+        verifyBadge.textContent = I18n.t('建议复核');
+      } else if (verdict === 'warning') {
+        verifyBadge.hidden = false;
+        verifyBadge.className = 'doc-verify-flag is-warn';
+        verifyBadge.textContent = count > 0 ? `存疑 ${count} 处` : I18n.t('核验存疑');
+      } else if (doc.asr_low_confidence) {
+        verifyBadge.hidden = false;
+        verifyBadge.className = 'doc-verify-flag is-warn';
+        verifyBadge.textContent = I18n.t('低置信度');
+      } else {
+        verifyBadge.hidden = true;
+        verifyBadge.textContent = '';
+      }
+    }
+    row.querySelector('.doc-meta').hidden = tagGroup.hidden && status.hidden && (!verifyBadge || verifyBadge.hidden) && date.hidden;
   }
 
   function renderListStatus() {
@@ -250,6 +322,15 @@ window.Library = (() => {
     }
   }
 
+  let docRowTemplate = null;
+  function createDocRowNode() {
+    if (!docRowTemplate) {
+      docRowTemplate = document.createElement('template');
+      docRowTemplate.innerHTML = '<div class="doc" role="listitem"><button class="doc-open" type="button"><span class="doc-title"></span><span class="doc-meta"><span class="doc-tags" data-i18n-skip><span class="doc-tag-label"></span></span><span class="doc-status">仅原始转写</span><span class="doc-verify-flag" hidden></span><time class="doc-date"></time></span></button></div>';
+    }
+    return docRowTemplate.content.firstElementChild.cloneNode(true);
+  }
+
   function renderDocList() {
     const list = document.getElementById("docList");
     if (!list) return;
@@ -268,19 +349,21 @@ window.Library = (() => {
       if (focusedId) document.getElementById('libTagFilter')?.focus({preventScroll:true});
       return;
     }
+    const frag = document.createDocumentFragment();
     state.docs.forEach((doc) => {
-      const el = document.createElement("div");
-      el.className = "doc" + (doc.task_id === state.selectedId ? " selected" : "");
-      el.setAttribute("role", "listitem");
+      const el = createDocRowNode();
+      const selected = doc.task_id === state.selectedId;
+      if (selected) el.classList.add("selected");
       el.dataset.docId = doc.task_id;
-      el.innerHTML = `<button class="doc-open" type="button" aria-current="${doc.task_id === state.selectedId}"><span class="doc-title"></span><span class="doc-meta"><span class="doc-tags" data-i18n-skip><span class="doc-tag-label"></span></span><span class="doc-status">仅原始转写</span><time class="doc-date"></time></span></button>`;
+      el.querySelector('.doc-open').setAttribute('aria-current', String(selected));
       const title = el.querySelector('.doc-title');
       title.textContent = doc.title;
       title.title = doc.tags?.length ? doc.title + '\n' + I18n.t('标签：') + doc.tags.join('、') : doc.title;
       renderDocMetadata(el, doc);
       bindDocRow(el, doc);
-      list.appendChild(el);
+      frag.appendChild(el);
     });
+    list.appendChild(frag);
     list.scrollTop = scroll;
     if (focusedId) {
       const row = [...list.querySelectorAll('.doc')].find(el => el.dataset.docId === focusedId) || list.querySelector('.doc');
@@ -346,20 +429,12 @@ window.Library = (() => {
         <div class="reader-tag-status" role="status"></div>
       </div></details>`;
     const preview = host.querySelector('.reader-tag-preview');
-    const previewLimit = 3;
-    tags.slice(0, previewLimit).forEach(tag => {
+    tags.forEach(tag => {
       const pill = document.createElement('span');
       pill.className = 'reader-tag-pill';
       pill.textContent = pill.title = tag;
       preview.append(pill);
     });
-    if (tags.length > previewLimit) {
-      const more = document.createElement('span');
-      more.className = 'reader-tag-pill reader-tag-more';
-      more.textContent = '+' + (tags.length - previewLimit);
-      more.title = tags.slice(previewLimit).join('、');
-      preview.append(more);
-    }
     const pills = host.querySelector(".tag-pills");
     const input = host.querySelector("#tagInput");
     const renderPills = () => {
@@ -464,6 +539,7 @@ window.Library = (() => {
           <div class="reader-preview-notice" id="readerPreviewNotice" hidden>
             <span role="status">当前显示部分文稿</span>
             <div class="reader-preview-actions">
+              <button class="btn primary small" id="loadFullDocument" type="button">展开完整文稿</button>
               <button class="btn ghost small" id="copyReaderPreview" type="button">复制可见部分</button>
               <button class="btn ghost small" id="locateFullDocument" type="button">定位完整文稿</button>
             </div>
@@ -474,7 +550,9 @@ window.Library = (() => {
               <div class="reader-doc-meta">
                 <div class="reader-tags" id="readerTags"></div>
                 <span class="reader-version-note" id="readerVersionNote" hidden></span>
+                <div class="reader-verify-wrap" id="readerVerifyWrap"></div>
               </div>
+              <section id="readerVerifyPanel" class="reader-verify-panel" aria-label="转写核验结果" hidden></section>
               <div id="readerTranslationStatus" class="reader-translation-status" hidden></div>
               <div id="readerDistillStatus" class="reader-translation-status" hidden></div>
             </header>
@@ -512,6 +590,9 @@ window.Library = (() => {
       if (doc && (doc.has_raw || doc.has_final)) showDistillDialog(doc);
     };
     document.getElementById("copyReaderBtn").onclick = copyReaderText;
+    document.getElementById("loadFullDocument").onclick = () => {
+      if (state.selectedId && !state.editing && !state.comparing) loadReader(state.selectedId, false, {full: true, versionId: state.readerVersionParam});
+    };
     document.getElementById("copyReaderPreview").onclick = copyReaderText;
     document.getElementById("locateFullDocument").onclick = openReaderFile;
     document.getElementById("editReaderBtn").onclick = beginEditing;
@@ -715,9 +796,11 @@ window.Library = (() => {
       available && {key: 'copy-video-path', label: '复制视频地址', icon: ICONS.copy, run: () => copyText(doc.source_path, '视频地址已复制')},
       hasDocument && {key: 'subtitle', label: '导出转写字幕…', icon: ICONS.subtitles, run: () => showSubtitleMenu(doc, anchor)},
       {key: 'export-zip', label: '批量导出文稿 (.zip)…', icon: ICONS.folder, run: () => showBatchExportDialog()},
+      {key: 'batch-clean', label: '批量清理文稿…', icon: AppIcons('trash'), run: () => openLibraryCleaner()},
     ];
     const processing = [
       hasDocument && {key: 'distill', label: 'AI 提炼 / 按字数改写…', icon: ICONS.spark, run: () => showDistillDialog(doc)},
+      hasDocument && {key: 'verify', label: 'Agent 核验转写…', icon: ICONS.verify, run: () => runVerify(doc)},
       hasDocument && {key: 'translate', label: '翻译…', icon: AppIcons('document'), run: () => showTranslateDialog(doc)},
       available && {key: 'retranscribe', label: '重新转写…', icon: AppIcons('retry'), run: () => showRetranscribeDialog(doc)},
     ];
@@ -761,9 +844,11 @@ window.Library = (() => {
   }
 
   async function useDocumentFile(doc, action) {
-    const tab = doc.task_id === state.selectedId && ['final', 'raw', 'distill'].includes(state.tab)
+    const isCurrent = doc.task_id === state.selectedId;
+    const tab = isCurrent && ['final', 'raw', 'distill'].includes(state.tab)
       ? state.tab : doc.has_final ? 'final' : doc.has_raw ? 'raw' : 'distill';
-    const result = await AppApi.reader(doc.task_id, tab);
+    const versionId = isCurrent && tab === 'distill' ? (state.distillVersionId || '') : '';
+    const result = await AppApi.reader(doc.task_id, tab, false, versionId);
     if (!result?.ok || !result.path) throw new Error(result?.error || '无法定位文稿文件');
     await action(result.path);
   }
@@ -896,7 +981,7 @@ window.Library = (() => {
     state.listLoading = false; state.listError = false;
     const selection = docs.find(doc => doc.task_id === state.selectedId);
     const matching = sortedDocs(applyTagFilter(docs, filter));
-    const fingerprint = arr => JSON.stringify(arr.map(d => d && [d.task_id,d.title,d.status,d.updated_at,d.tags,d.has_final,d.has_raw,d.has_distill,d.distill_mode,d.distill_target_chars,d.source_path,d.source_available,d.has_translation,d.translation_lang,d.translation_source_tab]));
+    const fingerprint = arr => JSON.stringify(arr.map(d => d && [d.task_id,d.title,d.status,d.updated_at,d.tags,d.has_final,d.has_raw,d.has_distill,d.distill_mode,d.distill_target_chars,d.distill_count,d.verify_status,d.verify_verdict,d.verify_score,d.verify_issue_count,d.asr_low_confidence,d.source_path,d.source_available,d.has_translation,d.translation_lang,d.translation_source_tab]));
     const previous = currentDoc();
     // A tag filter cannot prove a document was removed. Keep the open record even when the results exclude it.
     state.activeDoc = selection || ((filter || state.editing) ? previous : null);
@@ -906,9 +991,13 @@ window.Library = (() => {
     if (!document.getElementById('libTagFilter')?.dataset.tagIndexLoaded) fillTagFilter(docs.flatMap(doc => doc.tags || []));
     const sort = document.getElementById('libSort');
     if (sort && sort !== document.activeElement) sort.value = listSortOrder();
-    if (targetIds) {
+    const requestedTarget = Boolean(targetIds);
+    const openVerify = requestedTarget && targetTab === 'verify';
+    if (requestedTarget) {
       const target = sortedDocs(matching, 'newest').find(doc => targetIds.includes(doc.task_id));
-      if (target) chooseDocument(target);
+      const wantedTab = targetTab;
+      targetTab = '';
+      if (target) chooseDocument(target, openVerify ? (target.has_final ? 'final' : 'raw') : wantedTab);
       else {
         state.activeDoc = null; state.selectedId = null; state.readerReady = false;
         renderDocList(); renderTabs(null); updateReaderActions();
@@ -927,13 +1016,13 @@ window.Library = (() => {
         replaceReaderContent(`<div class="reader-empty"><div class="big">${I18n.t('选择一篇文本开始阅读')}</div></div>`);
         document.querySelector('#page-library .lib')?.classList.remove('reading');
       }
-    } else if (!state.editing && needReader) {
+    } else if (!state.editing && needReader && !requestedTarget) {
       chooseDocument(current);
     }
     renderDocList();
     if (keepReader) list.scrollTop = 0;
     if (!state.editing && state.selectedId) {
-      if (needReader || !current) loadReader(state.selectedId, true);
+      if (needReader || !current) loadReader(state.selectedId, true, {openVerify});
       else if (fingerprint([current]) !== fingerprint([previous])) {
         renderTabs(current); renderTranslationTabs(); renderReaderHeader();
       }
@@ -1318,66 +1407,351 @@ window.Library = (() => {
     setTimeout(poll, 2000);
   }
 
-  function showDistillDialog(doc) {
+  async function runVerify(doc) {
+    if (!doc?.task_id || typeof AppApi.verifyText !== 'function') return;
+    try {
+      const result = await AppApi.verifyText(doc.task_id);
+      if (!result?.ok) throw new Error(result?.error || '转写核验未能开始');
+      toast('已开始 Agent 二次核验，完成后将标注结果');
+      startVerifyPoll(doc.task_id, true);
+    } catch (error) {
+      toast(error.message || '转写核验未能开始', 'error');
+    }
+  }
+
+  function applyVerifyStatus(taskId, status, autoOpen = false) {
+    const previous = verifyActivity.get(taskId);
+    const phase = status?.running ? 'running' : status?.status;
+    if (!['running', 'failed', 'done', 'unknown'].includes(phase)) return;
+    if (!previous && phase === 'done') return;
+    const ready = phase === 'done' && ['running', 'unknown'].includes(previous?.status);
+    verifyActivity.set(taskId, {
+      ...previous,
+      status: phase,
+      error: status?.error || '',
+      verdict: status?.verdict || previous?.verdict || '',
+      score: Number(status?.score) || previous?.score || 0,
+      summary: status?.summary || previous?.summary || '',
+      issues: Array.isArray(status?.issues) ? status.issues : (previous?.issues || []),
+      checkedAt: status?.checked_at || previous?.checkedAt || '',
+      model: status?.model || previous?.model || '',
+    });
+    if (AppState.currentView !== 'library') return;
+    if (taskId === state.selectedId) {
+      if (ready && status?.verdict) {
+        state.verifyMeta = {
+          status: 'done',
+          verdict: status.verdict,
+          score: Number(status.score) || 0,
+          summary: status.summary || '',
+          issues: Array.isArray(status.issues) ? status.issues : [],
+          checkedAt: status.checked_at || '',
+          model: status.model || '',
+          error: '',
+          lowConfidence: Boolean(state.verifyMeta?.lowConfidence),
+        };
+        if (autoOpen || status.verdict !== 'pass') state.verifyOpen = true;
+      }
+      renderVerifyUi();
+    }
+    if (ready) void loadDocs(true);
+  }
+
+  async function refreshVerifyStatus(taskId) {
+    if (verifyWatches.has(taskId) || typeof AppApi.verifyStatus !== 'function') return;
+    const context = verifyActivity.get(taskId);
+    try {
+      const status = await AppApi.verifyStatus(taskId);
+      if (verifyWatches.has(taskId) || verifyActivity.get(taskId) !== context) return;
+      if (status?.running) {
+        startVerifyPoll(taskId, false);
+      } else {
+        applyVerifyStatus(taskId, status, false);
+      }
+    } catch (_) { /* Keep current manifest verification state. */ }
+  }
+
+  function startVerifyPoll(taskId, autoOpen = false) {
+    const watch = {ticks: 0, misses: 0};
+    verifyWatches.set(taskId, watch);
+    verifyActivity.set(taskId, {...verifyActivity.get(taskId), status: 'running', error: ''});
+    if (state.selectedId === taskId) renderVerifyUi();
+    const poll = async () => {
+      if (verifyWatches.get(taskId) !== watch) return;
+      let status;
+      try { status = await AppApi.verifyStatus(taskId); } catch (_) { /* Retry temporary bridge failure. */ }
+      if (verifyWatches.get(taskId) !== watch) return;
+      const terminal = !status?.running && ['done', 'failed'].includes(status?.status);
+      if (status?.running || status?.status === 'running') watch.misses = 0;
+      else watch.misses += 1;
+      if (terminal || ++watch.ticks >= 240 || watch.misses >= 5) {
+        verifyWatches.delete(taskId);
+        applyVerifyStatus(taskId, terminal ? status : {status: 'unknown'}, autoOpen);
+        return;
+      }
+      setTimeout(poll, 1800);
+    };
+    setTimeout(poll, 1800);
+  }
+
+  function renderVerifyUi() {
+    const wrap = document.getElementById('readerVerifyWrap');
+    const panel = document.getElementById('readerVerifyPanel');
+    if (!wrap || !panel) return;
+    const doc = currentDoc();
+    if (!doc || doc.status !== 'done' || state.editing || state.comparing) {
+      wrap.replaceChildren();
+      panel.hidden = true;
+      panel.replaceChildren();
+      return;
+    }
+    const run = verifyActivity.get(doc.task_id);
+    const meta = state.verifyMeta || {
+      status: doc.verify_status || '',
+      verdict: doc.verify_verdict || '',
+      score: Number(doc.verify_score) || 0,
+      summary: doc.verify_summary || '',
+      issues: [],
+      checkedAt: doc.verify_checked_at || '',
+      model: '',
+      error: '',
+      lowConfidence: doc.asr_low_confidence === true,
+    };
+    const running = run?.status === 'running';
+    const done = meta.status === 'done' && Boolean(meta.verdict);
+    const failed = run?.status === 'failed' || meta.status === 'skipped';
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'readerVerifyTrigger';
+    btn.className = 'reader-verify-pill';
+    if (running) {
+      btn.classList.add('is-running');
+      btn.disabled = true;
+      btn.textContent = I18n.t('正在核验转写…');
+    } else if (done) {
+      const verdict = meta.verdict;
+      const issueCount = Array.isArray(meta.issues) ? meta.issues.length : (Number(doc.verify_issue_count) || 0);
+      btn.classList.add(`is-${verdict}`);
+      btn.setAttribute('aria-expanded', String(state.verifyOpen));
+      btn.setAttribute('aria-controls', 'readerVerifyPanel');
+      if (verdict === 'pass') {
+        btn.textContent = meta.score ? `已核验 · 准确（${meta.score}）` : I18n.t('已核验 · 准确');
+      } else if (verdict === 'warning') {
+        btn.textContent = issueCount > 0 ? `核验存疑 · ${issueCount} 处` : I18n.t('核验存疑');
+      } else {
+        btn.textContent = issueCount > 0 ? `核验异常 · ${issueCount} 处` : I18n.t('核验异常 · 建议复核');
+      }
+      btn.onclick = () => {
+        state.verifyOpen = !state.verifyOpen;
+        renderVerifyUi();
+      };
+    } else if (failed) {
+      btn.classList.add('is-idle');
+      btn.textContent = I18n.t('重新核验');
+      btn.title = run?.error || meta.error || I18n.t('上次转写核验未完成');
+      btn.onclick = () => runVerify(doc);
+    } else {
+      btn.classList.add('is-idle');
+      btn.textContent = I18n.t('核验转写');
+      btn.title = I18n.t('由 Agent 对照原始转写二次核验是否存在幻听、错词、漏段或编造');
+      btn.onclick = () => runVerify(doc);
+    }
+    wrap.replaceChildren(btn);
+
+    if (!done || !state.verifyOpen) {
+      panel.hidden = true;
+      panel.replaceChildren();
+      return;
+    }
+    panel.hidden = false;
+    panel.className = `reader-verify-panel is-${meta.verdict}`;
+    const issues = Array.isArray(meta.issues) ? meta.issues : [];
+    const verdictLabel = I18n.t(meta.verdict === 'pass' ? '核验通过' : meta.verdict === 'warning' ? '存在存疑项' : '建议重点复核');
+    const timeLabel = shortTimestamp(meta.checkedAt);
+
+    const head = document.createElement('div');
+    head.className = 'verify-panel-head';
+    const left = document.createElement('div');
+    left.className = 'verify-panel-title';
+    const badge = document.createElement('span');
+    badge.className = `verify-verdict-chip is-${meta.verdict}`;
+    badge.textContent = verdictLabel;
+    left.append(badge);
+    if (meta.score) {
+      const scoreEl = document.createElement('span');
+      scoreEl.className = 'verify-score';
+      scoreEl.textContent = `${meta.score} 分`;
+      left.append(scoreEl);
+    }
+    if (timeLabel) {
+      const timeEl = document.createElement('span');
+      timeEl.className = 'verify-time';
+      timeEl.textContent = timeLabel;
+      left.append(timeEl);
+    }
+    const right = document.createElement('div');
+    right.className = 'verify-panel-actions';
+    const rerun = document.createElement('button');
+    rerun.type = 'button'; rerun.className = 'btn ghost small';
+    rerun.textContent = I18n.t('重新核验');
+    rerun.onclick = () => runVerify(doc);
+    const collapse = document.createElement('button');
+    collapse.type = 'button'; collapse.className = 'btn ghost small';
+    collapse.textContent = I18n.t('收起');
+    collapse.onclick = () => { state.verifyOpen = false; renderVerifyUi(); };
+    right.append(rerun, collapse);
+    head.append(left, right);
+
+    const summary = document.createElement('p');
+    summary.className = 'verify-panel-summary';
+    summary.textContent = meta.summary || I18n.t(meta.verdict === 'pass' ? '已对照原始转写核查，未发现明显幻听、错词或事实偏差。' : '请结合下方问题列表对照原文复核。');
+
+    panel.replaceChildren(head, summary);
+    if (issues.length) {
+      const list = document.createElement('div');
+      list.className = 'verify-issue-list';
+      issues.forEach(item => {
+        const card = document.createElement('div');
+        card.className = `verify-issue-item is-${item.severity || 'medium'}`;
+        const metaRow = document.createElement('div');
+        metaRow.className = 'verify-issue-meta';
+        const cat = document.createElement('span');
+        cat.className = 'verify-issue-cat';
+        cat.textContent = I18n.t(VERIFY_CATEGORY_LABELS[item.category] || item.category || '待确认');
+        const sev = document.createElement('span');
+        sev.className = `verify-issue-sev is-${item.severity || 'medium'}`;
+        sev.textContent = `${I18n.t('风险：')}${I18n.t(VERIFY_SEVERITY_LABELS[item.severity] || '中')}`;
+        metaRow.append(cat, sev);
+        if (item.timestamp) {
+          const ts = document.createElement('span');
+          ts.className = 'verify-issue-ts';
+          ts.textContent = `[${item.timestamp}]`;
+          metaRow.append(ts);
+        }
+        card.append(metaRow);
+        if (item.quote) {
+          const quote = document.createElement('div');
+          quote.className = 'verify-issue-quote';
+          quote.textContent = `「${item.quote}」`;
+          card.append(quote);
+        }
+        const desc = document.createElement('div');
+        desc.className = 'verify-issue-desc';
+        desc.textContent = item.issue || '';
+        card.append(desc);
+        if (item.suggestion) {
+          const sug = document.createElement('div');
+          sug.className = 'verify-issue-sug';
+          sug.textContent = `${I18n.t('建议：')}${item.suggestion}`;
+          card.append(sug);
+        }
+        list.append(card);
+      });
+      panel.append(list);
+    }
+  }
+
+  function showDistillDialog(doc, preset = null) {
     const settings = AppState.settings || {};
     const billing = settings.agent_billing_mode === "hosted";
+    const prefs = loadDistillPrefs();
+    const initialMode = (preset?.mode || prefs.mode) === "rewrite_length" ? "rewrite_length" : "essence";
+    const rawInitialChars = Number(preset?.targetChars || prefs.targetChars || 800);
+    const initialChars = Number.isFinite(rawInitialChars) && rawInitialChars >= 100 && rawInitialChars <= 10000 ? Math.round(rawInitialChars) : 800;
+    const initialProfile = typeof (preset?.profile ?? prefs.profile) === "string" ? (preset?.profile ?? prefs.profile) : "";
+    const initialInstruction = typeof preset?.instruction === "string" ? preset.instruction : "";
     const customProfiles = Array.isArray(settings.agent_custom_profiles) ? settings.agent_custom_profiles : [];
     const customOptions = customProfiles
       .filter(p => p && p.id && p.name)
       .map(p => `<option value="custom:${String(p.id).replace(/"/g, '&quot;')}">${String(p.name).replace(/[<>&]/g, '')}</option>`)
       .join("");
+    const sourceChars = doc.task_id === state.selectedId && state.tab !== 'distill' && state.readerText
+      ? readableCharCount(state.readerText) : 0;
+    const safeTitle = String(doc.title || '当前文稿').replace(/[<>&"]/g, ch => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[ch]));
+    const modeIcons = {
+      essence: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 4.8L18.6 9.6l-4.8 1.8L12 16.2l-1.8-4.8-4.8-1.8 4.8-1.8Z"/><path d="M19 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7Z"/></svg>',
+      rewrite: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h11M4 17h8"/><path d="m17 15 3 3-3 3"/></svg>',
+    };
+    const quickChipHtml = DISTILL_QUICK_CHIPS
+      .map(chip => `<button type="button" class="distill-chip" data-chip="${chip}">${chip}</button>`)
+      .join("");
     const mask = openModal(
-      `AI 提炼 / 改写「${doc.title || '当前文本'}」`,
-      `<div class="modal-field">
-         <label>处理方式</label>
-         <div class="distill-mode-grid" role="radiogroup" aria-label="AI 提炼方式">
-           <button type="button" class="distill-mode-card active" data-distill-mode="essence" role="radio" aria-checked="true">
-             <strong>提取精华 / 重点速读</strong>
-             <span>一句话结论 + 3–6 条结构化要点 + 金句/行动项</span>
-           </button>
-           <button type="button" class="distill-mode-card" data-distill-mode="rewrite_length" role="radio" aria-checked="false">
-             <strong>AI 按字数重写</strong>
-             <span>基于原文重写为指定篇幅的成篇中文文章</span>
-           </button>
+      `AI 提炼与改写`,
+      `<div class="distill-dialog-content">
+         <div class="distill-doc-strip" title="${safeTitle}">
+           <span class="distill-doc-strip-title" data-i18n-skip>${safeTitle}</span>
+           ${sourceChars ? `<span class="distill-doc-strip-chars">原文约 ${sourceChars.toLocaleString('zh-CN')} 字</span>` : ''}
          </div>
-       </div>
-       <div id="distillLengthFields" hidden>
-         <div class="modal-field">
-           <label for="distillTargetChars">目标字数</label>
-           <div class="distill-presets">
-             <button type="button" class="btn ghost small" data-chars="300">300 字速读</button>
-             <button type="button" class="btn ghost small active" data-chars="800">800 字短文</button>
-             <button type="button" class="btn ghost small" data-chars="1500">1500 字成篇</button>
-             <input id="distillTargetChars" class="ctrl distill-chars-input" type="number" min="100" max="10000" step="50" value="800" aria-label="自定义目标字数" />
+         <div class="modal-field distill-field">
+           <label>处理方式</label>
+           <div class="distill-mode-grid" role="radiogroup" aria-label="AI 提炼方式">
+             <button type="button" class="distill-mode-card${initialMode === 'essence' ? ' active' : ''}" data-distill-mode="essence" role="radio" aria-checked="${initialMode === 'essence'}">
+               <span class="distill-mode-head">${modeIcons.essence}<strong>提取精华</strong></span>
+               <span>结论 + 关键要点 + 行动项</span>
+             </button>
+             <button type="button" class="distill-mode-card${initialMode === 'rewrite_length' ? ' active' : ''}" data-distill-mode="rewrite_length" role="radio" aria-checked="${initialMode === 'rewrite_length'}">
+               <span class="distill-mode-head">${modeIcons.rewrite}<strong>按字数重写</strong></span>
+               <span>改写为指定篇幅成篇中文稿</span>
+             </button>
            </div>
          </div>
-         <div class="modal-field">
-           <label for="distillProfile">写作风格（可选）</label>
-           <select id="distillProfile" class="ctrl" style="width:100%">
-             <option value="">默认平衡风格</option>
-             <option value="knowledge">知识干货（原理与方法）</option>
-             <option value="consulting">专业咨询（结论先行）</option>
-             <option value="emotional_copy">情绪叙事（细腻有画面感）</option>
-             ${customOptions}
-           </select>
+         <div id="distillLengthFields" class="distill-length-panel"${initialMode !== 'rewrite_length' ? ' hidden' : ''}>
+           <div class="modal-field distill-field">
+             <label for="distillTargetChars">目标字数</label>
+             <div class="distill-presets">
+               <button type="button" class="btn ghost small" data-chars="300">300 字</button>
+               <button type="button" class="btn ghost small" data-chars="800">800 字</button>
+               <button type="button" class="btn ghost small" data-chars="1500">1500 字</button>
+               <button type="button" class="btn ghost small" data-chars="3000">3000 字</button>
+               <label class="distill-chars-wrap">
+                 <input id="distillTargetChars" class="ctrl distill-chars-input" type="number" min="100" max="10000" step="50" value="${initialChars}" aria-label="自定义目标字数" />
+                 <span>字</span>
+               </label>
+             </div>
+           </div>
+           <div class="modal-field distill-field">
+             <label for="distillProfile">写作风格</label>
+             <select id="distillProfile" class="ctrl" style="width:100%">
+               <option value="">默认平衡风格</option>
+               <option value="knowledge">知识干货（原理与方法）</option>
+               <option value="consulting">专业咨询（结论先行）</option>
+               <option value="emotional_copy">情绪叙事（细腻有画面感）</option>
+               ${customOptions}
+             </select>
+           </div>
          </div>
-       </div>
-       <div class="modal-field">
-         <label for="distillInstruction">补充要求（可选）</label>
-         <input id="distillInstruction" class="ctrl" type="text" maxlength="300" placeholder="例如：突出案例与数字 / 改成适合口播的节奏" />
-       </div>
-       <p class="modal-note">不依赖原视频、不重跑语音转写；结果单独保存在「精简稿」标签页，不覆盖原整理稿。${billing ? "托管模式按 AI 积分计费（与整理同口径）。" : "BYOK 模式使用自配 API Key。"}</p>`,
-      `<button class="btn ghost" id="distillCancel" type="button">取消</button><button class="btn primary" id="distillStart" type="button">开始生成</button>`,
+         <div class="modal-field distill-field">
+           <label for="distillInstruction">补充要求（可选）</label>
+           <textarea id="distillInstruction" class="ctrl distill-instruction-input" rows="2" maxlength="300" placeholder="例如：突出真实案例与数据，改成适合口播的节奏"></textarea>
+           <div class="distill-chip-row">${quickChipHtml}</div>
+         </div>
+       </div>`,
+      `<span class="distill-foot-hint">保留多版历史 · ${billing ? "托管积分" : "BYOK 密钥"}</span><div class="distill-foot-actions"><button class="btn ghost" id="distillCancel" type="button">取消</button><button class="btn primary" id="distillStart" type="button">开始生成</button></div>`,
     );
-    let selectedMode = "essence";
+    mask.querySelector(".modal")?.classList.add("is-distill-dialog");
+    let selectedMode = initialMode;
     const lengthBox = mask.querySelector("#distillLengthFields");
     const charsInput = mask.querySelector("#distillTargetChars");
+    const profileSelect = mask.querySelector("#distillProfile");
+    const instructionInput = mask.querySelector("#distillInstruction");
     const presetButtons = [...mask.querySelectorAll(".distill-presets [data-chars]")];
     const modeCards = [...mask.querySelectorAll("[data-distill-mode]")];
+    const quickChips = [...mask.querySelectorAll(".distill-chip")];
+    if (profileSelect && [...profileSelect.options].some(o => o.value === initialProfile)) {
+      profileSelect.value = initialProfile;
+    }
+    instructionInput.value = initialInstruction;
     const syncPresets = () => {
       const current = String(charsInput.value || "").trim();
       presetButtons.forEach(btn => btn.classList.toggle("active", btn.dataset.chars === current));
     };
+    const syncChips = () => {
+      const text = instructionInput.value;
+      quickChips.forEach(chip => chip.classList.toggle("active", text.includes(chip.dataset.chip)));
+    };
+    syncPresets();
+    syncChips();
     modeCards.forEach(card => {
       card.onclick = () => {
         selectedMode = card.dataset.distillMode;
@@ -1392,6 +1766,19 @@ window.Library = (() => {
     presetButtons.forEach(btn => {
       btn.onclick = () => { charsInput.value = btn.dataset.chars; syncPresets(); };
     });
+    quickChips.forEach(chip => {
+      chip.onclick = () => {
+        const token = chip.dataset.chip;
+        const parts = instructionInput.value.split(/[；;，,]/).map(s => s.trim()).filter(Boolean);
+        const idx = parts.indexOf(token);
+        if (idx >= 0) parts.splice(idx, 1);
+        else parts.push(token);
+        instructionInput.value = parts.join("；").slice(0, 300);
+        syncChips();
+        instructionInput.focus();
+      };
+    });
+    instructionInput.oninput = syncChips;
     charsInput.oninput = syncPresets;
     mask.querySelector("#distillCancel").onclick = closeModal;
     mask.querySelector("#distillStart").onclick = async () => {
@@ -1401,8 +1788,13 @@ window.Library = (() => {
         charsInput.focus();
         return;
       }
-      const profile = selectedMode === "rewrite_length" ? mask.querySelector("#distillProfile").value : "";
-      const instruction = mask.querySelector("#distillInstruction").value.trim();
+      const profile = selectedMode === "rewrite_length" ? profileSelect.value : "";
+      const instruction = instructionInput.value.trim();
+      saveDistillPrefs({
+        mode: selectedMode,
+        targetChars: selectedMode === "rewrite_length" ? targetChars : (prefs.targetChars || 800),
+        profile: selectedMode === "rewrite_length" ? profile : (prefs.profile || ""),
+      });
       const startBtn = mask.querySelector("#distillStart");
       startBtn.disabled = true;
       try {
@@ -1534,12 +1926,14 @@ window.Library = (() => {
     });
   }
 
-  async function loadReader(taskId, rebuildTabs) {
+  async function loadReader(taskId, rebuildTabs, options = {}) {
     const body = document.getElementById("readerBody");
     if (!body) return;
     saveReadingPosition(); renderedReading = null;
     state.comparing = false; body.classList.remove('is-comparing');
     const requestedTab = state.tab, serial = ++readerRequest;
+    const requestFull = options?.full === true;
+    const requestVersion = requestedTab === 'distill' && typeof options?.versionId === 'string' ? options.versionId : '';
     state.editing = false; state.readerReady = false;
     state.readerText = "";
     state.readerRevision = null;
@@ -1552,10 +1946,12 @@ window.Library = (() => {
     if (rebuildTabs) renderTabs(currentDoc());
     replaceReaderContent('<div class="reader-empty" role="status"><div class="big">正在读取文本</div></div>');
     try {
-      const data = await AppApi.reader(taskId, requestedTab);
+      const data = await (requestFull || requestVersion
+        ? AppApi.reader(taskId, requestedTab, requestFull, requestVersion)
+        : AppApi.reader(taskId, requestedTab));
       if (serial !== readerRequest || taskId !== state.selectedId || requestedTab !== state.tab || AppState.currentView !== "library" || !body.isConnected) return;
       if (!data || !data.ok) {
-        showReaderError(data?.error || '文件不可用', taskId);
+        showReaderError(data?.error || '文件不可用', taskId, data?.code === 'version_missing' ? {} : options);
         updateReaderActions();
         return;
       }
@@ -1564,39 +1960,157 @@ window.Library = (() => {
       state.readerText = data.text || "";
       state.readerRevision = typeof data.revision === "string" ? data.revision : null;
       state.readerTruncated = !!data.truncated;
+      state.readerFullOverLimit = Boolean(data.full_loaded && !data.revision);
+      const prevVerifyTask = state.verifyMeta?.taskId;
+      state.verifyMeta = {
+        taskId,
+        status: String(data.verify_status || ''),
+        verdict: String(data.verify_verdict || ''),
+        score: Number(data.verify_score) || 0,
+        summary: String(data.verify_summary || ''),
+        issues: Array.isArray(data.verify_issues) ? data.verify_issues : [],
+        checkedAt: String(data.verify_checked_at || ''),
+        model: String(data.verify_model || ''),
+        error: String(data.verify_error || ''),
+        lowConfidence: data.asr_low_confidence === true,
+      };
+      if (options.openVerify) state.verifyOpen = true;
+      else if (prevVerifyTask !== taskId) state.verifyOpen = false;
+      // Revision tokens include the lookup key. The default lookup and an
+      // explicit selection of the newest version intentionally differ.
+      state.readerVersionParam = requestVersion;
+      state.distillVersionId = state.tab === 'distill' ? (requestVersion || String(data.distill_run_id || '')) : '';
       state.distillMeta = state.tab === 'distill' ? {
         mode: data.distill_mode || '',
         targetChars: data.distill_target_chars || '',
+        actualChars: Number(data.distill_actual_chars) || readableCharCount(data.text || ''),
+        profile: data.distill_profile || '',
+        instruction: data.distill_instruction || '',
+        createdAt: data.distill_created_at || '',
+        runId: String(data.distill_run_id || ''),
+        versions: Array.isArray(data.distill_versions) ? data.distill_versions : [],
       } : null;
-      let html = Markdown.render(data.text);
+      const html = Markdown.render(data.text);
+      let distillBar = null;
       if (state.tab === 'distill') {
-        const badge = document.createElement('div');
-        badge.className = 'translation-badge distill-badge';
-        badge.textContent = state.distillMeta?.mode === 'rewrite_length' && state.distillMeta.targetChars
-          ? `AI 改写 · 目标约 ${state.distillMeta.targetChars} 字`
-          : '精华速读';
-        html = badge.outerHTML + html;
+        const meta = state.distillMeta;
+        const isRewrite = meta.mode === 'rewrite_length';
+        const modeText = I18n.t(isRewrite ? 'AI 按字数改写' : '精华速读');
+        const charsText = isRewrite && meta.targetChars
+          ? `约 ${meta.actualChars.toLocaleString('zh-CN')} 字 / 目标 ${meta.targetChars} 字`
+          : `约 ${meta.actualChars.toLocaleString('zh-CN')} 字`;
+        const styleText = distillProfileLabel(meta.profile);
+        const timeText = shortTimestamp(meta.createdAt);
+
+        const bar = document.createElement('div');
+        bar.className = 'distill-meta-bar';
+        bar.id = 'distillMetaBar';
+
+        const info = document.createElement('div');
+        info.className = 'distill-meta-info';
+        const modeEl = document.createElement('span');
+        modeEl.className = 'distill-meta-mode';
+        modeEl.textContent = modeText;
+        const charsEl = document.createElement('span');
+        charsEl.className = 'distill-meta-chars';
+        charsEl.textContent = charsText;
+        info.append(modeEl, charsEl);
+
+        if (styleText) {
+          const styleEl = document.createElement('span');
+          styleEl.className = 'distill-meta-pill';
+          styleEl.dataset.i18nSkip = '';
+          styleEl.textContent = styleText;
+          info.append(styleEl);
+        }
+        if (timeText && meta.versions.length < 2) {
+          const timeEl = document.createElement('span');
+          timeEl.className = 'distill-meta-time';
+          timeEl.textContent = timeText;
+          info.append(timeEl);
+        }
+        if (meta.versions.length >= 2) {
+          const versionSelect = document.createElement('select');
+          versionSelect.id = 'distillVersionSelect';
+          versionSelect.className = 'distill-version-select';
+          versionSelect.setAttribute('aria-label', I18n.t('切换精简稿历史版本'));
+          meta.versions.forEach((v, idx) => {
+            const opt = document.createElement('option');
+            const num = meta.versions.length - idx;
+            const safeTarget = Number(v.target_chars) || 0;
+            const vMode = v.mode === 'rewrite_length' && safeTarget ? `${safeTarget} 字改写` : '精华速读';
+            const vTime = shortTimestamp(v.created_at);
+            const suffix = idx === 0 ? ' · 最新' : (vTime ? ` · ${vTime}` : '');
+            opt.value = String(v.run_id || '');
+            opt.selected = opt.value === meta.runId;
+            opt.textContent = `第 ${num} 版 · ${vMode}${suffix}`;
+            versionSelect.append(opt);
+          });
+          versionSelect.onchange = () => {
+            const chosen = versionSelect.value;
+            if (chosen && chosen !== state.distillVersionId) {
+              discardBefore(() => loadReader(taskId, false, {versionId: chosen}));
+            }
+          };
+          info.append(versionSelect);
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'distill-meta-actions';
+        const rerunBtn = document.createElement('button');
+        rerunBtn.type = 'button';
+        rerunBtn.className = 'btn ghost small';
+        rerunBtn.id = 'distillRerunBtn';
+        rerunBtn.textContent = I18n.t('微调重跑');
+        rerunBtn.onclick = () => {
+          const doc = currentDoc();
+          if (doc) showDistillDialog(doc, {
+            mode: state.distillMeta?.mode,
+            targetChars: Number(state.distillMeta?.targetChars) || 800,
+            profile: state.distillMeta?.profile || '',
+            instruction: state.distillMeta?.instruction || '',
+          });
+        };
+        const copyPlainBtn = document.createElement('button');
+        copyPlainBtn.type = 'button';
+        copyPlainBtn.className = 'btn ghost small';
+        copyPlainBtn.id = 'distillCopyPlainBtn';
+        copyPlainBtn.textContent = I18n.t('复制纯文本');
+        copyPlainBtn.onclick = copyPlainReaderText;
+        actions.append(rerunBtn, copyPlainBtn);
+
+        bar.append(info, actions);
+        if (meta.instruction) {
+          const instEl = document.createElement('div');
+          instEl.className = 'distill-meta-inst';
+          instEl.dataset.i18nSkip = '';
+          instEl.textContent = `要求：${meta.instruction}`;
+          bar.append(instEl);
+        }
+        distillBar = bar;
       }
-      replaceReaderContent(html);
+      replaceReaderContent(html, distillBar);
       await document.fonts.ready;
       if (serial !== readerRequest || taskId !== state.selectedId || AppState.currentView !== 'library') return;
       updateReaderActions(state.tab);
       renderTranslationTabs();
       refreshTranslationStatus(taskId);
       refreshDistillStatus(taskId);
+      refreshVerifyStatus(taskId);
       if (state.translationView !== "off") {
         const desired = state.translationView; state.translationView = 'off';
         await setTranslationView(desired);
       }
       if (serial !== readerRequest || taskId !== state.selectedId || AppState.currentView !== 'library') return;
       restoreReadingPosition(taskId);
+      if (options.openVerify) document.getElementById('readerVerifyPanel')?.scrollIntoView({block:'nearest'});
       if (rebuildTabs) {
         renderTabs(currentDoc());
       }
     } catch (_) {
       if (serial !== readerRequest || taskId !== state.selectedId || requestedTab !== state.tab || AppState.currentView !== 'library' || !body.isConnected) return;
       state.readerReady = false;
-      showReaderError('读取失败', taskId);
+      showReaderError('读取失败', taskId, options);
       updateReaderActions();
     }
   }
@@ -1609,7 +2123,7 @@ window.Library = (() => {
     const cancel = document.getElementById("cancelReaderBtn");
     const ready = state.readerReady && !!state.selectedId;
     const inTranslation = state.translationView !== "off";
-    const editable = ready && !state.readerTruncated && !inTranslation && !state.comparing;
+    const editable = ready && !state.readerTruncated && !state.readerFullOverLimit && !inTranslation && !state.comparing;
     const preview = ready && state.readerTruncated && !inTranslation && !state.comparing;
     const menu = document.getElementById('readerMenuBtn');
     const selected = currentDoc();
@@ -1665,6 +2179,286 @@ window.Library = (() => {
     if (!raw) return;
     const plain = window.LibraryModel?.stripMarkdown ? window.LibraryModel.stripMarkdown(raw) : raw;
     copyText(plain, "纯文本已复制（已去除 Markdown 符号）");
+  }
+
+  function formatLibBytes(bytes) {
+    const num = Number(bytes) || 0;
+    if (num <= 0) return "0 B";
+    if (num >= 1024 ** 3) return (num / (1024 ** 3)).toFixed(2) + " GB";
+    if (num >= 1024 ** 2) return (num / (1024 ** 2)).toFixed(1) + " MB";
+    if (num >= 1024) return Math.round(num / 1024) + " KB";
+    return num + " B";
+  }
+
+  function openLibraryCleaner() {
+    closeContextMenu();
+    const mask = openModal(
+      "批量清理文稿",
+      `<div class="cleaner-panel" id="libraryCleaner">
+         <div class="cleaner-summary" id="lcSummary" role="status">正在统计文稿与关联视频…</div>
+         <div class="cleaner-banner" id="lcShellBanner" hidden>
+           <span id="lcShellText"></span>
+           <button class="btn ghost small" id="lcCleanShellBtn" type="button">清理空壳记录</button>
+         </div>
+         <div class="cleaner-toolbar">
+           <div class="cleaner-filters" id="lcFilters" role="group" aria-label="筛选条件">
+             <button class="seg active" type="button" data-filter="all">全部文稿</button>
+             <button class="seg" type="button" data-filter="older_30d">30 天前</button>
+             <button class="seg" type="button" data-filter="older_90d">90 天前</button>
+             <button class="seg" type="button" data-filter="with_video">含托管视频</button>
+           </div>
+           <select id="lcSort" class="ctrl cleaner-sort" aria-label="排序方式">
+             <option value="oldest">最旧优先</option>
+             <option value="newest">最新优先</option>
+             <option value="size_desc">占用最大</option>
+           </select>
+         </div>
+         <div class="cleaner-tier">
+           <label for="lcTier">清理范围</label>
+           <select id="lcTier" class="ctrl">
+             <option value="texts">仅删除文稿（保留视频与任务记录）</option>
+             <option value="files">删除文稿和托管下载视频（保留任务记录）</option>
+             <option value="all">删除文件并移除任务记录</option>
+           </select>
+         </div>
+         <div class="cleaner-list" id="lcList" role="list" aria-label="可批量清理的文稿"></div>
+       </div>`,
+      `<div class="cleaner-foot">
+         <div class="cleaner-foot-left">
+           <button class="btn ghost small" id="lcSelectAll" type="button" disabled>全选当前</button>
+           <button class="btn ghost small" id="lcSelectNone" type="button" disabled>清空选择</button>
+           <span class="cleaner-sel-info" id="lcSelInfo" role="status">已选 0 篇</span>
+         </div>
+         <div class="cleaner-foot-right">
+           <button class="btn ghost" id="lcClose" type="button">关闭</button>
+           <button class="btn danger" id="lcDelete" type="button" disabled>清理所选</button>
+         </div>
+       </div>`
+    );
+    mask.querySelector(".modal")?.classList.add("cleaner-modal");
+    const summaryEl = mask.querySelector("#lcSummary");
+    const shellBanner = mask.querySelector("#lcShellBanner");
+    const shellText = mask.querySelector("#lcShellText");
+    const cleanShellBtn = mask.querySelector("#lcCleanShellBtn");
+    const filtersEl = mask.querySelector("#lcFilters");
+    const sortEl = mask.querySelector("#lcSort");
+    const tierEl = mask.querySelector("#lcTier");
+    const listEl = mask.querySelector("#lcList");
+    const selAllBtn = mask.querySelector("#lcSelectAll");
+    const selNoneBtn = mask.querySelector("#lcSelectNone");
+    const selInfo = mask.querySelector("#lcSelInfo");
+    const delBtn = mask.querySelector("#lcDelete");
+    mask.querySelector("#lcClose").onclick = closeModal;
+
+    let filterMode = "all";
+    let sortBy = "oldest";
+    let items = [];
+    let recycleBin = true;
+    const selected = new Set();
+    let busy = false;
+    let loadSeq = 0;
+
+    function syncSelection() {
+      let bytes = 0;
+      let count = 0;
+      const includeVideo = tierEl.value !== "texts";
+      for (const item of items) {
+        if (selected.has(item.task_id)) {
+          count += 1;
+          bytes += (Number(item.size_bytes) || 0) + (includeVideo ? (Number(item.video_size_bytes) || 0) : 0);
+        }
+      }
+      selAllBtn.disabled = busy || !items.length || count === items.length;
+      selNoneBtn.disabled = busy || count === 0;
+      delBtn.disabled = busy || count === 0;
+      sortEl.disabled = tierEl.disabled = busy;
+      cleanShellBtn.disabled = busy || shellBanner.hidden;
+      const modeHint = recycleBin ? "（移入回收站）" : "（永久删除）";
+      selInfo.textContent = count > 0
+        ? `已选 ${count} 篇 · ${formatLibBytes(bytes)}${modeHint}`
+        : `已选 0 篇${modeHint}`;
+    }
+
+    function renderList() {
+      listEl.replaceChildren();
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "cleaner-empty";
+        empty.textContent = "当前筛选条件下没有匹配的文稿。";
+        listEl.append(empty);
+        syncSelection();
+        return;
+      }
+      const frag = document.createDocumentFragment();
+      for (const item of items) {
+        const row = document.createElement("label");
+        row.className = "cleaner-row";
+        row.setAttribute("role", "listitem");
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.checked = selected.has(item.task_id);
+        cb.onchange = () => {
+          if (cb.checked) selected.add(item.task_id);
+          else selected.delete(item.task_id);
+          syncSelection();
+        };
+        const info = document.createElement("div");
+        info.className = "cleaner-row-main";
+        const title = document.createElement("div");
+        title.className = "cleaner-row-title";
+        title.textContent = item.title || "未命名文稿";
+        title.title = title.textContent;
+        const meta = document.createElement("div");
+        meta.className = "cleaner-row-meta";
+        if (item.has_video) {
+          const badge = document.createElement("span");
+          badge.className = "cleaner-badge is-video";
+          badge.textContent = `含视频 ${formatLibBytes(item.video_size_bytes)}`;
+          meta.append(badge);
+        }
+        const detail = document.createElement("span");
+        const tagPart = item.tags?.length ? ` · ${item.tags.slice(0, 3).join("/")}` : "";
+        detail.textContent = `${String(item.updated_at || "").slice(0, 10)} · ${item.age_days} 天前${tagPart}`;
+        meta.append(detail);
+        info.append(title, meta);
+        const size = document.createElement("span");
+        size.className = "cleaner-row-size";
+        size.textContent = formatLibBytes(item.size_bytes);
+        row.append(cb, info, size);
+        frag.append(row);
+      }
+      listEl.append(frag);
+      syncSelection();
+    }
+
+    async function load() {
+      const seq = ++loadSeq;
+      summaryEl.textContent = "正在统计文稿与关联视频…";
+      items = [];
+      selected.clear();
+      shellBanner.hidden = true;
+      listEl.replaceChildren();
+      syncSelection();
+      try {
+        const res = await AppApi.listCleanupCandidates("documents", filterMode, sortBy, state.tagFilter || "");
+        if (seq !== loadSeq || !mask.isConnected) return;
+        if (!res?.ok) throw new Error(res?.error || "统计失败");
+        items = Array.isArray(res.items) ? res.items : [];
+        recycleBin = res.delete_to_recycle_bin !== false;
+        summaryEl.textContent = `在库文稿共 ${res.all_count || 0} 篇（${formatLibBytes(res.total_bytes)}），当前筛选 ${items.length} 篇` + (state.tagFilter ? `（标签：${state.tagFilter}）` : "") + "。";
+        const shells = Number(res.empty_shell_count) || 0;
+        shellBanner.hidden = shells <= 0;
+        if (shells > 0) shellText.textContent = `${shells} 条任务缺少正文，仅清理记录，保留文件。`;
+        renderList();
+      } catch (err) {
+        if (seq !== loadSeq || !mask.isConnected) return;
+        summaryEl.textContent = err?.message || "读取失败，请重试";
+      }
+    }
+
+    filtersEl.querySelectorAll("button[data-filter]").forEach(btn => {
+      btn.onclick = () => {
+        if (busy) return;
+        filterMode = btn.dataset.filter || "all";
+        filtersEl.querySelectorAll("button").forEach(b => b.classList.toggle("active", b === btn));
+        selected.clear();
+        load();
+      };
+    });
+    sortEl.onchange = () => { sortBy = sortEl.value; load(); };
+    tierEl.onchange = syncSelection;
+    selAllBtn.onclick = () => {
+      items.forEach(item => selected.add(item.task_id));
+      listEl.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = true; });
+      syncSelection();
+    };
+    selNoneBtn.onclick = () => {
+      selected.clear();
+      listEl.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = false; });
+      syncSelection();
+    };
+    cleanShellBtn.onclick = async () => {
+      if (busy) return;
+      busy = true; cleanShellBtn.disabled = true; syncSelection();
+      try {
+        const res = await AppApi.cleanEmptyShellJobs();
+        if (!res?.ok) throw new Error(res?.error || "清理空壳记录失败");
+        if (Array.isArray(res.tasks)) AppState.tasks = res.tasks;
+        toast(res.removed > 0 ? `已清理 ${res.removed} 条空壳任务记录` : "没有可清理的空壳记录", "success");
+        await load();
+      } catch (err) {
+        toast(err?.message || "清理失败", "error");
+      } finally {
+        busy = false;
+        if (cleanShellBtn.isConnected) cleanShellBtn.disabled = false;
+        syncSelection();
+      }
+    };
+    let armedConfirmKey = "";
+    const resetArm = () => {
+      if (!armedConfirmKey) return;
+      armedConfirmKey = "";
+      if (delBtn.isConnected && !busy) delBtn.textContent = I18n.t("清理所选");
+    };
+    delBtn.onclick = async () => {
+      if (busy || !selected.size) return;
+      const ids = [...selected];
+      const tier = tierEl.value;
+      if (state.editing && ids.includes(state.selectedId)) {
+        toast("请先保存或取消当前文稿的修改", "error");
+        return;
+      }
+      const needPermanentConfirm = !recycleBin && AppState.settings?.confirm_delete !== false;
+      const confirmKey = `${tier}:${ids.length}:${ids[0]}:${ids[ids.length - 1]}`;
+      if (needPermanentConfirm && armedConfirmKey !== confirmKey) {
+        armedConfirmKey = confirmKey;
+        delBtn.textContent = `确认永久清理 ${ids.length} 篇`;
+        return;
+      }
+      armedConfirmKey = "";
+      busy = true; delBtn.textContent = I18n.t("正在清理…"); syncSelection();
+      try {
+        const removedIds = [];
+        let allOk = true;
+        let lastError = "";
+        for (let offset = 0; offset < ids.length; offset += 500) {
+          const chunk = ids.slice(offset, offset + 500);
+          const res = tier === "texts"
+            ? await AppApi.deleteTexts(chunk)
+            : await AppApi.deleteLibraryItems(chunk, tier === "all");
+          if (Array.isArray(res?.removed)) removedIds.push(...res.removed);
+          if (!res?.ok) {
+            allOk = false;
+            if (res?.error) lastError = res.error;
+          }
+        }
+        const removed = removedIds.length;
+        if (!allOk && !removed) throw new Error(lastError || "清理失败");
+        toast(allOk ? `已清理 ${removed} 篇文稿` : (lastError || `已清理 ${removed} 篇，部分失败`), allOk ? "success" : "error");
+        selected.clear();
+        const removedSet = new Set(removedIds.map(id => String(id).startsWith("job:") ? String(id) : `job:${id}`));
+        if (state.selectedId && removedSet.has(state.selectedId)) {
+          state.activeDoc = null;
+          state.selectedId = null;
+          state.readerReady = false;
+          state.readerText = "";
+        }
+        await loadTagIndex();
+        await loadDocs(false, true);
+        await load();
+      } catch (err) {
+        toast(err?.message || "清理失败，请重试", "error");
+      } finally {
+        busy = false;
+        if (delBtn.isConnected) delBtn.textContent = I18n.t("清理所选");
+        syncSelection();
+      }
+    };
+    listEl.addEventListener("change", resetArm);
+    tierEl.addEventListener("change", resetArm);
+    selAllBtn.addEventListener("click", resetArm);
+    selNoneBtn.addEventListener("click", resetArm);
+    load();
   }
 
   function showBatchExportDialog() {
@@ -1723,15 +2517,18 @@ window.Library = (() => {
     const editor = document.querySelector('#readerBody .reader-editor');
     if (!editor || !state.selectedId || !state.readerReady) return;
     const id = state.selectedId, tab = state.tab, text = editor.value, revision = state.readerRevision, key = id + '@' + tab;
+    const versionParam = state.readerVersionParam;
     if (pendingSaves.has(key) || editor.dataset.needsLatest === 'true') return;
     const current = () => AppState.currentView === 'library' && state.selectedId === id && state.tab === tab
       && state.editing && document.querySelector('#readerBody .reader-editor') === editor;
     pendingSaves.add(key); editor.readOnly = true; updateReaderActions();
     try {
       let result;
-      try { result = await AppApi.updateReaderText(id, tab, text, revision); }
+      try {
+        result = await AppApi.updateReaderText(id, tab, text, revision, versionParam);
+      }
       catch (_) {
-        const latest = await AppApi.reader(id, tab).catch(() => null);
+        const latest = await AppApi.reader(id, tab, false, versionParam).catch(() => null);
         if (latest?.ok && !latest.truncated && latest.text === text) result = {ok: true};
         else if (latest?.ok && latest.revision === revision) result = {ok: false, error: '修改尚未写入，可以重试'};
         else result = {ok: false, code: 'revision_unknown', error: '保存结果待确认，请查看当前稿件'};
@@ -1745,7 +2542,7 @@ window.Library = (() => {
       }
       if (current()) {
         state.readerText = text; state.editing = false;
-        await loadReader(id, false);
+        await loadReader(id, false, {versionId: versionParam});
         if (state.selectedId === id && state.tab === tab && !state.editing) document.getElementById('editReaderBtn')?.focus({preventScroll:true});
       }
       toast('修改已保存');
@@ -1775,7 +2572,7 @@ window.Library = (() => {
     add('查看最新稿', async event => {
       const button = event.currentTarget;
       button.disabled = true;
-      const latest = await AppApi.reader(id, tab).catch(() => null);
+      const latest = await AppApi.reader(id, tab, false, state.readerVersionParam).catch(() => null);
       button.disabled = false;
       if (!editor.isConnected || !state.editing || AppState.currentView !== 'library') return;
       if (!latest?.ok || !latest.revision || latest.truncated) {
@@ -1800,7 +2597,7 @@ window.Library = (() => {
 
   function cancelEditing() {
     if (!state.editing || !state.selectedId) return;
-    discardBefore(() => { state.editing = false; loadReader(state.selectedId, false); });
+    discardBefore(() => { state.editing = false; loadReader(state.selectedId, false, {versionId: state.readerVersionParam}); });
   }
 
   async function performDelete(doc, action) {
@@ -1845,6 +2642,7 @@ window.Library = (() => {
   async function openReaderFile() {
     if (!state.readerReady || !state.selectedId) return;
     const {selectedId, tab} = state;
+    const versionId = tab === 'distill' ? (state.distillVersionId || '') : '';
     const serial = readerRequest;
     const current = () => serial === readerRequest && state.readerReady && selectedId === state.selectedId
       && tab === state.tab && AppState.currentView === "library";
@@ -1853,7 +2651,7 @@ window.Library = (() => {
     };
     try {
       // Agent reorganization can replace a document's file while the reader stays open.
-      const data = await AppApi.reader(selectedId, tab);
+      const data = await AppApi.reader(selectedId, tab, false, versionId);
       if (!current()) return;
       if (!data?.ok || !data.path) { reportError(data?.error); return; }
       const result = await AppApi.openPath(data.path);
@@ -1880,6 +2678,7 @@ window.Library = (() => {
     versionNote.hidden = doc.has_raw === doc.has_final;
     versionNote.textContent = I18n.t(doc.has_final ? '仅有整理稿' : '仅有原始转写');
     renderTagEditor();
+    renderVerifyUi();
     renderTranslationStatus();
     renderDistillStatus();
   }
@@ -1888,10 +2687,11 @@ window.Library = (() => {
     return String(value || '').replace(/[\s\p{P}\p{S}]+/gu, '').toLowerCase();
   }
 
-  function replaceReaderContent(html) {
+  function replaceReaderContent(html, leadingNode = null) {
     const body = document.getElementById('readerBody');
     const heading = document.getElementById('readerHeading');
     while (heading.nextSibling) heading.nextSibling.remove();
+    if (leadingNode) heading.after(leadingNode);
     body.insertAdjacentHTML('beforeend', html);
     const title = heading.querySelector('.reader-doc-title'), first = heading.nextElementSibling;
     const wasFocused = document.activeElement === title;
@@ -1935,11 +2735,11 @@ window.Library = (() => {
     document.querySelector('#readerHeading:not([hidden]) .reader-doc-title')?.focus({preventScroll:true});
   }
 
-  function showReaderError(message, taskId) {
+  function showReaderError(message, taskId, options = {}) {
     replaceReaderContent('<div class="reader-empty reader-retry"><div class="big" role="alert"></div><button class="btn small" type="button">重新读取</button></div>');
     const retry = document.querySelector('#readerBody .reader-retry');
     retry.querySelector('.big').textContent = I18n.t(message);
-    retry.querySelector('button').onclick = async () => { await loadReader(taskId, true); focusReaderHeading(); };
+    retry.querySelector('button').onclick = async () => { await loadReader(taskId, true, options); focusReaderHeading(); };
   }
 
   async function loadComparison() {
@@ -2037,18 +2837,30 @@ window.Library = (() => {
   }
 
   async function render(context = savedContext) {
-    if (state.editing && document.querySelector('#readerBody .reader-editor')) { await refreshLight(); return; }
+    if (state.editing && !context?.taskIds && document.querySelector('#readerBody .reader-editor')) { await refreshLight(); return; }
+    if (context?.taskIds) state.editing = false;
     renderedReading = null; state.comparing = false;
     if (context?.taskIds) {
-      targetIds = context.taskIds; state.tagFilter = '';
+      targetIds = context.taskIds; targetTab = context.tab || ''; state.tagFilter = '';
     } else if (context) {
-      targetIds = null; state.tagFilter = context.tagFilter || '';
+      targetIds = null; targetTab = ''; state.tagFilter = context.tagFilter || '';
       state.selectedId = context.selectedId;
       state.activeDoc = context.activeDoc || null;
       state.sortOrder = context.sortOrder || '';
+    } else {
+      targetIds = null; targetTab = '';
     }
     state.readerReady = false;
     buildLayout(); updateReaderActions();
+    const actions = document.getElementById("viewActions");
+    if (actions && !actions.querySelector("#openLibraryCleaner")) {
+      const btn = document.createElement("button");
+      btn.id = "openLibraryCleaner"; btn.type = "button"; btn.className = "btn ghost small";
+      btn.textContent = "批量清理";
+      btn.title = "按时间或是否含本地视频批量清理文稿与空壳记录";
+      btn.onclick = () => openLibraryCleaner();
+      actions.replaceChildren(btn);
+    }
     if (context?.taskIds || context?.reading || (!context && reading.selectedId && reading.open !== false)) {
       document.querySelector('#page-library .lib').classList.add('reading');
     }

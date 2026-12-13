@@ -19,7 +19,7 @@ window.MaterialNavigation = (() => {
     const destination = history.at(-1);
     back.hidden = !destination;
     if (destination) {
-      const label = '返回' + labels[destination.view];
+      const label = '返回' + (labels[destination.view] || document.querySelector('[data-page="' + destination.view + '"]')?.textContent.trim() || '上一页');
       back.title = label;
       back.setAttribute('aria-label', label);
       back.querySelector('span').textContent = label;
@@ -31,7 +31,7 @@ window.MaterialNavigation = (() => {
   }
 
   function go(view, target) {
-    switchView(view, {target});
+    return switchView(view, {target});
   }
 
   function isVideo(path) {

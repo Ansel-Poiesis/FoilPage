@@ -27,6 +27,7 @@ import sys
 import threading
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -51,9 +52,9 @@ log = logging.getLogger(__name__)
 ACTIVE_STATUSES = {"queued", "running", "retryable", "received", "resolving", "awaiting_browser", "downloading", "imported", "transcribing"}
 TERMINAL_STATUSES = {"done", "failed", "cancelled"}
 
-APP_VERSION = "0.1.9"
+APP_VERSION = "0.1.10"
 RELEASE_CHANNEL = "formal"
-UPDATE_URL = "https://api.github.com/repos/Ansel-Poiesis/FoilPage-source/releases/latest"
+UPDATE_URL = "https://api.github.com/repos/Ansel-Poiesis/FoilPage/releases/latest"
 
 _GPU_RUNTIME_DLLS = {
     "cublas": "cublas64_*.dll",
@@ -425,6 +426,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         native_drag_provider: Callable[[], bool] | None = None,
         postprocess_store=None,
         resource_guard=None,
+        beeper: Callable[[str], None] | None = None,
     ) -> None:
         self.controller = controller
         self.worker = worker
@@ -434,6 +436,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         self._local_api_provider = local_api_provider or (lambda: None)
         self._native_theme_applier = native_theme_applier
         self._notifier = notifier
+        self._beeper = beeper
+        self._pending_notifications: list[dict] = []
         self._launch_context = launch_context_provider or (lambda: {"mode": "manual", "sequence": 0})
         self._native_drag = native_drag_provider or (lambda: False)
         self._media_drop_element = None
@@ -465,11 +469,17 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         self._product_sync_busy = False
         self._product_sync_at = 0.0
         self._announcement_sync_at = 0.0
+        self._push_lock = threading.Lock()
         self._last_push_digest: str | None = None
         self._cached_tasks_token: tuple[int, int, int] | None = None
         self._cached_tasks_view: tuple[list[dict], dict] | None = None
         self._cached_notification_token: tuple[int, int, int] | None = None
         self._cached_notification_rows: list[dict] | None = None
+        self._cached_all_tasks_token: tuple[int, int, int] | None = None
+        self._cached_all_tasks_rows: list[dict] | None = None
+        self._cached_manifests_token: tuple[int, int, int] | None = None
+        self._cached_manifests_map: dict[str, dict] | None = None
+        self._doc_preview_cache: dict[tuple[str, str, str, str], tuple[int, int, str]] = {}
 
 
     # ---------------------------------------------------------------- state
@@ -546,6 +556,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             getattr(self, "_batch_agent", {}).get("running")
             or getattr(self, "_translation", {}).get("running")
             or getattr(self, "_distill", {}).get("running")
+            or getattr(self, "_verify", {}).get("running")
         )
 
     def media_preview_running(self) -> bool:
@@ -621,6 +632,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             self._last_push_digest = None
             self._cached_tasks_token = None
             self._cached_tasks_view = None
+            self._cached_all_tasks_token = None
+            self._cached_all_tasks_rows = None
+            self._cached_manifests_token = None
+            self._cached_manifests_map = None
             rows = self.controller.task_rows()
             return {
                 "settings": self._frontend_settings_view(),
@@ -657,6 +672,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "progress": job.get("progress"),
                     **{name: job.get(name) for name in (
                         "body_enabled_snapshot", "title_enabled_snapshot", "body_status", "title_status",
+                        "body_quota_exceeded", "title_quota_exceeded",
                         "original_source_title", "optimized_source_title",
                     ) if name in job},
                 })
@@ -664,6 +680,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 downloaded = bool(download.get("downloaded_path"))
                 rows.append({
                     "task_id": f"dl:{download['id']}", "kind": "download",
+                    "linked_task_id": f"job:{download['job_id']}" if download.get("job_id") else "",
                     "status": "done" if downloaded else download["status"],
                     "updated_at": download.get("updated_at", ""),
                     "display_title": download.get("title") or "下载任务",
@@ -944,56 +961,95 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                                                      ffmpeg_path=str(self.controller.settings.get("ffmpeg_path") or ""))
         return self._media_preview
 
+    def _default_managed_download_roots(self) -> tuple[Path, ...]:
+        roots: list[Path] = []
+        dl_dir = self.controller.settings.get("download_dir") if isinstance(getattr(self.controller, "settings", None), dict) else None
+        if dl_dir:
+            roots.append(Path(str(dl_dir)).expanduser().resolve())
+        store = getattr(self.controller, "settings_store", None)
+        base_dir = getattr(store, "base_dir", None) if store is not None else None
+        if base_dir:
+            roots.append((Path(str(base_dir)) / "downloads").expanduser().resolve())
+        return tuple(roots)
+
+    def _build_downloaded_videos_locked(self, *, force_scan: bool = False, skip_scan: bool = False) -> dict:
+        jobs = self.controller.queue.list_jobs()
+        # Import and enqueue persist canonical paths. Build the history
+        # index lexically so offline sources stay cheap to list.
+        source_keys: dict[str, str] = {}
+
+        def source_key(source: str) -> str:
+            if source not in source_keys:
+                source_keys[source] = os.path.normcase(os.path.abspath(os.path.expanduser(source)))
+            return source_keys[source]
+
+        jobs_by_source: dict[str, list[str]] = {}
+        for job in jobs:
+            jobs_by_source.setdefault(source_key(job["source_path"]), []).append(f"job:{job['id']}")
+        if skip_scan:
+            scan = self.controller.video_catalog.snapshot()
+        else:
+            excluded = [row['source_path'] for row in jobs
+                        if row['status'] in {'queued', 'running', 'retryable'}]
+            excluded.extend(self.controller.downloads.active_paths())
+            scan = self.controller.video_catalog.request_scan(self.controller.settings, force=force_scan, exclude_paths=excluded)
+        videos = self.controller.media.list_media(media_type="video")
+        grouped = self.controller.downloads.by_media(media["id"] for media in videos)
+        active_paths = self._active_job_paths(jobs)
+        resolved_roots = self._default_managed_download_roots()
+        root_cache: dict[str, Path] = {}
+        dir_cache: dict[str, bool] = {}
+        preview = self._preview_server()
+        from app.media_preview import MediaPreviewServer
+        fast_thumb = type(preview) is MediaPreviewServer and "thumbnail_url" not in preview.__dict__
+        items = []
+        for media in videos:
+            related = grouped.get(media["id"], [])
+            download = related[0] if related else {}
+            source = media["source_path"]
+            links = list(jobs_by_source.get(source_key(source), []))
+            for row in related:
+                links.append(f"dl:{row['id']}")
+                if row.get("job_id"):
+                    links.append(f"job:{row['job_id']}")
+            task_ids = list(dict.fromkeys(links))
+            parent = os.path.dirname(source)
+            if parent:
+                parent_ok = dir_cache.get(parent)
+                if parent_ok is None:
+                    parent_ok = os.path.isdir(parent)
+                    dir_cache[parent] = parent_ok
+                available = parent_ok and os.path.isfile(source)
+            else:
+                available = os.path.isfile(source)
+            if available:
+                try:
+                    thumbnail = (
+                        preview.thumbnail_url_for_verified_video(media["id"])
+                        if fast_thumb
+                        else preview.thumbnail_url(media["id"])
+                    )
+                except (FileNotFoundError, OSError, ValueError):
+                    thumbnail, available = "", False
+            else:
+                thumbnail = ""
+            action = self._video_delete_policy(
+                media, related, active_paths,
+                resolved_roots=resolved_roots, is_available=available, root_cache=root_cache,
+            )
+            items.append({"id": media["id"], "title": download.get("title") or os.path.splitext(media["filename"])[0],
+                          "source": download.get("platform_hint") or "本地导入", "source_url": download.get("url") or "",
+                          "downloaded_at": download.get("updated_at") or media.get("created_at"),
+                          "duration_seconds": media.get("duration_sec"), "available": available,
+                          "source_path": source, "task_ids": task_ids,
+                          "thumbnail_url": thumbnail, **action})
+        return {"ok": True, "items": items, "total": len(items), "scan": scan}
+
     def get_downloaded_videos(self, force_scan: bool = False) -> dict:
         if type(force_scan) is not bool:
             return {"ok": False, "error": "视频刷新参数无效"}
         with self._lock:
-            all_downloads = self.controller.downloads.list(limit=100000)
-            jobs = self.controller.queue.list_jobs()
-            # Import and enqueue persist canonical paths. Build the history
-            # index lexically so offline sources stay cheap to list.
-            source_keys: dict[str, str] = {}
-
-            def source_key(source: str) -> str:
-                if source not in source_keys:
-                    source_keys[source] = os.path.normcase(os.path.abspath(os.path.expanduser(source)))
-                return source_keys[source]
-
-            jobs_by_source: dict[str, list[str]] = {}
-            for job in jobs:
-                jobs_by_source.setdefault(source_key(job["source_path"]), []).append(f"job:{job['id']}")
-            downloads_by_media: dict[str, list[str]] = {}
-            for row in all_downloads:
-                if row.get("media_id"):
-                    links = downloads_by_media.setdefault(row["media_id"], [])
-                    links.append(f"dl:{row['id']}")
-                    if row.get("job_id"):
-                        links.append(f"job:{row['job_id']}")
-            excluded = [row['source_path'] for row in jobs
-                        if row['status'] in {'queued', 'running', 'retryable'}]
-            excluded += [row.get('downloaded_path') for row in all_downloads
-                         if row.get('downloaded_path') and row['status'] in ACTIVE_STATUSES]
-            scan = self.controller.video_catalog.request_scan(self.controller.settings, force=force_scan, exclude_paths=excluded)
-            downloads = {row.get("media_id"): row for row in reversed(all_downloads) if row.get("media_id")}
-            items = []
-            for media in self.controller.media.list_media(media_type="video"):
-                download = downloads.get(media["id"], {})
-                source = media["source_path"]
-                task_ids = list(dict.fromkeys(jobs_by_source.get(source_key(source), [])
-                                             + downloads_by_media.get(media["id"], [])))
-                available = Path(media["source_path"]).is_file()
-                try:
-                    urls = self._preview_server().urls(media["id"]) if available else {}
-                except (FileNotFoundError, OSError, ValueError):
-                    urls, available = {}, False
-                action = self._video_delete_policy(media, all_downloads, jobs=jobs)
-                items.append({"id": media["id"], "title": download.get("title") or Path(media["filename"]).stem,
-                              "source": download.get("platform") or "本地导入", "source_url": download.get("url") or "",
-                              "downloaded_at": download.get("updated_at") or media.get("created_at"),
-                              "duration_seconds": media.get("duration_sec"), "available": available,
-                              "source_path": source, "task_ids": task_ids,
-                              "thumbnail_url": urls.get("thumbnail_url", ""), **action})
-            return {"ok": True, "items": items, "total": len(items), "scan": scan}
+            return self._build_downloaded_videos_locked(force_scan=force_scan, skip_scan=False)
 
     def get_video_scan_status(self) -> dict:
         scan = self.controller.video_catalog.snapshot()
@@ -1006,22 +1062,67 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
     def get_failed_task_retention(self) -> dict:
         return self.controller.failed_task_retention.preview(self.controller.settings)
 
-    def _video_delete_policy(self, media: dict, downloads: list[dict], *, jobs: list[dict] | None = None) -> dict:
-        from engine.queue_store import _source_paths_equivalent
-        path = Path(media["source_path"]).expanduser().absolute()
-        active = any(job["status"] in {"queued", "running", "retryable"} and
-                     _source_paths_equivalent(job["source_path"], str(path))
-                     for job in (self.controller.queue.list_jobs() if jobs is None else jobs))
-        active = active or any(row.get("media_id") == media["id"] and row.get("status") not in TERMINAL_STATUSES for row in downloads)
-        if active:
+    @staticmethod
+    def _resolved_video_path(path: Path) -> Path:
+        try:
+            return path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            return path
+
+    def _active_job_paths(self, jobs: list[dict]) -> set[Path]:
+        paths = set()
+        for job in jobs:
+            if job["status"] in {"queued", "running", "retryable"}:
+                path = Path(job["source_path"])
+                paths.add(path)
+                paths.add(self._resolved_video_path(path))
+        return paths
+
+    def _video_delete_policy(
+        self, media: dict, downloads: list[dict], active_paths: set[Path], *,
+        resolved_roots: tuple[Path, ...] | None = None,
+        is_available: bool | None = None,
+        root_cache: dict[str, Path] | None = None,
+    ) -> dict:
+        if any(row["status"] not in TERMINAL_STATUSES for row in downloads):
             return {"deletable": False, "delete_label": "删除视频", "deletion_note": "视频正在转写，请在任务结束或取消后删除。"}
-        owned = any(self.controller.is_managed_download(path, media, row) for row in downloads)
-        available = path.is_file()
-        label = "删除视频" if owned and available else ("从视频库移除" if available else "移除记录")
-        note = ("删除下载的视频文件，保留转写任务与文本结果。" if owned and available else
-                "从视频库移除，保留本地原文件、转写任务与文本结果。" if available else
-                "文件已不在原位置，仅移除视频库记录，保留转写任务与文本结果。")
-        return {"deletable": True, "delete_label": label, "deletion_note": note, "delete_file": owned and available}
+        path: Path | None = None
+        if active_paths:
+            path = Path(media["source_path"]).expanduser().absolute()
+            if path in active_paths or self._resolved_video_path(path) in active_paths:
+                return {"deletable": False, "delete_label": "删除视频", "deletion_note": "视频正在转写，请在任务结束或取消后删除。"}
+        available = (
+            (path if path is not None else Path(media["source_path"]).expanduser().absolute()).is_file()
+            if is_available is None
+            else is_available
+        )
+        if not available:
+            return {
+                "deletable": True,
+                "delete_label": "移除记录",
+                "deletion_note": "文件已不在原位置，仅移除视频库记录，保留转写任务与文本结果。",
+                "delete_file": False,
+            }
+        owned = False
+        if downloads:
+            if path is None:
+                path = Path(media["source_path"]).expanduser().absolute()
+            if not path.is_symlink():
+                path_resolved = path.resolve()
+                if path_resolved == path:
+                    owned = any(
+                        self.controller.is_managed_download(
+                            path, media, row,
+                            resolved_roots=resolved_roots,
+                            path_resolved=path_resolved,
+                            root_cache=root_cache,
+                        )
+                        for row in downloads
+                    )
+        label = "删除视频" if owned else "从视频库移除"
+        note = ("删除下载的视频文件，保留转写任务与文本结果。" if owned else
+                "从视频库移除，保留本地原文件、转写任务与文本结果。")
+        return {"deletable": True, "delete_label": label, "deletion_note": note, "delete_file": owned}
 
     def open_video_location(self, media_id: str) -> dict:
         from engine.media_store import MediaStoreError
@@ -1034,33 +1135,240 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             except (OSError, ValueError, MediaStoreError):
                 return {"ok": False, "error": "视频文件已移走或不存在。"}
 
-    def delete_video(self, media_id: str) -> dict:
-        from engine.media_store import MediaStoreError, _sha256
-        with self._lock, self.controller.media_action_lock:
+    def deinterlace_video(self, media_id: str) -> dict:
+        """Create a deinterlaced MP4 copy next to the source video without touching the original."""
+        from engine.media_store import MediaStoreError
+        from app.media_preview import deinterlace_video_file
+
+        item_key = str(media_id or "").strip()
+        if self._postprocess_stop.is_set():
+            return {"ok": False, "error": "应用正在退出，请重新打开后再执行。"}
+
+        with self._lock:
             try:
-                media = self.controller.media.get_media(str(media_id))
+                media = self.controller.media.get_media(item_key)
                 if media["media_type"] != "video":
-                    raise ValueError("not a video")
-                downloads = self.controller.downloads.list(limit=100000)
-                policy = self._video_delete_policy(media, downloads)
-                if not policy["deletable"]:
-                    return {"ok": False, "error": policy["deletion_note"]}
-                if policy["delete_file"]:
-                    path = Path(media["source_path"])
-                    if _sha256(path) != media["content_sha256"]:
-                        return {"ok": False, "error": "文件内容已改变，请重新导入后再处理。"}
-                    path.unlink()
-                self.controller.media.delete_media(media["id"])
-                for row in downloads:
-                    if row.get("media_id") == media["id"]:
-                        self.controller.downloads.transition(row["id"], row["status"], media_id=None,
-                            downloaded_path=None if policy["delete_file"] else row.get("downloaded_path"),
-                            options={**row["options"], "video_library_removed": True})
-                result = self.get_downloaded_videos()
-                return {"ok": True, "items": result["items"], "tasks": self._tasks(),
-                        "message": "视频已删除" if policy["delete_file"] else "已从视频库移除"}
+                    return {"ok": False, "error": "仅支持视频文件去拉丝修复。"}
+                source = Path(media["source_path"]).expanduser()
+                if not source.is_file():
+                    return {"ok": False, "error": "视频文件已移走或不存在。"}
             except (OSError, ValueError, MediaStoreError):
-                return {"ok": False, "error": "无法删除视频，请关闭播放器后重试。"}
+                return {"ok": False, "error": "视频文件不存在或未登记。"}
+
+            active = getattr(self, "_deinterlace_active", None)
+            if active is None:
+                active = set()
+                self._deinterlace_active = active
+            if item_key in active:
+                return {
+                    "ok": True,
+                    "already_running": True,
+                    "message": "该视频正在去拉丝修复中，完成后将通知你",
+                }
+            active.add(item_key)
+            sem = getattr(self, "_deinterlace_sem", None)
+            if sem is None:
+                sem = threading.BoundedSemaphore(1)
+                self._deinterlace_sem = sem
+            ffmpeg_path = str(self.controller.settings.get("ffmpeg_path") or "")
+            raw_title = Path(str(media.get("filename") or source.name)).stem
+            source_downloads = self.controller.downloads.by_media([item_key]).get(item_key, [])
+            resolved_roots = self._default_managed_download_roots()
+            source_managed = any(
+                self.controller.is_managed_download(source, media, row, resolved_roots=resolved_roots)
+                for row in source_downloads
+            )
+            source_platform = str(source_downloads[0].get("platform_hint") or "generic") if source_downloads else "generic"
+
+            base_stem = source.stem
+            candidate_stem = base_stem if base_stem.endswith("-去拉丝") else f"{base_stem}-去拉丝"
+            reserved = getattr(self, "_deinterlace_targets", None)
+            if reserved is None:
+                reserved = set()
+                self._deinterlace_targets = reserved
+            target = source.parent / f"{candidate_stem}.mp4"
+            counter = 2
+            while (target.exists() or str(target).casefold() in reserved) and counter < 100:
+                target = source.parent / f"{candidate_stem}-{counter}.mp4"
+                counter += 1
+            if target.exists() or str(target).casefold() in reserved:
+                target = source.parent / f"{candidate_stem}-{uuid.uuid4().hex[:8]}.mp4"
+            target_key = str(target).casefold()
+            reserved.add(target_key)
+
+        display_stem = raw_title if raw_title.endswith("（去拉丝）") else f"{raw_title}（去拉丝）"
+
+        def _worker() -> None:
+            ok = False
+            imported_ok = False
+            try:
+                with sem:
+                    if self._postprocess_stop.is_set():
+                        return
+                    ok = deinterlace_video_file(
+                        source, target, ffmpeg_path=ffmpeg_path,
+                        cancel_check=self._postprocess_stop.is_set,
+                    )
+                if ok and target.is_file() and not self._postprocess_stop.is_set():
+                    with self._lock, self.controller.media_action_lock:
+                        repaired = self.controller.media.import_file(str(target), display_name=display_stem)
+                        imported_ok = True
+                        # If the source lived in FoilPage's managed downloads folder, attach a
+                        # terminal managed download record so the repaired copy appears in Space
+                        # Cleaner and can be genuinely deleted from Video Library.
+                        if source_managed:
+                            dl_row = self.controller.downloads.create(
+                                f"foilpage://deinterlace/{repaired.item['id']}",
+                                display_stem,
+                                source_platform,
+                                {
+                                    "quality": "best-available",
+                                    "audio_only": False,
+                                    "transcribe_after_download": False,
+                                    "derived_from_deinterlace": True,
+                                    "source_media_id": item_key,
+                                    "managed_download_root": str(target.parent),
+                                },
+                            )
+                            self.controller.downloads.transition(dl_row["id"], "resolving")
+                            self.controller.downloads.transition(dl_row["id"], "downloading")
+                            self.controller.downloads.transition(
+                                dl_row["id"], "imported",
+                                downloaded_path=str(target),
+                                media_id=repaired.item["id"],
+                            )
+                            self.controller.downloads.transition(
+                                dl_row["id"], "done",
+                                downloaded_path=str(target),
+                                media_id=repaired.item["id"],
+                            )
+                    self._emit_notification(
+                        "去拉丝修复完成",
+                        f"已导出修复副本：{target.name}",
+                        kind="deinterlace",
+                        task_id=repaired.item["id"],
+                        failed=False,
+                        target_view="videos",
+                        system_category="postprocess",
+                    )
+                elif not self._postprocess_stop.is_set():
+                    self._emit_notification(
+                        "去拉丝修复失败",
+                        f"「{raw_title[:48]}」去拉丝处理未完成，原视频未受影响",
+                        kind="deinterlace",
+                        task_id=item_key,
+                        failed=True,
+                        target_view="videos",
+                        system_category="postprocess",
+                    )
+            except Exception:
+                if ok and not imported_ok:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                if not self._postprocess_stop.is_set():
+                    self._emit_notification(
+                        "去拉丝修复失败",
+                        f"「{raw_title[:48]}」去拉丝处理异常，原视频未受影响",
+                        kind="deinterlace",
+                        task_id=item_key,
+                        failed=True,
+                        target_view="videos",
+                        system_category="postprocess",
+                    )
+            finally:
+                with self._lock:
+                    running = getattr(self, "_deinterlace_active", None)
+                    if isinstance(running, set):
+                        running.discard(item_key)
+                    res_set = getattr(self, "_deinterlace_targets", None)
+                    if isinstance(res_set, set):
+                        res_set.discard(target_key)
+
+        thread = threading.Thread(target=_worker, name=f"foilpage-deint-{item_key[:8]}", daemon=True)
+        with self._lock:
+            self._postprocess_threads.append(thread)
+            thread.start()
+        return {
+            "ok": True,
+            "started": True,
+            "output_name": target.name,
+            "message": "已开始去拉丝修复，完成后将自动加入视频库并通知你",
+        }
+
+    def active_deinterlace_media_ids(self) -> frozenset[str]:
+        with self._lock:
+            running = getattr(self, "_deinterlace_active", None)
+            return frozenset(running) if isinstance(running, set) else frozenset()
+
+    def _delete_single_video_locked(
+        self, media_id: str, *, active_paths: set[Path], resolved_roots: tuple[Path, ...],
+    ) -> dict:
+        from engine.media_store import MediaStoreError, media_file_matches_record
+        try:
+            running_deint = getattr(self, "_deinterlace_active", None)
+            if isinstance(running_deint, set) and str(media_id) in running_deint:
+                return {"ok": False, "error": "该视频正在去拉丝修复，请完成后再删除。"}
+            media = self.controller.media.get_media(str(media_id))
+            if media["media_type"] not in ("video", "audio"):
+                raise ValueError("not a video")
+            downloads = self.controller.downloads.by_media([media["id"]]).get(media["id"], [])
+            policy = self._video_delete_policy(media, downloads, active_paths, resolved_roots=resolved_roots)
+            if media["media_type"] != "video" and not policy["delete_file"]:
+                raise ValueError("not a video")
+            if not policy["deletable"]:
+                return {"ok": False, "error": policy["deletion_note"]}
+            size = 0
+            recycle = False
+            if policy["delete_file"]:
+                from engine.trash import remove_path
+
+                path = Path(media["source_path"])
+                if not media_file_matches_record(path, media):
+                    return {"ok": False, "error": "文件内容已改变，请重新导入后再处理。"}
+                size = path.stat().st_size
+                recycle = bool(self.controller.settings.get("delete_to_recycle_bin", True))
+                if not remove_path(path, use_recycle_bin=recycle):
+                    if recycle:
+                        return {"ok": False, "error": "视频无法移入回收站，已保留文件与记录。"}
+                    raise OSError("video removal did not complete")
+            self.controller.media.delete_media(media["id"])
+            if self._media_preview is not None:
+                self._media_preview.evict(media["id"])
+            for row in downloads:
+                self.controller.downloads.transition(
+                    row["id"], row["status"], media_id=None,
+                    downloaded_path=None if policy["delete_file"] else row.get("downloaded_path"),
+                    options={**row["options"], "video_library_removed": True},
+                )
+            return {
+                "ok": True,
+                "delete_file": policy["delete_file"],
+                "recycled": recycle,
+                "freed_bytes": 0 if recycle else size,
+                "message": "视频已删除" if policy["delete_file"] else "已从视频库移除",
+            }
+        except (OSError, ValueError, MediaStoreError):
+            return {"ok": False, "error": "无法删除视频，请关闭播放器后重试。"}
+
+    def delete_video(self, media_id: str) -> dict:
+        with self._lock, self.controller.media_action_lock:
+            active_paths = self._active_job_paths(self.controller.queue.list_jobs())
+            resolved_roots = self._default_managed_download_roots()
+            outcome = self._delete_single_video_locked(
+                str(media_id), active_paths=active_paths, resolved_roots=resolved_roots,
+            )
+            if not outcome.get("ok"):
+                return outcome
+            result = self._build_downloaded_videos_locked(skip_scan=True)
+            return {
+                "ok": True,
+                "removed_id": str(media_id),
+                "items": result["items"],
+                "tasks": self._tasks(),
+                "message": outcome["message"],
+            }
 
     def remove_missing_videos(self) -> dict:
         """Batch-remove video index records whose files no longer exist on disk.
@@ -1070,14 +1378,16 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         """
         from engine.media_store import MediaStoreError
         with self._lock, self.controller.media_action_lock:
-            downloads = self.controller.downloads.list(limit=100000)
-            jobs = self.controller.queue.list_jobs()
+            videos = self.controller.media.list_media(media_type="video")
+            grouped = self.controller.downloads.by_media(media["id"] for media in videos)
+            active_paths = self._active_job_paths(self.controller.queue.list_jobs())
             removed = 0
             skipped = 0
-            for media in self.controller.media.list_media(media_type="video"):
+            for media in videos:
+                downloads = grouped.get(media["id"], [])
                 if Path(media["source_path"]).is_file():
                     continue
-                policy = self._video_delete_policy(media, downloads, jobs=jobs)
+                policy = self._video_delete_policy(media, downloads, active_paths)
                 if not policy["deletable"] or policy["delete_file"]:
                     skipped += 1
                     continue
@@ -1088,13 +1398,12 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     continue
                 removed += 1
                 for row in downloads:
-                    if row.get("media_id") == media["id"]:
-                        self.controller.downloads.transition(
-                            row["id"], row["status"], media_id=None,
-                            downloaded_path=row.get("downloaded_path"),
-                            options={**row["options"], "video_library_removed": True},
-                        )
-            result = self.get_downloaded_videos()
+                    self.controller.downloads.transition(
+                        row["id"], row["status"], media_id=None,
+                        downloaded_path=row.get("downloaded_path"),
+                        options={**row["options"], "video_library_removed": True},
+                    )
+            result = self._build_downloaded_videos_locked(skip_scan=True)
             message = (
                 f"已清理 {removed} 条失效视频记录（文本库与任务已保留）"
                 if removed else "没有可清理的失效视频记录"
@@ -1202,31 +1511,41 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             }
 
     def batch_delete_videos(self, media_ids: list[str]) -> dict:
-        """Safely delete/remove multiple video library items via delete_video() guards."""
+        """Safely delete/remove multiple video library items via single-pass guards."""
         if not isinstance(media_ids, list) or not media_ids or len(media_ids) > 500:
             return {"ok": False, "error": "请选择要删除的视频（单次最多 500 条）"}
         removed = 0
+        recycled = 0
+        freed_bytes = 0
         skipped = 0
         errors: list[str] = []
         seen: set[str] = set()
-        for raw_id in media_ids:
-            mid = str(raw_id or "").strip()
-            if not mid or mid in seen:
-                continue
-            seen.add(mid)
-            res = self.delete_video(mid)
-            if res.get("ok"):
-                removed += 1
-            else:
-                skipped += 1
-                if len(errors) < 5 and res.get("error"):
-                    errors.append(str(res["error"]))
-        with self._lock:
-            catalog = self.get_downloaded_videos()
+        with self._lock, self.controller.media_action_lock:
+            active_paths = self._active_job_paths(self.controller.queue.list_jobs())
+            resolved_roots = self._default_managed_download_roots()
+            for raw_id in media_ids:
+                mid = str(raw_id or "").strip()
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                res = self._delete_single_video_locked(
+                    mid, active_paths=active_paths, resolved_roots=resolved_roots,
+                )
+                if res.get("ok"):
+                    removed += 1
+                    recycled += int(res["recycled"])
+                    freed_bytes += res["freed_bytes"]
+                else:
+                    skipped += 1
+                    if len(errors) < 5 and res.get("error"):
+                        errors.append(str(res["error"]))
+            catalog = self._build_downloaded_videos_locked(skip_scan=True)
             tasks = self._tasks()
         return {
             "ok": removed > 0,
             "removed": removed,
+            "recycled": recycled,
+            "freed_bytes": freed_bytes,
             "skipped": skipped,
             "errors": errors,
             "items": catalog.get("items", []),
@@ -1811,7 +2130,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 aname = str(asset.get("name") or "")
                 aurl = str(asset.get("browser_download_url") or "")
                 if aname.lower().startswith("foilpage-setup-") and aname.lower().endswith(".exe"):
-                    if aurl.startswith("https://github.com/Ansel-Poiesis/FoilPage-source/releases/download/"):
+                    if aurl.startswith((
+                        "https://github.com/Ansel-Poiesis/FoilPage/releases/download/",
+                        "https://github.com/Ansel-Poiesis/FoilPage-source/releases/download/",
+                    )):
                         installer_url = aurl
                         digest = str(asset.get("digest") or "")
                         if digest.startswith("sha256:") and re.fullmatch(r"[a-f0-9]{64}", digest[7:].lower()):
@@ -1836,6 +2158,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
 
         url = str(installer_url or "").strip()
         allowed_prefixes = (
+            "https://github.com/Ansel-Poiesis/FoilPage/releases/download/",
             "https://github.com/Ansel-Poiesis/FoilPage-source/releases/download/",
             "https://foilpage.keeppoiesis.com/releases/",
         )
@@ -1990,6 +2313,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         with self._lock:
             if self._translation.get("running"):
                 return {"ok": False, "error": "请先等待翻译结束，再导出备份"}
+            if self._distill.get("running"):
+                return {"ok": False, "error": "请先等待提炼或改写结束，再导出备份"}
+            if self._verify.get("running"):
+                return {"ok": False, "error": "请先等待转写核验结束，再导出备份"}
             if self._worker_state()["running"]:
                 return {"ok": False, "error": "请先在设置 → 模型停止 Worker，再导出备份"}
             if self._batch_agent.get("running"):
@@ -2000,6 +2327,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         with self._lock:
             if self._translation.get("running"):
                 return {"ok": False, "error": "请先等待翻译结束，再导入备份"}
+            if self._distill.get("running"):
+                return {"ok": False, "error": "请先等待提炼或改写结束，再导入备份"}
+            if self._verify.get("running"):
+                return {"ok": False, "error": "请先等待转写核验结束，再导入备份"}
             if self._worker_state()["running"]:
                 return {"ok": False, "error": "请先在设置 → 模型停止 Worker，再导入备份"}
             if self._batch_agent.get("running"):
@@ -2024,10 +2355,23 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     self._translation = self._postprocess.latest("translation") or {
                         "running": False, "task_id": "", "status": "", "error": "", "lang": "",
                     }
+                    self._distill = self._postprocess.latest("distill") or {
+                        "running": False, "task_id": "", "status": "", "error": "", "mode": "", "target_chars": 0,
+                    }
+                    self._verify = self._postprocess.latest("verify") or {
+                        "running": False, "task_id": "", "status": "", "error": "", "verdict": "", "score": 0,
+                    }
                     self._batch_agent = self._postprocess.latest("batch") or {
                         "running": False, "done": 0, "skipped": 0, "failed": 0, "errors": [], "message": "",
                     }
                     self._translation_failures.clear()
+                    self._distill_failures.clear()
+                    self._verify_failures.clear()
+                    self._cached_tasks_token = None
+                    self._cached_all_tasks_token = None
+                    self._cached_manifests_token = None
+                    if hasattr(self, "_doc_preview_cache") and isinstance(self._doc_preview_cache, dict):
+                        self._doc_preview_cache.clear()
                 elif result.get("recovery_required"):
                     self._postprocess.freeze()
                 return result
@@ -2259,12 +2603,14 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         with self._lock:
             trans = _prefixed_ids(task_ids, "job:")
             downs = _prefixed_ids(task_ids, "dl:")
+            if trans and (error := self._library_deletion_busy(trans)):
+                return error
             removed: list[str] = []
             if trans:
                 removed += self.controller.delete_tasks(trans)
             if downs:
                 removed += self.controller.delete_download_tasks(downs)
-            return {"ok": True, "removed": removed}
+            return self._library_deletion_result(trans + downs, removed)
 
     def delete_texts(self, task_ids: list[str]) -> dict:
         """只清理文本产物，保留任务、关联登记与视频文件。"""
@@ -2294,7 +2640,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         if set(job_ids) - set(removed):
             return {
                 "ok": False, "removed": removed,
-                "error": "有文件未能删除。请确认任务已停止，关闭占用文件的播放器或编辑器后重试。",
+                "error": "有文件未能删除。请检查回收站是否可用，关闭占用文件的播放器或编辑器后重试。",
             }
         return {"ok": True, "removed": removed}
 
@@ -2303,9 +2649,37 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         with self._lock:
             trans = _prefixed_ids(task_ids, "job:")
             downs = _prefixed_ids(task_ids, "dl:")
+            if trans and (error := self._library_deletion_busy(trans)):
+                return error
             purged = self.controller.delete_files(trans) if trans else []
             purged += self.controller.delete_download_files(downs) if downs else []
-            return {"ok": True, "removed": purged}
+            return self._library_deletion_result(trans + downs, purged)
+
+    def delete_task_videos(self, task_ids: list[str]) -> dict:
+        """仅删除选中任务对应的托管视频文件，保留任务记录与已生成的文稿。"""
+        if not isinstance(task_ids, list) or not task_ids or len(task_ids) > 500:
+            return {"ok": False, "error": "请选择要删除视频的任务"}
+        with self._lock:
+            trans = _prefixed_ids(task_ids, "job:")
+            downs = _prefixed_ids(task_ids, "dl:")
+            running_deint = getattr(self, "_deinterlace_active", None)
+            busy_media = frozenset(running_deint) if isinstance(running_deint, set) else frozenset()
+            result = self.controller.delete_task_videos_only(trans, downs, busy_media_ids=busy_media)
+            result["tasks"] = self._tasks()
+            return result
+
+    def clean_failed_tasks(self) -> dict:
+        """仅清理失败和已取消的任务记录，保留文件。"""
+        with self._lock:
+            result = self.controller.clean_failed_and_cancelled_tasks()
+            result["tasks"] = self._tasks()
+            return result
+
+    def clean_empty_shell_jobs(self) -> dict:
+        """清理文稿文件已不存在的已完成空壳任务记录，不触碰视频文件。"""
+        with self._lock:
+            removed = self.controller.clean_empty_shell_jobs()
+            return {"ok": True, "removed": removed, "tasks": self._tasks()}
 
     def clear_completed(self) -> dict:
         """清除完成：将已完成的转写任务从工作台归档，文本库结果保留。"""
@@ -2460,32 +2834,162 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         return self.import_files(paths)
 
     # ------------------------------------------------------------ library
+    @staticmethod
+    def _dir_present(path_str: str, dir_cache: dict[str, bool]) -> bool:
+        cached = dir_cache.get(path_str)
+        if cached is not None:
+            return cached
+        present = os.path.isdir(path_str)
+        dir_cache[path_str] = present
+        return present
+
+    @classmethod
+    def _stat_regular_file(
+        cls,
+        path_value: object,
+        *,
+        dir_cache: dict[str, bool] | None = None,
+        check_grandparent: bool = False,
+    ) -> tuple[str, os.stat_result] | None:
+        if not path_value:
+            return None
+        raw = str(path_value)
+        expanded = os.path.expanduser(raw) if "~" in raw else raw
+        if dir_cache is not None:
+            parent = os.path.dirname(expanded)
+            if check_grandparent and parent:
+                grandparent = os.path.dirname(parent)
+                if grandparent and grandparent != parent and not cls._dir_present(grandparent, dir_cache):
+                    return None
+            elif parent and not cls._dir_present(parent, dir_cache):
+                return None
+        try:
+            info = os.stat(expanded)
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return expanded, info
+
+    def _task_rows_including_archived(self) -> list[dict]:
+        token = self._db_change_token()
+        if token is not None and token == self._cached_all_tasks_token and self._cached_all_tasks_rows is not None:
+            return self._cached_all_tasks_rows
+        rows = self.controller.task_rows(include_archived=True)
+        if token is not None:
+            self._cached_all_tasks_token = token
+            self._cached_all_tasks_rows = rows
+        return rows
+
+    def _all_manifests_map(self) -> dict[str, dict] | None:
+        queue = getattr(self.controller, "queue", None)
+        list_manifests = getattr(queue, "list_manifests", None)
+        if not callable(list_manifests):
+            return None
+        token = self._db_change_token()
+        if token is not None and token == self._cached_manifests_token and self._cached_manifests_map is not None:
+            return self._cached_manifests_map
+        manifests = list_manifests()
+        if not isinstance(manifests, dict):
+            return None
+        if token is not None:
+            self._cached_manifests_token = token
+            self._cached_manifests_map = manifests
+        return manifests
+
+    def _invalidate_preview_cache(self, path_value: object = None) -> None:
+        if not self._doc_preview_cache:
+            return
+        if not path_value:
+            self._doc_preview_cache.clear()
+            return
+        raw = str(path_value)
+        expanded = os.path.expanduser(raw) if "~" in raw else raw
+        norm = os.path.normcase(expanded)
+        stale = [key for key in self._doc_preview_cache if os.path.normcase(key[0]) == norm]
+        for key in stale:
+            self._doc_preview_cache.pop(key, None)
+
     def get_documents(self, query: str = "", filter_name: str = "全部") -> list[dict]:
+        from app.distill_service import normalize_distill_versions
+        from app.ui.markdown_render import strip_markdown
+
         with self._lock:
-            tasks = [t for t in self.controller.task_rows(include_archived=True) if t.get("kind") == "transcription"]
+            tasks = [t for t in self._task_rows_including_archived() if t.get("kind") == "transcription"]
             tasks.sort(key=lambda t: (t.get("status") != "done", str(t.get("updated_at") or "")))
+            manifests_map = self._all_manifests_map()
+            raw_out_dir = str(self.controller.settings.get("output_dir", "") or "")
+            out_root = Path(raw_out_dir).expanduser().resolve() if raw_out_dir else Path().resolve()
+            out_root_is_dir = out_root.is_dir()
+            out_root_str = str(out_root)
+            dir_cache: dict[str, bool] = {}
             q = (query or "").strip().lower()
             docs = []
             for task in tasks:
-                title = str(task.get("display_title") or "")
-                preview = self._document_preview(task)
-                tags = list(task.get("tags") or [])
-                if q and q not in (title + preview + " ".join(tags)).lower():
-                    continue
-                has_final = bool(task.get("final_path")) and Path(task["final_path"]).expanduser().is_file()
-                has_raw = bool(task.get("raw_path")) and Path(task["raw_path"]).expanduser().is_file()
+                final_stat = self._stat_regular_file(
+                    task.get("final_path"), dir_cache=dir_cache, check_grandparent=True,
+                )
+                raw_stat = self._stat_regular_file(
+                    task.get("raw_path"), dir_cache=dir_cache, check_grandparent=True,
+                )
+                has_final = final_stat is not None
+                has_raw = raw_stat is not None
                 if not (has_final or has_raw):
                     continue
                 if filter_name == "已整理" and not has_final:
                     continue
                 if filter_name == "仅转写" and has_final:
                     continue
-                manifest = self.controller.queue.get_manifest(task["task_id"]) or {}
+                title = str(task.get("display_title") or "")
+                tags = list(task.get("tags") or [])
+                if q:
+                    preview = self._document_preview(
+                        task,
+                        out_root=out_root,
+                        out_root_is_dir=out_root_is_dir,
+                        out_root_str=out_root_str,
+                        file_stats={"final_path": final_stat, "raw_path": raw_stat},
+                        strip_md=strip_markdown,
+                    )
+                    if q not in (title + preview + " ".join(tags)).lower():
+                        continue
+                else:
+                    preview = self._document_preview(
+                        task,
+                        out_root=out_root,
+                        out_root_is_dir=out_root_is_dir,
+                        out_root_str=out_root_str,
+                        file_stats={"final_path": final_stat, "raw_path": raw_stat},
+                        strip_md=strip_markdown,
+                        cache_only=True,
+                    )
+                task_id = str(task["task_id"])
+                if manifests_map is not None:
+                    raw_manifest = manifests_map.get(task_id)
+                    manifest = raw_manifest if isinstance(raw_manifest, dict) else {}
+                else:
+                    manifest = self._get_manifest_safe(task_id)
                 source_path = task.get("source_path") or ""
+                distill_versions = normalize_distill_versions(manifest)
+                raw_score = manifest.get("verify_score")
+                verify_score = raw_score if isinstance(raw_score, int) and not isinstance(raw_score, bool) else 0
+                raw_issues = manifest.get("verify_issues")
+                verify_issue_count = len(raw_issues) if isinstance(raw_issues, list) else 0
+                src_expanded = (
+                    os.path.expanduser(source_path) if "~" in source_path else source_path
+                ) if source_path else ""
+                if src_expanded:
+                    src_parent = os.path.dirname(src_expanded)
+                    source_available = (
+                        (not src_parent or self._dir_present(src_parent, dir_cache))
+                        and os.path.exists(src_expanded)
+                    )
+                else:
+                    source_available = False
                 docs.append({
-                    "task_id": f"job:{task['task_id']}",
+                    "task_id": f"job:{task_id}",
                     "title": title,
-                    "preview": preview[:64],
+                    "preview": preview[:160],
                     "status": task.get("status", ""),
                     "updated_at": str(task.get("updated_at") or "").replace("T", " "),
                     "has_final": has_final,
@@ -2493,11 +2997,20 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "has_translation": self._translation_exists(manifest),
                     "translation_lang": str(manifest.get("translation_lang") or ""),
                     "translation_source_tab": str(manifest.get("translation_source_tab") or ""),
-                    "has_distill": self._distill_exists(manifest),
+                    "has_distill": self._distill_exists(manifest) or bool(distill_versions),
                     "distill_mode": str(manifest.get("distill_mode") or ""),
                     "distill_target_chars": str(manifest.get("distill_target_chars") or ""),
+                    "distill_profile": str(manifest.get("distill_profile") or ""),
+                    "distill_count": len(distill_versions),
+                    "verify_status": str(manifest.get("verify_status") or ""),
+                    "verify_verdict": str(manifest.get("verify_verdict") or ""),
+                    "verify_score": verify_score,
+                    "verify_summary": str(manifest.get("verify_summary") or ""),
+                    "verify_issue_count": verify_issue_count,
+                    "verify_checked_at": str(manifest.get("verify_checked_at") or ""),
+                    "asr_low_confidence": manifest.get("asr_low_confidence") is True,
                     "source_path": source_path,
-                    "source_available": bool(source_path) and Path(source_path).expanduser().exists(),
+                    "source_available": source_available,
                     "tags": tags,
                 })
             return docs
@@ -2521,11 +3034,14 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         """Return all distinct tags with occurrence counts for the library filter."""
         with self._lock:
             counts: dict[str, int] = {}
-            for task in self.controller.task_rows(include_archived=True):
+            dir_cache: dict[str, bool] = {}
+            for task in self._task_rows_including_archived():
                 if task.get("kind") != "transcription":
                     continue
-                if not any(task.get(key) and Path(task[key]).expanduser().is_file()
-                           for key in ("final_path", "raw_path")):
+                if (
+                    self._stat_regular_file(task.get("final_path"), dir_cache=dir_cache, check_grandparent=True) is None
+                    and self._stat_regular_file(task.get("raw_path"), dir_cache=dir_cache, check_grandparent=True) is None
+                ):
                     continue
                 for tag in task.get("tags") or []:
                     counts[tag] = counts.get(tag, 0) + 1
@@ -2536,7 +3052,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
 
     def _reader_translation(self, task_id: str, task: dict) -> dict:
         """TASK-8.24：译文页——整篇译文与逐段对照数据一次带回。"""
-        manifest = self.controller.queue.get_manifest(task.get("task_id") or "")
+        manifest = self._get_manifest_safe(str(task.get("task_id") or ""))
         if not manifest or manifest.get("translation_status") != "done":
             return {"ok": False, "error": "该文本尚未完成翻译", "task_id": task_id}
         article = Path(str(manifest.get("translation_path") or "")).expanduser()
@@ -2585,7 +3101,14 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             "revision": None,
         }
 
-    def get_reader(self, task_id: str, tab: str = "final") -> dict:
+    def _get_manifest_safe(self, task_id: str) -> dict:
+        queue = getattr(self.controller, "queue", None)
+        if queue is None or not hasattr(queue, "get_manifest"):
+            return {}
+        raw = queue.get_manifest(str(task_id))
+        return raw if isinstance(raw, dict) else {}
+
+    def get_reader(self, task_id: str, tab: str = "final", full: bool = False, version_id: str = "") -> dict:
         with self._lock, self.controller.media_action_lock:
             if isinstance(task_id, str) and task_id.startswith("job:"):
                 bare_id = task_id[4:]
@@ -2601,15 +3124,50 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 return {"ok": False, "error": "任务不存在"}
             if tab == "translation":
                 return self._reader_translation(task_id, task)
+            manifest = self._get_manifest_safe(str(bare_id))
             if tab == "distill":
-                manifest = self.controller.queue.get_manifest(str(bare_id)) or {}
                 if manifest.get("distill_status") != "done":
                     return {"ok": False, "error": "该文本尚未生成精简稿", "task_id": task_id}
-                path_value = manifest.get("distill_path")
+                from app.distill_service import count_effective_chars, normalize_distill_versions
+                versions = normalize_distill_versions(manifest)
+                selected_entry = None
+                if version_id:
+                    selected_entry = next((v for v in versions if v.get("run_id") == version_id), None)
+                    if selected_entry is None:
+                        return {"ok": False, "task_id": task_id, "code": "version_missing",
+                                "error": "所选精简稿已不存在，请重新选择版本"}
+                if selected_entry is None and versions:
+                    selected_entry = versions[0]
+                path_value = selected_entry.get("path") if selected_entry else manifest.get("distill_path")
+                active_run_id = str((selected_entry or {}).get("run_id") or manifest.get("distill_run_id") or "")
+                public_versions = [
+                    {
+                        "run_id": v["run_id"],
+                        "mode": v["mode"],
+                        "target_chars": v["target_chars"],
+                        "actual_chars": v["actual_chars"],
+                        "profile": v["profile"],
+                        "instruction": v["instruction"],
+                        "created_at": v["created_at"],
+                        "active": v["run_id"] == active_run_id,
+                    }
+                    for v in versions
+                ]
+                raw_target_chars = (selected_entry or {}).get("target_chars") or manifest.get("distill_target_chars") or ""
+                try:
+                    safe_target_chars = str(max(0, int(raw_target_chars))) if str(raw_target_chars).strip() else ""
+                except (TypeError, ValueError):
+                    safe_target_chars = ""
                 distill_meta = {
-                    "distill_mode": str(manifest.get("distill_mode") or ""),
-                    "distill_target_chars": str(manifest.get("distill_target_chars") or ""),
-                    "distill_source_tab": str(manifest.get("distill_source_tab") or ""),
+                    "distill_mode": str((selected_entry or {}).get("mode") or manifest.get("distill_mode") or ""),
+                    "distill_target_chars": safe_target_chars,
+                    "distill_actual_chars": int((selected_entry or {}).get("actual_chars") or 0),
+                    "distill_profile": str((selected_entry or {}).get("profile") or manifest.get("distill_profile") or ""),
+                    "distill_instruction": str((selected_entry or {}).get("instruction") or manifest.get("distill_instruction") or ""),
+                    "distill_created_at": str((selected_entry or {}).get("created_at") or manifest.get("distill_created_at") or ""),
+                    "distill_run_id": active_run_id,
+                    "distill_source_tab": str((selected_entry or {}).get("source_tab") or manifest.get("distill_source_tab") or ""),
+                    "distill_versions": public_versions,
                 }
             else:
                 key = {"final": "final_path", "raw": "raw_path", "source": "source_path"}.get(tab, "final_path")
@@ -2642,9 +3200,18 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 text = raw_bytes.decode("utf-8", errors="replace")
             except (OSError, UnicodeError):
                 return {"ok": False, "error": "读取失败", "task_id": task_id}
+            if tab == "distill" and not distill_meta.get("distill_actual_chars"):
+                distill_meta["distill_actual_chars"] = count_effective_chars(text)
             encoded = text.encode("utf-8")
-            truncated = len(encoded) > 2_000_000
-            visible_text = encoded[:2_000_000].decode("utf-8", errors="ignore") if truncated else text
+            max_bytes = 20_000_000 if full else 2_000_000
+            truncated = len(encoded) > max_bytes
+            visible_text = encoded[:max_bytes].decode("utf-8", errors="ignore") if truncated else text
+            editable_limit = len(encoded) <= 2_000_000
+            rev_tab = f"distill:{version_id}" if (tab == "distill" and version_id) else tab
+            raw_vscore = manifest.get("verify_score")
+            verify_score = raw_vscore if isinstance(raw_vscore, int) and not isinstance(raw_vscore, bool) else 0
+            raw_vissues = manifest.get("verify_issues")
+            verify_issues = list(raw_vissues) if isinstance(raw_vissues, list) else []
             return {
                 "ok": True,
                 "task_id": task_id,
@@ -2655,22 +3222,35 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 "size": path.stat().st_size,
                 "tab": tab,
                 "truncated": truncated,
-                "revision": document_revision(str(bare_id), tab, raw_bytes) if not truncated else None,
+                "full_loaded": bool(full and not truncated),
+                "revision": document_revision(str(bare_id), rev_tab, raw_bytes) if editable_limit else None,
+                "verify_status": str(manifest.get("verify_status") or ""),
+                "verify_verdict": str(manifest.get("verify_verdict") or ""),
+                "verify_score": verify_score,
+                "verify_summary": str(manifest.get("verify_summary") or ""),
+                "verify_issues": verify_issues,
+                "verify_model": str(manifest.get("verify_model") or ""),
+                "verify_checked_at": str(manifest.get("verify_checked_at") or ""),
+                "verify_error": str(manifest.get("verify_error") or ""),
+                "asr_low_confidence": manifest.get("asr_low_confidence") is True,
                 **distill_meta,
             }
 
-    def update_reader_text(self, task_id: str, tab: str, text: str, expected_revision: str | None = None) -> dict:
+    def update_reader_text(
+        self, task_id: str, tab: str, text: str, expected_revision: str | None = None, version_id: str = "",
+    ) -> dict:
         """Save an edited Markdown asset after resolving the public task id."""
         with self._lock:
             bare_id = task_id[4:] if isinstance(task_id, str) and task_id.startswith("job:") else task_id
             try:
                 result = self.controller.update_document_text(
-                    str(bare_id), str(tab), text, expected_revision=expected_revision,
+                    str(bare_id), str(tab), text, expected_revision=expected_revision, version_id=str(version_id or ""),
                 )
             except Exception as exc:  # noqa: BLE001 - bridge returns user-safe errors
                 if hasattr(exc, "current_revision"):
                     return {"ok": False, "code": "revision_conflict", "error": "文本已被更新，草稿已保留；请重新读取后合并修改"}
                 return {"ok": False, "error": str(exc)}
+            self._invalidate_preview_cache(result.get("path"))
             return {"ok": True, **result}
 
     @staticmethod
@@ -2763,29 +3343,68 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         except ValueError:
             return False
 
-    def _document_preview(self, task: dict) -> str:
-        out_root = Path(self.controller.settings.get("output_dir", "")).expanduser().resolve()
+    def _document_preview(
+        self,
+        task: dict,
+        *,
+        out_root: Path | None = None,
+        out_root_is_dir: bool | None = None,
+        out_root_str: str | None = None,
+        file_stats: dict[str, tuple[str, os.stat_result] | None] | None = None,
+        strip_md=None,
+        cache_only: bool = False,
+    ) -> str:
+        if out_root is None:
+            raw_out = str(self.controller.settings.get("output_dir", "") or "")
+            out_root = Path(raw_out).expanduser().resolve() if raw_out else Path().resolve()
+        if out_root_is_dir is None:
+            out_root_is_dir = out_root.is_dir()
+        if out_root_str is None:
+            out_root_str = str(out_root)
+        job_out_dir = str(task.get("output_dir") or "")
+        job_id = str(task.get("id") or task.get("task_id") or "")
         for key in ("final_path", "raw_path"):
-            path_value = task.get(key)
-            if not path_value:
+            if file_stats is not None and key in file_stats:
+                stat_entry = file_stats[key]
+            else:
+                stat_entry = self._stat_regular_file(task.get(key))
+            if stat_entry is None:
                 continue
-            path = Path(path_value).expanduser()
-            if not path.is_file():
+            expanded, info = stat_entry
+            cache_key = (expanded, out_root_str, job_out_dir, job_id)
+            cached = self._doc_preview_cache.get(cache_key)
+            if cached is not None and cached[0] == info.st_size and cached[1] == info.st_mtime_ns:
+                if cached[2]:
+                    return cached[2]
                 continue
-            in_current_root = out_root.is_dir() and self._path_within(path, out_root)
-            in_recorded_dir = (path.suffix.lower() in {".md", ".txt"}
-                               and AppController.is_recorded_job_output(task, path))
-            if not (in_current_root or in_recorded_dir):
+            if cache_only:
                 continue
+            path = Path(expanded)
             try:
-                with path.open(encoding="utf-8", errors="replace") as handle:
-                    text = handle.read(4096)
+                in_current_root = out_root_is_dir and path.resolve().is_relative_to(out_root)
+            except (OSError, RuntimeError, ValueError):
+                in_current_root = False
+            if not in_current_root:
+                in_recorded_dir = (
+                    path.suffix.lower() in {".md", ".txt"}
+                    and AppController.is_recorded_job_output(task, path)
+                )
+                if not in_recorded_dir:
+                    continue
+            try:
+                with open(expanded, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read(1536)
             except OSError:
                 continue
             text = text.strip()
-            if text:
-                from app.ui.markdown_render import strip_markdown
-                return strip_markdown(text)[:64]
+            if strip_md is None:
+                from app.ui.markdown_render import strip_markdown as strip_md
+            preview = strip_md(text)[:160] if text else ""
+            if len(self._doc_preview_cache) >= 2048:
+                self._doc_preview_cache.pop(next(iter(self._doc_preview_cache)))
+            self._doc_preview_cache[cache_key] = (info.st_size, info.st_mtime_ns, preview)
+            if preview:
+                return preview
         return ""
 
     # ------------------------------------------------------------ settings
@@ -3315,6 +3934,80 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         with self._lock:
             return self.controller.cleanup_cache()
 
+    def get_storage_overview(self) -> dict:
+        """存储盘点与软件瘦身总览（只读）。"""
+        from engine.storage_slimmer import storage_overview
+
+        with self._lock:
+            return storage_overview(self.controller)
+
+    def list_cleanup_candidates(
+        self,
+        kind: str = "videos",
+        filter_mode: str = "all",
+        sort_by: str = "size_desc",
+        tag_filter: str = "",
+    ) -> dict:
+        """列出空间清理候选清单（托管下载视频或文稿）。"""
+        from engine.storage_slimmer import list_cleanup_candidates
+
+        with self._lock:
+            running_deint = getattr(self, "_deinterlace_active", None)
+            busy_media = frozenset(running_deint) if isinstance(running_deint, set) else frozenset()
+            return list_cleanup_candidates(
+                self.controller,
+                kind=str(kind or "videos"),
+                filter_mode=str(filter_mode or "all"),
+                sort_by=str(sort_by or "size_desc"),
+                tag_filter=str(tag_filter or ""),
+                busy_media_ids=busy_media,
+            )
+
+    def slim_storage(self, options: dict | None = None) -> dict:
+        """执行软件瘦身：清理选中的可再生缓存、压缩数据库或移除失效索引。"""
+        from engine.storage_slimmer import slim_storage
+
+        if options is not None and not isinstance(options, dict):
+            return {"ok": False, "error": "瘦身参数无效"}
+        with self._lock:
+            result = slim_storage(
+                self.controller,
+                options,
+                preview_server=self._media_preview,
+            )
+            self._cached_tasks_token = None
+            self._cached_all_tasks_token = None
+            self._cached_manifests_token = None
+            return result
+
+    def get_auto_cleanup_preview(self) -> dict:
+        """预览当前定时清理规则将会处理的旧文件与释放空间（只读）。"""
+        with self._lock:
+            return self.controller.storage_retention.preview(
+                self.controller, self.controller.settings,
+            )
+
+    def run_auto_cleanup_now(self) -> dict:
+        """立即执行一次当前配置的定时清理规则。"""
+        with self._lock:
+            settings_snapshot = dict(self.controller.settings)
+            preview_server = self._media_preview
+            running_deint = getattr(self, "_deinterlace_active", None)
+            busy_media = frozenset(running_deint) if isinstance(running_deint, set) else frozenset()
+        result = self.controller.storage_retention.run_if_due(
+            self.controller,
+            settings_snapshot,
+            force=True,
+            preview_server=preview_server,
+            busy_document_check=self.is_document_busy_for_deletion,
+            busy_media_ids=busy_media,
+        )
+        with self._lock:
+            self._cached_tasks_token = None
+            self._cached_all_tasks_token = None
+            self._cached_manifests_token = None
+        return result
+
     def set_native_theme(self, theme: str) -> dict:
         """前端主题切换后通知原生标题栏随主题变色。"""
         self._sync_native_theme(theme)
@@ -3451,7 +4144,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         api = provider() if callable(provider) else None
         return api if api is not None else None
 
-    def download_from_url(self, url: str, title: str = "", transcribe: bool = True) -> dict:
+    def download_from_url(self, url: str, title: str = "", transcribe: bool = True, quality: str = "") -> dict:
         """Submit an external video URL (bilibili / YouTube / douyin share link)
         to the local yt-dlp download rail. Requires the local API to be running,
         which also powers the browser extension.
@@ -3471,20 +4164,26 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         from engine.downloader import DownloadAdapterError, detect_platform, is_direct_media_url
         source_url = _extract_pasted_url(url)
         try:
+            selected_quality = str(quality or "").strip()
             if detect_platform(source_url) == "douyin" and not is_direct_media_url(source_url):
                 # The desktop WebView cannot read browser cookies. Ask the
                 # paired extension over its authenticated local socket so it
                 # reads a Douyin-only cookie set only for this click.
-                item = api.submit_douyin_link_from_desktop(
-                    source_url,
-                    title=str(title or "").strip()[:240],
-                    transcribe=bool(transcribe),
-                )
+                douyin_kwargs: dict = {
+                    "title": str(title or "").strip()[:240],
+                    "transcribe": bool(transcribe),
+                }
+                if selected_quality:
+                    douyin_kwargs["quality"] = selected_quality
+                item = api.submit_douyin_link_from_desktop(source_url, **douyin_kwargs)
             else:
+                dl_options: dict = {"transcribe_after_download": bool(transcribe)}
+                if selected_quality:
+                    dl_options["quality"] = selected_quality
                 item = api.coordinator.submit(
                     source_url,
                     title=str(title or "").strip()[:240],
-                    options={"transcribe_after_download": bool(transcribe)},
+                    options=dl_options,
                     mode="local",
                 )
             self._notify_work_enqueued("transcription" if transcribe else "download")
@@ -3704,11 +4403,74 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         play_notification_sound(kind, settings)
         return {"ok": True}
 
+    def _emit_notification(
+        self,
+        title: str,
+        message: str,
+        *,
+        kind: str = "postprocess",
+        task_id: str = "",
+        failed: bool = False,
+        target_view: str = "library",
+        target_tab: str = "",
+        system_category: str = "postprocess",
+    ) -> dict:
+        """Queue an actionable in-app notification and dispatch desktop alert if enabled."""
+        with self._lock:
+            settings = dict(self.controller.settings)
+        master_on = settings.get("task_notifications", True) is not False
+        cat_key = {
+            "download": "notify_on_download_complete",
+            "transcription": "notify_on_transcribe_complete",
+            "postprocess": "notify_on_postprocess_complete",
+        }.get(system_category, "notify_on_postprocess_complete")
+        category_on = settings.get(cat_key, True) is not False
+        delivered = False
+        if master_on and category_on:
+            if self._notifier is not None:
+                try:
+                    delivered = bool(self._notifier(str(title or ""), str(message or "")))
+                except Exception:
+                    delivered = False
+            if self._beeper is not None:
+                try:
+                    self._beeper("error" if failed else "success")
+                except Exception:
+                    pass
+        event = {
+            "title": str(title or "")[:80],
+            "message": str(message or "")[:200],
+            "delivered": delivered,
+            "external_muted": not (master_on and category_on),
+            "kind": kind,
+            "task_id": str(task_id or ""),
+            "task_kind": system_category,
+            "failed": bool(failed),
+            "target_view": str(target_view or ""),
+            "target_tab": str(target_tab or ""),
+        }
+        with self._lock:
+            self._pending_notifications.append(event)
+            self._pending_notifications[:] = self._pending_notifications[-24:]
+        window = self._window()
+        if window is not None:
+            threading.Thread(target=self.push_state, name="foilpage-notify-push", daemon=True).start()
+        return event
+
     def quit_app(self) -> None:
         self._on_quit()
 
     def push_state(self, notifications: list[dict] | None = None) -> None:
-        """Called by the UI timer to stream fresh state to the frontend."""
+        """Serialize timer and window-show pushes without blocking bridge callbacks."""
+        with self._push_lock:
+            self._push_state(notifications)
+
+    def _push_state(self, notifications: list[dict] | None) -> None:
+        # Keep undelivered events until WebView has accepted a push, including
+        # events posted while the window is still starting.
+        with self._lock:
+            if notifications:
+                self._pending_notifications = [*getattr(self, "_pending_notifications", []), *notifications][-24:]
         window = self._window()
         if window is None:
             return
@@ -3742,7 +4504,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 digest = hashlib.sha256(
                     json.dumps(state_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 ).hexdigest()
-                pending_notifications = notifications or []
+                pending_notifications = list(getattr(self, "_pending_notifications", ()))
                 if not pending_notifications and digest == getattr(self, "_last_push_digest", None):
                     return
                 payload = {
@@ -3751,11 +4513,16 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "ts": int(__import__("time").time() * 1000),
                 }
                 js = "window.__onState(" + json.dumps(payload, ensure_ascii=False) + ");"
-            window.evaluate_js(js)
-            with self._lock:
+                # Bootstrap may invalidate the digest while WebView delivers this push.
                 self._last_push_digest = digest
+            window.evaluate_js(js)
+            if pending_notifications:
+                delivered = {id(event) for event in pending_notifications}
+                with self._lock:
+                    self._pending_notifications = [
+                        event for event in self._pending_notifications if id(event) not in delivered
+                    ]
         except Exception:
             # Window may be tearing down; ignore transient pushes and force fresh push next time.
             with self._lock:
                 self._last_push_digest = None
-            pass

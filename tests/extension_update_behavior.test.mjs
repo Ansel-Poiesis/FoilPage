@@ -592,14 +592,14 @@ test('onInstalled update re-injects isolated scripts into open video tabs only a
   assert.equal(allFiles.includes('content-main.js'), false, 'MAIN-world hook must never be re-injected');
   assert.deepEqual(
     fixture.scriptingCalls.filter((c) => c.tabId === 11 && c.op === 'executeScript')[0].files,
-    ['ui-contract.js', 'content-bili.js'],
+    ['ui-contract.js', 'page-actions.js', 'content-bili.js'],
   );
   assert.deepEqual(
     fixture.scriptingCalls.filter((c) => c.tabId === 12 && c.op === 'executeScript')[0].files,
-    ['ui-contract.js', 'content-youtube.js'],
+    ['ui-contract.js', 'page-actions.js', 'content-youtube.js'],
   );
   assert.deepEqual(
     fixture.scriptingCalls.filter((c) => c.tabId === 13 && c.op === 'executeScript')[0].files,
-    ['douyin-hosts.js', 'content.js'],
+    ['douyin-hosts.js', 'page-actions.js', 'content.js'],
   );
 });

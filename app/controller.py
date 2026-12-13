@@ -3,19 +3,19 @@
 """UI-facing application service combining settings, media and queue stores."""
 from __future__ import annotations
 
-import threading
 import logging
-import stat
-import uuid
+import os
 import re
+import shutil
 import sqlite3
 import tempfile
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-import shutil
 
 from engine.media_store import ImportSummary, MediaStore, MediaStoreError, SCHEMA_VERSION as MEDIA_SCHEMA_VERSION
 from engine.download_store import DownloadStore, DownloadStoreError, SCHEMA_VERSION as DOWNLOAD_SCHEMA_VERSION
@@ -80,8 +80,10 @@ class AppController:
         self.product_events = ProductEvents(self.settings_store.base_dir / "product-notifications.json")
         from engine.video_catalog import VideoCatalog
         from engine.retention import FailedTaskRetention
+        from engine.storage_slimmer import StorageRetentionScheduler
         self.video_catalog = VideoCatalog(self.media)
         self.failed_task_retention = FailedTaskRetention(self.settings["database_path"])
+        self.storage_retention = StorageRetentionScheduler(self.settings_store.base_dir)
         self._work_enqueued_callback = None
         self._backfill_download_titles()
         self._recover_browser_downloads()
@@ -397,7 +399,7 @@ class AppController:
         with self._writable_action():
             return self.queue.set_tags(job_id, tags)
 
-    def _document_path(self, job_id: str, tab: str) -> Path:
+    def _document_path(self, job_id: str, tab: str, version_id: str = "") -> Path:
         if tab not in ("final", "raw", "distill"):
             raise ValueError("仅整理稿、原始转写和精简稿可以编辑")
         job = self.queue.get_job(job_id)
@@ -405,7 +407,21 @@ class AppController:
             raise QueueStateError("仅已完成任务可以编辑")
         if tab == "distill":
             manifest = self.queue.get_manifest(job_id) or {}
-            value = manifest.get("distill_path") if manifest.get("distill_status") == "done" else None
+            value = None
+            if manifest.get("distill_status") == "done":
+                from app.distill_service import normalize_distill_versions
+                versions = normalize_distill_versions(manifest)
+                if version_id:
+                    for entry in versions:
+                        if entry.get("run_id") == version_id:
+                            value = entry.get("path")
+                            break
+                    if not value:
+                        raise DocumentUnavailableError("所选精简稿已不存在，请重新选择版本")
+                else:
+                    value = manifest.get("distill_path")
+                    if (not value or not Path(str(value)).expanduser().is_file()) and versions:
+                        value = versions[0].get("path")
         else:
             value = job.get("final_path" if tab == "final" else "raw_path")
         if not value or not self.settings.get("output_dir"):
@@ -416,17 +432,18 @@ class AppController:
             raise DocumentUnavailableError("文本文件不可用")
         return path
 
-    def read_document_text(self, job_id: str, tab: str = "final") -> dict:
+    def read_document_text(self, job_id: str, tab: str = "final", *, version_id: str = "") -> dict:
         """Read a registered completed asset with the revision used by all editors."""
         with self.media_action_lock:
-            path = self._document_path(job_id, tab)
+            path = self._document_path(job_id, tab, version_id=version_id)
             with path.open("rb") as stream:
                 encoded = stream.read(AGENT_MAX_TEXT_BYTES + 1)
             if len(encoded) > AGENT_MAX_TEXT_BYTES:
                 raise DocumentTooLargeError("文本过大，无法在应用内读取")
             text = encoded.decode("utf-8")
+            rev_tab = f"{tab}:{version_id}" if (tab == "distill" and version_id) else tab
             return {"path": str(path), "size": len(encoded), "text": text,
-                    "tab": tab, "revision": document_revision(job_id, tab, encoded)}
+                    "tab": tab, "revision": document_revision(job_id, rev_tab, encoded)}
 
     def read_document_metadata(self, job_id: str) -> dict:
         with self.media_action_lock:
@@ -445,7 +462,7 @@ class AppController:
             )
 
     def update_document_text(
-        self, job_id: str, tab: str, text: str, *, expected_revision: str | None = None,
+        self, job_id: str, tab: str, text: str, *, expected_revision: str | None = None, version_id: str = "",
     ) -> dict:
         """Atomically update a completed Markdown asset owned by the output folder."""
         if tab not in ("final", "raw", "distill"):
@@ -460,14 +477,35 @@ class AppController:
         ):
             raise ValueError("文稿版本无效")
         with self._writable_action():
-            path = self._document_path(job_id, tab)
+            path = self._document_path(job_id, tab, version_id=version_id)
             if expected_revision is not None:
-                current = self.read_document_text(job_id, tab)
+                current = self.read_document_text(job_id, tab, version_id=version_id)
                 if current["revision"] != expected_revision:
                     raise DocumentRevisionConflict(current["revision"])
             self._atomic_write_text(path, text)
+            if tab == "distill":
+                manifest = self.queue.get_manifest(job_id)
+                if isinstance(manifest, dict):
+                    from app.distill_service import count_effective_chars
+                    new_chars = count_effective_chars(text)
+                    target_norm = os.path.normcase(os.path.abspath(str(path)))
+                    versions = manifest.get("distill_versions")
+                    updated_manifest = False
+                    if isinstance(versions, list):
+                        for entry in versions:
+                            if not isinstance(entry, dict):
+                                continue
+                            entry_match = (
+                                (version_id and entry.get("run_id") == version_id)
+                                or (entry.get("path") and os.path.normcase(os.path.abspath(os.path.expanduser(str(entry["path"])))) == target_norm)
+                            )
+                            if entry_match:
+                                entry["actual_chars"] = new_chars
+                                updated_manifest = True
+                    if updated_manifest:
+                        self.queue.replace_manifest(manifest)
             # Hash the committed bytes: Windows text mode may normalize CRLF.
-            committed = self.read_document_text(job_id, tab)
+            committed = self.read_document_text(job_id, tab, version_id=version_id)
             return {"path": str(path), "size": committed["size"], "revision": committed["revision"]}
 
     @staticmethod
@@ -493,45 +531,120 @@ class AppController:
         except ValueError:
             return False
 
-    def _safe_remove_downloaded_source(self, path_value: object) -> None:
-        """删除 FoilPage 下载目录内的源文件副本；用户自有文件绝不删除。
+    @staticmethod
+    def _has_reparse_between(path: Path, root: Path) -> bool:
+        from engine.trash import is_reparse_or_symlink
+
+        resolved_root = root.resolve()
+        cursor = path
+        seen: set[str] = set()
+        while True:
+            key = os.path.normcase(str(cursor))
+            if key in seen:
+                break
+            seen.add(key)
+            if is_reparse_or_symlink(cursor):
+                return True
+            try:
+                if cursor.resolve() == resolved_root:
+                    break
+            except OSError:
+                return True
+            parent = cursor.parent
+            if parent == cursor:
+                break
+            cursor = parent
+        return False
+
+    def _safe_remove_downloaded_source(
+        self,
+        path_value: object,
+        *,
+        download_root: Path | None = None,
+        exclude_job_id: str | None = None,
+        exclude_download_id: str | None = None,
+        is_cover: bool = False,
+    ) -> bool:
+        """删除 FoilPage 托管下载目录内的源文件副本；外部导入与共享引用文件绝不删除。
 
         图集任务的产物是任务子目录（TASK-8.18），同样只在下载目录内整目录移除。
         """
         if not path_value:
-            return
-        try:
-            path = Path(str(path_value)).expanduser().resolve()
-            root = Path(self.settings.get("download_dir", "")).expanduser().resolve()
-            if self._is_within(path, root) and path != root:
-                if path.is_dir():
-                    shutil.rmtree(path, ignore_errors=True)
-                elif path.is_file():
-                    path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            return True
+        from engine.trash import remove_path
 
-    def _purge_job_output_dir(self, job: dict) -> None:
+        recycle = bool(self.settings.get("delete_to_recycle_bin", True))
+        try:
+            raw_path = Path(str(path_value)).expanduser().absolute()
+            root = (download_root if download_root is not None else Path(self.settings.get("download_dir", "")).expanduser()).resolve()
+            if self._has_reparse_between(raw_path, root):
+                return True
+            path = raw_path.resolve()
+            if not (self._is_within(path, root) and path != root):
+                return True  # Not inside managed download root.
+            if not (path.is_dir() or path.is_file()):
+                return True
+            if not is_cover:
+                target_norm = os.path.normcase(str(path))
+                for job in self.queue.list_jobs():
+                    if exclude_job_id and job.get("id") == exclude_job_id:
+                        continue
+                    sp = job.get("source_path")
+                    if sp and os.path.normcase(str(Path(str(sp)).expanduser().resolve())) == target_norm:
+                        return True  # Still referenced by another job.
+                for dl in self.downloads.list(limit=None):
+                    dp = dl.get("downloaded_path")
+                    if dp and os.path.normcase(str(Path(str(dp)).expanduser().resolve())) == target_norm:
+                        if exclude_download_id and dl.get("id") == exclude_download_id:
+                            continue
+                        if exclude_job_id and dl.get("job_id") == exclude_job_id:
+                            continue
+                        return True  # Still referenced by another download record.
+            return remove_path(path, use_recycle_bin=recycle)
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def _purge_job_output_dir(self, job: dict) -> bool:
         """删除该任务在输出根下的产物文件夹（raw / final / manifest json / 文章）。
 
         job.output_dir 记录的是输出根目录，实际产物位于 ``<output_dir>/<job_id>``；
         只删除该 job 自己的子目录，绝不触碰输出根或其他任务。
         """
-        output_dir = job.get("output_dir") or ""
-        job_id = job.get("id") or ""
-        if output_dir and job_id:
-            try:
-                out_root = Path(str(output_dir)).expanduser().resolve()
-                target = (out_root / str(job_id)).resolve()
-                if target != out_root and self._is_within(target, out_root):
-                    shutil.rmtree(target, ignore_errors=True)
-            except OSError:
-                pass
+        from engine.trash import remove_path
 
-    def _purge_job_files(self, job: dict) -> None:
-        """删除任务产物文件夹与下载目录内的源文件（彻底清理）。"""
-        self._purge_job_output_dir(job)
-        self._safe_remove_downloaded_source(job.get("source_path"))
+        try:
+            target = self._job_output_directory(job)
+            return not target.exists() or remove_path(
+                target, use_recycle_bin=bool(self.settings.get("delete_to_recycle_bin", True)),
+            )
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    def _purge_job_files(self, job: dict, *, download_root: Path | None = None) -> bool:
+        # Remove regenerable/derived outputs first so a locked output dir never orphans a deleted video.
+        if not self._purge_job_output_dir(job):
+            return False
+        return self._safe_remove_downloaded_source(
+            job.get("source_path"),
+            download_root=download_root,
+            exclude_job_id=job.get("id"),
+        )
+
+    def _purge_download_files(self, download: dict, download_root: Path) -> bool:
+        # Remove regenerable cover thumbnail first so a cover lock never leaves the main video deleted.
+        if not self._safe_remove_downloaded_source(
+            download.get("cover_path"),
+            download_root=download_root,
+            exclude_download_id=download.get("id"),
+            is_cover=True,
+        ):
+            return False
+        return self._safe_remove_downloaded_source(
+            download.get("downloaded_path"),
+            download_root=download_root,
+            exclude_download_id=download.get("id"),
+            exclude_job_id=download.get("job_id"),
+        )
 
     def purge_orphan_output(self, path_value: object) -> bool:
         with self._writable_action():
@@ -568,10 +681,25 @@ class AppController:
             for item in log_dir.iterdir():
                 if item.is_file() and re.fullmatch(r".+\.log\.\d+", item.name):
                     candidates.append(item)
+        from engine.trash import is_reparse_or_symlink
+
         fresh: list[Path] = []
         for item in candidates:
+            if is_reparse_or_symlink(item):
+                continue
             try:
-                if (now - item.stat().st_mtime) < 3600:
+                latest_mtime = item.stat().st_mtime
+                if item.is_dir():
+                    for child in item.rglob("*"):
+                        if is_reparse_or_symlink(child):
+                            continue
+                        try:
+                            cm = child.stat().st_mtime
+                            if cm > latest_mtime:
+                                latest_mtime = cm
+                        except OSError:
+                            continue
+                if (now - latest_mtime) < 3600:
                     continue
             except OSError:
                 continue
@@ -624,17 +752,26 @@ class AppController:
                     continue
             return {"ok": True, "freed_bytes": freed, "removed": removed}
 
-    def delete_texts(self, job_ids: list[str], *, force: bool = True) -> list[str]:
+    def delete_texts(self, job_ids: list[str], *, force: bool = True, older_than: float | None = None) -> list[str]:
         """删除文本和过程文件，保留任务、数据库 manifest、媒体及下载登记。
 
         ``force`` remains accepted for existing callers, but never bypasses
         the active-worker guard for text-only deletion.
         """
+        def remove_files(job, manifest):
+            # Recheck the latest committed revision inside the queue's writer transaction.
+            if older_than is not None:
+                from engine.storage_slimmer import document_modified_at
+
+                if document_modified_at(job, manifest) > older_than:
+                    raise QueueStateError("文稿已有更新，已跳过自动清理")
+            return self._remove_job_text_outputs(job, manifest)
+
         deleted: list[str] = []
         with self._writable_action():
             for job_id in dict.fromkeys(job_ids):
                 try:
-                    if self.queue.clear_text_outputs(job_id, remove_files=self._remove_job_text_outputs):
+                    if self.queue.clear_text_outputs(job_id, remove_files=remove_files):
                         deleted.append(job_id)
                 except (QueueStoreError, OSError, ValueError):
                     continue
@@ -725,6 +862,9 @@ class AppController:
             ):
                 if manifest.get(key):
                     assets.add(owned_file(manifest[key], extensions))
+            for entry in manifest.get("distill_versions") or ():
+                if isinstance(entry, dict) and entry.get("path"):
+                    assets.add(owned_file(entry["path"], {".md"}))
 
         for stem in raw_stems or final_stems:
             for suffix in (".srt", ".vtt"):
@@ -762,8 +902,23 @@ class AppController:
     @contextmanager
     def _stage_library_removal(self, job_id: str, job_dir: Path, assets: set[Path]):
         """Restore staged files if the database or an earlier move fails."""
+        import stat as _stat
+        from engine.trash import remove_path
+
+        recycle = bool(self.settings.get("delete_to_recycle_bin", True))
         stages: dict[Path, Path] = {}
         moved: list[tuple[Path, Path]] = []
+
+        def _force_unlink_staged(staged_file: Path) -> None:
+            try:
+                staged_file.unlink(missing_ok=True)
+            except PermissionError:
+                try:
+                    os.chmod(staged_file, _stat.S_IWRITE)
+                except OSError:
+                    pass
+                staged_file.unlink(missing_ok=True)
+
         try:
             for path in sorted(assets):
                 if path.parent not in stages:
@@ -771,12 +926,37 @@ class AppController:
                 backup = stages[path.parent] / path.name
                 path.replace(backup)
                 moved.append((path, backup))
+            if recycle:
+                # Retain a rollback backup until SQLite commits. Small text/metadata files use
+                # an independent copy so rollback never leaves a shared-inode ghost in $Recycle.Bin
+                # and exFAT/FAT32 volumes without hardlink support work cleanly.
+                for path, backup in moved:
+                    if path.suffix.lower() == ".tmp":
+                        continue
+                    size_bytes = backup.stat().st_size
+                    if size_bytes <= 16 * 1024 * 1024:
+                        shutil.copy2(backup, path)
+                    else:
+                        try:
+                            path.hardlink_to(backup)
+                        except OSError:
+                            shutil.copy2(backup, path)
+                    if not remove_path(path, use_recycle_bin=True):
+                        raise OSError("无法移入回收站")
             yield
         except BaseException:
             failed = []
             for path, backup in reversed(moved):
                 try:
-                    backup.replace(path)
+                    if path.exists():
+                        if path.samefile(backup):
+                            _force_unlink_staged(backup)
+                        else:
+                            # Recycled copy failed before removal left an independent copy at path.
+                            _force_unlink_staged(path)
+                            backup.replace(path)
+                    else:
+                        backup.replace(path)
                 except OSError:
                     failed.append(path.name)
             if failed:
@@ -789,14 +969,7 @@ class AppController:
             for stage in stages.values():
                 try:
                     for backup in stage.iterdir():
-                        try:
-                            backup.unlink(missing_ok=True)
-                        except PermissionError:
-                            attributes = getattr(backup.stat(), "st_file_attributes", 0)
-                            if not (attributes & stat.FILE_ATTRIBUTE_READONLY) or backup.stat().st_nlink != 1:
-                                raise
-                            backup.chmod(stat.S_IWRITE)
-                            backup.unlink(missing_ok=True)
+                        _force_unlink_staged(backup)
                     stage.rmdir()
                 except OSError:
                     # This name distinguishes committed debris from a failed rollback.
@@ -840,9 +1013,12 @@ class AppController:
                 for row in db.execute("SELECT id, downloaded_path, cover_path FROM download_jobs WHERE media_id=?",
                                       (media["id"],)).fetchall():
                     if row["downloaded_path"] and _source_paths_equivalent(row["downloaded_path"], job["source_path"]):
-                        cover = Path(row["cover_path"]).expanduser().absolute() if row["cover_path"] else None
+                        cover_removed = bool(
+                            row["cover_path"]
+                            and any(_source_paths_equivalent(row["cover_path"], str(owned)) for owned in owned_files)
+                        )
                         db.execute("UPDATE download_jobs SET media_id=NULL, downloaded_path=NULL, cover_path=? WHERE id=?",
-                                   (None if cover in owned_files else row["cover_path"], row["id"]))
+                                   (None if cover_removed else row["cover_path"], row["id"]))
                     else:
                         db.execute("UPDATE download_jobs SET media_id=NULL WHERE id=?", (row["id"],))
             if remove_record:
@@ -852,33 +1028,64 @@ class AppController:
                     ):
                         db.execute("UPDATE download_jobs SET job_id=? WHERE id=?", (shared_job, row["id"]))
                         continue
-                    db.execute(
-                        """INSERT OR IGNORE INTO cancelled_download_requests(client_request_id)
-                           SELECT client_request_id FROM download_requests WHERE download_id=?""",
-                        (row["id"],),
-                    )
                     db.execute("DELETE FROM download_jobs WHERE id=?", (row["id"],))
             yield
 
-    def is_managed_download(self, path: Path, media, row: dict) -> bool:
+    def is_managed_download(
+        self, path: Path, media, row: dict, *,
+        resolved_roots: tuple[Path, ...] | None = None,
+        path_resolved: Path | None = None,
+        root_cache: dict[str, Path] | None = None,
+    ) -> bool:
         """Check that a download registration still owns this exact local media path."""
         if row.get("media_id") != media["id"] or not row.get("downloaded_path"):
             return False
-        registered = Path(row["downloaded_path"]).expanduser().absolute()
-        if registered != path or path.is_symlink() or path.resolve() != path:
-            return False
         options = row.get("options") or {}
-        roots = [Path(self.settings["download_dir"]), Path(self.settings_store.base_dir) / "downloads"]
-        if options.get("managed_download_root"):
-            roots.append(Path(options["managed_download_root"]))
-        if options.get("mode") == "browser" and path.parent.name == "FoilPage":
-            roots.append(path.parent)
         expected = options.get("download_content_sha256") or media.get("original_content_sha256")
-        return bool(expected and expected == media["content_sha256"]
-                    and any(root.expanduser().resolve() in path.parents for root in roots))
+        if not (expected and expected == media["content_sha256"]):
+            return False
+        registered = Path(row["downloaded_path"]).expanduser().absolute()
+        if registered != path:
+            return False
+        if path_resolved is None:
+            if path.is_symlink() or path.resolve() != path:
+                return False
+        elif path_resolved != path:
+            return False
+        roots: list[Path] = (
+            list(resolved_roots)
+            if resolved_roots is not None
+            else [
+                Path(self.settings["download_dir"]).expanduser().resolve(),
+                (Path(self.settings_store.base_dir) / "downloads").expanduser().resolve(),
+            ]
+        )
+        raw_managed = options.get("managed_download_root")
+        if raw_managed:
+            key = str(raw_managed)
+            if root_cache is not None:
+                resolved = root_cache.get(key)
+                if resolved is None:
+                    resolved = Path(key).expanduser().resolve()
+                    root_cache[key] = resolved
+                roots.append(resolved)
+            else:
+                roots.append(Path(key).expanduser().resolve())
+        if options.get("mode") == "browser" and path.parent.name == "FoilPage":
+            parent_key = str(path.parent)
+            if root_cache is not None:
+                resolved_parent = root_cache.get(parent_key)
+                if resolved_parent is None:
+                    resolved_parent = path.parent.expanduser().resolve()
+                    root_cache[parent_key] = resolved_parent
+                roots.append(resolved_parent)
+            else:
+                roots.append(path.parent.expanduser().resolve())
+        parents = path.parents
+        return any(root in parents for root in roots)
 
     def _library_media_to_remove(self, db, job: dict):
-        from engine.media_store import _sha256
+        from engine.media_store import media_file_matches_record
 
         source = Path(job["source_path"]).expanduser().absolute()
         rows = [DownloadStore._from_row(row) for row in db.execute("SELECT * FROM download_jobs")]
@@ -901,15 +1108,17 @@ class AppController:
             if not row.get("media_id"):
                 continue
             media = db.execute("SELECT * FROM media WHERE id=?", (row["media_id"],)).fetchone()
-            if (media is None or not _source_paths_equivalent(media["source_path"], str(source))
-                    or not self.is_managed_download(source, dict(media), row)):
+            media_dict = dict(media) if media is not None else None
+            if (media_dict is None or not _source_paths_equivalent(media_dict["source_path"], str(source))
+                    or not self.is_managed_download(source, media_dict, row)):
                 continue
-            if source.exists() and (not source.is_file() or _sha256(source) != media["content_sha256"]):
+            if source.exists() and (not source.is_file() or not media_file_matches_record(source, media_dict)):
                 continue
             cover = source.with_suffix(".jpg")
             owned_files = {source} if source.is_file() else set()
-            if (row.get("cover_path") and Path(row["cover_path"]).expanduser().absolute() == cover
-                    and cover.is_file() and not cover.is_symlink() and cover.resolve() == cover):
+            from engine.trash import is_reparse_or_symlink
+            if (row.get("cover_path") and _source_paths_equivalent(row["cover_path"], str(cover))
+                    and cover.is_file() and not is_reparse_or_symlink(cover)):
                 owned_files.add(cover)
             return related, media, owned_files, None
         return related, None, set(), None
@@ -920,13 +1129,16 @@ class AppController:
             return self._delete_files_locked(job_ids)
 
     def _delete_files_locked(self, job_ids: list[str]) -> list[str]:
+        download_root = Path(self.settings.get("download_dir", "")).expanduser().resolve()
         purged: list[str] = []
         for job_id in job_ids:
             job = self.queue.get_job(job_id)
             if job is None:
                 continue
-            self._purge_job_files(job)
-            purged.append(job_id)
+            if job["status"] in {"done", "failed", "cancelled"}:
+                purged.extend(self.delete_library_items([job_id], remove_records=False))
+            elif self._purge_job_files(job, download_root=download_root):
+                purged.append(job_id)
         return purged
 
     def delete_tasks(self, job_ids: list[str], *, force: bool = True) -> list[str]:
@@ -935,13 +1147,18 @@ class AppController:
             return self._delete_tasks_locked(job_ids, force=force)
 
     def _delete_tasks_locked(self, job_ids: list[str], *, force: bool = True) -> list[str]:
+        download_root = Path(self.settings.get("download_dir", "")).expanduser().resolve()
         deleted: list[str] = []
-        for job_id in job_ids:
+        for job_id in dict.fromkeys(job_ids):
             try:
                 job = self.queue.get_job(job_id)
-                if self.queue.delete_job(job_id, force=force):
-                    if job is not None:
-                        self._purge_job_files(job)
+                if job is None:
+                    continue
+                if job["status"] in {"done", "failed", "cancelled"}:
+                    # Reuse the transactional library removal for completed assets.
+                    deleted.extend(self.delete_library_items([job_id], remove_records=True))
+                    continue
+                if force and self._purge_job_files(job, download_root=download_root) and self.queue.delete_job(job_id, force=True):
                     deleted.append(job_id)
             except QueueStoreError:
                 continue
@@ -951,9 +1168,8 @@ class AppController:
             for download in self.downloads.list(limit=None):
                 if download.get("job_id") in removed_ids:
                     try:
-                        self.downloads.delete(download["id"], force=True)
-                        self._safe_remove_downloaded_source(download.get("downloaded_path"))
-                        self._safe_remove_downloaded_source(download.get("cover_path"))
+                        if self._purge_download_files(download, download_root):
+                            self.downloads.delete(download["id"], force=True)
                     except Exception:
                         continue
         return deleted
@@ -961,14 +1177,14 @@ class AppController:
     def delete_download_tasks(self, download_ids: list[str], *, force: bool = True) -> list[str]:
         """删除下载任务记录，并连同 FoilPage 下载目录内的文件一并移除。"""
         with self._writable_action():
+            download_root = Path(self.settings.get("download_dir", "")).expanduser().resolve()
             deleted: list[str] = []
             for download_id in download_ids:
                 try:
                     download = self.downloads.get(download_id)
-                    if self.downloads.delete(download_id, force=force):
-                        if download is not None:
-                            self._safe_remove_downloaded_source(download.get("downloaded_path"))
-                            self._safe_remove_downloaded_source(download.get("cover_path"))
+                    if not download or not force and download["status"] not in {"done", "failed", "cancelled"}:
+                        continue
+                    if self._purge_download_files(download, download_root) and self.downloads.delete(download_id, force=force):
                         deleted.append(download_id)
                 except Exception:
                     continue
@@ -977,17 +1193,274 @@ class AppController:
     def delete_download_files(self, download_ids: list[str]) -> list[str]:
         """仅删除下载文件（视频），保留下载记录。"""
         with self._writable_action():
+            download_root = Path(self.settings.get("download_dir", "")).expanduser().resolve()
             purged: list[str] = []
             for download_id in download_ids:
                 try:
                     download = self.downloads.get(download_id)
-                    if download is not None:
-                        self._safe_remove_downloaded_source(download.get("downloaded_path"))
-                        self._safe_remove_downloaded_source(download.get("cover_path"))
+                    if download is not None and self._purge_download_files(download, download_root):
                         purged.append(download_id)
                 except Exception:
                     continue
             return purged
+
+    def remove_missing_video_records(self) -> int:
+        """Remove stale missing video records from media index while keeping jobs and texts."""
+        with self._writable_action():
+            videos = self.media.list_media(media_type="video")
+            grouped = self.downloads.by_media(item["id"] for item in videos)
+            active_sources = {
+                os.path.normcase(os.path.abspath(os.path.expanduser(str(job["source_path"]))))
+                for job in self.queue.list_jobs()
+                if job.get("status") in ("queued", "running", "retryable") and job.get("source_path")
+            }
+            for ap in self.downloads.active_paths():
+                active_sources.add(os.path.normcase(os.path.abspath(os.path.expanduser(str(ap)))))
+            removed = 0
+            terminal = {"done", "failed", "cancelled"}
+            for item in videos:
+                source = Path(item["source_path"]).expanduser().absolute()
+                if source.is_file() or os.path.normcase(str(source)) in active_sources:
+                    continue
+                related = grouped.get(item["id"], [])
+                if any(row.get("status") not in terminal for row in related):
+                    continue
+                try:
+                    self.media.delete_media(item["id"])
+                except (OSError, ValueError, MediaStoreError):
+                    continue
+                removed += 1
+                for row in related:
+                    try:
+                        self.downloads.transition(
+                            row["id"], row["status"],
+                            media_id=None,
+                            downloaded_path=row.get("downloaded_path"),
+                            options={**row["options"], "video_library_removed": True},
+                        )
+                    except Exception:
+                        continue
+            return removed
+
+    def delete_task_videos_only(
+        self,
+        job_ids: list[str],
+        download_ids: list[str] | None = None,
+        *,
+        busy_media_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> dict:
+        """Delete only FoilPage-managed video/audio files for selected tasks while keeping jobs and texts."""
+        from engine.media_store import media_file_matches_record
+        from engine.trash import is_reparse_or_symlink, remove_path
+
+        recycle = bool(self.settings.get("delete_to_recycle_bin", True))
+        terminal = {"done", "failed", "cancelled"}
+        removed_ids: list[str] = []
+        skipped = 0
+        freed_bytes = 0
+        recycled = 0
+        with self._writable_action():
+            all_jobs = self.queue.list_jobs()
+            active_sources = {
+                os.path.normcase(os.path.abspath(os.path.expanduser(str(j["source_path"]))))
+                for j in all_jobs
+                if j.get("status") in ("queued", "running", "retryable") and j.get("source_path")
+            }
+            for ap in self.downloads.active_paths():
+                active_sources.add(os.path.normcase(os.path.abspath(os.path.expanduser(str(ap)))))
+            all_downloads = self.downloads.list(limit=None)
+            resolved_roots = (
+                Path(self.settings["download_dir"]).expanduser().resolve(),
+                (Path(self.settings_store.base_dir) / "downloads").expanduser().resolve(),
+            )
+            root_cache: dict[str, Path] = {}
+            by_job = {j["id"]: j for j in all_jobs}
+            by_dl = {d["id"]: d for d in all_downloads}
+            dls_by_job: dict[str, list[dict]] = {}
+            dls_by_media: dict[str, list[dict]] = {}
+            for d in all_downloads:
+                if d.get("job_id"):
+                    dls_by_job.setdefault(d["job_id"], []).append(d)
+                if d.get("media_id"):
+                    dls_by_media.setdefault(d["media_id"], []).append(d)
+
+            def _remove_managed_for_media(media_id: str, fallback_rows: list[dict], task_key: str) -> bool:
+                nonlocal freed_bytes, recycled
+                if media_id in busy_media_ids:
+                    return False
+                try:
+                    media = self.media.get_media(media_id)
+                except MediaStoreError:
+                    return False
+                # Always inspect EVERY download row referencing this media_id so active downloads
+                # or sibling records are never missed or left dangling.
+                related_rows = dls_by_media.get(media_id) or fallback_rows
+                source_path = Path(media["source_path"]).expanduser().absolute()
+                if os.path.normcase(str(source_path)) in active_sources:
+                    return False
+                if any(r.get("status") not in terminal for r in related_rows):
+                    return False
+                if not source_path.is_file() or is_reparse_or_symlink(source_path):
+                    return False
+                try:
+                    resolved = source_path.resolve()
+                except OSError:
+                    return False
+                if resolved != source_path:
+                    return False
+                owned = any(
+                    self.is_managed_download(
+                        source_path, media, row,
+                        resolved_roots=resolved_roots,
+                        path_resolved=resolved,
+                        root_cache=root_cache,
+                    )
+                    for row in related_rows
+                )
+                if not owned or not media_file_matches_record(source_path, media):
+                    return False
+                size = source_path.stat().st_size
+                if not remove_path(source_path, use_recycle_bin=recycle):
+                    return False
+                self.media.delete_media(media["id"])
+                for row in related_rows:
+                    try:
+                        self.downloads.transition(
+                            row["id"], row["status"],
+                            media_id=None, downloaded_path=None,
+                            options={**row["options"], "video_library_removed": True},
+                        )
+                    except Exception:
+                        continue
+                if recycle:
+                    recycled += 1
+                else:
+                    freed_bytes += size
+                removed_ids.append(task_key)
+                return True
+
+            seen_media: set[str] = set()
+            for jid in dict.fromkeys(job_ids or ()):
+                job = by_job.get(jid)
+                if job is None or job.get("status") not in terminal:
+                    skipped += 1
+                    continue
+                related = dls_by_job.get(jid, [])
+                media_id = next((r.get("media_id") for r in related if r.get("media_id")), None)
+                if not media_id:
+                    norm = os.path.normcase(os.path.abspath(os.path.expanduser(str(job["source_path"]))))
+                    for d in all_downloads:
+                        if d.get("media_id") and d.get("downloaded_path"):
+                            if os.path.normcase(os.path.abspath(os.path.expanduser(str(d["downloaded_path"])))) == norm:
+                                media_id = d["media_id"]
+                                related = dls_by_media.get(media_id, [d])
+                                break
+                if not media_id or media_id in seen_media:
+                    skipped += 1
+                    continue
+                if _remove_managed_for_media(media_id, related, f"job:{jid}"):
+                    seen_media.add(media_id)
+                else:
+                    skipped += 1
+
+            for did in dict.fromkeys(download_ids or ()):
+                dl = by_dl.get(did)
+                if dl is None or dl.get("status") not in terminal:
+                    skipped += 1
+                    continue
+                media_id = dl.get("media_id")
+                if not media_id or media_id in seen_media:
+                    skipped += 1
+                    continue
+                if _remove_managed_for_media(media_id, dls_by_media.get(media_id, [dl]), f"dl:{did}"):
+                    seen_media.add(media_id)
+                else:
+                    skipped += 1
+
+        return {
+            "ok": True,
+            "removed": removed_ids,
+            "skipped": skipped,
+            "recycled": recycled,
+            "freed_bytes": freed_bytes,
+        }
+
+    def clean_failed_and_cancelled_tasks(self) -> dict:
+        """Remove all terminal failed/cancelled transcription jobs and standalone downloads."""
+        with self._writable_action():
+            all_jobs = self.queue.list_jobs()
+            failed_job_ids = [j["id"] for j in all_jobs if j.get("status") in ("failed", "cancelled")]
+            # Settings promises a records-only cleanup. Never invoke the task
+            # purge path, even if the source happens to be in the downloads folder.
+            removed_jobs: list[str] = []
+            for jid in failed_job_ids:
+                try:
+                    if self.queue.delete_job(jid, force=False):
+                        removed_jobs.append(jid)
+                except QueueStoreError:
+                    continue
+            # Recompute surviving job IDs AFTER removing failed jobs so downloads linked
+            # only to just-deleted failed jobs are cleaned in the same pass instead of resurrecting.
+            surviving_jobs = {j["id"] for j in all_jobs} - set(removed_jobs)
+            all_dls = self.downloads.list(limit=None)
+            failed_dl_ids = [
+                d["id"] for d in all_dls
+                if d.get("job_id") not in surviving_jobs and d.get("status") in ("failed", "cancelled")
+            ]
+            removed_dls: list[str] = []
+            for did in failed_dl_ids:
+                try:
+                    if self.downloads.delete(did, force=False):
+                        removed_dls.append(did)
+                except DownloadStoreError:
+                    continue
+            return {
+                "ok": True,
+                "removed": len(removed_jobs) + len(removed_dls),
+                "removed_jobs": len(removed_jobs),
+                "removed_downloads": len(removed_dls),
+            }
+
+    def clean_empty_shell_jobs(self) -> int:
+        """Remove completed jobs whose generated text files no longer exist on disk."""
+        with self._writable_action():
+            configured_out = Path(str(self.settings.get("output_dir") or "")).expanduser()
+            # Never wipe library records when an external/removable output_dir is offline.
+            if not configured_out.is_dir():
+                return 0
+            jobs = self.queue.list_jobs()
+            manifests = self.queue.list_manifests()
+            dir_cache: dict[str, bool] = {}
+            removed = 0
+            for job in jobs:
+                if job.get("status") != "done":
+                    continue
+                job_out = str(job.get("output_dir") or "").strip()
+                if job_out:
+                    out_root_ok = dir_cache.get(job_out)
+                    if out_root_ok is None:
+                        out_root_ok = Path(job_out).expanduser().is_dir()
+                        dir_cache[job_out] = out_root_ok
+                    if not out_root_ok:
+                        continue
+                manifest = manifests.get(job["id"]) or {}
+                candidate_paths: list[str] = []
+                for record in (job, manifest):
+                    for key in ("final_path", "raw_path", "distill_path", "translation_path"):
+                        val = record.get(key)
+                        if isinstance(val, str) and val.strip():
+                            candidate_paths.append(val)
+                for entry in manifest.get("distill_versions") or ():
+                    if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"].strip():
+                        candidate_paths.append(entry["path"])
+                if any(Path(p).expanduser().is_file() for p in candidate_paths):
+                    continue
+                try:
+                    if self.queue.delete_job(job["id"], force=False):
+                        removed += 1
+                except QueueStoreError:
+                    continue
+            return removed
 
     def queue_download_for_transcription(self, download_id: str) -> QueueResult:
         with self._writable_action():

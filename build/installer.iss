@@ -1,17 +1,17 @@
 ; Copyright (c) 2026 Ansel
 ; SPDX-License-Identifier: MPL-2.0
-#define AppVersion "0.1.9"
+#define AppVersion "0.1.10"
 #define AppExeName "FoilPage-Desktop.exe"
 
 [Setup]
 AppId={{5F2EE512-3A43-4E61-94D7-F77B76B8D245}
 AppName=FoilPage
 AppVersion={#AppVersion}
-VersionInfoVersion=0.1.9.0
+VersionInfoVersion=0.1.10.0
 AppPublisher=Ansel
 AppPublisherURL=https://foilpage.keeppoiesis.com
-AppSupportURL=https://github.com/Ansel-Poiesis/FoilPage-source/issues
-AppUpdatesURL=https://github.com/Ansel-Poiesis/FoilPage-source/releases
+AppSupportURL=https://github.com/Ansel-Poiesis/FoilPage/issues
+AppUpdatesURL=https://github.com/Ansel-Poiesis/FoilPage/releases
 MinVersion=10.0.17763
 DefaultDirName={localappdata}\Programs\FoilPage
 DefaultGroupName=FoilPage

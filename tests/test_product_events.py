@@ -34,7 +34,7 @@ def announcement(**changes):
     return {"id": "stable-1.0.1", "kind": "software_update", "channel": "stable", "version": "1.0.1",
             "title": "有新版本", "message": "可以更新 FoilPage", "published_at": "2026-10-08T23:00:00Z",
             "expires_at": "2026-10-10T00:00:00Z",
-            "url": "https://github.com/Ansel-Poiesis/FoilPage-source/releases/tag/v1.0.1", **changes}
+            "url": "https://github.com/Ansel-Poiesis/FoilPage/releases/tag/v1.0.1", **changes}
 
 
 def test_account_cursor_and_notices_are_isolated_by_account_and_server(tmp_path):
@@ -83,16 +83,16 @@ def test_expired_events_advance_cursor_without_persisting_visible_notice(tmp_pat
 
 
 @pytest.mark.parametrize("url", [
-    "https://evil.example/download", "http://github.com/Ansel-Poiesis/FoilPage-source/releases",
+    "https://evil.example/download", "http://github.com/Ansel-Poiesis/FoilPage/releases",
     "https://github.com/other/shengjian-releases/releases", "https://github.com/Ansel-Poiesis/other/releases",
-    "https://github.com/Ansel-Poiesis/FoilPage-source/releases?account=private-marker",
-    "https://github.com/Ansel-Poiesis/FoilPage-source/releases#private-marker",
-    "https://user:secret@github.com/Ansel-Poiesis/FoilPage-source/releases",
-    "https://github.com.evil.example/Ansel-Poiesis/FoilPage-source/releases",
-    "https://github.com/Ansel-Poiesis/FoilPage-source/releases-evil",
-    "https://github.com/Ansel-Poiesis/FoilPage-source/releases/../issues",
-    "https://github.com/Ansel-Poiesis/FoilPage-source/releases/%2e%2e/issues",
-    "https://github.com/Ansel-Poiesis/FoilPage-source/releases/tag/v1.0.1/../../issues",
+    "https://github.com/Ansel-Poiesis/FoilPage/releases?account=private-marker",
+    "https://github.com/Ansel-Poiesis/FoilPage/releases#private-marker",
+    "https://user:secret@github.com/Ansel-Poiesis/FoilPage/releases",
+    "https://github.com.evil.example/Ansel-Poiesis/FoilPage/releases",
+    "https://github.com/Ansel-Poiesis/FoilPage/releases-evil",
+    "https://github.com/Ansel-Poiesis/FoilPage/releases/../issues",
+    "https://github.com/Ansel-Poiesis/FoilPage/releases/%2e%2e/issues",
+    "https://github.com/Ansel-Poiesis/FoilPage/releases/tag/v1.0.1/../../issues",
 ])
 def test_update_target_cannot_direct_users_or_private_queries_elsewhere(tmp_path, url):
     inbox = ProductEvents(tmp_path / "inbox.json")

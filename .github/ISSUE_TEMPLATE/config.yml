@@ -3,5 +3,5 @@
 blank_issues_enabled: true
 contact_links:
   - name: 私密安全报告 / Private vulnerability report
-    url: https://github.com/Ansel-Poiesis/FoilPage-source/security/advisories/new
+    url: https://github.com/Ansel-Poiesis/FoilPage/security/advisories/new
     about: 请勿公开可利用细节或私人材料 / Keep exploit details and private data confidential

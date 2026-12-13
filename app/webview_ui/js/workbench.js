@@ -184,7 +184,63 @@ window.Workbench = (() => {
     clearBtn.setAttribute('aria-label', '归档已完成转写');
     clearBtn.title = "把已完成的转写记录从工作台清除，文本库结果保留";
     clearBtn.onclick = clearCompleted;
-    wrap.appendChild(clearBtn);
+    const cleanFailedBtn = document.createElement("button");
+    cleanFailedBtn.id = "cleanFailedTasksBtn";
+    cleanFailedBtn.className = "icon-btn clean-failed-tasks";
+    cleanFailedBtn.innerHTML = AppIcons('trash');
+    cleanFailedBtn.setAttribute('aria-label', '清理失败与取消任务');
+    cleanFailedBtn.title = "一键清理所有失败和已取消的任务";
+    cleanFailedBtn.onclick = cleanFailedTasks;
+    wrap.append(clearBtn, cleanFailedBtn);
+  }
+
+  function cleanFailedTasks() {
+    const failedCount = (AppState.tasks || []).filter((t) => ["failed", "cancelled"].includes(t.status)).length;
+    if (failedCount === 0) { toast("没有可清理的失败或取消任务"); return; }
+    ConfirmDelete.run({
+      message: `确定清理全部 ${failedCount} 条失败和已取消任务？不会影响已完成文稿与进行中的任务。`,
+      onConfirm: () => {
+        AppApi.cleanFailedTasks().then((res) => {
+          if (res?.ok === false) { toast(res.error || '清理失败，请重试', 'error'); return; }
+          if (Array.isArray(res?.tasks)) AppState.tasks = res.tasks;
+          const n = Number(res?.removed) || 0;
+          refreshAll();
+          toast(n > 0 ? `已清理 ${n} 条失败/取消任务` : '没有可清理的失败或取消任务');
+        }).catch(() => toast('清理失败，请重试', 'error'));
+      },
+    });
+  }
+
+  function formatBytesCompact(bytes) {
+    const num = Number(bytes) || 0;
+    if (num >= 1024 ** 3) return (num / (1024 ** 3)).toFixed(2) + " GB";
+    if (num >= 1024 ** 2) return (num / (1024 ** 2)).toFixed(1) + " MB";
+    if (num >= 1024) return Math.round(num / 1024) + " KB";
+    return num + " B";
+  }
+
+  function deleteTaskVideosOnly(ids, label = "") {
+    if (!ids.length) return;
+    const recycle = AppState.settings?.delete_to_recycle_bin !== false;
+    ConfirmDelete.run({
+      message: label
+        ? `仅删除「${label}」对应的托管原视频？已生成的文稿和任务记录会完整保留${recycle ? "，视频将移入回收站" : ""}。`
+        : `仅删除选中的 ${ids.length} 个任务对应的托管原视频？文稿和任务记录保留，手动导入的外部原文件不受影响${recycle ? "（移入回收站）" : ""}。`,
+      onConfirm: () => {
+        AppApi.deleteTaskVideos(ids).then((res) => {
+          if (res?.ok === false) { toast(res.error || "删除视频失败", "error"); return; }
+          const n = Array.isArray(res?.removed) ? res.removed.length : 0;
+          if (Array.isArray(res?.tasks)) AppState.tasks = res.tasks;
+          refreshAll();
+          if (!n) {
+            toast("选中任务没有可删除的托管下载视频（外部导入或已删除）");
+            return;
+          }
+          const freed = Number(res?.freed_bytes) || 0;
+          toast(freed > 0 ? `已删除 ${n} 个托管视频，释放 ${formatBytesCompact(freed)}（文稿已保留）` : `已删除 ${n} 个托管视频（文稿已保留）`, "success");
+        }).catch(() => toast("删除视频失败，请重试", "error"));
+      },
+    });
   }
 
   function clearCompleted() {
@@ -298,6 +354,24 @@ window.Workbench = (() => {
         setReceipt({kind: 'request', title: '批量取消回执', taskIds: ids, message: '已提交 ' + ids.length + ' 项取消请求，处理结果见任务列表。'});
         refreshAll();
       } catch (error) { toast(error.message || '取消请求未确认', 'error'); }
+    });
+    addBtn("仅删视频（保留文稿）", "ghost small", !sel.some(t => TERMINAL.includes(t.status)), () => {
+      const ids = selectedTasks().filter(t => TERMINAL.includes(t.status)).map(t => t.task_id);
+      deleteTaskVideosOnly(ids);
+    });
+    addBtn("仅删文稿", "ghost small", !canAgent, () => {
+      const ids = selectedTasks().filter(t => t.kind === 'transcription' && t.status === 'done').map(t => t.task_id);
+      ConfirmDelete.run({
+        message: `仅删除选中的 ${ids.length} 个任务生成的文稿？原视频与任务记录保留。`,
+        onConfirm: () => {
+          AppApi.deleteTexts(ids).then((res) => {
+            const n = Array.isArray(res?.removed) ? res.removed.length : 0;
+            if (!n) { toast(res?.error || '未能删除文稿', 'error'); return; }
+            setReceipt({kind: 'request', title: '批量删文稿回执', taskIds: ids, message: `已删除 ${n} 份文稿，原视频与任务记录保留。`});
+            refreshAll(); toast(`已删除 ${n} 份文稿`);
+          }).catch(() => toast('删除文稿失败，请重试', 'error'));
+        },
+      });
     });
     addBtn("删除", "danger small", false, () => {
       const ids = [...AppState.selected];
@@ -802,6 +876,9 @@ window.Workbench = (() => {
     if (ACTIVE.includes(task.status)) {
       addBtn("取消", "ghost small", () => AppApi.cancel([task.task_id]).then(refreshAll), managementActions, 'stop');
     }
+    if (TERMINAL.includes(task.status) && (task.kind === "download" || task.final_path || task.raw_path)) {
+      addBtn("仅删原视频（保留文稿）", "ghost small", () => deleteTaskVideosOnly([task.task_id], task.display_title || "该任务"), managementActions, 'video');
+    }
     addBtn("删除", "danger small", () => deleteTask(task), managementActions, 'trash');
     const secondary = [...actions.querySelectorAll('button')].filter(button => !primaryActions.contains(button) && button !== play);
     secondary.forEach(button => button.classList.add('task-secondary-action'));
@@ -1002,7 +1079,7 @@ window.Workbench = (() => {
          <button class="quick-add-tab" type="button" role="tab" data-tab="import">导入本地媒体</button>
        </div>
        <div class="quick-add-panel" data-panel="links">
-         <textarea id="quickLinkUrl" placeholder="粘贴 B 站、YouTube 或抖音链接（Ctrl+Enter 快速提交）" rows="3"></textarea>
+         <textarea id="quickLinkUrl" placeholder="粘贴 B 站、YouTube、X 或抖音链接（Ctrl+Enter 快速提交）" rows="3"></textarea>
          <label class="quick-add-check"><input id="quickLinkTranscribe" type="checkbox" checked><span>下载后自动转写</span></label>
        </div>
        <div class="quick-add-panel" data-panel="import" hidden>

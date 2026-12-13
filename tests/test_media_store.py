@@ -281,3 +281,33 @@ if __name__ == "__main__":
     test_clear_media_removes_records_without_deleting_source_files()
     test_media_and_queue_tables_share_one_database()
     print("OK MediaStore tests passed")
+
+
+def test_missing_probe_cannot_overwrite_concurrent_relocation(tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    source, moved = tmp_path / "old.mp4", tmp_path / "moved.mp4"
+    source.write_bytes(b"synthetic")
+    with closing(MediaStore(str(tmp_path / "library.db"))) as store:
+        item = store.import_file(str(source)).item
+        source.rename(moved)
+        entered, release = threading.Event(), threading.Event()
+        is_file = Path.is_file
+
+        def block_old(path):
+            if path == source:
+                entered.set()
+                assert release.wait(5)
+            return is_file(path)
+
+        monkeypatch.setattr(Path, "is_file", block_old)
+        with ThreadPoolExecutor() as pool:
+            refresh = pool.submit(store.refresh_missing)
+            try:
+                assert entered.wait(3)
+                pool.submit(store.relocate, item["id"], str(moved)).result(3)
+            finally:
+                release.set()
+            refresh.result(3)
+        assert store.get_media(item["id"])["missing"] is False

@@ -87,7 +87,7 @@ def test_actual_pywebview_injection_has_only_top_level_names_and_unshifted_argum
         assert inspect.signature(exposed) == signature
         assert item["params"] == list(signature.parameters)
         assert "self" not in item["params"]
-    assert next(item["params"] for item in methods if item["func"] == "download_from_url") == ["url", "title", "transcribe"]
+    assert next(item["params"] for item in methods if item["func"] == "download_from_url") == ["url", "title", "transcribe", "quality"]
     assert next(item["params"] for item in methods if item["func"] == "email_login_verify") == ["email", "code", "intent"]
     assert window._js_api is None
 

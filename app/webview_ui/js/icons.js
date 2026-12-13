@@ -19,6 +19,9 @@ window.AppIcons = (() => {
     play: '<path d="m8 5 11 7-11 7Z"/>',
     video: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/>',
     document: '<path d="M6 3h8l4 4v14H6ZM14 3v5h4M9 12h6m-6 4h6"/>',
+    download: '<path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',
+    verify: '<path d="m12 3 8 3v6c0 4.4-3.6 7.4-8 9-4.4-1.6-8-4.6-8-9V6zM8.5 12l2.3 2.3L16 9"/>',
+    translate: '<path d="M3 6h12M9 3v3m4 0c0 5-4 10-10 12M6 9l6 6m1 6 4-11 4 11m-6.6-4h5.2"/>',
     back: '<path d="m14 5-7 7 7 7M7 12h14"/>',
   };
   return (name) => `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${paths[name] || paths.more}</svg>`;

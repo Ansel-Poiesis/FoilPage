@@ -7,6 +7,7 @@
   <title>FoilPage</title>
   <link rel="stylesheet" href="brand.css">
   <link rel="stylesheet" href="popup.css">
+  <link rel="stylesheet" href="page-actions.css">
 </head>
 <body>
   <main class="app">
@@ -36,9 +37,10 @@
     <section id="pagePanel" class="page-panel" aria-labelledby="pageDesc" hidden>
       <div class="page-head">
         <p id="pagePlatform" class="page-platform" hidden></p>
+        <span id="pagePart" hidden></span>
       </div>
       <h2 id="pageDesc" class="page-desc"></h2>
-      <p id="pageHint" class="message" hidden>在抖音、B 站或 YouTube 打开具体视频后再使用扩展。</p>
+      <p id="pageHint" class="message" hidden>在抖音、B 站、YouTube 或 X 打开具体视频后再使用扩展。</p>
       <div id="pageActions" class="page-actions" hidden>
         <button id="pageDownload" class="action page-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4" stroke-linecap="round" stroke-linejoin="round"/></svg>仅下载</button>
         <button id="pageTranscribe" class="action action-primary page-btn" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M7 4h10a2 2 0 0 1 2 2v14H5V6a2 2 0 0 1 2-2Zm2 5h6m-6 4h6m-6 4h3" stroke-linecap="round" stroke-linejoin="round"/></svg>下载并转写</button>
@@ -55,6 +57,7 @@
       <button id="jobsOverflow" class="jobs-overflow" type="button" hidden></button>
     </section>
   </main>
+  <script src="page-actions.js"></script>
   <script type="module" src="popup.js"></script>
 </body>
 </html>

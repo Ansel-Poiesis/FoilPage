@@ -156,7 +156,9 @@ _MANIFEST_STRING_FIELDS = frozenset({
     "translation_run_id", "translation_source_revision", "translation_prompt_version",
     "distill_status", "distill_mode", "distill_target_chars", "distill_profile",
     "distill_path", "distill_run_id", "distill_source_tab", "distill_source_revision",
-    "distill_prompt_version", "distill_error",
+    "distill_prompt_version", "distill_error", "distill_instruction", "distill_created_at",
+    "verify_status", "verify_verdict", "verify_summary", "verify_model",
+    "verify_checked_at", "verify_prompt_version", "verify_error",
 })
 # 保真降级只记录固定分类（编造数字 / 成稿过短），不接受任意文本。
 _FIDELITY_FALLBACK_REASONS = frozenset({"", "numbers", "short", "numbers+short"})
@@ -169,11 +171,43 @@ _MANIFEST_BOOL_FIELDS = frozenset({
 _MANIFEST_FLOAT_FIELDS = frozenset({
     "asr_avg_logprob", "asr_no_speech_prob",
 })
+_MANIFEST_INT_FIELDS = frozenset({
+    "agent_vision_frames", "distill_actual_chars", "verify_score",
+})
 _MANIFEST_METADATA_FIELDS = (
-    _MANIFEST_STRING_FIELDS | _MANIFEST_BOOL_FIELDS |
-    frozenset({"agent_vision_frames", "agent_tags"}) |
+    _MANIFEST_STRING_FIELDS | _MANIFEST_BOOL_FIELDS | _MANIFEST_INT_FIELDS |
+    frozenset({"agent_tags", "distill_versions", "verify_issues"}) |
     _MANIFEST_FLOAT_FIELDS
 )
+
+
+def _valid_verify_issues(items: object) -> bool:
+    if not isinstance(items, list) or len(items) > 16:
+        return False
+    for entry in items:
+        if not isinstance(entry, dict):
+            return False
+        for key in ("severity", "category", "timestamp", "quote", "issue", "suggestion"):
+            if key in entry and not isinstance(entry[key], str):
+                return False
+    return True
+
+
+def _valid_distill_versions(items: object) -> bool:
+    if not isinstance(items, list) or len(items) > 16:
+        return False
+    for entry in items:
+        if not isinstance(entry, dict):
+            return False
+        if not isinstance(entry.get("run_id"), str) or not isinstance(entry.get("path"), str):
+            return False
+        for key in ("mode", "profile", "instruction", "source_tab", "created_at"):
+            if key in entry and not isinstance(entry[key], str):
+                return False
+        for key in ("target_chars", "actual_chars"):
+            if key in entry and (not isinstance(entry[key], int) or isinstance(entry[key], bool) or entry[key] < 0):
+                return False
+    return True
 
 
 def _manifest_metadata(value: dict, *, strict: bool = False) -> dict:
@@ -192,8 +226,12 @@ def _manifest_metadata(value: dict, *, strict: bool = False) -> dict:
                 item is None
                 or (isinstance(item, (int, float)) and not isinstance(item, bool))
             )
-        elif key == "agent_vision_frames":
+        elif key in _MANIFEST_INT_FIELDS:
             valid = isinstance(item, int) and not isinstance(item, bool) and item >= 0
+        elif key == "distill_versions":
+            valid = _valid_distill_versions(item)
+        elif key == "verify_issues":
+            valid = _valid_verify_issues(item)
         else:
             valid = isinstance(item, list) and all(isinstance(tag, str) for tag in item)
         if valid:
@@ -747,8 +785,10 @@ class QueueStore:
                                 (_now(), job_id),
                             )
                             if manifest is not None:
-                                metadata = {key: value for key, value in _manifest_metadata(manifest).items()
-                                            if not key.startswith("translation_") and not key.startswith("distill_")}
+                                metadata = {
+                                    key: value for key, value in _manifest_metadata(manifest).items()
+                                    if not key.startswith(("translation_", "distill_", "verify_"))
+                                }
                                 metadata.update(segments_path="", text_outputs_cleared=True)
                                 self._conn.execute(
                                     """UPDATE manifests SET raw_path='', final_path='', metadata_json=?
@@ -782,6 +822,12 @@ class QueueStore:
             ).fetchone()
             return self._row_to_manifest(row) if row else None
 
+    def list_manifests(self) -> dict[str, Manifest]:
+        """Load all manifests in one query to avoid N+1 reads on library listing."""
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM manifests").fetchall()
+            return {row["job_id"]: self._row_to_manifest(row) for row in rows}
+
     def manifest_file_paths(self) -> list[tuple[str, str]]:
         """Get files referenced by live document, subtitle and translation metadata."""
         with self._lock:
@@ -795,6 +841,9 @@ class QueueStore:
                     for key in ("raw_path", "final_path", "segments_path", "translation_path", "translation_segments_path", "distill_path")
                     if manifest.get(key)
                 )
+                for entry in manifest.get("distill_versions") or ():
+                    if isinstance(entry, dict) and entry.get("path"):
+                        paths.append((manifest["job_id"], str(entry["path"])))
         return paths
 
     def list_jobs(self, status: Optional[str] = None) -> list[Job]:

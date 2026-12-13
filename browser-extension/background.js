@@ -218,18 +218,23 @@ async function handleManualReloadExtension(message = {}) {
 const REINJECT_SPECS = [
   {
     urls: ["https://*.bilibili.com/*", "https://bilibili.com/*"],
-    css: ["brand.css", "content-bili.css"],
-    js: ["ui-contract.js", "content-bili.js"],
+    css: ["brand.css", "content-bili.css", "page-actions.css"],
+    js: ["ui-contract.js", "page-actions.js", "content-bili.js"],
   },
   {
     urls: ["https://www.youtube.com/*", "https://m.youtube.com/*", "https://youtu.be/*"],
-    css: ["brand.css", "content-youtube.css"],
-    js: ["ui-contract.js", "content-youtube.js"],
+    css: ["brand.css", "content-youtube.css", "page-actions.css"],
+    js: ["ui-contract.js", "page-actions.js", "content-youtube.js"],
+  },
+  {
+    urls: ["https://x.com/*", "https://twitter.com/*", "https://mobile.x.com/*", "https://mobile.twitter.com/*"],
+    css: ["brand.css", "content-x.css", "page-actions.css"],
+    js: ["ui-contract.js", "page-actions.js", "content-x.js"],
   },
   {
     urls: ["https://*.douyin.com/*", "https://douyin.com/*"],
-    css: ["brand.css", "content.css"],
-    js: ["douyin-hosts.js", "content.js"],
+    css: ["brand.css", "content.css", "page-actions.css"],
+    js: ["douyin-hosts.js", "page-actions.js", "content.js"],
   },
 ];
 
@@ -301,13 +306,13 @@ function safeFailurePageUrl(value) {
   try {
     const parsed = new URL(String(value || ""));
     const host = parsed.hostname.toLowerCase();
-    const allowed = ["douyin.com", "bilibili.com", "b23.tv", "youtube.com", "youtu.be"]
+    const allowed = ["douyin.com", "bilibili.com", "b23.tv", "youtube.com", "youtu.be", "x.com", "twitter.com"]
       .some((domain) => host === domain || host.endsWith(`.${domain}`));
     if (!allowed || !["http:", "https:"].includes(parsed.protocol)) return "";
-    // Store only the source page path. Query strings can contain tracking data
-    // and signed media URLs; they are not needed to explain a failed attempt.
+    // Keep only query fields that select the video. Tracking and signed media parameters never enter the queue.
     const videoId = host.endsWith("youtube.com") ? parsed.searchParams.get("v") : "";
-    parsed.search = /^[A-Za-z0-9_-]{6,}$/.test(videoId || "") ? `?v=${videoId}` : "";
+    parsed.search = host.endsWith("bilibili.com") ? globalThis.FoilPageContract.biliPartQuery(parsed.search)
+      : /^[A-Za-z0-9_-]{6,}$/.test(videoId || "") ? `?v=${videoId}` : "";
     parsed.hash = "";
     return parsed.href.slice(0, 4096);
   } catch {
@@ -706,7 +711,6 @@ async function performAuthorizedDownload(message) {
       // TASK-8.17：封面地址由桌面做白名单复核，非法即静默丢弃（增强项）。
       cover_url: String(message?.coverUrl || "").trim().slice(0, 4096),
       options: {
-        quality: "best-available",
         audio_only: false,
         transcribe_after_download: Boolean(message?.transcribe),
         browser_fallback: true,
@@ -963,8 +967,18 @@ async function flushPendingImports() {
           if (job) { await updateQueuedTask(job); watchLocalTask(job); }
         }
       } catch (error) {
-        if (error?.code === "media_not_video" && entry.taskId) watchLocalTask({id:entry.taskId});
-        else if (String(error?.code) === "unsupported_media_format" || Number(error?.status) === 415) {
+        const errCode = String(error?.code || "");
+        if (errCode === "media_not_video" && entry.taskId) watchLocalTask({id:entry.taskId});
+        else if (
+          errCode === "quality_unavailable"
+          || errCode === "audio_extract_failed"
+          || errCode === "media_processing_failed"
+        ) {
+          // Desktop already transitioned the task to a terminal processing failure;
+          // dequeue immediately so subsequent heartbeats do not re-trigger FFmpeg forever.
+          if (entry.taskId) watchLocalTask({id:entry.taskId});
+        }
+        else if (errCode === "unsupported_media_format" || Number(error?.status) === 415) {
           // 无扩展名/不支持的文件重试不可能成功：有任务的先上报终态失败
           // 再丢弃 entry，无任务的脏 entry 直接丢弃——不再无限重试。
           if (entry.taskId) {
@@ -1014,6 +1028,7 @@ async function notifyTabs(message, error = false, job = null, stage = "progress"
       "https://*.douyin.com/*", "https://douyin.com/*",
       "https://*.bilibili.com/*", "https://bilibili.com/*",
       "https://www.youtube.com/*", "https://m.youtube.com/*", "https://youtu.be/*",
+      "https://x.com/*", "https://twitter.com/*", "https://mobile.x.com/*", "https://mobile.twitter.com/*",
     ],
   }).catch(() => []);
   // A late poll for an earlier submit must not cover the new attempt's receipt.
@@ -1649,7 +1664,6 @@ async function performGalleryDownload(message) {
     cover_url: String(message?.coverUrl || "").trim().slice(0, 4096),
     gallery_images: galleryImages,
     options: {
-      quality: "best-available",
       audio_only: false,
       transcribe_after_download: false,
       browser_fallback: false,
@@ -1719,9 +1733,8 @@ async function performPageDownload(message) {
       client_request_id: message.clientRequestId,
       mode: "local",
       options: {
-        quality: "best-available",
         // 转写意图只取音轨（B 站 bestaudio 通常比整段视频小一个量级）；
-        // 「下载」按钮仍保留完整视频文件。
+        // 「下载」按钮按桌面默认画质设置下载完整视频文件。
         audio_only: Boolean(message?.transcribe),
         transcribe_after_download: Boolean(message?.transcribe),
         browser_fallback: isDouyinPageUrl(rawUrl),
@@ -1954,7 +1967,7 @@ async function submitPageDownload(message) {
   if (!await getToken()) { const error = new Error("请先在扩展中连接 FoilPage"); error.code = "local_api_token_missing"; throw error; }
   const url = safeFailurePageUrl(String(message?.url || ""));
   const parsed = new URL(url);
-  if (!["douyin.com", "bilibili.com", "b23.tv", "youtube.com", "youtu.be"].some(domain => parsed.hostname === domain || parsed.hostname.endsWith(`.${domain}`))) throw new Error("不支持此视频页面");
+  if (!["douyin.com", "bilibili.com", "b23.tv", "youtube.com", "youtu.be", "x.com", "twitter.com"].some(domain => parsed.hostname === domain || parsed.hostname.endsWith(`.${domain}`))) throw new Error("不支持此视频页面");
   const transcribe = Boolean(message?.transcribe);
   // 先生 2026-11-15：同 URL 的未终态队列身份只保留一条——不再比较转写
   // 意图（先「下载」后「转写」原来会新建第二条）。未发出的凭据直接并入
@@ -2031,7 +2044,7 @@ async function cancelQueuedTask(taskId) {
   await flushSubmissionQueue();
   return queuedTaskView(entry);
 }
-async function checkExistingDownloads(url) {
+async function checkExistingDownloads(url, action = "") {
   // 提交前预检（先生 2026-10-08）：同视频已有任务时页面先确认再提交。
   // 以桌面任务库为准——扩展自己的队列看不到其他入口（桌面粘贴/弹窗/
   // 上次会话）。失败视为无既有任务，服务端去重仍兜底。
@@ -2039,7 +2052,11 @@ async function checkExistingDownloads(url) {
   if (!target) return { ok: true, active: false, done: false };
   try {
     const result = await request(`/v1/downloads?limit=50&url=${encodeURIComponent(target)}`);
-    const jobs = Array.isArray(result?.jobs) ? result.jobs : [];
+    const allJobs = Array.isArray(result?.jobs) ? result.jobs : [];
+    const wantsVideo = action === "download";
+    const isAudioOnly = (job) => Boolean(job?.options?.audio_only) || job?.options?.quality === "audio-only";
+    // Requesting a full video download must not be blocked or prompted as a duplicate by an audio-only transcription job.
+    const jobs = wantsVideo ? allJobs.filter((job) => !isAudioOnly(job)) : allJobs;
     const activeJobs = jobs.filter((job) => !["done", "failed", "cancelled"].includes(String(job?.status || "")));
     const active = activeJobs.length > 0;
     // 先生 2026-10-18：重复点「转写」要即时反馈——预检需区分
@@ -2172,7 +2189,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message?.type === "shengjian-check-existing") {
-    void checkExistingDownloads(String(message.url || ""))
+    void checkExistingDownloads(String(message.url || ""), String(message.action || ""))
       .then(result => sendResponse(result))
       .catch(() => sendResponse({ ok: false }));
     return true;

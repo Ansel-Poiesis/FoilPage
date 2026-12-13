@@ -102,8 +102,8 @@ OPERATIONS: dict[str, Operation] = {
     "media.close_preview": _op("close_media_preview", "media", "关闭本实例媒体预览服务"),
     "media.delete": _op("delete_video", "media", "按应用规则删除下载视频或移除导入记录，保留转写文本", {"media_id": NAME}, destructive=True),
     "media.import": _op("import_files", "media", "导入本地媒体并按既有配置入队", {"paths": PATHS}, processing=True),
-    "downloads.submit": _op("download_from_url", "tasks", "提交视频下载，可独立选择随后转写", {
-        "url": STR, "title": _field("string", required=False, maximum=240), "transcribe": _field("boolean", required=False)}, external=True, processing=True),
+    "downloads.submit": _op("download_from_url", "tasks", "提交视频下载，可独立选择画质与随后转写", {
+        "url": STR, "title": _field("string", required=False, maximum=240), "transcribe": _field("boolean", required=False), "quality": _field("string", required=False, maximum=32)}, external=True, processing=True),
     "downloads.retry": _op("retry_downloads", "tasks", "重试指定下载", {"task_ids": IDS}, external=True, processing=True),
     "downloads.transcribe": _op("transcribe_download", "tasks", "为已有下载提交转写", {"download_id": NAME}, processing=True),
     "tasks.cancel_batch": _op("cancel_tasks", "tasks", "取消指定任务并保留历史文件", {"task_ids": IDS}),
@@ -118,6 +118,8 @@ OPERATIONS: dict[str, Operation] = {
     "tasks.delete_files": _op("delete_files", "tasks", "删除指定任务所属文件", {"task_ids": IDS}, destructive=True),
     "tasks.archive_completed": _op("clear_completed", "tasks", "归档已完成任务，保留文本和文件"),
     "documents.tags": _op("get_tag_index", "documents", "已有标签目录", read_only=True),
+    "documents.verify": _op("verify_transcript_text", "documents", "对已完成文稿执行 Agent 二次核验，排查幻听、错词、漏段与编造，不修改原文", {"task_id": NAME}, processing=True, external=True),
+    "documents.verify_status": _op("get_verify_status", "documents", "读取指定文稿的转写核验进度与结果", {"task_id": NAME}, read_only=True),
     "documents.export_subtitles": _op("export_subtitles", "documents", "导出指定文稿字幕，目标同名文件会被替换", {"task_id": NAME, "fmt": NAME, "dest_path": STR}, destructive=True),
     "account.status": _op("get_subscription_status", "account", "当前账户与订阅状态，不返回会话或许可证", read_only=True),
     "account.email_start": _op("email_login_start", "account", "向用户指定邮箱请求验证码", {"email": NAME}, external=True),
@@ -163,6 +165,11 @@ OPERATIONS: dict[str, Operation] = {
     "maintenance.reconcile": _op("data_reconcile", "maintenance", "核对登记并收敛悬空任务，返回孤立产物"),
     "maintenance.cache": _op("cache_status", "maintenance", "缓存状态", read_only=True),
     "maintenance.cleanup_cache": _op("cleanup_cache", "maintenance", "清理应用缓存", destructive=True),
+    "maintenance.storage_overview": _op("get_storage_overview", "maintenance", "存储占用与可瘦身空间总览", read_only=True),
+    "maintenance.slim_storage": _op("slim_storage", "maintenance", "执行选中的缓存清理、数据库压缩或失效索引清理", {
+        "options": _field("object", required=False)}, destructive=True),
+    "maintenance.auto_cleanup_preview": _op("get_auto_cleanup_preview", "maintenance", "预览当前定时清理规则将处理的旧文件，不执行删除", read_only=True),
+    "maintenance.run_auto_cleanup": _op("run_auto_cleanup_now", "maintenance", "立即执行一次已配置的定时旧文件清理", destructive=True),
     "maintenance.cleanup_orphans": _op("cleanup_orphans", "maintenance", "删除明确指定的孤立输出和下载文件", {"outputs": PATHS, "downloads": PATHS}, destructive=True),
     "maintenance.export_backup": _op("export_backup", "maintenance", "备份到本地 ZIP，目标同名文件会被替换", {"dest_path": STR}, destructive=True),
     "maintenance.import_backup": _op("import_backup", "maintenance", "恢复指定备份，替换本实例相应资料", {"zip_path": STR}, destructive=True),
@@ -177,8 +184,12 @@ _SECRET_KEYS = frozenset({
     "cashier_url", "checkout_url", "authorize_url", "auth_url", "source_url", "resolved_url", "url", "card_code",
 })
 _AUTO_DELETE_SETTINGS = frozenset({"delete_source_after_translation", "delete_video_after_transcribe",
-                                    "delete_process_files_after_transcribe"})
-_DELETE_CONFIRM_SETTINGS = frozenset({"confirm_delete", "confirm_residue_cleanup"})
+                                    "delete_process_files_after_transcribe", "auto_clean_orphans_enabled"})
+_DELETE_CONFIRM_SETTINGS = frozenset({"confirm_delete", "confirm_residue_cleanup", "delete_to_recycle_bin"})
+_AUTO_RETENTION_NUMERIC_SETTINGS = frozenset({
+    "failed_task_retention_days", "auto_clean_videos_days", "auto_clean_downloads_max_gib",
+    "auto_clean_cache_days", "auto_clean_documents_days",
+})
 
 
 def public_result(value: Any, *, redact: tuple[str, ...] = (), depth: int = 0) -> Any:
@@ -294,7 +305,7 @@ class AgentOperations:
             raise ApplicationOperationError(400, "invalid_request", "请明确指定要修改的设置字段")
         if operation == "settings.update":
             changes = arguments["changes"]
-            if ("failed_task_retention_days" in changes and changes['failed_task_retention_days'] != 0
+            if (any(key in changes and changes[key] not in (0, 0.0) for key in _AUTO_RETENTION_NUMERIC_SETTINGS)
                     and confirm is not True):
                 raise ApplicationOperationError(409, "confirmation_required", "开启定期清理需要明确设置 confirm=true")
             if "js_runtime_path" in changes:
