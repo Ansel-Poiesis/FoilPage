@@ -531,6 +531,31 @@ class AppController:
         except ValueError:
             return False
 
+    @staticmethod
+    def _has_reparse_between(path: Path, root: Path) -> bool:
+        from engine.trash import is_reparse_or_symlink
+
+        resolved_root = root.resolve()
+        cursor = path
+        seen: set[str] = set()
+        while True:
+            key = os.path.normcase(str(cursor))
+            if key in seen:
+                break
+            seen.add(key)
+            if is_reparse_or_symlink(cursor):
+                return True
+            try:
+                if cursor.resolve() == resolved_root:
+                    break
+            except OSError:
+                return True
+            parent = cursor.parent
+            if parent == cursor:
+                break
+            cursor = parent
+        return False
+
     def _safe_remove_downloaded_source(
         self,
         path_value: object,
@@ -546,29 +571,30 @@ class AppController:
         """
         if not path_value:
             return True
-        from engine.trash import is_reparse_or_symlink, remove_path
+        from engine.trash import remove_path
 
         recycle = bool(self.settings.get("delete_to_recycle_bin", True))
         try:
-            path = Path(str(path_value)).expanduser().absolute()
-            root = download_root if download_root is not None else Path(self.settings.get("download_dir", "")).expanduser().resolve()
-            if is_reparse_or_symlink(path):
+            raw_path = Path(str(path_value)).expanduser().absolute()
+            root = (download_root if download_root is not None else Path(self.settings.get("download_dir", "")).expanduser()).resolve()
+            if self._has_reparse_between(raw_path, root):
                 return True
-            if not (path.resolve() == path and self._is_within(path, root) and path != root):
+            path = raw_path.resolve()
+            if not (self._is_within(path, root) and path != root):
                 return True  # Not inside managed download root.
             if not (path.is_dir() or path.is_file()):
                 return True
             if not is_cover:
-                target_norm = os.path.normcase(os.path.abspath(str(path)))
+                target_norm = os.path.normcase(str(path))
                 for job in self.queue.list_jobs():
                     if exclude_job_id and job.get("id") == exclude_job_id:
                         continue
                     sp = job.get("source_path")
-                    if sp and os.path.normcase(os.path.abspath(os.path.expanduser(str(sp)))) == target_norm:
+                    if sp and os.path.normcase(str(Path(str(sp)).expanduser().resolve())) == target_norm:
                         return True  # Still referenced by another job.
                 for dl in self.downloads.list(limit=None):
                     dp = dl.get("downloaded_path")
-                    if dp and os.path.normcase(os.path.abspath(os.path.expanduser(str(dp)))) == target_norm:
+                    if dp and os.path.normcase(str(Path(str(dp)).expanduser().resolve())) == target_norm:
                         if exclude_download_id and dl.get("id") == exclude_download_id:
                             continue
                         if exclude_job_id and dl.get("job_id") == exclude_job_id:
@@ -987,9 +1013,12 @@ class AppController:
                 for row in db.execute("SELECT id, downloaded_path, cover_path FROM download_jobs WHERE media_id=?",
                                       (media["id"],)).fetchall():
                     if row["downloaded_path"] and _source_paths_equivalent(row["downloaded_path"], job["source_path"]):
-                        cover = Path(row["cover_path"]).expanduser().absolute() if row["cover_path"] else None
+                        cover_removed = bool(
+                            row["cover_path"]
+                            and any(_source_paths_equivalent(row["cover_path"], str(owned)) for owned in owned_files)
+                        )
                         db.execute("UPDATE download_jobs SET media_id=NULL, downloaded_path=NULL, cover_path=? WHERE id=?",
-                                   (None if cover in owned_files else row["cover_path"], row["id"]))
+                                   (None if cover_removed else row["cover_path"], row["id"]))
                     else:
                         db.execute("UPDATE download_jobs SET media_id=NULL WHERE id=?", (row["id"],))
             if remove_record:
@@ -1087,8 +1116,9 @@ class AppController:
                 continue
             cover = source.with_suffix(".jpg")
             owned_files = {source} if source.is_file() else set()
-            if (row.get("cover_path") and Path(row["cover_path"]).expanduser().absolute() == cover
-                    and cover.is_file() and not cover.is_symlink() and cover.resolve() == cover):
+            from engine.trash import is_reparse_or_symlink
+            if (row.get("cover_path") and _source_paths_equivalent(row["cover_path"], str(cover))
+                    and cover.is_file() and not is_reparse_or_symlink(cover)):
                 owned_files.add(cover)
             return related, media, owned_files, None
         return related, None, set(), None
