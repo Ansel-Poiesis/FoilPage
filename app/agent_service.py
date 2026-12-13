@@ -9,10 +9,19 @@ import re
 import tempfile
 import uuid
 from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Mapping
 
-from engine.agent_client import AgentStage, rewrite_transcript, settle_agent_stages, agent_failure_metadata
+from engine.agent_client import (
+    AgentStage,
+    VERIFY_PROMPT_VERSION,
+    _bounded_verify_excerpt,
+    agent_failure_metadata,
+    rewrite_transcript,
+    settle_agent_stages,
+    verify_transcript,
+)
 from engine.contracts import Manifest, EngineError
 
 
@@ -172,6 +181,95 @@ def apply_title_optimization(manifest: Manifest, settings: Mapping[str, object],
     return updated
 
 
+def apply_agent_verification(
+    manifest: Manifest,
+    settings: Mapping[str, object],
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+    write_manifest_file: bool = True,
+) -> Manifest:
+    """Run an independent secondary verification pass without mutating article text."""
+    updated: Manifest = dict(manifest)
+    segments = _load_segments(manifest)
+    raw_text = ""
+    try:
+        raw_text = _raw_transcript_text(manifest, segments)
+    except OSError:
+        raw_text = ""
+    final_path_str = str(manifest.get("final_path") or "").strip()
+    final_text = ""
+    if final_path_str:
+        final_file = Path(final_path_str).expanduser()
+        if final_file.is_file():
+            try:
+                final_text = final_file.read_text(encoding="utf-8")
+            except OSError:
+                final_text = ""
+    source_for_billing = raw_text or final_text
+    if not source_for_billing.strip():
+        updated.update({
+            "verify_status": "skipped",
+            "verify_error": "未找到可供核验的转写文本",
+            "verify_prompt_version": VERIFY_PROMPT_VERSION,
+        })
+        if write_manifest_file:
+            _write_manifest_file(updated)
+        return updated
+
+    title = str(manifest.get("source_title") or manifest.get("original_source_title") or "").strip()
+    operation_id = str(settings.get("_verify_operation_id") or f"verify:{uuid.uuid4().hex}")
+    verify_run_id = str(settings.get("_verify_run_id") or "")
+    # Bill strictly against the bounded excerpt actually submitted to the LLM.
+    billing_text = _bounded_verify_excerpt(source_for_billing, 7500 if (raw_text and final_text) else 9000)
+    try:
+        stage = AgentStage(
+            settings, "body", billing_text, operation_id, cancel_check, metadata_prefix="verify",
+        )
+        with stage:
+            result = verify_transcript(
+                raw_text,
+                final_text,
+                stage.settings,
+                title=title,
+                segments=segments,
+                asr_metrics={
+                    "asr_avg_logprob": manifest.get("asr_avg_logprob"),
+                    "asr_no_speech_prob": manifest.get("asr_no_speech_prob"),
+                    "asr_low_confidence": manifest.get("asr_low_confidence"),
+                },
+                cancel_check=cancel_check,
+            )
+            checked_at = datetime.now().isoformat(timespec="seconds")
+            updated.update({
+                "verify_status": "done",
+                "verify_verdict": result.verdict,
+                "verify_score": result.score,
+                "verify_summary": result.summary,
+                "verify_issues": [dict(item) for item in result.issues],
+                "verify_model": stage.model if stage.mode == "hosted" else result.model,
+                "verify_checked_at": checked_at,
+                "verify_prompt_version": result.prompt_version,
+                "verify_run_id": verify_run_id,
+                "verify_error": "",
+            })
+            if write_manifest_file:
+                _write_manifest_file(updated)
+    except Exception as exc:
+        if cancel_check and cancel_check():
+            raise EngineError("cancelled", "作业已取消") from None
+        failure = agent_failure_metadata(exc, "verify")
+        updated = dict(manifest)
+        updated.update({
+            "verify_status": "skipped",
+            "verify_prompt_version": VERIFY_PROMPT_VERSION,
+            "verify_error_code": failure.get("verify_error_code", ""),
+            "verify_error": failure.get("verify_error") or "转写核验未完成",
+        })
+        if write_manifest_file:
+            _write_manifest_file(updated)
+    return updated
+
+
 def batch_apply_agent_translation(
     job_ids: list[str],
     queue: object,
@@ -255,6 +353,10 @@ def batch_apply_agent_translation(
                                                    output_run_id=run_id, write_manifest_file=False)
                 if Path(updated["final_path"]).stem.endswith(".foilpage-" + run_id):
                     outputs.add(Path(updated["final_path"]))
+            if settings.get("agent_verify_enabled") and not body_failed and not updated.get("body_quota_exceeded"):
+                updated = apply_agent_verification(
+                    updated, effective, cancel_check=cancel_check, write_manifest_file=False,
+                )
             with guard:
                 check_cancelled()
                 queue.replace_manifest(updated)

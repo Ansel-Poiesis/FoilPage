@@ -840,3 +840,52 @@ test('unpaired desktop can open without triggering a false launch warning',async
   await f.settle();
   assert.equal(f.sent.filter(m=>m.stage==='failure').length,0);
 });
+
+test('Bilibili P2 and P3 persist separately, stripping tracking but preserving part numbers', async () => {
+  const url = 'https://www.bilibili.com/video/BV1234567890';
+  const f = await harness({online:false});
+  const second = await f.submitPageDownload({url:url+'?spm_id_from=fixture&p=2#fragment'});
+  const same = await f.submitPageDownload({url:url+'?p=02&from=fixture'});
+  const third = await f.submitPageDownload({url:url+'?p=3'});
+  assert.equal(second.id, same.id);
+  assert.notEqual(second.id, third.id);
+  assert.deepEqual(f.saved.shengjianSubmissionQueue.map(item => item.url),[url+'?p=2',url+'?p=3']);
+  const resumed = await harness({seed:f.saved});
+  assert.deepEqual(resumed.calls.filter(call=>call.path==='/v1/downloads').map(call=>call.body.url), [url+'?p=2',url+'?p=3']);
+  assert.equal((await resumed.taskStateForUrl(url+'?p=3')).url,url+'?p=3');
+  assert.equal(await resumed.taskStateForUrl(url+'?p=1'),null);
+});
+
+test('terminal browser import errors dequeue cleanly and checkExistingDownloads filters audio-only for video download', async () => {
+  const f = await harness({
+    seed: {
+      shengjianPendingImports: [{taskId: 'abc123def456', downloadId: 11, title: '测试', transcribe: false, queuedAt: 1000000}],
+    },
+    downloadItems: {
+      11: [{id: 11, state: 'complete', filename: 'C:/tmp/a.mp4'}],
+    },
+    initialJobs: [
+      {id: 'abc123def456', url: URL_A, status: 'awaiting_browser', options: {mode: 'browser'}},
+      {id: '111111111111', url: 'https://youtu.be/audioonly01', status: 'done', options: {audio_only: true, quality: 'audio-only'}},
+    ],
+    handler: ({path, jobs}) => {
+      if (path === '/v1/imports') {
+        const j = jobs.get('abc123def456');
+        if (j) j.status = 'failed';
+        throw Object.assign(new Error('画质不可用'), {code: 'quality_unavailable', status: 400});
+      }
+      if (path.startsWith('/v1/downloads?') && path.includes('url=')) {
+        const target = new URL('http://127.0.0.1' + path).searchParams.get('url');
+        return {jobs: [...jobs.values()].filter(j => j.url === target)};
+      }
+    },
+  });
+  await f.flushPendingImports();
+  assert.equal((f.saved.shengjianPendingImports || []).length, 0, 'terminal import error must not retry forever');
+
+  const dlCheck = await f.message({type: 'shengjian-check-existing', url: 'https://youtu.be/audioonly01', action: 'download'});
+  assert.equal(dlCheck.done, false, 'audio-only download must not trigger redownload prompt for full video action');
+  assert.equal(dlCheck.active, false);
+  const trCheck = await f.message({type: 'shengjian-check-existing', url: 'https://youtu.be/audioonly01', action: 'transcribe'});
+  assert.equal(trCheck.done, true, 'audio-only download still counts as existing for transcribe action');
+});

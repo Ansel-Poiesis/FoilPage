@@ -1,6 +1,5 @@
 /* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
-/* FoilPage B 站视频页按钮：贴合 B 站原生控件——透明底、站点灰字、无投影打光；
-   反馈不再用整行横幅，改为按钮上方的进度弹窗（pill）。 */
+/* B 站优先使用播放器底栏的空位，空间不足时整组移到播放器外。 */
 .shengjian-bili-host {
   position: relative !important;
   z-index: 2 !important;
@@ -39,63 +38,14 @@
   background: var(--fp-pill-bg, rgba(24, 29, 26, 0.92)) !important;
   pointer-events: auto !important;
 }
-.shengjian-bili-host.fallback-floating .shengjian-bili-button {
-  color: var(--fp-pill-text, #f1f5f2) !important;
-}
-.shengjian-bili-host.fallback-floating .shengjian-bili-button:hover {
-  background: rgb(255 255 255 / 12%) !important;
-  color: #fff !important;
-}
-
-.shengjian-bili-button {
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  gap: 5px !important;
-  min-width: 52px !important;
-  height: 28px !important;
-  padding: 0 7px !important;
-  border: 0 !important;
-  border-radius: 6px !important;
-  background: transparent !important;
-  color: #61646b !important;
-  pointer-events: auto !important;
-  cursor: pointer !important;
-  font-family: inherit !important;
-  font-weight: 600 !important;
-  font-size: 12px !important;
-  line-height: 28px !important;
-  letter-spacing: 0 !important;
-  white-space: nowrap !important;
-  box-shadow: none !important;
-  transition: background-color 120ms ease, color 120ms ease, transform 80ms ease !important;
-}
-
-.shengjian-bili-button:hover {
-  background: rgb(0 0 0 / 7%) !important;
-  color: #18191c !important;
-}
-
-.shengjian-bili-button:active { transform: scale(.94) !important; }
-.shengjian-bili-button:disabled { cursor: wait !important; opacity: .62 !important; }
-.shengjian-bili-button.is-busy .shengjian-bili-glyph {
-  animation: shengjian-pulse 720ms ease-in-out infinite alternate;
-}
-.shengjian-bili-glyph {
-  width: 14px !important;
-  text-align: center !important;
-  font-size: 14px !important;
-  font-weight: 900 !important;
-}
+/* page-actions.css controls the two action styles. Keep host-specific measurements here. */
+.shengjian-bili-button { font-family: inherit !important; min-width: 52px !important; }
 
 .shengjian-bili-host.in-controls {
   position: absolute !important; top: 50% !important; transform: translateY(-50%) !important;
   width: auto !important; min-height: 28px !important; padding: 0 !important;
   white-space: nowrap !important; flex-wrap: nowrap !important;
   background: transparent !important; box-shadow: none !important;
-}
-.shengjian-bili-host.in-controls .shengjian-bili-button {
-  color: #fff !important; background: rgb(255 255 255 / 7%) !important; box-shadow: none !important;
 }
 
 /* ---------------------------------------------------------------------------
@@ -238,7 +188,7 @@
 
 /* 完成动效：数字退场，勾划入；最终材质由下面的终态层统一。 */
 .shengjian-bili-pill.is-done {
-  background: rgb(251 114 153 / 92%) !important;
+  background: var(--fp-pill-done-bg) !important;
 }
 .shengjian-bili-pill.is-done .sj-num {
   animation: sj-num-out 300ms ease-in forwards !important;
@@ -293,7 +243,6 @@
 .shengjian-bili-pill.is-done .sj-num { display: none !important; }
 .shengjian-bili-pill.is-done .sj-text { display: inline-block !important; }
 .shengjian-bili-pill.is-done .sj-check { position: relative !important; inset: auto !important; width: 16px !important; height: 16px !important; transform: none !important; }
-.shengjian-bili-host.above-player .shengjian-bili-button { color: inherit !important; }
 .shengjian-bili-host.above-player .shengjian-bili-pill { margin: 0 8px 0 0 !important; }
 
 .shengjian-bili-pill.is-done .sj-check path { stroke: currentColor !important; }

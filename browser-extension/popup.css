@@ -263,7 +263,50 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   transition: background-color 110ms var(--ease-out), border-color 110ms var(--ease-out);
 }
 
-/* Current Video Card */
+/* Current video is the only high-contrast surface. */
+.page-panel:not(.is-idle) {
+  background: linear-gradient(125deg, #13392e, #204e40);
+  border-color: #396955;
+  color: #f5fff9;
+  box-shadow: 0 3px 10px rgb(13 43 33 / 13%);
+}
+.page-panel:not(.is-idle) .page-desc { color: #f5fff9; font-size: 15px; }
+.page-panel .page-platform {
+  color: #bdeed4;
+  background: transparent;
+  padding: 0;
+  border: none;
+  font-size: 12px;
+}
+#pagePart { color: #bdeed4; font-size: 12px; font-variant-numeric: tabular-nums; }
+.page-panel .page-btn {
+  box-shadow: none;
+  color: #effff5;
+  border-color: #719588;
+  background: #204a3e;
+}
+.page-panel .action-primary {
+  color: #143c30;
+  background: #b4ebce;
+  border-color: #b4ebce;
+}
+.page-panel .page-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: #315f50;
+  border-color: #b4ebce;
+}
+.page-panel .action-primary:hover:not(:disabled):not([aria-disabled="true"]) { background: #cdf7de; }
+.page-panel .page-btn:focus-visible { outline-color: #edfff5; }
+.page-panel .page-btn:active { transform: scale(.97); }
+.page-panel .page-state:not(.err) {
+  background: #14362d;
+  color: #c4f5da;
+  border-color: transparent;
+}
+.jobs-panel .jobs { box-shadow: none; background-image: none; border-color: var(--line); }
+.jobs-panel .job-row > div { min-inline-size: 0; }
+.jobs-panel .job-cancel { white-space: nowrap; }
+.jobs-panel .job-error { line-height: 1.55; }
+
 .page-head {
   display: flex;
   align-items: center;

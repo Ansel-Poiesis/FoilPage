@@ -60,7 +60,8 @@ class VideoCatalog:
         self._seen: dict[str, tuple[int, int, str]] = {}
         self._state = {"state": "idle", "running": False, "visited": 0, "created": 0,
                        "unchanged": 0, "skipped": 0, "errors": 0, "roots_count": 0,
-                       "revision": 0, "started_at": None, "finished_at": None, "limited": False}
+                       "revision": 0, "started_at": None, "finished_at": None, "limited": False,
+                       "changed": False}
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -81,7 +82,7 @@ class VideoCatalog:
             self._scan_cancel = threading.Event()
             self._state.update(state="scanning", running=True, visited=0, created=0, unchanged=0,
                                skipped=0, errors=0, roots_count=0, started_at=self.wall_clock(),
-                               finished_at=None, limited=False)
+                               finished_at=None, limited=False, changed=False)
             self._state["revision"] += 1
             frozen = {"download_dir": values[0], "video_scan_directories": values[1], "video_scan_recursive": values[2]}
             self._thread = threading.Thread(target=self._scan,
@@ -107,10 +108,43 @@ class VideoCatalog:
 
     def _scan(self, settings, excluded, cancel_event):
         visited: set[str] = set()
+        confirmed_present: set[str] = set()
+        changed = False
+        pending_deltas = {"visited": 0, "created": 0, "unchanged": 0, "skipped": 0, "errors": 0}
+        pending_total = 0
+        last_flush = self.clock()
+
+        def flush(*, force: bool = False) -> None:
+            nonlocal pending_total, last_flush
+            if not pending_total:
+                return
+            now = self.clock()
+            if not force and pending_total < 32 and (now - last_flush) < 0.1:
+                return
+            with self._lock:
+                for key, delta in pending_deltas.items():
+                    if delta:
+                        self._state[key] += delta
+                        pending_deltas[key] = 0
+                self._state["revision"] += 1
+            pending_total = 0
+            last_flush = now
+
+        def bump(**changes: int) -> None:
+            nonlocal pending_total
+            for key, delta in changes.items():
+                pending_deltas[key] += delta
+                pending_total += delta
+            if pending_total >= 32 or (self.clock() - last_flush) >= 0.1:
+                flush(force=True)
+
         try:
             roots = scan_roots(settings)
             with self._lock:
                 self._state["roots_count"] = len(roots)
+            list_scan_index = getattr(self.media, "list_scan_index", None)
+            indexed = list_scan_index() if callable(list_scan_index) else {}
+            recursive = bool(settings["video_scan_recursive"])
             for root in roots:
                 pending = [(root, 0)]
                 while pending and not cancel_event.is_set():
@@ -120,72 +154,99 @@ class VideoCatalog:
                             for entry in entries:
                                 if cancel_event.is_set():
                                     break
-                                path = Path(entry.path)
-                                if not _ordinary(path):
-                                    self._tick(skipped=1)
+                                try:
+                                    info = entry.stat(follow_symlinks=False)
+                                except OSError:
+                                    bump(skipped=1)
                                     continue
-                                if entry.is_dir(follow_symlinks=False):
-                                    if settings["video_scan_recursive"] and depth < self.max_depth:
-                                        pending.append((path, depth + 1))
+                                if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & 0x400):
+                                    bump(skipped=1)
                                     continue
-                                if not entry.is_file(follow_symlinks=False) or path.suffix.lower() not in VIDEO_EXTS:
+                                if stat.S_ISDIR(info.st_mode):
+                                    if recursive and depth < self.max_depth:
+                                        pending.append((Path(entry.path), depth + 1))
                                     continue
-                                key = os.path.normcase(str(path.absolute()))
+                                if not stat.S_ISREG(info.st_mode):
+                                    continue
+                                if os.path.splitext(entry.name)[1].lower() not in VIDEO_EXTS:
+                                    continue
+                                key = os.path.normcase(os.path.abspath(entry.path))
                                 if key in visited:
                                     continue
                                 visited.add(key)
-                                self._tick(visited=1)
+                                bump(visited=1)
                                 if len(visited) > self.max_files:
+                                    flush(force=True)
                                     with self._lock:
                                         self._state["limited"] = True
                                     pending.clear()
                                     break
-                                info = entry.stat(follow_symlinks=False)
-                                if key in excluded or path.name.startswith(".") or info.st_size <= 0 or self.wall_clock() - info.st_mtime < 2:
-                                    self._tick(skipped=1)
+                                if key in excluded or entry.name.startswith(".") or info.st_size <= 0 or self.wall_clock() - info.st_mtime < 2:
+                                    bump(skipped=1)
                                     continue
-                                old = self._seen.get(key)
-                                if old and old[:2] == (info.st_size, info.st_mtime_ns):
-                                    cached = None
-                                    try:
-                                        cached = self.media.get_media(old[2])
-                                    except MediaStoreError:
-                                        pass
-                                    # A complete prior scan may have marked this row missing.
-                                    # If the file returned with the same size/mtime, let the
-                                    # store fast path clear that flag instead of hiding it.
-                                    if cached is not None and not cached["missing"]:
-                                        self._tick(unchanged=1)
-                                        continue
+                                db_entry = indexed.get(key)
+                                if (
+                                    db_entry is not None
+                                    and db_entry[1] == info.st_size
+                                    and db_entry[2] == info.st_mtime_ns
+                                    and not db_entry[3]
+                                ):
+                                    self._seen[key] = (info.st_size, info.st_mtime_ns, db_entry[0])
+                                    confirmed_present.add(key)
+                                    bump(unchanged=1)
+                                    continue
+                                if not indexed:
+                                    old = self._seen.get(key)
+                                    if old and old[:2] == (info.st_size, info.st_mtime_ns):
+                                        cached = None
+                                        try:
+                                            cached = self.media.get_media(old[2])
+                                        except MediaStoreError:
+                                            pass
+                                        if cached is not None and not cached["missing"]:
+                                            confirmed_present.add(key)
+                                            bump(unchanged=1)
+                                            continue
+                                flush(force=True)
                                 try:
                                     result = self.media.import_file(
-                                        str(path),
+                                        entry.path,
                                         fast_if_unchanged=True,
                                         cancel_event=cancel_event,
                                     )
                                 except MediaImportCancelled:
                                     break
                                 except (OSError, MediaStoreError, ValueError):
-                                    self._tick(errors=1)
+                                    bump(errors=1)
                                     continue
+                                confirmed_present.add(key)
+                                if result.created or (db_entry is not None and (db_entry[3] or db_entry[1] != info.st_size or db_entry[2] != info.st_mtime_ns)):
+                                    changed = True
                                 self._seen[key] = (info.st_size, info.st_mtime_ns, result.item["id"])
-                                self._tick(**{"created" if result.created else "unchanged": 1})
+                                bump(**{"created" if result.created else "unchanged": 1})
                     except OSError:
-                        self._tick(errors=1)
+                        bump(errors=1)
                 if len(visited) > self.max_files or cancel_event.is_set():
                     break
+            flush(force=True)
             # Keep records even when files disappear. Availability is metadata,
             # not authority to remove tasks, documents or original media.
             if not cancel_event.is_set():
-                self.media.refresh_missing()
+                try:
+                    self.media.refresh_missing(cancel_event=cancel_event, present_paths=confirmed_present)
+                except TypeError:
+                    self.media.refresh_missing(cancel_event=cancel_event)
+                if getattr(self.media, "last_refresh_changed", 0):
+                    changed = True
             with self._lock:
                 state = "cancelled" if cancel_event.is_set() else "done"
-                self._state.update(state=state, running=False, finished_at=self.wall_clock())
+                self._state.update(state=state, running=False, finished_at=self.wall_clock(), changed=changed)
                 self._state["revision"] += 1
         except Exception:
+            flush(force=True)
             with self._lock:
                 state = "cancelled" if cancel_event.is_set() else "error"
-                self._state.update(state=state, running=False, finished_at=self.wall_clock())
+                self._state.update(state=state, running=False, finished_at=self.wall_clock(), changed=changed)
                 if state == "error":
                     self._state["errors"] += 1
                 self._state["revision"] += 1

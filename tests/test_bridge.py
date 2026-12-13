@@ -6,6 +6,7 @@ from __future__ import annotations
 import tempfile
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 from pathlib import Path
 
@@ -254,15 +255,16 @@ def test_video_links_preserve_archived_and_repeated_transcriptions_without_title
         {"id": "archived", "source_path": str(first), "status": "done", "archived": True},
         {"id": "repeated", "source_path": str(first.parent / ".." / "first" / "same.mp4"), "status": "done"},
     ]
-    controller.downloads.list.return_value = [
+    controller.downloads.active_paths.return_value = []
+    controller.downloads.by_media.return_value = {"first": [
         {"id": "download", "media_id": "first", "job_id": "archived", "status": "done", "title": "same"},
-    ]
+    ]}
     controller.media.list_media.return_value = [
         {"id": "first", "source_path": str(first), "filename": "same.mp4"},
         {"id": "second", "source_path": str(second), "filename": "same.mp4"},
     ]
     bridge._media_preview = mock.Mock()
-    bridge._media_preview.urls.return_value = {}
+    bridge._media_preview.thumbnail_url.return_value = "cover"
     videos = bridge.get_downloaded_videos()["items"]
     assert set(videos[0]["task_ids"]) == {"job:archived", "job:repeated", "dl:download"}
     assert videos[1]["task_ids"] == []
@@ -667,6 +669,65 @@ def test_push_state_skips_unchanged_idle_payloads():
     controller.settings["theme"] = "paper"
     bridge.push_state()
     assert len(window.eval_scripts) == 3
+
+
+def test_concurrent_pushes_deliver_latest_state_last_and_keep_notifications():
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    second_delivered = threading.Event()
+    delivered = []
+
+    def deliver(script):
+        payload = json.loads(script.removeprefix("window.__onState(").removesuffix(");"))
+        if payload["launch_context"]["sequence"] == 1:
+            first_entered.set()
+            release_first.wait(5)
+        else:
+            second_delivered.set()
+        delivered.append((payload["launch_context"]["sequence"], payload["notifications"]))
+
+    bridge, _, _ = make_bridge(window=mock.Mock(evaluate_js=deliver))
+    sequence = 1
+    bridge._launch_context = lambda: {"sequence": sequence}
+    notice = [{"title": "完成", "message": "fixture"}]
+
+    def show_push():
+        second_started.set()
+        bridge.push_state(notice)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        timer = pool.submit(bridge.push_state)
+        try:
+            assert first_entered.wait(5)
+            sequence = 2
+            show = pool.submit(show_push)
+            assert second_started.wait(5)
+            assert not second_delivered.wait(0.1)
+        finally:
+            release_first.set()
+        timer.result(timeout=5)
+        show.result(timeout=5)
+    bridge.push_state()
+    assert delivered == [(1, []), (2, notice)]
+
+
+def test_push_retries_after_webview_failure_and_bootstrap_invalidation():
+    window = mock.Mock()
+    bridge, _, _ = make_bridge(window=window)
+    window.evaluate_js.side_effect = [RuntimeError("window unavailable"), None]
+    bridge.push_state([{"title": "有一条待送达通知", "task_id": "job:retry"}])
+    bridge.push_state()
+    bridge.push_state()
+    assert window.evaluate_js.call_count == 2
+    assert "job:retry" in window.evaluate_js.call_args.args[0]
+    assert not bridge._pending_notifications
+
+    window.evaluate_js.side_effect = lambda _: bridge.get_bootstrap()
+    bridge.push_state([{"title": "完成", "message": "fixture"}])
+    window.evaluate_js.side_effect = None
+    bridge.push_state()
+    assert window.evaluate_js.call_count == 4
 
 
 def test_idle_polling_reuses_db_change_token_and_invalidates_on_write(tmp_path):
@@ -1084,7 +1145,7 @@ def test_check_update_parses_latest_release(channel):
     bridge, _, _ = make_bridge()
     release = {
         "tag_name": f"v{APP_VERSION}",
-        "html_url": f"https://github.com/Ansel-Poiesis/FoilPage-source/releases/tag/v{APP_VERSION}",
+        "html_url": f"https://github.com/Ansel-Poiesis/FoilPage/releases/tag/v{APP_VERSION}",
         "prerelease": channel == "test",
     }
     payload = json.dumps([release] if channel == "test" else release).encode("utf-8")
@@ -1115,13 +1176,13 @@ def test_check_update_uses_source_release_when_legacy_announcements_are_rejected
     response.__enter__.return_value = response
     response.read.return_value = json.dumps({
         "tag_name": f"v{APP_VERSION}",
-        "html_url": f"https://github.com/Ansel-Poiesis/FoilPage-source/releases/tag/v{APP_VERSION}",
+        "html_url": f"https://github.com/Ansel-Poiesis/FoilPage/releases/tag/v{APP_VERSION}",
     }).encode("utf-8")
     with mock.patch("urllib.request.urlopen", return_value=response) as fetch:
         result = bridge.check_update()
     assert result["ok"] is True
     assert result["latest"] == APP_VERSION and result["is_latest"] is True
-    assert fetch.call_args.args[0].full_url == "https://api.github.com/repos/Ansel-Poiesis/FoilPage-source/releases/latest"
+    assert fetch.call_args.args[0].full_url == "https://api.github.com/repos/Ansel-Poiesis/FoilPage/releases/latest"
 
 
 def test_data_reconcile_reports_health(tmp_path):
@@ -1258,3 +1319,64 @@ def test_open_video_page_rejects_non_http_urls():
     bridge = Bridge(controller, worker=mock.Mock(), settings_store=mock.Mock(),
                     window_provider=lambda: None, on_quit=lambda: None)
     assert bridge.open_video_page("dl:x")["ok"] is False
+
+
+def test_two_513_video_list_reads_only_probe_on_open(tmp_path, monkeypatch):
+    from app.media_preview import MediaPreviewServer
+
+    bridge, controller, _ = make_bridge()
+    controller.video_catalog = mock.Mock()
+    controller.downloads.active_paths.return_value = []
+    controller.downloads.by_media.return_value = {}
+    items = {}
+    for i in range(513):
+        path = tmp_path / f"{i}.mp4"
+        path.write_bytes(b"fixture")
+        key = f"{i:012x}"
+        items[key] = {"id": key, "source_path": str(path), "filename": path.name, "media_type": "video"}
+    controller.media.list_media.return_value = list(items.values())
+    controller.media.get_media.side_effect = items.__getitem__
+    bridge._media_preview = MediaPreviewServer(controller.media, tmp_path / "cache")
+    probe = mock.Mock(return_value={"codec": "fixture"})
+    monkeypatch.setattr("app.media_preview.inspect_video_playback", probe)
+    try:
+        for _ in range(2):
+            rows = bridge.get_downloaded_videos()["items"]
+            assert len(rows) == 513 and all(row["thumbnail_url"] for row in rows)
+            probe.assert_not_called()
+        assert bridge.get_video_preview(key)["video_codec"] == "fixture"
+        probe.assert_called_once_with(path)
+    finally:
+        bridge.close_media_preview()
+
+
+def test_get_documents_batches_manifests_and_invalidates_preview_cache_on_edit(tmp_path, monkeypatch):
+    from app.controller import AppController
+    from engine.settings import SettingsStore
+    from test_text_output_deletion import _complete
+
+    store = SettingsStore(base_dir=tmp_path / "data")
+    controller = AppController(store)
+    try:
+        job_id, _, _, _ = _complete(controller)
+        bridge = Bridge(controller, FakeWorker(), store, window_provider=lambda: None, on_quit=lambda: None)
+        per_row_manifest = mock.Mock(side_effect=AssertionError("get_documents must batch manifests"))
+        with monkeypatch.context() as scoped:
+            scoped.setattr(controller.queue, "get_manifest", per_row_manifest)
+            # Listing with empty query batches manifests and returns document without N+1 manifest reads.
+            listed = bridge.get_documents("", "全部")
+            assert len(listed) == 1 and listed[0]["task_id"] == f"job:{job_id}"
+            per_row_manifest.assert_not_called()
+
+            # Searching warms preview cache and returns matched preview.
+            found = bridge.get_documents("final fixture", "全部")
+            assert len(found) == 1 and found[0]["preview"] == "final fixture"
+
+        # Editing through update_reader_text invalidates preview cache immediately.
+        reader = bridge.get_reader(f"job:{job_id}", "final")
+        updated = bridge.update_reader_text(f"job:{job_id}", "final", "updated fixture", expected_revision=reader["revision"])
+        assert updated["ok"] is True
+        after_edit = bridge.get_documents("updated fixture", "全部")
+        assert len(after_edit) == 1 and after_edit[0]["preview"] == "updated fixture"
+    finally:
+        controller.close()

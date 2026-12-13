@@ -48,7 +48,10 @@ def test_only_registered_video_capability_can_stream_seek_and_thumbnail(tmp_path
     monkeypatch.setattr("app.media_preview.extract_frame_data_urls", lambda *a, **k: calls.append(a) or [
         {"data_url": "data:image/jpeg;base64," + base64.b64encode(b"fixture-jpeg").decode()}])
     try:
+        thumbnail = server.thumbnail_url(item["id"])
+        assert not server._probe_cache
         urls = server.urls(item["id"])
+        assert thumbnail == urls["thumbnail_url"]
         assert str(tmp_path) not in str(urls)
         assert request(urls["preview_url"])[2] == b"0123456789"
         code, headers, body = request(urls["preview_url"], Range="bytes=2-5")
@@ -76,6 +79,8 @@ def test_audio_and_arbitrary_path_never_get_a_video_capability(tmp_path):
     server = MediaPreviewServer(media, tmp_path / "cache")
     try:
         for candidate in (item["id"], "../../secret", str(source)):
+            with pytest.raises(FileNotFoundError):
+                server.thumbnail_url(candidate)
             with pytest.raises(FileNotFoundError):
                 server.urls(candidate)
         assert server._server is None
@@ -212,3 +217,50 @@ def test_compat_video_returns_404_when_transcode_fails(tmp_path, monkeypatch):
     finally:
         server.stop()
         media.close()
+
+
+def test_compat_ffmpeg_includes_deinterlace_and_deinterlace_copy_runs(tmp_path, monkeypatch):
+    import subprocess
+    from app.media_preview import deinterlace_video_file
+    from engine.audio import get_ffmpeg
+
+    # 1) Compat preview filter prepends yadif (flagged interlaced frames only) before scale.
+    media = MediaStore(tmp_path / "library.db")
+    source = tmp_path / "sample.mp4"
+    source.write_bytes(_synthetic_mp4(b"hvc1", 1080, 1920))
+    server = MediaPreviewServer(media, tmp_path / "cache" / "video-covers")
+    seen_cmds = []
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmds.append(cmd)
+        Path(cmd[-1]).write_bytes(b"ok")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("app.media_preview.subprocess.run", fake_run)
+    try:
+        assert server._run_compat_ffmpeg("ffmpeg", source, tmp_path / "out.mp4", use_nvenc=False) is True
+        vf_index = seen_cmds[0].index("-vf")
+        vf_arg = seen_cmds[0][vf_index + 1]
+        assert vf_arg.startswith("yadif=mode=0:parity=-1:deint=1,scale=")
+    finally:
+        server.stop()
+        media.close()
+
+    # 2) Real bundled FFmpeg deinterlace_video_file creates a valid copy without mutating source.
+    monkeypatch.undo()
+    ffmpeg = get_ffmpeg()
+    real_src = tmp_path / "interlaced_src.mp4"
+    gen = subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=0.4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(real_src),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert gen.returncode == 0
+    src_bytes_before = real_src.read_bytes()
+    repaired = tmp_path / "interlaced_src-去拉丝.mp4"
+    assert deinterlace_video_file(real_src, repaired, ffmpeg_path=ffmpeg, use_nvenc=False) is True
+    assert repaired.is_file() and repaired.stat().st_size > 0
+    assert real_src.read_bytes() == src_bytes_before

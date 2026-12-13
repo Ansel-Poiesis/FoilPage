@@ -160,6 +160,7 @@ module.exports = function installMock(options = {}) {
         },
         get_agent_setup_guide:()=>({ok:true,markdown:'# 当前 FoilPage 实例\n\n版本与当前目录，基础配置与修复指南。',file_name:'ShengJian-Agent-Setup.md'}),
         open_video_location:()=>options.openVideoFail ? {ok:false,error:'视频目录暂时无法打开'} : {ok:true},
+        deinterlace_video:async id=>({ok:true,started:true,media_id:id,output_name:'fixture-去拉丝.mp4',message:'已开始去拉丝修复，完成后将自动加入视频库并通知你'}),
         delete_video:async id=>{
           if(options.deleteVideoDelay) await new Promise(resolve=>setTimeout(resolve,options.deleteVideoDelay));
           if(options.deleteVideoFail) return {ok:false,error:'视频删除失败，请重试'};
@@ -211,7 +212,28 @@ module.exports = function installMock(options = {}) {
         download_from_url:()=>({ok:true}),
         system_notify:()=>({ok:true}),
         get_models:()=>[],
-        cache_status:()=>({}),
+        cache_status:()=>({ok:true,cleanable_bytes:0,model_bytes:0}),
+        cleanup_cache:()=>({ok:true,freed_bytes:0,removed:[]}),
+        get_storage_overview:()=>({
+          ok:true,
+          downloads:{bytes:0,count:0,managed_count:0,managed_bytes:0,video_bytes:0,audio_bytes:0,transcribed_count:0,transcribed_bytes:0},
+          output:{bytes:0,count:0},video_compat:{bytes:0,count:0},video_covers:{bytes:0,count:0},
+          webview_cache:{bytes:0,count:0},temp_and_logs:{bytes:0,count:0},logs:{bytes:0,count:0},
+          database:{bytes:0,main_bytes:0,wal_bytes:0,reclaimable_bytes:0},models:{bytes:0,count:0},
+          missing_videos_count:0,failed_tasks_count:0,empty_shell_jobs_count:0,
+          total_app_data_bytes:0,reclaimable_now_bytes:0,disk_free_bytes:0,disk_total_bytes:0,
+          delete_to_recycle_bin:settings.delete_to_recycle_bin!==false,last_auto_cleanup:{},
+        }),
+        list_cleanup_candidates:(kind='videos')=>({
+          ok:true,kind,items:[],total:0,all_count:0,total_bytes:0,matched_bytes:0,
+          missing_count:0,empty_shell_count:0,delete_to_recycle_bin:settings.delete_to_recycle_bin!==false,
+        }),
+        slim_storage:()=>({ok:true,freed_bytes:0,breakdown:{},db_before:0,db_after:0,db_freed:0,removed_missing_videos:0,removed_orphans:0,removed_failed_tasks:0,removed_empty_shells:0,skipped_locked:0,warnings:[]}),
+        get_auto_cleanup_preview:()=>({ok:true,enabled:false,total_items:0,total_bytes:0,videos:{count:0,bytes:0,samples:[]},cache:{count:0,bytes:0},orphans:{count:0,bytes:0},documents:{count:0,bytes:0,samples:[]},last_run:{}}),
+        run_auto_cleanup_now:()=>({ok:true,enabled:false,ran:false,freed_bytes:0,removed_videos:0,removed_cache_files:0,removed_orphans:0,removed_documents:0}),
+        delete_task_videos:ids=>({ok:true,removed:Array.isArray(ids)?ids.slice():[],skipped:0,freed_bytes:0,tasks}),
+        clean_failed_tasks:()=>({ok:true,removed:0,removed_jobs:0,removed_downloads:0,tasks}),
+        clean_empty_shell_jobs:()=>({ok:true,removed:0,tasks}),
         get_subscription_status:()=>({hosted_agent_ready:options.orderReview ? false : window.__fixtureHostedReady ?? options.hostedReady === true,hosted_agent_reason:'托管模型尚未配置',active:false,plan_id:'free',plan:null,monthly_agent_units:0,max_concurrency:1,credit_balance:options.orderReview ? 500 : 0,agent_usage_remaining:0,order_review:{paused:options.orderReview===true,paused_orders:options.orderReview?1:0},entitlements:['transcribe','byok_agent','local_batch']}),
         get_trial_state:()=>({ok:true,active:true,days_left:5,started_at:'2026-09-21T00:00:00+00:00',expires_at:'2026-10-06T00:00:00+00:00',tampered:false}),
         get_software_access:()=>options.softwareAccess || {ok:true,status:'trial',allowed:true,trial_days:15,days_left:5,trial_expires_at:'2026-10-06T00:00:00+00:00',unlocked:false,price:'9.90',currency:'CNY',source:'signed_license'},
@@ -295,6 +317,8 @@ module.exports = function installMock(options = {}) {
     batch_agent_translate: () => ({ok:false,error:'测试不会调用模型'}),
     distill_text: async (id, mode = 'essence', targetChars = 0) => ({ok: true, started: true, run_id: 'a'.repeat(24), task_id: id, mode, target_chars: targetChars}),
     get_distill_status: () => ({running: false, status: '', has_distill: false}),
+    verify_transcript_text: async (id) => ({ok: true, started: true, run_id: 'b'.repeat(24), task_id: id}),
+    get_verify_status: () => ({running: false, status: '', verdict: '', score: 0, summary: '', issues: []}),
     batch_transcribe_videos: (ids = []) => ({ok: ids.length > 0, created: ids.map(id => 'job:' + id), skipped: 0, failed: 0, tasks: [], message: `已加入转写队列 ${ids.length} 条`}),
     batch_delete_videos: (ids = []) => {
       const set = new Set(ids);

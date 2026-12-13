@@ -65,10 +65,15 @@ CREATE INDEX IF NOT EXISTS idx_download_jobs_status_requested
     ON download_jobs(status, requested_at);
 CREATE INDEX IF NOT EXISTS idx_download_jobs_requested_id
     ON download_jobs(requested_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_download_jobs_media_id
+    ON download_jobs(media_id);
+CREATE INDEX IF NOT EXISTS idx_download_jobs_job_id
+    ON download_jobs(job_id);
 CREATE TABLE IF NOT EXISTS download_requests (
     client_request_id TEXT PRIMARY KEY,
     download_id TEXT NOT NULL REFERENCES download_jobs(id) ON DELETE CASCADE
 );
+CREATE INDEX IF NOT EXISTS idx_download_requests_download ON download_requests(download_id);
 CREATE TABLE IF NOT EXISTS download_request_intents (
     client_request_id TEXT PRIMARY KEY REFERENCES download_requests(client_request_id) ON DELETE CASCADE,
     transcribe INTEGER NOT NULL
@@ -78,9 +83,16 @@ CREATE TABLE IF NOT EXISTS cancelled_download_requests (
 );
 """
 
-# 与 media_store 同款的组件版本登记：加列时在 _migrate() 里按版本逐级执行，
-# 保持桌面与 Worker 双进程同时开旧库安全。版本 2 = cover_path（TASK-8.17）。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+def download_variant(options: DownloadOptions) -> str:
+    """A URL can represent several independent download outputs."""
+    if options.get("gallery_images"):
+        return "gallery"
+    if options.get("audio_only"):
+        return "audio-only"
+    return options.get("quality") or "best-available"
 
 
 class DownloadStoreError(RuntimeError):
@@ -91,8 +103,18 @@ class DownloadNotFoundError(DownloadStoreError):
     pass
 
 
+class DownloadClaimBusy(DownloadStoreError):
+    """The claim transaction could not acquire a SQLite lock."""
+
+
 class DownloadStateError(DownloadStoreError):
     pass
+
+
+class DownloadReceiptError(DownloadStateError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 def _now() -> str:
@@ -106,31 +128,40 @@ class DownloadStore:
         self._conn = sqlite3.connect(
             db_path, check_same_thread=False, timeout=max(busy_timeout_ms, 0) / 1000,
         )
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(_SCHEMA)
-        self._migrate()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._supported_schema_version()
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._migrate()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _supported_schema_version(self) -> int:
+        registered = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_schema'"
+        ).fetchone()
+        row = self._conn.execute(
+            "SELECT version FROM app_schema WHERE component='downloads'"
+        ).fetchone() if registered else None
+        version = row["version"] if row else 0
+        if version > SCHEMA_VERSION:
+            raise DownloadStoreError(
+                f"下载库版本 {version} 高于当前程序支持版本 {SCHEMA_VERSION}，请先升级应用"
+            )
+        return version
 
     def _migrate(self) -> None:
         """幂等迁移：登记/推进 download 组件版本。加列时在此按版本逐级
         ALTER（参照 media_store），保持桌面与 Worker 双进程同时开旧库安全。"""
         with self._conn:
-            row = self._conn.execute(
-                "SELECT version FROM app_schema WHERE component='downloads'"
-            ).fetchone()
-            current = row["version"] if row else 0
-            if current > SCHEMA_VERSION:
-                raise DownloadStoreError(
-                    f"下载库版本 {current} 高于当前程序支持版本 {SCHEMA_VERSION}，请先升级应用"
-                )
-            if current < 1:
-                self._conn.execute(
-                    "INSERT INTO app_schema(component, version) VALUES ('downloads', ?) "
-                    "ON CONFLICT(component) DO UPDATE SET version=excluded.version",
-                    (max(current, 1),),
-                )
-                current = 1
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self._supported_schema_version()
+            for statement in _SCHEMA.split(";"):
+                if statement.strip():
+                    self._conn.execute(statement)
             if current < 2:
                 # 新库（executescript 建表）已含 cover_path，旧库补列。
                 columns = {
@@ -139,8 +170,35 @@ class DownloadStore:
                 }
                 if "cover_path" not in columns:
                     self._conn.execute("ALTER TABLE download_jobs ADD COLUMN cover_path TEXT")
+            if current < 3:
+                # Old download connections left receipts behind after deleting a
+                # job. A surviving intent alone is also evidence of an accepted key.
+                self._conn.execute("""
+                    INSERT OR IGNORE INTO cancelled_download_requests(client_request_id)
+                    SELECT r.client_request_id FROM download_requests r
+                    WHERE NOT EXISTS (SELECT 1 FROM download_jobs j WHERE j.id=r.download_id)
+                    UNION ALL
+                    SELECT i.client_request_id FROM download_request_intents i
+                    WHERE NOT EXISTS (SELECT 1 FROM download_requests r WHERE r.client_request_id=i.client_request_id)
+                """)
+                self._conn.execute("""
+                    DELETE FROM download_requests WHERE NOT EXISTS
+                    (SELECT 1 FROM download_jobs j WHERE j.id=download_requests.download_id)
+                """)
+                self._conn.execute("""
+                    DELETE FROM download_request_intents WHERE NOT EXISTS
+                    (SELECT 1 FROM download_requests r WHERE r.client_request_id=download_request_intents.client_request_id)
+                """)
+                self._conn.execute("""
+                    CREATE TRIGGER IF NOT EXISTS tombstone_deleted_download BEFORE DELETE ON download_jobs
+                    BEGIN
+                        INSERT OR IGNORE INTO cancelled_download_requests(client_request_id)
+                        SELECT client_request_id FROM download_requests WHERE download_id=OLD.id;
+                    END
+                """)
                 self._conn.execute(
-                    "UPDATE app_schema SET version=2 WHERE component='downloads'"
+                    "INSERT INTO app_schema(component, version) VALUES ('downloads', ?) "
+                    "ON CONFLICT(component) DO UPDATE SET version=excluded.version", (SCHEMA_VERSION,),
                 )
 
     def create(
@@ -150,6 +208,13 @@ class DownloadStore:
         platform_hint: str,
         options: DownloadOptions,
     ) -> DownloadJob:
+        item, _ = self.create_or_replay(url, title, platform_hint, options)
+        return item
+
+    def create_or_replay(
+        self, url: str, title: str, platform_hint: str, options: DownloadOptions,
+    ) -> tuple[DownloadJob, bool]:
+        """Return the durable task and whether this caller owns its first submission."""
         now = _now()
         item: DownloadJob = {
             "id": uuid.uuid4().hex[:12],
@@ -175,9 +240,12 @@ class DownloadStore:
         self._validate(item)
         with self._lock, self._conn:
             request_id = options.get("client_request_id", "")
-            existing = self.find_by_client_request_id(request_id) if request_id else None
-            if existing is not None:
-                return existing
+            if request_id:
+                existing = self._begin_request(request_id, bool(options.get("transcribe_after_download")))
+                if existing is not None:
+                    if existing["url"] != url or download_variant(existing["options"]) != download_variant(options):
+                        raise DownloadReceiptError("invalid_client_request_id", "提交凭据与原任务不一致")
+                    return existing, False
             self._conn.execute(
                 """
                 INSERT INTO download_jobs
@@ -195,7 +263,7 @@ class DownloadStore:
                 self._conn.execute("INSERT INTO download_requests VALUES (?,?)", (request_id, item["id"]))
                 self._conn.execute("INSERT INTO download_request_intents VALUES (?,?)",
                                    (request_id, bool(options.get("transcribe_after_download"))))
-        return item
+        return item, True
 
     def get(self, download_id: str) -> DownloadJob | None:
         with self._lock:
@@ -231,14 +299,32 @@ class DownloadStore:
         # Older installations only stored the intent on the task.
         return bool(row["transcribe"]) if row else bool(receipt["options"].get("transcribe_after_download"))
 
+    def _begin_request(self, request_id: str, transcribe: bool) -> DownloadJob | None:
+        # Serialize against cancellation, deletion and other submitters, including
+        # those using a different connection to the shared library.
+        self._conn.execute("BEGIN IMMEDIATE")
+        if self.client_request_cancelled(request_id):
+            raise DownloadReceiptError("cancelled", "任务已取消")
+        existing = self.find_by_client_request_id(request_id)
+        if existing and self.accepted_transcription_intent(request_id, existing) != transcribe:
+            raise DownloadReceiptError("invalid_client_request_id", "提交凭据与原任务不一致")
+        return existing
+
     def remember_client_request(self, request_id: str, download_id: str, transcribe: bool) -> None:
         if not request_id:
             return
         with self._lock, self._conn:
-            self._require(download_id)
-            self._conn.execute("INSERT OR IGNORE INTO download_requests VALUES (?,?)", (request_id, download_id))
-            self._conn.execute("INSERT OR IGNORE INTO download_request_intents VALUES (?,?)",
-                               (request_id, transcribe))
+            self._bind_request(request_id, download_id, transcribe)
+
+    def _bind_request(self, request_id: str, download_id: str, transcribe: bool) -> None:
+        existing = self._begin_request(request_id, transcribe)
+        if existing is not None:
+            if existing["id"] != download_id:
+                raise DownloadReceiptError("invalid_client_request_id", "提交凭据与原任务不一致")
+            return
+        self._require(download_id)
+        self._conn.execute("INSERT INTO download_requests VALUES (?,?)", (request_id, download_id))
+        self._conn.execute("INSERT INTO download_request_intents VALUES (?,?)", (request_id, transcribe))
 
     def list(self, statuses: Iterable[str] | None = None, *, limit: int | None = 100, url: str | None = None) -> list[DownloadJob]:
         selected = tuple(dict.fromkeys(statuses or ()))
@@ -263,6 +349,45 @@ class DownloadStore:
                 parameters,
             ).fetchall()
         return [self._from_row(row) for row in rows]
+
+    def by_media(self, media_ids: Iterable[str]) -> dict[str, list[DownloadJob]]:
+        ids = list(dict.fromkeys(media_ids))
+        grouped: dict[str, list[DownloadJob]] = {}
+        for start in range(0, len(ids), 500):
+            batch = ids[start:start + 500]
+            marks = ",".join("?" for _ in batch)
+            with self._lock:
+                rows = self._conn.execute(
+                    f"SELECT * FROM download_jobs WHERE media_id IN ({marks}) ORDER BY requested_at DESC, id DESC",
+                    batch,
+                ).fetchall()
+            for row in rows:
+                grouped.setdefault(row["media_id"], []).append(self._from_row(row))
+        return grouped
+
+    def active_paths(self) -> list[str]:
+        with self._lock:
+            return [row[0] for row in self._conn.execute(
+                "SELECT downloaded_path FROM download_jobs WHERE downloaded_path IS NOT NULL "
+                "AND status NOT IN ('done','cancelled','failed')"
+            )]
+
+    def expire_pending_batch(self, cutoff: str, error: dict) -> list[str]:
+        # Read-only idle sweep. Recheck eligibility in the write statement
+        # because Chrome may have resumed the transfer on another connection.
+        eligible = "status='awaiting_browser' AND julianday(updated_at) < julianday(?)"
+        with self._lock, self._conn:
+            ids = [row[0] for row in self._conn.execute(
+                f"SELECT id FROM download_jobs WHERE {eligible} ORDER BY updated_at,id LIMIT 500", (cutoff,),
+            )]
+            if not ids:
+                return []
+            marks = ",".join("?" for _ in ids)
+            return [row[0] for row in self._conn.execute(
+                "UPDATE download_jobs SET status='failed', cancel_requested=0, updated_at=?, error=? "
+                f"WHERE {eligible} AND id IN ({marks}) RETURNING id",
+                (_now(), json.dumps(error, ensure_ascii=False), cutoff, *ids),
+            )]
 
     def recovery_candidates(self) -> list[DownloadJob]:
         """Find missing ASR links in the controller's shared database, without a UI limit."""
@@ -295,9 +420,13 @@ class DownloadStore:
                 claimed = self._require(row["id"])
                 self._conn.execute("COMMIT")
                 return self._from_row(claimed)
-            except Exception:
+            except Exception as exc:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
+                if isinstance(exc, sqlite3.OperationalError) and (getattr(exc, "sqlite_errorcode", 0) & 255) in (
+                    sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                ):
+                    raise DownloadClaimBusy(str(exc)) from exc
                 raise
 
     def transition(self, download_id: str, status: str, **changes: Any) -> DownloadJob:
@@ -332,9 +461,11 @@ class DownloadStore:
             )
             return current
 
-    def promote_transcription(self, download_id: str) -> DownloadJob:
+    def promote_transcription(self, download_id: str, *, request_id: str = "") -> DownloadJob:
         """Keep worker progress when a second click upgrades a live task."""
         with self._lock, self._conn:
+            if request_id:
+                self._bind_request(request_id, download_id, True)
             current = self._from_row(self._require(download_id))
             # Preserve the original click for pre-upgrade receipts too.
             self._conn.execute(

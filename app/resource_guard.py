@@ -554,6 +554,11 @@ class ResourceGuard:
             except Exception:
                 log.exception("resource guard failed to enable download standby")
         try:
+            from app.native_notifications import shutdown_notifier
+            shutdown_notifier()
+        except Exception:
+            pass
+        try:
             self._reclaim_memory()
             actions.append("db_memory_reclaimed")
         except Exception:

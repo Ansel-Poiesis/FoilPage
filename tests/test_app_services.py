@@ -929,9 +929,13 @@ def test_controller_cache_status_and_cleanup_removes_only_candidates() -> None:
             (dotdl / "d.bin").write_bytes(b"123456")
             os.utime(direct, (old, old))
             os.utime(dotdl, (old, old))
+            for directory in (v2a, resolve_old, direct, dotdl):
+                for child in directory.iterdir():
+                    os.utime(child, (old, old))
             fresh = dl / ".direct-media-fresh"
             fresh.mkdir()
             (fresh / "e.bin").write_bytes(b"fresh")
+            os.utime(fresh, (old, old))  # A fresh child still protects its old parent.
             normal = dl / "keep.mp4"
             normal.write_bytes(b"user")
 

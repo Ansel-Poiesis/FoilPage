@@ -213,15 +213,13 @@ test('native caption disables the mousemove fallback and avoids a second maximiz
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
-test('video cards show media metadata, inaccessible files and a safe keyboard player',async()=>{
+test('video cards show playable media metadata and a safe keyboard player',async()=>{
   const page=await open();try{
     await page.locator('[data-page="videos"]').click();await page.waitForSelector('.video-card');
+    assert.equal(await page.locator('#videoAvailabilityFilter').count(),0);
+    assert.equal(await page.locator('#videoBatchToggle').count(),0);
     assert.equal(await page.locator('.video-card').count(),2,'default view isolates missing files and shows playable videos');
     assert.deepEqual(await page.locator('.video-duration').allTextContents(),['3:04','1:01:01']);
-    await page.locator('#videoAvailabilityFilter').selectOption('all');
-    assert.equal(await page.locator('.video-card').count(),3);
-    assert(await page.locator('.video-cover').nth(2).isDisabled());
-    await page.locator('#videoAvailabilityFilter').selectOption('available');
     await page.locator('.video-cover').first().focus();await page.keyboard.press('Enter');await page.waitForSelector('video.video-player');
     const video=page.locator('video');assert(await video.evaluate(node=>node.controls&&node.playsInline));assert.match(await video.getAttribute('src'),/^http:\/\/127\.0\.0\.1:/);
     await page.evaluate(()=>window.__testVideo=document.querySelector('video'));await page.keyboard.press('Escape');assert.equal(await page.locator('video').count(),0);
@@ -396,7 +394,7 @@ test('desktop task controls preserve every action and separate reading from medi
     await page.locator('.job-open').first().click();
     const actions = page.locator('#inspector .actions');
     const labels = await actions.locator('button:visible').allTextContents();
-    assert.deepEqual(labels, ['在文本库阅读', '播放', '在视频库定位', '定位媒体文件', '定位文稿文件', '重新转写', '删除']);
+    assert.deepEqual(labels, ['在文本库阅读', '播放', '在视频库定位', '定位媒体文件', '定位文稿文件', '重新转写', '仅删原视频（保留文稿）', '删除']);
     assert.equal(await page.locator('#inspector .task-result-status').textContent(), '转写完成');
     assert.equal(await page.locator('#inspector .ml-status').count(), 0);
     const primary = await actions.getByRole('button', {name: '在文本库阅读', exact: true}).boundingBox();
@@ -537,6 +535,97 @@ test('frameless window mounts 8-direction resize handles and disables them when 
     assert.equal(await se.isVisible(), false);
     await page.keyboard.press('Escape');
     assert.equal(await se.isVisible(), true);
+    assert.deepEqual(page.errors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('in-app notification delivery separates equal titles, queues behind dialogs and preserves focus', async () => {
+  const page = await open({nativeChrome:true}, 560);
+  try {
+    await page.setViewportSize({width:560, height:500});
+    await page.evaluate(() => {
+      openModal('待确认','<p>保持当前操作</p>');
+      const event = {title:'转写成功',message:'同名视频',target_view:'library',target_tab:'final'};
+      __onState({notifications:['job:0','job:0','job:1','job:2'].map(task_id => ({...event, task_id}))});
+    });
+    assert.equal(await page.locator('.toast-item:visible').count(), 0);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('.toast-item').count(), 3);
+    assert.equal(await page.locator('.toast-item:visible').count(), 2);
+    await page.locator('.toast-close:visible').first().click();
+    assert.equal(await page.locator('.toast-item:visible').count(), 2);
+    await page.locator('.toast-action:visible').first().click();
+    await page.waitForFunction(() => Library.currentTaskId() === 'job:1');
+    await page.locator('.toast-close:visible').first().click();
+    await page.evaluate(() => toast('通知暂停', 'success', {duration:300}));
+    await page.locator('#toast .toast-close').focus();
+    await page.waitForTimeout(430);
+    assert.ok(await page.isVisible('#toast'));
+    await page.keyboard.press('Escape');
+    assert.ok(await page.isHidden('#toast'));
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('in-app notifications stack at bottom-right without overwriting and jump to target views on click', async () => {
+  const page = await open({nativeChrome: true});
+  try {
+    await page.evaluate(() => {
+      __onState({
+        notifications: [
+          {title: '下载成功', message: '示例素材甲', task_id: 'dl:1', target_view: 'workbench', failed: false},
+          {title: '精华提炼完成', message: '示例素材乙', task_id: 'job:0', target_view: 'library', target_tab: 'distill', failed: false},
+        ],
+      });
+    });
+    const items = page.locator('#toastStack .toast-item');
+    assert.equal(await items.count(), 2, 'multiple notifications stack instead of overwriting');
+    const stackBox = await page.locator('#toastStack').boundingBox();
+    assert.ok(stackBox.y > 400, 'toast stack sits cleanly in bottom-right region');
+    await items.last().locator('.toast-action').click();
+    await page.waitForFunction(() => AppState.currentView === 'library');
+    assert.equal(await items.count(), 1, 'clicked actionable toast dismisses itself while preserving others');
+    assert.deepEqual(page.errors, []);
+  } finally {
+    await page.close();
+  }
+});
+
+test('non-modalRoot aria-modal dialogs defer toasts and i18n dictionary has no duplicate keys', async () => {
+  const {readFileSync} = await import('node:fs');
+  const i18nSrc = readFileSync(path.join(root, 'app/webview_ui/js/i18n.js'), 'utf8');
+  const seen = new Set();
+  const dups = [];
+  for (const line of i18nSrc.split('\n')) {
+    const re = /(['"])((?:\\.|(?!\1).)*)\1\s*:/g;
+    let m;
+    while ((m = re.exec(line))) {
+      if (seen.has(m[2])) dups.push(m[2]);
+      else seen.add(m[2]);
+    }
+  }
+  assert.deepEqual(dups, [], `duplicate i18n keys found: ${dups.join(', ')}`);
+
+  const page = await open({nativeChrome: true});
+  try {
+    await page.evaluate(() => {
+      const customDialog = document.createElement('div');
+      customDialog.id = 'customAuthDialog';
+      customDialog.setAttribute('aria-modal', 'true');
+      customDialog.textContent = '登录对话框';
+      document.body.appendChild(customDialog);
+      __onState({
+        notifications: [{title: '转写成功', message: '自定义弹窗测试', task_id: 'job:0', target_view: 'library'}],
+      });
+    });
+    assert.equal(await page.locator('.toast-item:visible').count(), 0, 'aria-modal outside modalRoot must defer toasts');
+    await page.evaluate(() => {
+      document.getElementById('customAuthDialog')?.remove();
+      window.toastManager?.layout?.();
+    });
+    assert.equal(await page.locator('.toast-item:visible').count(), 1, 'deferred toast flushes after aria-modal closes');
     assert.deepEqual(page.errors, []);
   } finally {
     await page.close();

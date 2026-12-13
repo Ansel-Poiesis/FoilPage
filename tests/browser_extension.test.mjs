@@ -129,7 +129,7 @@ test("progress toasts reach youtube tabs, not only douyin and bili", async () =>
   // 监听永远收不到消息——0.12.7 YouTube 支持曾漏掉这里。
   const notify = background.match(/async function notifyTabs\([\s\S]*?\n\}/);
   assert.ok(notify, "notifyTabs must exist");
-  for (const host of ["douyin.com", "bilibili.com", "youtube.com", "youtu.be"]) {
+  for (const host of ["douyin.com", "bilibili.com", "youtube.com", "youtu.be", "x.com", "twitter.com"]) {
     assert.match(notify[0], new RegExp(host.replace(/\./g, "\\.")), `notifyTabs must cover ${host}`);
   }
 });
@@ -139,11 +139,11 @@ test("manifest requests only the scoped authorization capability", async () => {
   const manifest = JSON.parse(await readFile(manifestUrl, "utf8"));
   assert.equal(manifest.version, APP_VERSION);
   assert.deepEqual(manifest.permissions, ["activeTab", "storage", "cookies", "downloads", "alarms", "scripting"]);
-  // 0.12.7 起新增 YouTube 内容脚本（第 4 组），细节在下方专属测试断言。
-  assert.equal(manifest.content_scripts.length, 4);
+  // 0.12.7 起新增 YouTube 内容脚本，0.1.10 新增 X (Twitter) 内容脚本（共 5 组）。
+  assert.equal(manifest.content_scripts.length, 5);
   assert.deepEqual(manifest.content_scripts[0], {
     matches: ["https://*.douyin.com/*", "https://douyin.com/*"],
-    js: ["douyin-hosts.js", "content.js"], css: ["brand.css", "content.css"], run_at: "document_start",
+    js: ["douyin-hosts.js", "page-actions.js", "content.js"], css: ["brand.css", "content.css", "page-actions.css"], run_at: "document_start",
   });
   // MAIN-world partner observes the page's own aweme detail/feed JSON so the
   // extension can still see a progressive MP4 when the logged-in player hands
@@ -156,7 +156,7 @@ test("manifest requests only the scoped authorization capability", async () => {
   // B 站内容脚本只提交页面 URL 走本地 yt-dlp 轨，不声明 cookies 用途。
   assert.deepEqual(manifest.content_scripts[2], {
     matches: ["https://*.bilibili.com/*", "https://bilibili.com/*"],
-    js: ["ui-contract.js", "content-bili.js"], css: ["brand.css", "content-bili.css"], run_at: "document_idle",
+    js: ["ui-contract.js", "page-actions.js", "content-bili.js"], css: ["brand.css", "content-bili.css", "page-actions.css"], run_at: "document_idle",
   });
   assert.doesNotMatch(JSON.stringify(manifest), /webRequest|debugger|douyinvod|bytecdn/iu);
   for (const relativePath of Object.values(manifest.icons)) {
@@ -2797,7 +2797,7 @@ test("new MAIN media snapshots replace the old renditions and reject older repla
   const sandbox = buildContentSandboxV2();
   sandbox.location.origin = "https://www.douyin.com";
   vm.createContext(sandbox);
-  for (const script of ["douyin-hosts.js", "content.js"]) {
+  for (const script of ["douyin-hosts.js", "page-actions.js", "content.js"]) {
     vm.runInContext(await readFile(new URL(`../browser-extension/${script}`, import.meta.url), "utf8"), sandbox);
   }
   const api = sandbox.__shengjianContentInternals;
@@ -2840,7 +2840,7 @@ test("SSR supplements MAIN without restoring an old signature or relabelling a n
   const sandbox = buildContentSandboxV2();
   sandbox.location.origin = "https://www.douyin.com";
   vm.createContext(sandbox);
-  for (const script of ["douyin-hosts.js", "content.js"]) {
+  for (const script of ["douyin-hosts.js", "page-actions.js", "content.js"]) {
     vm.runInContext(await readFile(new URL(`../browser-extension/${script}`, import.meta.url), "utf8"), sandbox);
   }
   const api = sandbox.__shengjianContentInternals;
@@ -2885,7 +2885,7 @@ test("switching videos clears both reused controls' old failure descriptions", a
   let sync;
   sandbox.requestAnimationFrame = fn => {sync = fn;};
   vm.createContext(sandbox);
-  for (const file of ["douyin-hosts.js", "content.js"]) {
+  for (const file of ["douyin-hosts.js", "page-actions.js", "content.js"]) {
     vm.runInContext(await readFile(new URL(`../browser-extension/${file}`, import.meta.url),"utf8"),sandbox);
   }
   const dispatch = sandbox.__messageListeners[0];
@@ -2950,7 +2950,7 @@ test("capture candidates order by freshness with stale signatures demoted", asyn
   const sandbox = buildContentSandboxV2();
   sandbox.location.origin = "https://www.douyin.com";
   vm.createContext(sandbox);
-  for (const script of ["douyin-hosts.js", "content.js"]) {
+  for (const script of ["douyin-hosts.js", "page-actions.js", "content.js"]) {
     vm.runInContext(await readFile(new URL(`../browser-extension/${script}`, import.meta.url), "utf8"), sandbox);
   }
   const api = sandbox.__shengjianContentInternals;
@@ -3385,4 +3385,451 @@ test("douyin relocates controls to non-overlapping player corner when .xg-right-
   assert.equal(dl.classList.has("shengjian-floating-control"), true);
   assert.equal(tr.classList.has("shengjian-floating-control"), true);
   assert.equal(grid.dataset.shengjianGrid, undefined);
+});
+
+test("douyin ignores .xg-center-grid progress bar above .xg-right-grid and skips hidden autoplay anchor", async () => {
+  const source = await readFile(new URL("../browser-extension/content.js", import.meta.url), "utf8");
+  const sandbox = buildContentSandbox({ scannedSources: [] });
+  sandbox.document.body.getBoundingClientRect = () => ({ width: 1280, height: 1273 });
+  sandbox.window.innerHeight = 1273;
+  sandbox.innerHeight = 1273;
+  sandbox.getComputedStyle = (el) => el?._style || { display: "flex", visibility: "visible", opacity: "1", position: "relative" };
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL("../browser-extension/douyin-hosts.js", import.meta.url), "utf8"), sandbox, { filename: "douyin-hosts.js" });
+  vm.runInContext(source, sandbox, { filename: "content.js" });
+  const internals = sandbox.__shengjianContentInternals;
+
+  // 实机坐标：.xg-center-grid 是横跨整栏上方的进度条（bottom=1226），与 .xg-right-grid（top=1219）
+  // 存在 5-7px 垂直交叠；绝不可因此把原生底栏误判为冲突而踢走按钮。
+  const progressBar = {
+    children: [{ getBoundingClientRect: () => ({ left: 72, right: 587, top: 1209, bottom: 1221, width: 515, height: 12 }) }],
+    getBoundingClientRect: () => ({ left: 72, right: 587, top: 1204, bottom: 1226, width: 515, height: 22 }),
+  };
+  const leftGrid = {
+    textContent: "00:03 / 02:21",
+    children: [
+      { textContent: "00:03 / 02:21", children: [], getBoundingClientRect: () => ({ left: 80, right: 205, top: 1219, bottom: 1259, width: 125, height: 40 }) },
+    ],
+    getBoundingClientRect: () => ({ left: 80, right: 205, top: 1219, bottom: 1259, width: 125, height: 40 }),
+  };
+  const bar = {
+    querySelectorAll: (sel) => {
+      const out = [];
+      if (sel.includes(".xg-left-grid")) out.push(leftGrid);
+      if (sel.includes(".xg-center-grid")) out.push(progressBar);
+      return out;
+    },
+  };
+  const player = {
+    getBoundingClientRect: () => ({ left: 72, right: 587, top: 56, bottom: 1262, width: 515, height: 1206 }),
+  };
+  const grid = {
+    dataset: { shengjianGrid: "true" },
+    children: [],
+    matches: (sel) => sel === ".xg-right-grid",
+    closest: () => bar,
+    getBoundingClientRect: () => ({ left: 245, right: 571, top: 1219, bottom: 1259, width: 326, height: 40 }),
+  };
+  const dl = { getBoundingClientRect: () => ({ left: 248, right: 298, top: 1221, bottom: 1253, width: 50, height: 32 }) };
+  const tr = { getBoundingClientRect: () => ({ left: 302, right: 352, top: 1221, bottom: 1253, width: 50, height: 32 }) };
+  assert.equal(internals.controlBarHasCollision(grid, dl, tr, player), false, "progress bar above .xg-right-grid must never trigger collision");
+
+  // 窄屏折叠态：autoplay-setting 隐藏而后续有可见的 setting-list 时，anchor 必须返回 null。
+  const settingList = {
+    classList: { contains: () => false },
+    getBoundingClientRect: () => ({ width: 32, height: 32 }),
+    _style: { display: "block", visibility: "visible", opacity: "1" },
+    nextElementSibling: null,
+  };
+  const hiddenAutoplay = {
+    parentElement: null,
+    getBoundingClientRect: () => ({ width: 0, height: 0 }),
+    _style: { display: "none", visibility: "hidden", opacity: "0" },
+    nextElementSibling: settingList,
+  };
+  const mockGrid = { querySelector: () => hiddenAutoplay };
+  hiddenAutoplay.parentElement = mockGrid;
+  assert.equal(internals.resolveDouyinGridAnchor(mockGrid), null);
+
+  // 可见且位于最末位的 autoplay-setting 正常作为锚点；若被内层容器包裹，也会提升到直属子元素。
+  const visibleGrid = {};
+  const visibleAutoplay = {
+    parentElement: visibleGrid,
+    getBoundingClientRect: () => ({ width: 68, height: 32 }),
+    _style: { display: "block", visibility: "visible", opacity: "1" },
+    nextElementSibling: null,
+  };
+  visibleGrid.querySelector = () => visibleAutoplay;
+  assert.equal(internals.resolveDouyinGridAnchor(visibleGrid), visibleAutoplay);
+
+  const nestedGrid = {};
+  const wrapper = {
+    parentElement: nestedGrid,
+    getBoundingClientRect: () => ({ width: 68, height: 32 }),
+    _style: { display: "block", visibility: "visible", opacity: "1" },
+    nextElementSibling: null,
+  };
+  const nestedAutoplay = { parentElement: wrapper };
+  nestedGrid.querySelector = () => nestedAutoplay;
+  assert.equal(internals.resolveDouyinGridAnchor(nestedGrid), wrapper);
+});
+
+test("douyin feedback card anchors to bottom-center instead of top-right when video is absent", async () => {
+  const source = await readFile(new URL("../browser-extension/content.js", import.meta.url), "utf8");
+  const sandbox = buildContentSandbox({ scannedSources: [] });
+  sandbox.window.innerWidth = 1280;
+  sandbox.window.innerHeight = 800;
+  sandbox.innerWidth = 1280;
+  sandbox.innerHeight = 800;
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL("../browser-extension/douyin-hosts.js", import.meta.url), "utf8"), sandbox, { filename: "douyin-hosts.js" });
+  vm.runInContext(source, sandbox, { filename: "content.js" });
+  const internals = sandbox.__shengjianContentInternals;
+
+  const host = { style: { cssText: "" } };
+  const fakeRoot = {
+    host,
+    querySelector: (sel) => {
+      if (sel === ".card") return { getBoundingClientRect: () => ({ width: 260, height: 48 }) };
+      return null;
+    },
+  };
+  internals.positionFeedbackCard(fakeRoot);
+  assert.match(host.style.cssText, /bottom:88px/, "fallback feedback card must stay centered above bottom bar");
+  assert.doesNotMatch(host.style.cssText, /top:8px;right:8px/, "fallback feedback card must never jump to top-right");
+});
+
+test("douyin verifyControlsVisible tolerates transient slide-transition offscreen rect before ejecting to body", async () => {
+  const source = await readFile(new URL("../browser-extension/content.js", import.meta.url), "utf8");
+  const sandbox = buildContentSandbox({ scannedSources: [] });
+  sandbox.document.body.getBoundingClientRect = () => ({ width: 1280, height: 800 });
+  sandbox.window.innerHeight = 800;
+  sandbox.innerHeight = 800;
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL("../browser-extension/douyin-hosts.js", import.meta.url), "utf8"), sandbox, { filename: "douyin-hosts.js" });
+  vm.runInContext(source, sandbox, { filename: "content.js" });
+  const internals = sandbox.__shengjianContentInternals;
+
+  const playerContainer = { matches: () => false };
+  let removed = false;
+  const makeCtrl = () => ({
+    getBoundingClientRect: () => ({ width: 50, height: 32, top: 860, bottom: 892 }),
+    remove() { removed = true; },
+    classList: { remove() {}, add() {} },
+  });
+  internals.verifyControlsVisible(playerContainer, makeCtrl(), makeCtrl(), playerContainer);
+  assert.equal(removed, false, "single transient offscreen frame during feed slide must not eject player to body");
+  assert.equal(internals.isContainerRejected(playerContainer, ""), false);
+});
+
+test("bilibili mounts above-player host and feedback pill outside fixed-height #playerWrap", async () => {
+  const source = await readFile(new URL("../browser-extension/content-bili.js", import.meta.url), "utf8");
+  const contractSource = await readFile(new URL("../browser-extension/ui-contract.js", import.meta.url), "utf8");
+  let mountedHost = null;
+  let mountedPill = null;
+  const makeEl = (id, rect, { tagName = "DIV", children = [], closestTarget = null } = {}) => {
+    const el = {
+      id,
+      tagName,
+      className: "",
+      dataset: {},
+      style: {
+        position: "relative",
+        props: {},
+        removeProperty(k) { delete this.props[k]; delete this[k]; },
+        setProperty(k, v) { this.props[k] = v; },
+      },
+      children,
+      parentElement: null,
+      getBoundingClientRect: () => rect,
+      closest: (sel) => (closestTarget && sel.includes("#playerWrap") ? closestTarget : null),
+      append(...items) { items.forEach((it) => { it.parentElement = this; this.children.push(it); }); },
+      prepend(...items) { items.forEach((it) => { it.parentElement = this; this.children.unshift(it); }); },
+      insertBefore(item, ref) {
+        item.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, item);
+        else this.children.push(item);
+      },
+      addEventListener() {},
+      setAttribute() {},
+      remove() { this.parentElement = null; },
+      querySelector(sel) {
+        if (sel.includes("download")) return this.children.find(c => c.dataset?.shengjianAction === "download") || null;
+        if (sel.includes("transcribe")) return this.children.find(c => c.dataset?.shengjianAction === "transcribe") || null;
+        if (sel === ".bpx-player-control-bottom") return null;
+        return null;
+      },
+      querySelectorAll() { return []; },
+    };
+    return el;
+  };
+  const outerCol = makeEl("left-container", { left: 20, top: 60, right: 920, bottom: 900, width: 900, height: 840 });
+  const playerWrap = makeEl("playerWrap", { left: 20, top: 60, right: 920, bottom: 656, width: 900, height: 596 });
+  playerWrap.parentElement = outerCol;
+  outerCol.children.push(playerWrap);
+  const player = makeEl("bilibili-player", { left: 20, top: 60, right: 920, bottom: 656, width: 900, height: 596 }, { closestTarget: playerWrap });
+  player.parentElement = playerWrap;
+  playerWrap.children.push(player);
+  const sandbox = {
+    URL, URLSearchParams, console: createFixtureConsole(),
+    setTimeout, clearTimeout,
+    setInterval: () => 0,
+    MutationObserver: class { observe() {} disconnect() {} },
+    navigator: { userAgent: "node-test" },
+    innerHeight: 800,
+    getComputedStyle: () => ({ display: "block", visibility: "visible", position: "relative", paddingLeft: "0px" }),
+    location: { pathname: "/video/BV1xx411c7mD", search: "", origin: "https://www.bilibili.com", href: "https://www.bilibili.com/video/BV1xx411c7mD" },
+    chrome: { runtime: { onMessage: { addListener() {}, removeListener() {} }, sendMessage() {} } },
+    document: {
+      title: "测试视频_哔哩哔哩_bilibili",
+      documentElement: { querySelector: () => null, querySelectorAll: () => [] },
+      body: outerCol,
+      querySelectorAll: (sel) => (sel.includes("#bilibili-player") ? [player] : []),
+      querySelector: (sel) => {
+        if (sel === ".shengjian-bili-host") return mountedHost;
+        if (sel === ".shengjian-bili-pill") return mountedPill;
+        if (sel === ".shengjian-bili-host.above-player") return mountedHost?.className?.includes("above-player") ? mountedHost : null;
+        return null;
+      },
+      createElement: (tag) => {
+        const node = makeEl(tag, { left: 20, top: 60, right: 920, bottom: 92, width: 900, height: 32 }, { tagName: tag.toUpperCase() });
+        if (tag === "div" && !mountedHost) mountedHost = node;
+        else if (tag === "div") mountedPill = node;
+        return node;
+      },
+      createElementNS: (_ns, tag) => makeEl(tag, { left: 0, top: 0, right: 16, bottom: 16, width: 16, height: 16 }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.top = sandbox;
+  sandbox.window.addEventListener = () => {};
+  sandbox.window.removeEventListener = () => {};
+  vm.createContext(sandbox);
+  vm.runInContext(contractSource, sandbox, { filename: "ui-contract.js" });
+  vm.runInContext(source, sandbox, { filename: "content-bili.js" });
+  const internals = sandbox.__shengjianBiliInternals;
+
+  assert.equal(internals.findOuterPlayerAnchor(player), playerWrap);
+  assert.equal(mountedHost.className, "shengjian-bili-host above-player");
+  assert.equal(mountedHost.parentElement, outerCol, "above-player host must mount outside fixed-height #playerWrap");
+  assert.equal(playerWrap.children.length, 1, "#playerWrap must not have injected siblings pushing #bilibili-player downward");
+});
+
+test("douyin controlBarHasCollision catches row-2 wrap and bottom overflow past grid, player, or viewport", async () => {
+  const source = await readFile(new URL("../browser-extension/content.js", import.meta.url), "utf8");
+  const sandbox = buildContentSandbox({ scannedSources: [] });
+  sandbox.document.body.getBoundingClientRect = () => ({ width: 1280, height: 800 });
+  sandbox.window.innerHeight = 800;
+  sandbox.innerHeight = 800;
+  sandbox.getComputedStyle = () => ({ display: "flex", visibility: "visible", opacity: "1", position: "relative" });
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL("../browser-extension/douyin-hosts.js", import.meta.url), "utf8"), sandbox, { filename: "douyin-hosts.js" });
+  vm.runInContext(source, sandbox, { filename: "content.js" });
+  const internals = sandbox.__shengjianContentInternals;
+
+  const nativeFullscreen = { getBoundingClientRect: () => ({ left: 539, right: 571, top: 740, bottom: 772, width: 32, height: 32 }) };
+  const player = { getBoundingClientRect: () => ({ left: 72, right: 587, top: 56, bottom: 785, width: 515, height: 729 }) };
+  // 1) 实机换行场景：按钮掉到第二行（top=772, bottom=804），虽 top 仍在 cRect.bottom-4 附近，
+  // 但 bottom 明显溢出控件栏/播放器/视口底边，必须判定碰撞！
+  const gridFixedH = {
+    children: [nativeFullscreen],
+    matches: (sel) => sel === ".xg-right-grid",
+    closest: () => ({ querySelectorAll: () => [] }),
+    getBoundingClientRect: () => ({ left: 245, right: 571, top: 740, bottom: 780, width: 326, height: 40 }),
+  };
+  const wrappedDl = { getBoundingClientRect: () => ({ left: 440, right: 490, top: 772, bottom: 804, width: 50, height: 32 }) };
+  const wrappedTr = { getBoundingClientRect: () => ({ left: 494, right: 544, top: 772, bottom: 804, width: 50, height: 32 }) };
+  assert.equal(internals.controlBarHasCollision(gridFixedH, wrappedDl, wrappedTr, player), true, "row-2 wrapped controls overflowing bottom must be detected");
+
+  // 2) 即使容器高度随换行一起被撑高（height=72, bottom=812），相对原生首行下掉 32px 也必须拦截！
+  const gridStretchedH = {
+    children: [nativeFullscreen],
+    matches: (sel) => sel === ".xg-right-grid",
+    closest: () => ({ querySelectorAll: () => [] }),
+    getBoundingClientRect: () => ({ left: 245, right: 571, top: 740, bottom: 812, width: 326, height: 72 }),
+  };
+  const stretchedPlayer = { getBoundingClientRect: () => ({ left: 72, right: 587, top: 56, bottom: 820, width: 515, height: 764 }) };
+  sandbox.window.innerHeight = 900;
+  sandbox.innerHeight = 900;
+  assert.equal(internals.controlBarHasCollision(gridStretchedH, wrappedDl, wrappedTr, stretchedPlayer), true, "controls dropped onto a second row inside stretched .xg-right-grid must be detected");
+});
+
+test("manifest registers X (Twitter) content script with least-privilege hosts and content-x handles status and lightbox URLs", async () => {
+  const manifest = JSON.parse(await readFile(new URL("../browser-extension/manifest.json", import.meta.url), "utf8"));
+  const xEntry = manifest.content_scripts.find((entry) => entry.js?.includes("content-x.js"));
+  assert.ok(xEntry, "content-x.js must be registered in manifest");
+  assert.deepEqual(xEntry.matches, [
+    "https://x.com/*", "https://twitter.com/*", "https://mobile.x.com/*", "https://mobile.twitter.com/*",
+  ]);
+  for (const host of xEntry.matches) {
+    assert.ok(manifest.host_permissions.includes(host), `host_permissions must include ${host}`);
+  }
+  const { supportedUrl } = await import("../browser-extension/api.js");
+  assert.equal(supportedUrl("https://x.com/PatrickZhengCHN/status/2128821339586990514/video/1"), true);
+  assert.equal(supportedUrl("https://twitter.com/PatrickZhengCHN/status/2128821339586990514"), true);
+  assert.equal(supportedUrl("https://x.com.evil.example/PatrickZhengCHN/status/123456"), false);
+
+  const source = await readFile(new URL("../browser-extension/content-x.js", import.meta.url), "utf8");
+  const contractSource = await readFile(new URL("../browser-extension/ui-contract.js", import.meta.url), "utf8");
+  const runX = (href, { hasVideo = true, hasActionGroup = false } = {}) => {
+    let mountedHost = null;
+    const body = { children: [], append(n) { n.parentElement = this; this.children.push(n); } };
+    const tweetParent = {
+      children: [],
+      insertBefore(item, ref) {
+        item.parentElement = this;
+        const idx = this.children.indexOf(ref);
+        if (idx >= 0) this.children.splice(idx, 0, item);
+        else this.children.push(item);
+      },
+    };
+    const actionGroup = {
+      parentElement: tweetParent,
+      getBoundingClientRect: () => ({ width: 480, height: 32 }),
+    };
+    tweetParent.children.push(actionGroup);
+    const tweetArticle = {
+      querySelector: (sel) => {
+        if (sel.includes("videoPlayer")) return hasVideo ? {} : null;
+        if (sel.includes("/status/")) return {};
+        return null;
+      },
+      querySelectorAll: (sel) => (sel === 'div[role="group"]' && hasActionGroup ? [actionGroup] : []),
+    };
+    const makeNode = (tag) => {
+      const classes = new Set();
+      return {
+        tagName: tag.toUpperCase(),
+        dataset: {},
+        style: {},
+        children: [],
+        parentElement: null,
+        get className() { return [...classes].join(" "); },
+        set className(v) { classes.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); },
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+          contains(c) { return classes.has(c); },
+        },
+        append(...items) { items.forEach((it) => { it.parentElement = this; this.children.push(it); }); },
+        setAttribute() {},
+        addEventListener() {},
+        remove() { this.parentElement = null; },
+        querySelector(sel) {
+          if (sel.includes("download")) return this.children.find((c) => c.dataset?.shengjianAction === "download") || null;
+          if (sel.includes("transcribe")) return this.children.find((c) => c.dataset?.shengjianAction === "transcribe") || null;
+          if (sel === ".shengjian-x-pill") return this.children.find((c) => c.classList?.contains?.("shengjian-x-pill")) || null;
+          return null;
+        },
+      };
+    };
+    const parsed = new URL(href);
+    const sandbox = {
+      URL, URLSearchParams, console: createFixtureConsole(),
+      setTimeout, clearTimeout, setInterval: () => 0,
+      MutationObserver: class { observe() {} disconnect() {} },
+      location: { href, pathname: parsed.pathname, search: parsed.search, origin: parsed.origin, hostname: parsed.hostname },
+      chrome: { runtime: { onMessage: { addListener() {}, removeListener() {} }, sendMessage() {} } },
+      document: {
+        title: "Patrick in China on X: \"When you're feeling overwhelmed\" / X",
+        documentElement: { querySelector: () => null, querySelectorAll: () => [] },
+        body,
+        querySelector: (sel) => {
+          if (sel === ".shengjian-x-host") return mountedHost;
+          if (sel.includes("videoPlayer") && !sel.includes("aria-modal")) return hasVideo ? {} : null;
+          return null;
+        },
+        querySelectorAll: (sel) => (sel === 'article[data-testid="tweet"]' ? [tweetArticle] : []),
+        createElement: (tag) => {
+          const n = makeNode(tag);
+          if (tag === "div" && !mountedHost) mountedHost = n;
+          return n;
+        },
+        createElementNS: (_ns, tag) => makeNode(tag),
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.window.top = sandbox;
+    sandbox.window.addEventListener = () => {};
+    sandbox.window.removeEventListener = () => {};
+    vm.createContext(sandbox);
+    vm.runInContext(contractSource, sandbox, { filename: "ui-contract.js" });
+    vm.runInContext(source, sandbox, { filename: "content-x.js" });
+    return { internals: sandbox.__shengjianXInternals, mountedHost, body, tweetParent };
+  };
+
+  // 1) /video/1 灯箱 URL：即使页面未水合也应识别，规范化保留 /video/1，且以 fallback-floating 挂载。
+  const lightbox = runX("https://x.com/PatrickZhengCHN/status/2128821339586990514/video/1?s=20", { hasVideo: false });
+  assert.equal(lightbox.internals.canonicalUrl(), "https://x.com/PatrickZhengCHN/status/2128821339586990514/video/1");
+  assert.equal(lightbox.internals.pageTitle(), 'Patrick in China on X: "When you\'re feeling overwhelmed"');
+  assert.equal(lightbox.mountedHost.classList.contains("fallback-floating"), true);
+  assert.equal(lightbox.mountedHost.parentElement, lightbox.body);
+
+  // 2) 推文详情页含视频：嵌入到推文互动栏 div[role="group"] 之前，不浮在画面上。
+  const inline = runX("https://twitter.com/PatrickZhengCHN/status/2128821339586990514?s=46", { hasVideo: true, hasActionGroup: true });
+  assert.equal(inline.internals.canonicalUrl(), "https://x.com/PatrickZhengCHN/status/2128821339586990514");
+  assert.equal(inline.mountedHost.classList.contains("fallback-floating"), false);
+  assert.equal(inline.mountedHost.parentElement, inline.tweetParent);
+
+  // 3) 纯文字推文（无视频）与首页信息流：不注入按钮。
+  const textOnly = runX("https://x.com/PatrickZhengCHN/status/2128821339586990514", { hasVideo: false });
+  assert.equal(textOnly.internals.ensureControls(), false);
+  const home = runX("https://x.com/home", { hasVideo: true });
+  assert.equal(home.internals.ensureControls(), false);
+
+  // 4) 主帖仅含引用帖内视频或纯 GIF 时不误注入下载按钮。
+  const runCustomArticle = (articleConfig) => {
+    const href = "https://x.com/PatrickZhengCHN/status/2128821339586990514";
+    const parsed = new URL(href);
+    const tweetArticle = {
+      querySelector: (sel) => {
+        if (sel.includes("/status/2128821339586990514")) return { getAttribute: () => "/PatrickZhengCHN/status/2128821339586990514" };
+        return null;
+      },
+      querySelectorAll: (sel) => {
+        if (sel.includes("videoPlayer")) return articleConfig.mediaNodes || [];
+        return [];
+      },
+    };
+    const sandbox = {
+      URL, URLSearchParams, console: createFixtureConsole(),
+      setTimeout, clearTimeout, setInterval: () => 0,
+      MutationObserver: class { observe() {} disconnect() {} },
+      location: { href, pathname: parsed.pathname, search: parsed.search, origin: parsed.origin, hostname: parsed.hostname },
+      chrome: { runtime: { onMessage: { addListener() {}, removeListener() {} }, sendMessage() {} } },
+      document: {
+        title: "Test / X",
+        documentElement: { querySelector: () => null, querySelectorAll: () => [] },
+        body: { append() {} },
+        querySelector: () => null,
+        querySelectorAll: (sel) => (sel === 'article[data-testid="tweet"]' ? [tweetArticle] : []),
+        createElement: () => ({ classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, style: {}, dataset: {}, append() {}, setAttribute() {}, addEventListener() {}, remove() {} }),
+        createElementNS: () => ({ setAttribute() {}, append() {} }),
+      },
+    };
+    sandbox.window = sandbox;
+    sandbox.window.top = sandbox;
+    sandbox.window.addEventListener = () => {};
+    sandbox.window.removeEventListener = () => {};
+    vm.createContext(sandbox);
+    vm.runInContext(contractSource, sandbox, { filename: "ui-contract.js" });
+    vm.runInContext(source, sandbox, { filename: "content-x.js" });
+    return sandbox.__shengjianXInternals;
+  };
+  const quoteOnly = runCustomArticle({
+    mediaNodes: [{ closest: (sel) => (sel === '[data-testid="quoteTweet"]' ? {} : null), querySelector: () => null }],
+  });
+  assert.equal(quoteOnly.ensureControls(), false);
+  const gifOnly = runCustomArticle({
+    mediaNodes: [{
+      closest: (sel) => (sel === '[data-testid="tweetPhoto"]' ? { querySelector: (s) => (s.includes("video") ? {} : null), textContent: "GIF" } : null),
+      querySelector: () => ({ tagName: "VIDEO", loop: true, muted: true }),
+      textContent: "GIF",
+    }],
+  });
+  assert.equal(gifOnly.ensureControls(), false);
 });

@@ -17,7 +17,10 @@ a = Analysis(
     binaries=[],
     datas=mcp_datas + [(os.path.join(ROOT, "docs", "agent-control.md"), "docs")],
     hiddenimports=["win32crypt", *mcp_imports],
-    excludes=["pytest", "_pytest", "PyInstaller", "torch", "numpy", "webview", "faster_whisper"],
+    excludes=[
+        "pytest", "_pytest", "PyInstaller", "torch", "numpy", "webview", "faster_whisper",
+        "tkinter", "_tkinter", "pydoc_data", "lib2to3", "test", "PIL", "Pillow",
+    ],
 )
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="FoilPage-Agent",

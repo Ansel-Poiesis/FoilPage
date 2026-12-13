@@ -211,7 +211,11 @@ class SettingsStore:
             "launch_at_startup": False,
             "ci_runner_wakeup": False,
             "close_to_tray": True,
+            "tray_hide_notified": False,
             "task_notifications": True,
+            "notify_on_download_complete": True,
+            "notify_on_transcribe_complete": True,
+            "notify_on_postprocess_complete": True,
             "notification_sound_pack": "system",
             "notification_sound_success_path": "",
             "notification_sound_error_path": "",
@@ -224,6 +228,7 @@ class SettingsStore:
             "browser_download_dir": str(Path.home() / "Downloads"),
             "download_rate_limit_kib": 0,
             "download_min_free_gib": 5.0,
+            "download_quality": "best-available",
             "download_proxy_policy": "auto",
             "download_proxy_url": "",
             "local_api_enabled": True,
@@ -249,9 +254,11 @@ class SettingsStore:
             "agent_vision_enabled": True,
             "agent_vision_model": "",
             "agent_vision_frame_count": 6,
+            "agent_verify_enabled": False,
             "agent_custom_profiles": [],
             "delete_source_after_translation": False,
             "confirm_delete": True,
+            "delete_to_recycle_bin": True,
             "residue_cleanup_default": "outputs",
             "confirm_residue_cleanup": True,
             "animations": True,
@@ -295,6 +302,13 @@ class SettingsStore:
             "failed_task_retention_days": 0,
             "failed_task_cleanup_interval_hours": 24,
             "superseded_failure_retention_hours": 24,
+            "auto_clean_videos_days": 0,
+            "auto_clean_videos_scope": "transcribed_only",
+            "auto_clean_downloads_max_gib": 0.0,
+            "auto_clean_cache_days": 0,
+            "auto_clean_orphans_enabled": False,
+            "auto_clean_documents_days": 0,
+            "auto_cleanup_interval_hours": 24,
         "onboarding_completed_version": "",
         "onboarding_chapter_progress": {"schema_version": 1, "chapters": {}},
         }
@@ -463,9 +477,11 @@ class SettingsStore:
             raise SettingsValidationError("download_pending_timeout_minutes 必须是 5–1440 的整数分钟")
         for field in (
             "worker_auto_start", "worker_auto_restart", "launch_at_startup", "ci_runner_wakeup",
-            "close_to_tray", "confirm_delete", "confirm_residue_cleanup", "transcribe_after_download", "download_covers",
+            "close_to_tray", "tray_hide_notified", "confirm_delete", "delete_to_recycle_bin", "confirm_residue_cleanup", "transcribe_after_download", "download_covers",
             "delete_video_after_transcribe", "delete_process_files_after_transcribe",
-            "update_title_after_transcribe", "title_optimization_enabled", "task_notifications",
+            "update_title_after_transcribe", "title_optimization_enabled", "agent_verify_enabled", "task_notifications",
+            "notify_on_download_complete", "notify_on_transcribe_complete", "notify_on_postprocess_complete",
+            "auto_clean_orphans_enabled",
         ):
             if not isinstance(settings.get(field), bool):
                 raise SettingsValidationError(f"{field} 必须是 bool")
@@ -521,6 +537,8 @@ class SettingsStore:
             or not 0 <= float(min_free) <= 1024
         ):
             raise SettingsValidationError("download_min_free_gib 必须在 0 到 1024 之间")
+        if settings.get("download_quality") not in ("best-available", "1080p", "720p", "480p", "audio-only"):
+            raise SettingsValidationError("download_quality 必须是 best-available/1080p/720p/480p/audio-only")
         if settings.get("download_proxy_policy") not in ("auto", "direct", "system", "custom"):
             raise SettingsValidationError("download_proxy_policy 必须是 auto/direct/system/custom")
         proxy_url = settings.get("download_proxy_url")
@@ -634,10 +652,23 @@ class SettingsStore:
             raise SettingsValidationError("video_scan_recursive 必须是 bool")
         for field, lower, upper in (("failed_task_retention_days", 0, 3650),
                                     ("failed_task_cleanup_interval_hours", 1, 720),
-                                    ("superseded_failure_retention_hours", 0, 8760)):
+                                    ("superseded_failure_retention_hours", 0, 8760),
+                                    ("auto_clean_videos_days", 0, 3650),
+                                    ("auto_clean_cache_days", 0, 365),
+                                    ("auto_clean_documents_days", 0, 3650),
+                                    ("auto_cleanup_interval_hours", 1, 720)):
             value = settings.get(field)
             if type(value) is not int or not lower <= value <= upper:
-                raise SettingsValidationError("失败任务保留设置无效")
+                raise SettingsValidationError("定时清理保留设置无效")
+        if settings.get("auto_clean_videos_scope") not in ("transcribed_only", "all_managed"):
+            raise SettingsValidationError("自动清理视频范围必须是 transcribed_only 或 all_managed")
+        max_dl_gib = settings.get("auto_clean_downloads_max_gib")
+        if (
+            not isinstance(max_dl_gib, (int, float))
+            or isinstance(max_dl_gib, bool)
+            or not 0 <= float(max_dl_gib) <= 4096
+        ):
+            raise SettingsValidationError("auto_clean_downloads_max_gib 必须在 0 到 4096 之间")
         progress = settings.get("onboarding_chapter_progress")
         bounds = {"environment": 4, "browser": 3, "application": 6}
         if (not isinstance(progress, dict) or progress.get("schema_version") != 1

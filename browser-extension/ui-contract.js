@@ -96,6 +96,13 @@
     }),
   });
 
+  // P1 与无参数链接等价。分 P 身份贯穿页内按钮、弹窗、后台去重及进度回放。
+  function biliPartQuery(search) {
+    const value = String(search || "").match(/(?:^|[?&])p=([^&]*)/)?.[1] || "";
+    const part = Number(value);
+    return /^\d+$/.test(value) && Number.isSafeInteger(part) && part > 1 ? `?p=${part}` : "";
+  }
+
   function isTerminalTask(status) {
     return TERMINAL.includes(status);
   }
@@ -206,6 +213,7 @@
     PAIRING_CODES,
     BRAND,
     ACCENTS: BRAND.accents,
+    biliPartQuery,
     isTerminalTask,
     progressFor,
     percent,

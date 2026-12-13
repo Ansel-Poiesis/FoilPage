@@ -58,6 +58,43 @@ def _rewrite_archive(source, target, change):
             archive.writestr(name, content)
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_restored_distill_history_survives_reopen_and_second_export(library, tmp_path, legacy):
+    from app.distill_service import distill_path
+
+    source = Path(library.settings["output_dir"])
+    job = "111111111111"
+    manifest = _complete(library, job, source, "original")
+    versions = []
+    for label in ("a", "b"):
+        run_id = label * 24
+        path = distill_path(Path(manifest["raw_path"]), run_id)
+        path.write_text(label, encoding="utf-8")
+        versions.append({"run_id": run_id, "path": str(path)})
+    manifest.update(distill_versions=versions, distill_path=versions[0]["path"],
+                    distill_status="done", distill_run_id=versions[0]["run_id"])
+    library.queue.replace_manifest(manifest)
+    archive = tmp_path / "current.zip"
+    assert export_backup(library, library.settings_store, str(archive))["ok"]
+    if legacy:
+        _rewrite_archive(archive, tmp_path / "legacy.zip", lambda files: files.pop("backup_manifest.json"))
+        archive = tmp_path / "legacy.zip"
+    target = SettingsStore(base_dir=tmp_path / "target")
+    restored = AppController(target)
+    try:
+        assert import_backup(restored, target, str(archive))["ok"]
+    finally:
+        restored.close()
+    source.rename(tmp_path / "old-root")
+    restored = AppController(target)
+    try:
+        for entry, label in zip(versions, ("a", "b"), strict=True):
+            assert restored.read_document_text(job, "distill", version_id=entry["run_id"])["text"] == label
+        assert export_backup(restored, target, str(tmp_path / "second.zip"))["ok"]
+    finally:
+        restored.close()
+
+
 def test_historical_outputs_and_nested_current_root_restore_without_collisions(library, tmp_path):
     old_root = tmp_path / "old-output"
     current = old_root / "current-output"

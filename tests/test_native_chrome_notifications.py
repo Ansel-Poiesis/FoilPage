@@ -84,3 +84,33 @@ def test_begin_window_resize_validates_edges_and_posts_nclbuttondown():
     with mock.patch("app.window_chrome.os.name", "nt"), mock.patch("app.window_chrome.ctypes.WinDLL", return_value=fake_user):
         assert begin_window_resize(1234, "se") is False
         fake_user.PostMessageW.assert_not_called()
+
+
+def test_notification_xml_strips_illegal_control_chars_and_curb_shuts_down_notifier():
+    from app.resource_guard import ResourceGuard
+
+    xml_str = toast_xml("标\x00题\x0b测\x1f试", "内\x08容\t保留\n换行")
+    root = fromstring(xml_str)
+    texts = [node.text for node in root.findall("./visual/binding/text")]
+    assert texts == ["标题测试", "内容\t保留\n换行"]
+
+    with mock.patch("app.native_notifications.shutdown_notifier") as shut:
+        guard = ResourceGuard(
+            settings_provider=lambda: {"idle_curb_minutes": 5, "idle_curb_mode": "standard"},
+            busy_probe=lambda: (False, []),
+            pending_transcription_probe=lambda: False,
+            worker_running_probe=lambda: False,
+            stop_worker=lambda: None,
+            start_worker=lambda: None,
+            local_api_running_probe=lambda: True,
+            stop_local_api=lambda: None,
+            start_local_api=lambda: True,
+            set_download_standby=lambda _v: None,
+            media_preview_running_probe=lambda: False,
+            close_media_preview=lambda: None,
+            reclaim_memory=lambda: None,
+            suspend_hidden_webview=lambda: False,
+        )
+        res = guard.curb_now(mode="standard")
+        assert res["ok"] is True
+        shut.assert_called_once()

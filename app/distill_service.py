@@ -18,6 +18,7 @@ import os
 import re
 import tempfile
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Mapping
 
@@ -33,6 +34,7 @@ DISTILL_PROMPT_VERSION = "distill-v1"
 VALID_DISTILL_MODES = frozenset({"essence", "rewrite_length"})
 MIN_TARGET_CHARS = 100
 MAX_TARGET_CHARS = 10000
+MAX_DISTILL_VERSIONS = 8
 _SINGLE_PASS_MAX_CHARS = 12000
 _CHUNK_CHARS = 5500
 
@@ -50,6 +52,105 @@ def distill_path(base_path: Path, run_id: str = "") -> Path:
             raise ValueError("提炼运行标识无效")
         return base_path.parent / f"{stem}_精简.{run_id}.md"
     return base_path.parent / f"{stem}_精简.md"
+
+
+def count_effective_chars(markdown: str) -> int:
+    """Count readable characters in Markdown output excluding formatting markers."""
+    body = re.sub(r"\A\s*# [^\n]+\n*", "", str(markdown or ""))
+    body = re.sub(r"[#*_`>\[\]\(\)\-\s]+", "", body)
+    return len(body)
+
+
+def normalize_distill_versions(manifest: Mapping[str, object]) -> list[dict]:
+    """Return existing distill version entries, synthesizing one from legacy single-file fields."""
+    raw_list = manifest.get("distill_versions")
+    versions: list[dict] = []
+    seen_runs: set[str] = set()
+    if isinstance(raw_list, list):
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            run_id = str(entry.get("run_id") or "").strip()
+            path_str = str(entry.get("path") or "").strip()
+            if not run_id or not path_str or run_id in seen_runs:
+                continue
+            if not Path(path_str).expanduser().is_file():
+                continue
+            seen_runs.add(run_id)
+            raw_target = entry.get("target_chars", 0)
+            target_chars = raw_target if isinstance(raw_target, int) and not isinstance(raw_target, bool) else (
+                int(str(raw_target)) if str(raw_target).isdigit() else 0
+            )
+            raw_actual = entry.get("actual_chars", 0)
+            actual_chars = raw_actual if isinstance(raw_actual, int) and not isinstance(raw_actual, bool) else 0
+            versions.append({
+                "run_id": run_id,
+                "mode": str(entry.get("mode") or "essence"),
+                "target_chars": max(0, target_chars),
+                "actual_chars": max(0, actual_chars),
+                "profile": str(entry.get("profile") or ""),
+                "instruction": str(entry.get("instruction") or "")[:300],
+                "path": path_str,
+                "source_tab": str(entry.get("source_tab") or ""),
+                "created_at": str(entry.get("created_at") or ""),
+            })
+    if not versions and manifest.get("distill_status") == "done":
+        legacy_path = str(manifest.get("distill_path") or "").strip()
+        if legacy_path and Path(legacy_path).expanduser().is_file():
+            legacy_run = str(manifest.get("distill_run_id") or "legacy").strip() or "legacy"
+            raw_target = str(manifest.get("distill_target_chars") or "")
+            raw_actual = manifest.get("distill_actual_chars")
+            actual_chars = raw_actual if isinstance(raw_actual, int) and not isinstance(raw_actual, bool) else 0
+            if actual_chars <= 0:
+                try:
+                    actual_chars = count_effective_chars(Path(legacy_path).expanduser().read_text(encoding="utf-8", errors="replace"))
+                except OSError:
+                    actual_chars = 0
+            versions.append({
+                "run_id": legacy_run,
+                "mode": str(manifest.get("distill_mode") or "essence"),
+                "target_chars": int(raw_target) if raw_target.isdigit() else 0,
+                "actual_chars": actual_chars,
+                "profile": str(manifest.get("distill_profile") or ""),
+                "instruction": str(manifest.get("distill_instruction") or "")[:300],
+                "path": legacy_path,
+                "source_tab": str(manifest.get("distill_source_tab") or ""),
+                "created_at": str(manifest.get("distill_created_at") or manifest.get("created_at") or ""),
+            })
+    return versions[:MAX_DISTILL_VERSIONS]
+
+
+def prune_overflow_distill_files(
+    previous_manifest: Mapping[str, object],
+    kept_versions: list[dict],
+) -> None:
+    """Remove only distill files evicted beyond MAX_DISTILL_VERSIONS."""
+    kept_paths = {str(Path(str(entry.get("path") or "")).expanduser()) for entry in kept_versions if entry.get("path")}
+    base_raw = str(previous_manifest.get("raw_path") or previous_manifest.get("final_path") or "")
+    if not base_raw:
+        return
+    base = Path(base_raw).expanduser()
+    if not base.is_absolute():
+        return
+    candidates: list[tuple[str, str]] = []
+    if isinstance(previous_manifest.get("distill_versions"), list):
+        for entry in previous_manifest["distill_versions"]:
+            if isinstance(entry, dict) and entry.get("run_id") and entry.get("path"):
+                candidates.append((str(entry["run_id"]), str(entry["path"])))
+    elif previous_manifest.get("distill_run_id") and previous_manifest.get("distill_path"):
+        candidates.append((str(previous_manifest["distill_run_id"]), str(previous_manifest["distill_path"])))
+    for run_id, path_str in candidates:
+        if not re.fullmatch(r"[a-f0-9]{24}|[a-f0-9]{32}", run_id):
+            continue
+        candidate = Path(path_str).expanduser()
+        if str(candidate) in kept_paths:
+            continue
+        expected = distill_path(base, run_id)
+        if candidate == expected and candidate.resolve().parent == base.resolve().parent and not candidate.is_symlink():
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def discard_distill(manifest: Mapping[str, object]) -> None:
@@ -132,7 +233,7 @@ def _resolve_style_prompt(settings: Mapping[str, object], profile: str) -> str:
         if isinstance(profiles, list):
             for entry in profiles:
                 if isinstance(entry, dict) and str(entry.get("id") or "") == custom_id:
-                    prompt = str(entry.get("prompt") or "").strip()
+                    prompt = str(entry.get("system_prompt") or entry.get("prompt") or "").strip()
                     if prompt:
                         return f"遵循以下写作风格要求：\n{prompt[:1500]}"
     return ""
@@ -340,17 +441,37 @@ def distill_article(
         output_file.unlink(missing_ok=True)
         raise
 
+    created_at = datetime.now().isoformat(timespec="seconds")
+    actual_chars = count_effective_chars(markdown)
+    new_entry = {
+        "run_id": run_id,
+        "mode": mode,
+        "target_chars": resolved_chars,
+        "actual_chars": actual_chars,
+        "profile": clean_profile,
+        "instruction": clean_instruction,
+        "path": str(output_file),
+        "source_tab": source_tab,
+        "created_at": created_at,
+    }
+    previous_versions = [v for v in normalize_distill_versions(manifest) if v.get("run_id") != run_id]
+    all_versions = [new_entry, *previous_versions][:MAX_DISTILL_VERSIONS]
+
     updated = dict(manifest)
     updated.update({
         "distill_status": "done",
         "distill_mode": mode,
         "distill_target_chars": str(resolved_chars) if resolved_chars else "",
+        "distill_actual_chars": actual_chars,
         "distill_profile": clean_profile,
+        "distill_instruction": clean_instruction,
+        "distill_created_at": created_at,
         "distill_path": str(output_file),
         "distill_run_id": run_id,
         "distill_source_tab": source_tab,
         "distill_source_revision": source_revision,
         "distill_prompt_version": DISTILL_PROMPT_VERSION,
+        "distill_versions": all_versions,
         "distill_error": "",
     })
     return updated

@@ -11,7 +11,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterable, Literal, Optional, TypedDict
+from typing import Callable, Iterable, Literal, Mapping, Optional, TypedDict
 
 from .audio import AUDIO_EXTS
 
@@ -119,6 +119,36 @@ def _sha256(path: Path, *, cancel_event: threading.Event | None = None) -> str:
     return digest.hexdigest()
 
 
+FAST_HASH_VERIFY_THRESHOLD_BYTES = 8 * 1024 * 1024
+
+
+def media_file_matches_record(path: Path, media: Mapping[str, object]) -> bool:
+    """Verify an on-disk file still matches its recorded media entry.
+
+    Files larger than 8 MiB with unchanged byte size and nanosecond mtime
+    short-circuit without reading gigabytes from disk; small files and any
+    file with changed metadata still run full SHA-256 verification.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return False
+    recorded_size = media.get("size_bytes")
+    if isinstance(recorded_size, int) and not isinstance(recorded_size, bool) and info.st_size != recorded_size:
+        return False
+    recorded_mtime = media.get("modified_ns")
+    if (
+        info.st_size > FAST_HASH_VERIFY_THRESHOLD_BYTES
+        and isinstance(recorded_mtime, int)
+        and not isinstance(recorded_mtime, bool)
+        and recorded_mtime > 0
+        and info.st_mtime_ns == recorded_mtime
+    ):
+        return True
+    expected_hash = media.get("content_sha256")
+    return bool(expected_hash and _sha256(path) == expected_hash)
+
+
 def _media_type(path: Path) -> MediaType:
     extension = path.suffix.lower()
     if extension in AUDIO_EXTS:
@@ -224,7 +254,8 @@ class MediaStore:
                 if cached is not None and cached["size_bytes"] == stat.st_size and cached["modified_ns"] == stat.st_mtime_ns:
                     if cached["missing"]:
                         self._conn.execute("UPDATE media SET missing=0, updated_at=? WHERE id=?", (_now(), cached["id"]))
-                    return ImportResult(self.get_media(cached["id"]), False)
+                        return ImportResult(self.get_media(cached["id"]), False)
+                    return ImportResult(self._row_to_item(cached), False)
         content_hash = _sha256(source) if cancel_event is None else _sha256(source, cancel_event=cancel_event)
         if cancel_event is not None and cancel_event.is_set():
             raise MediaImportCancelled("媒体读取已停止")
@@ -390,19 +421,70 @@ class MediaStore:
             ).fetchall()
             return [self._row_to_item(row) for row in rows]
 
-    def refresh_missing(self) -> int:
+    def list_scan_index(self) -> dict[str, tuple[str, int, int, bool]]:
+        """Return {normcase(canonical_path): (id, size_bytes, modified_ns, missing)} in one query."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT canonical_path, id, size_bytes, modified_ns, missing FROM media"
+            ).fetchall()
+            return {
+                os.path.normcase(row["canonical_path"]): (
+                    row["id"],
+                    int(row["size_bytes"]),
+                    int(row["modified_ns"]),
+                    bool(row["missing"]),
+                )
+                for row in rows
+            }
+
+    def refresh_missing(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        present_paths: set[str] | frozenset[str] | None = None,
+    ) -> int:
         missing_count = 0
-        with self._lock, self._conn:
-            rows = self._conn.execute("SELECT id, source_path, missing FROM media").fetchall()
-            now = _now()
+        total_changed = 0
+        last_id = ""
+        parent_exists: dict[str, bool] = {}
+        while cancel_event is None or not cancel_event.is_set():
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT id, canonical_path, source_path, missing FROM media WHERE id>? ORDER BY id LIMIT 256",
+                    (last_id,),
+                ).fetchall()
+            if not rows:
+                break
+            changes = []
             for row in rows:
-                missing = not Path(row["source_path"]).is_file()
+                if cancel_event is not None and cancel_event.is_set():
+                    self.last_refresh_changed = total_changed
+                    return missing_count
+                if present_paths and os.path.normcase(row["canonical_path"]) in present_paths:
+                    missing = False
+                else:
+                    source_path = row["source_path"]
+                    parent = os.path.dirname(source_path)
+                    if parent:
+                        parent_ok = parent_exists.get(parent)
+                        if parent_ok is None:
+                            parent_ok = os.path.isdir(parent)
+                            parent_exists[parent] = parent_ok
+                        missing = True if not parent_ok else not Path(source_path).is_file()
+                    else:
+                        missing = not Path(source_path).is_file()
                 missing_count += int(missing)
                 if missing != bool(row["missing"]):
-                    self._conn.execute(
-                        "UPDATE media SET missing=?, updated_at=? WHERE id=?",
-                        (int(missing), now, row["id"]),
+                    changes.append((missing, _now(), row["id"], row["source_path"], row["missing"]))
+            if changes and (cancel_event is None or not cancel_event.is_set()):
+                with self._lock, self._conn:
+                    self._conn.executemany(
+                        "UPDATE media SET missing=?, updated_at=? WHERE id=? AND source_path=? AND missing=?",
+                        changes,
                     )
+                total_changed += len(changes)
+            last_id = rows[-1]["id"]
+        self.last_refresh_changed = total_changed
         return missing_count
 
     def relocate(self, media_id: str, new_path: str) -> MediaItem:

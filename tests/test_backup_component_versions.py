@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import sqlite3
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -12,6 +13,9 @@ import pytest
 
 from app.controller import AppController
 from app.maintenance import export_backup, import_backup
+from engine.download_store import SCHEMA_VERSION as DOWNLOAD_SCHEMA_VERSION
+from engine.download_store import DownloadReceiptError
+from engine.media_store import SCHEMA_VERSION as MEDIA_SCHEMA_VERSION
 from engine.settings import SettingsStore
 from backup_fixtures import refresh_backup_checksums
 
@@ -50,6 +54,40 @@ def test_future_component_backup_import_rejected_without_touching_live_data(tmp_
         assert controller.media.list_media() == []
         assert controller.downloads._conn.execute(
             "SELECT version FROM app_schema WHERE component=?", (component,)
-        ).fetchone()[0] == 2
+        ).fetchone()[0] == {"media": MEDIA_SCHEMA_VERSION, "downloads": DOWNLOAD_SCHEMA_VERSION}[component]
     finally:
         controller.close()
+
+
+def test_restored_version_two_receipts_migrate_when_reopened(tmp_path):
+    settings = SettingsStore(base_dir=tmp_path / "data")
+    with closing(AppController(settings)) as controller:
+        current = tmp_path / "original.zip"
+        assert export_backup(controller, settings, str(current))["ok"]
+        with zipfile.ZipFile(current) as archive:
+            contents = {name: archive.read(name) for name in archive.namelist()}
+        legacy = tmp_path / "version-two.db"
+        legacy.write_bytes(contents["library.db"])
+        with closing(sqlite3.connect(legacy)) as db, db:
+            db.execute("DROP TRIGGER tombstone_deleted_download")
+            db.execute("UPDATE app_schema SET version=2 WHERE component='downloads'")
+            db.execute("INSERT INTO download_requests VALUES ('old-receipt', 'old-task')")
+            db.execute("INSERT INTO download_request_intents VALUES ('old-receipt', 0)")
+        contents["library.db"] = legacy.read_bytes()
+        refresh_backup_checksums(contents)
+        archive_path = tmp_path / "version-two.zip"
+        with zipfile.ZipFile(archive_path, "w") as archive:
+            for name, data in contents.items():
+                archive.writestr(name, data)
+        restored = import_backup(controller, settings, str(archive_path))
+        assert restored["ok"], restored
+        assert controller.downloads.client_request_cancelled("old-receipt")
+        with pytest.raises(DownloadReceiptError) as immediate:
+            controller.downloads.create("https://example.com/old", "", "generic", {"client_request_id": "old-receipt"})
+        assert immediate.value.code == "cancelled"
+    with closing(AppController(settings)) as reopened:
+        assert reopened.downloads.client_request_cancelled("old-receipt")
+        with pytest.raises(DownloadReceiptError) as replay:
+            reopened.downloads.create("https://example.com/old", "", "generic", {"client_request_id": "old-receipt"})
+        assert replay.value.code == "cancelled"
+        assert reopened.downloads.list() == []

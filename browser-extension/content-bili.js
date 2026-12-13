@@ -107,11 +107,8 @@
   function canonicalUrl(videoId) {
     // 普通视频与收藏夹/稍后再看/合集播单中提取到的 BV/av 号统一规范为
     // /video/<id>，确保后端精准下载当前单集而非误拉整个播单。
-    if (/^(?:BV[0-9A-Za-z]+|av\d+)$/i.test(String(videoId || ""))) {
-      return `${location.origin}/video/${videoId}`;
-    }
-    if (location.pathname.startsWith("/video/")) {
-      return `${location.origin}/video/${videoId}`;
+    if (/^(?:BV[0-9A-Za-z]+|av\d+)$/i.test(String(videoId || "")) || location.pathname.startsWith("/video/")) {
+      return `https://www.bilibili.com/video/${videoId}${globalThis.FoilPageContract.biliPartQuery(location.search)}`;
     }
     return `${location.origin}${location.pathname}`;
   }
@@ -150,13 +147,25 @@
     return document.querySelector(`.${PILL_CLASS}`);
   }
 
+  function findOuterPlayerAnchor(player) {
+    // B 站 #playerWrap / .player-wrap 往往带有固定高度和深色底；
+    // 绝不把 above-player 或反馈 pill 插进 #playerWrap 内部（会把 #bilibili-player
+    // 往下顶出外框，把弹幕条压到点赞/投币栏上），统一挂在最外层包裹框之前。
+    if (!player) return null;
+    const wrap = player.closest?.("#playerWrap, .player-wrap");
+    if (wrap?.parentElement) return wrap;
+    return player;
+  }
+
   function pillMount() {
     const floatingHost = document.querySelector('.shengjian-bili-host.fallback-floating');
     if (floatingHost) return floatingHost;
     const player = findPlayerMount();
     if (!player) return null;
     const controls = document.querySelector('.shengjian-bili-host.above-player');
-    return controls || player.parentElement;
+    if (controls) return controls;
+    const outer = findOuterPlayerAnchor(player);
+    return outer?.parentElement || player.parentElement;
   }
 
   function ensurePill() {
@@ -209,7 +218,9 @@
       dismissPill();
     });
     const player = findPlayerMount();
-    if (player?.parentElement === mount) mount.insertBefore(pill, player);
+    const outer = findOuterPlayerAnchor(player);
+    if (outer?.parentElement === mount) mount.insertBefore(pill, outer);
+    else if (player?.parentElement === mount) mount.insertBefore(pill, player);
     else mount.prepend(pill);
     return pill;
   }
@@ -246,7 +257,8 @@
     pill.inert = false;
     pill.classList.remove("is-fading", "is-done", "is-percent");
     pill.classList.toggle("is-error", Boolean(options.error));
-    pill.classList.toggle("has-launch", Boolean(options.launch));
+    const launch = options.launch || (options.error && /FoilPage|未连接|转写失败|下载失败/.test(text));
+    pill.classList.toggle("has-launch", Boolean(launch));
     const textEl = pill.querySelector(".sj-text");
     textEl.textContent = String(text || "");
     pill.title = String(options.title || textEl.textContent);
@@ -276,7 +288,7 @@
     pillTimers.raf = requestAnimationFrame(step);
   }
 
-  function showPillPercent(target) {
+  function showPillPercent(target, message) {
     const pill = ensurePill();
     if (!pill) return;
     clearPillTimers();
@@ -284,8 +296,7 @@
     pill.classList.remove("is-fading", "is-done", "is-error", "has-launch");
     pill.classList.add("is-percent");
     pill.querySelector(".sj-text").textContent = "";
-    pill.querySelector(".sj-num").setAttribute("aria-valuenow", String(target));
-    pill.title = `正在下载 ${target}%`;
+    globalThis.FoilPageActions?.setProgress(pill, target, message);
     tweenPillPercent(target, 480);
     // 进度消息停更（页面后台/任务卡住）时安静淡出，不常驻遮挡。
     clearTimeout(pillTimers.stall);
@@ -319,7 +330,7 @@
   function applyPillStatus(message, error = false) {
     const status = pillStatusFor(message, error);
     if (status.mode === "done") showPillDone(message);
-    else if (status.mode === "percent") showPillPercent(status.percent);
+    else if (status.mode === "percent") showPillPercent(status.percent, message);
     else showPillText(status.text, { error: status.mode === "error", title: message });
   }
 
@@ -327,11 +338,11 @@
     try {
       chrome.runtime.sendMessage(message, callback);
     } catch {
-      callback?.(null);
+      callback?.({ __contextInvalidated: true });
     }
   }
 
-  function makeButton(action, label, glyph) {
+  function makeButton(action, label) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "shengjian-bili-button";
@@ -340,7 +351,8 @@
     button.dataset.shengjianAction = action;
     const icon = document.createElement("span");
     icon.className = "shengjian-bili-glyph";
-    icon.textContent = glyph;
+    button.dataset.foilpage = action;
+    globalThis.FoilPageActions?.drawIcon(icon, action);
     const text = document.createElement("span");
     text.textContent = label;
     button.append(icon, text);
@@ -358,25 +370,28 @@
       showPillText("未识别当前视频，请在视频播放页重试", { error: true });
       return;
     }
-    feedbackRevision++;
-    button.disabled = true;
+    const targetUrl = canonicalUrl(videoId);
+    const revision = ++feedbackRevision;
+    const siblings = Array.from(document.querySelectorAll?.(".shengjian-bili-button") || [button]);
+    siblings.forEach((btn) => { btn.disabled = true; });
+    button.setAttribute("aria-busy", "true");
     button.classList.add("is-busy");
-    showPillText("正在提交…");
     const restore = () => {
-      button.disabled = false;
+      siblings.forEach((btn) => { btn.disabled = false; });
+      button.removeAttribute("aria-busy");
       button.classList.remove("is-busy");
     };
     const beginSubmission = () => {
       showPillText("正在提交…");
       sendRuntimeMessage({
         type: "shengjian-page-submit",
-        url: canonicalUrl(videoId),
+        url: targetUrl,
         title: pageTitle(),
         transcribe: action === "transcribe",
       }, (response) => {
         restore();
-        if (videoIdFromLocation() !== videoId) return;
-        if (chrome.runtime.lastError) {
+        if (canonicalUrl(videoIdFromLocation()) !== targetUrl) return;
+        if (chrome.runtime.lastError || response?.__contextInvalidated) {
           showPillText("扩展已更新，请刷新页面后重试", { error: true });
           return;
         }
@@ -384,20 +399,32 @@
           showPillText("任务已保留，等待 FoilPage 连接", { launch: true });
           return;
         }
+        if (response?.ok && feedbackRevision === revision) {
+          const job = response.job;
+          if (job?.status === "failed") showPillText("任务失败，请在 FoilPage 查看", { error: true, launch: true });
+          else if (job?.status === "done") applyPillStatus(job.transcription_label || (job.job_id ? "转写成功" : "下载成功"), Boolean(job.transcription_error));
+          else showPillText(job?.download_complete && action === "transcribe" ? "已复用下载，正在转写" : "已提交下载");
+          return;
+        }
         if (!response?.ok) {
           if (response?.needs_connection === true) {
             showPillText("FoilPage 未连接，请连接后重试", { error: true, launch: true, title: response.message });
             return;
           }
-          if (response?.feedback_sent) return;
+          if (response?.feedback_sent && revision !== feedbackRevision) return;
           showPillText(response?.message || "FoilPage 下载任务未能创建", { error: true });
           return;
         }
         // Background reports desktop acceptance separately.
       });
     };
-    sendRuntimeMessage({ type: "shengjian-check-existing", url: canonicalUrl(videoId) }, (check) => {
-      if (videoIdFromLocation() !== videoId) { restore(); return; }
+    sendRuntimeMessage({ type: "shengjian-check-existing", url: targetUrl, action }, async (check) => {
+      if (canonicalUrl(videoIdFromLocation()) !== targetUrl) { restore(); return; }
+      if (check?.__contextInvalidated) {
+        restore();
+        showPillText("扩展已更新，请刷新页面后重试", { error: true });
+        return;
+      }
       if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
       if (check.active && (action === "download" || check.activeTranscribing)) {
         restore();
@@ -406,11 +433,15 @@
           : "该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）");
         return;
       }
-      if (check.done && action === "download"
-          && !window.confirm("该视频已下载完成，重新下载将新增一份文件。仍要提交吗？")) {
-        restore();
-        showPillText("已取消提交");
-        return;
+      if (check.done && action === "download") {
+        const accepted = await globalThis.FoilPageActions.confirmDownload(button);
+        if (disposed || !button.isConnected || canonicalUrl(videoIdFromLocation()) !== targetUrl) { restore(); return; }
+        if (!accepted) {
+          restore();
+          button.focus({ preventScroll: true });
+          showPillText("已取消提交");
+          return;
+        }
       }
       beginSubmission();
     });
@@ -503,13 +534,14 @@
     const rr = right.getBoundingClientRect?.();
     if (!br || !lr || !rr) return null;
     // 拦截尚未完成布局的 0 高度/0 宽度瞬态（如 B 站水合首帧）。
-    if (br.width < 260 || br.height < 20 || lr.width <= 0 || rr.width <= 0) return null;
+    if (br.width < 260 || br.height < 27 || lr.width <= 0 || rr.width <= 0) return null;
     // 按两个按钮本身实际渲染宽度计算所需空间，绝不复用 .above-player 整行宽度（否则
     // 一旦退到播放器上方就永远无法迁回原生底栏）。
     const buttons = Array.from(host?.querySelectorAll?.(".shengjian-bili-button") || []);
     const buttonsWidth = buttons.reduce((sum, btn) => sum + (btn.getBoundingClientRect?.().width || 0), 0)
       + Math.max(0, buttons.length - 1) * 4;
-    const hostWidth = Math.max(128, Math.ceil(buttonsWidth > 40 ? buttonsWidth : 128));
+    // 外置动作行的按钮比播放器内按钮宽，切换时使用内嵌宽度，避免误判放不下。
+    const hostWidth = host.classList?.contains?.("above-player") ? 128 : Math.max(128, Math.ceil(buttonsWidth > 40 ? buttonsWidth : 128));
     const pad = 8;
     const minLeft = br.left + pad;
     const maxRight = br.right - pad;
@@ -558,10 +590,10 @@
       host.className = "shengjian-bili-host";
     }
     if (!host.querySelector?.(".shengjian-bili-button[data-shengjian-action='download']")) {
-      host.append?.(makeButton("download", "下载", "↓"));
+      host.append?.(makeButton("download", "下载"));
     }
     if (!host.querySelector?.(".shengjian-bili-button[data-shengjian-action='transcribe']")) {
-      host.append?.(makeButton("transcribe", "转写", "文"));
+      host.append?.(makeButton("transcribe", "转写"));
     }
     const pill = findPill();
     if (!player?.parentElement) {
@@ -577,13 +609,15 @@
       host.style?.removeProperty?.("margin-left");
       return true;
     }
+    const outerAnchor = findOuterPlayerAnchor(player);
+    const outerMount = outerAnchor?.parentElement || player.parentElement;
     const bottom = player.querySelector(".bpx-player-control-bottom");
     observePlayerLayout(player, bottom);
     const left = bottom?.querySelector(".bpx-player-control-bottom-left");
     const right = bottom?.querySelector(".bpx-player-control-bottom-right");
     const slot = findBottomFreeSlot(bottom, left, right, host);
     if (slot) {
-      if (pill?.parentElement === host) player.parentElement.insertBefore(pill, player);
+      if (pill?.parentElement === host && outerMount) outerMount.insertBefore(pill, outerAnchor);
       if (host.parentElement !== bottom) bottom.insertBefore(host, right);
       host.className = "shengjian-bili-host in-controls";
       host.style.removeProperty("width");
@@ -593,14 +627,14 @@
       host.style.right = slot.rightOffset + "px";
       return true;
     }
-    if (host.parentElement !== player.parentElement || host.nextElementSibling !== player) player.parentElement.insertBefore(host, player);
-    if (pill?.parentElement === player.parentElement) host.prepend(pill);
+    if (host.parentElement !== outerMount || host.nextElementSibling !== outerAnchor) outerMount.insertBefore(host, outerAnchor);
+    if (pill?.parentElement === outerMount || pill?.parentElement === player.parentElement) host.prepend(pill);
     host.className = "shengjian-bili-host above-player";
     host.style.removeProperty("left");
     host.style.removeProperty("right");
     const rect = player.getBoundingClientRect();
-    const parentRect = player.parentElement.getBoundingClientRect();
-    const inset = parseFloat(getComputedStyle(player.parentElement).paddingLeft) || 0;
+    const parentRect = outerMount.getBoundingClientRect();
+    const inset = parseFloat(getComputedStyle(outerMount).paddingLeft) || 0;
     if (rect.width > 0) {
       host.style.setProperty("width", Math.round(rect.width) + "px", "important");
       host.style.setProperty("margin-left", Math.max(0, Math.round(rect.left - parentRect.left - inset)) + "px", "important");
@@ -635,11 +669,13 @@
   let restoredVideoId = "";
   function restoreTaskFeedback() {
     const videoId = videoIdFromLocation();
-    if (!videoId || videoId === restoredVideoId) return;
-    restoredVideoId = videoId;
+    if (!videoId) return;
+    const targetUrl = canonicalUrl(videoId);
+    if (targetUrl === restoredVideoId) return;
+    restoredVideoId = targetUrl;
     const revision = ++feedbackRevision;
-    sendRuntimeMessage({type:"shengjian-task-state",url:canonicalUrl(videoId)}, response => {
-      if (revision !== feedbackRevision || videoIdFromLocation() !== videoId || !response?.job) return;
+    sendRuntimeMessage({type:"shengjian-task-state",url:targetUrl}, response => {
+      if (revision !== feedbackRevision || canonicalUrl(videoIdFromLocation()) !== targetUrl || !response?.job) return;
       const job = response.job;
       if (job.status === "done") showPillText(job.transcription_label || (job.job_id ? "已转写" : "已下载"),{error:job.transcription_error === true});
       else if (job.status === "failed") showPillText(job.download_complete ? "转写失败，请在 FoilPage 查看" : "下载失败，请在 FoilPage 查看",{error:true});
@@ -660,6 +696,7 @@
     if (checkTimer != null) clearInterval(checkTimer);
     observer?.disconnect?.();
     resizeObserver?.disconnect?.();
+    globalThis.FoilPageActions?.closeConfirmDialogs?.();
     observedTargets = [];
     window.removeEventListener?.("popstate", queueCheck);
     window.removeEventListener?.("hashchange", queueCheck);
@@ -673,11 +710,14 @@
     checkScheduled = false;
     if (disposed || isContextInvalidated()) { teardown(); return; }
     const currentId = videoIdFromLocation();
-    const key = `${location.pathname || ""}${location.search || ""}|${currentId}`;
+    // Ignore transient tracking query changes (spm_id_from / vd_source / t) while preserving ?p=N part switches.
+    const key = currentId ? canonicalUrl(currentId) : (location.pathname || "");
     if (key !== lastKey) {
       lastKey = key;
       restoredVideoId = "";
+      pillPercentShown = null;
       clearPillTimers();
+      globalThis.FoilPageActions?.closeConfirmDialogs?.();
       document.querySelectorAll(".shengjian-bili-host, .shengjian-bili-pill").forEach((el) => el.remove());
     }
     if (!ensureControls()) {
@@ -732,6 +772,7 @@
     canonicalUrl,
     pageTitle,
     ensureControls,
+    findOuterPlayerAnchor,
     pillStatusFor,
     applyPillStatus,
     dismissPill,

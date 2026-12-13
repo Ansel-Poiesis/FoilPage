@@ -513,6 +513,7 @@ def test_desktop_instance_event_names_and_notification_loop_wake(tmp_path: Path)
         settings={},
         media_action_lock=threading.RLock(),
         failed_task_retention=SimpleNamespace(run_if_due=lambda s: None),
+        storage_retention=SimpleNamespace(run_if_due=lambda *a, **kw: None),
     )
     app._plan_expiry_notice_once = lambda: None
 

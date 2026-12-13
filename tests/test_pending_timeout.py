@@ -100,3 +100,41 @@ def test_sweep_invalid_setting_falls_back_to_default_window(tmp_path):
 
     assert coordinator.sweep_stale_pending() == [download_id]
     assert "120 分钟" in coordinator.get(download_id)["error"]["message"]
+
+
+def test_sweep_drains_multiple_batches_behind_fresh_records(tmp_path):
+    controller, coordinator = make_coordinator(str(tmp_path))
+    try:
+        with coordinator.store._conn as conn:
+            conn.executemany(
+                "INSERT INTO download_jobs (id,url,title,source,platform_hint,requested_at,updated_at,options,status) "
+                "VALUES (?, 'https://example.com', '', 'browser', '', ?, ?, '{}', 'awaiting_browser')",
+                [(str(i), stamp, stamp) for i in range(1001)
+                 for stamp in ["2000-01-01T00:00:00" if i < 501 else datetime.now().isoformat()]],
+            )
+        assert set(coordinator.sweep_stale_pending()) == {str(i) for i in range(501)}
+        assert len(coordinator.store.list(("awaiting_browser",), limit=None)) == 500
+    finally:
+        controller.close()
+
+
+@pytest.mark.parametrize("new_status", ["awaiting_browser", "cancelled", "resolving"])
+def test_sweep_rechecks_age_and_status_before_update(tmp_path, new_status):
+    import sqlite3
+    controller, coordinator = make_coordinator(str(tmp_path))
+    target = make_awaiting(coordinator)
+    age_download(coordinator, target, 300)
+    other = sqlite3.connect(coordinator.store.db_path)
+    def resume(statement):
+        if statement.startswith("UPDATE download_jobs SET status='failed'"):
+            with other:
+                other.execute("UPDATE download_jobs SET updated_at=?,status=? WHERE id=?",
+                              (datetime.now().isoformat(), new_status, target))
+    try:
+        coordinator.store._conn.set_trace_callback(resume)
+        assert coordinator.sweep_stale_pending() == []
+        assert coordinator.get(target)["status"] == new_status
+    finally:
+        coordinator.store._conn.set_trace_callback(None)
+        other.close()
+        controller.close()

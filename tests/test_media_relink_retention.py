@@ -243,3 +243,48 @@ def test_relink_candidate_already_used_by_other_history_is_not_merged(stores, tm
     with pytest.raises(MediaRelinkError) as exc: MediaRelinker(db).preview(item["id"],new)
     assert exc.value.code == "path_conflict"
     assert media.get_media(item["id"])["source_path"] == str(old)
+
+
+def test_bridge_protects_and_unlinks_downloads_beyond_ui_limit(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from app.bridge import Bridge
+    from app.controller import AppController
+    from engine.settings import SettingsStore
+
+    settings = SettingsStore(base_dir=tmp_path / "data")
+    controller = AppController(settings)
+    bridge = Bridge(controller, Mock(), settings, lambda: None, lambda: None)
+    monkeypatch.setattr(controller.video_catalog, "request_scan", Mock(return_value={}))
+    downloads = controller.downloads
+    try:
+        source = tmp_path / "external.mp4"
+        source.write_bytes(b"external original")
+        mid = controller.media.import_file(str(source)).item["id"]
+        active = download(downloads.db_path, downloads, status="imported", media_id=mid, path=source)
+        terminal = download(downloads.db_path, downloads, status="done", media_id=mid, path=source, job_id="old-job")
+        with downloads._conn as db:
+            db.executemany(
+                "INSERT INTO download_jobs (id,url,title,source,platform_hint,requested_at,updated_at,options,status) "
+                "VALUES (?, 'https://example.com', '', 'browser', '', '9999', '9999', '{}', 'done')",
+                [(f"new-{i}",) for i in range(501)],
+            )
+        row, = bridge.get_downloaded_videos()["items"]
+        assert row["source_url"] == "https://example.com/video" and row["source"] == "youtube"
+        assert set(row["task_ids"]) == {f"dl:{active}", f"dl:{terminal}", "job:old-job"}
+        assert not row["deletable"] and not bridge.delete_video(mid)["ok"]
+        source.rename(tmp_path / "moved.mp4")
+        assert bridge.remove_missing_videos()["skipped"] == 1
+        downloads.transition(active, "done")
+        (tmp_path / "moved.mp4").rename(source)
+        assert bridge.delete_video(mid)["ok"]
+        assert source.read_bytes() == b"external original"
+        assert all(downloads.get(key)["media_id"] is None for key in [active, terminal])
+        # Missing-record cleanup must detach the same historical references.
+        mid = controller.media.import_file(str(source)).item["id"]
+        downloads.transition(terminal, "done", media_id=mid)
+        source.unlink()
+        assert bridge.remove_missing_videos()["removed"] == 1
+        assert downloads.get(terminal)["media_id"] is None
+    finally:
+        bridge.close_media_preview()
+        controller.close()

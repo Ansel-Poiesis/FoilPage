@@ -147,7 +147,7 @@ def test_inflight_download_cannot_be_deleted_before_enqueue(app):
 def test_preview_disappearance_does_not_fail_whole_video_library(app, tmp_path, monkeypatch):
     controller, bridge = app
     _, item = video(controller, tmp_path / "original")
-    monkeypatch.setattr(bridge._preview_server(), "urls", Mock(side_effect=FileNotFoundError()))
+    monkeypatch.setattr(bridge._preview_server(), "thumbnail_url", Mock(side_effect=FileNotFoundError()))
     data = bridge.get_downloaded_videos()
     assert data["ok"] and data["items"][0]["id"] == item["id"]
     assert data["items"][0]["available"] is False
@@ -296,7 +296,7 @@ def test_download_and_launch_update_guards_untrusted_url_and_sha_mismatch(app, m
     bad_host = bridge.download_and_launch_update("https://evil.example/FoilPage-Setup-1.0.0.exe")
     assert bad_host["ok"] is False and "受信任" in bad_host["error"]
     bad_ext = bridge.download_and_launch_update(
-        "https://github.com/Ansel-Poiesis/FoilPage-source/releases/download/v0.1.8/script.bat"
+        "https://github.com/Ansel-Poiesis/FoilPage/releases/download/v0.1.8/script.bat"
     )
     assert bad_ext["ok"] is False
 
@@ -309,7 +309,56 @@ def test_download_and_launch_update_guards_untrusted_url_and_sha_mismatch(app, m
 
     monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=45: _FakeResp(b"fake-installer-bytes"))
     mismatch = bridge.download_and_launch_update(
-        "https://github.com/Ansel-Poiesis/FoilPage-source/releases/download/v0.1.8/FoilPage-Setup-0.1.8.exe",
+        "https://github.com/Ansel-Poiesis/FoilPage/releases/download/v0.1.8/FoilPage-Setup-0.1.8.exe",
         expected_sha256="0" * 64,
     )
     assert mismatch["ok"] is False and "SHA-256" in mismatch["error"]
+
+
+def test_large_video_delete_skips_full_hash_when_stat_unchanged_and_batch_rebuilds_once(app, monkeypatch):
+    import engine.media_store as media_store_mod
+
+    controller, bridge = app
+    dl_dir = Path(controller.settings["download_dir"])
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    # 1) Untouched >8 MiB managed video skips full SHA-256 read on delete.
+    big = dl_dir / "big_video.mp4"
+    big.write_bytes(b"\x00" * (9 * 1024 * 1024))
+    item = controller.media.import_file(str(big)).item
+    download(controller, big, item)
+
+    hash_calls = []
+    real_sha = media_store_mod._sha256
+    monkeypatch.setattr(media_store_mod, "_sha256", lambda p, **k: hash_calls.append(p) or real_sha(p, **k))
+    res = bridge.delete_video(item["id"])
+    assert res["ok"] is True and not big.exists()
+    assert hash_calls == [], "unchanged >8 MiB video must not re-hash entire file before unlink"
+
+    # 2) Modified >8 MiB video (different size) is immediately refused and preserved.
+    big2 = dl_dir / "big_video2.mp4"
+    big2.write_bytes(b"\x01" * (9 * 1024 * 1024))
+    item2 = controller.media.import_file(str(big2)).item
+    download(controller, big2, item2)
+    big2.write_bytes(b"\x02" * (9 * 1024 * 1024 + 128))
+    hash_calls.clear()
+    refused = bridge.delete_video(item2["id"])
+    assert refused["ok"] is False and big2.exists()
+    assert hash_calls == [], "size mismatch should reject via stat without full hash read"
+
+    # 3) batch_delete_videos rebuilds catalog once instead of per item.
+    ids = []
+    for i in range(4):
+        p = dl_dir / f"batch_{i}.mp4"
+        p.write_bytes(f"batch-video-{i}".encode())
+        m = controller.media.import_file(str(p)).item
+        download(controller, p, m)
+        ids.append(m["id"])
+    build_calls = []
+    real_build = bridge._build_downloaded_videos_locked
+    monkeypatch.setattr(
+        bridge, "_build_downloaded_videos_locked",
+        lambda **kw: build_calls.append(kw) or real_build(**kw),
+    )
+    batch_res = bridge.batch_delete_videos(ids)
+    assert batch_res["ok"] is True and batch_res["removed"] == 4
+    assert len(build_calls) == 1 and build_calls[0].get("skip_scan") is True

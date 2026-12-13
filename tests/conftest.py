@@ -49,6 +49,23 @@ import tkinter as tk
 
 
 @pytest.fixture(autouse=True)
+def _isolated_recycle_bin(monkeypatch, tmp_path_factory):
+    """Simulate a successful recycle without touching the Windows user's bin."""
+    import tempfile
+    import uuid
+    from engine import trash
+
+    def recycle(path, **_kwargs):
+        base = tmp_path_factory.getbasetemp()
+        assert any(path.resolve().is_relative_to(root.resolve())
+                   for root in (base, Path(tempfile.gettempdir())))
+        path.rename(base / ("recycled-" + uuid.uuid4().hex))
+        return True
+
+    monkeypatch.setattr(trash, "send_to_trash", recycle)
+
+
+@pytest.fixture(autouse=True)
 def _reset_tkinter_default_root():
     """Tk roots must not leak across tests.
 

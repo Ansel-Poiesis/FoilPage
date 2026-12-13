@@ -29,6 +29,50 @@ async function open(options={}, runtime=browser){
   await page.locator('[data-page=library]').click();await page.waitForFunction(()=>document.querySelector('#readerBody h1')?.textContent==='文本甲');return page;
 }
 const doc=(p,id)=>p.locator('.doc').filter({has:p.locator('.doc-title',{hasText:id==='a'?'文本甲':'文本乙'})}).locator('.doc-open');
+test('a notification opens the requested draft and saves keep the selected version across conflict and retry', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      __docs[0].has_distill = true;
+      const read = __MOCK__.get_reader;
+      const texts = {v1:'第一版内容', v2:'第二版内容'};
+      const versions = [{run_id:'v2'}, {run_id:'v1'}];
+      window.writes = [];
+      __MOCK__.get_reader = (id, tab, full, version = '') => tab !== 'distill' ? read(id, tab) : ({
+        ok:true, tab, text:texts[version || 'v2'], revision:'rev-' + version,
+        distill_run_id:version || 'v2', distill_versions:versions,
+      });
+      __MOCK__.update_reader_text = (id, tab, text, revision, version = '') => {
+        writes.push([version,revision]);
+        if (writes.length === 1) return {ok:false,code:'revision_conflict',error:'有新修改'};
+        texts[version || 'v2'] = text;
+        if (version === 'v1') throw new Error('response lost');
+        return {ok:true};
+      };
+      __onState({notifications:[{title:'精简稿已生成',message:'文本甲',task_id:'a',target_view:'library',target_tab:'distill'}]});
+    });
+    await p.click('.toast-action');
+    await p.waitForSelector('#distillMetaBar');
+    for (const id of ['v1','v2']) {
+      await p.selectOption('#distillVersionSelect', id);
+      await p.waitForFunction(id => document.querySelector('#distillVersionSelect')?.value === id && !document.querySelector('#editReaderBtn').disabled, id);
+      await p.click('#editReaderBtn');
+      await p.fill('.reader-editor', '编辑 ' + id);
+      await p.click('#saveReaderBtn');
+      if (id === 'v1') {
+        await p.getByRole('button',{name:'查看最新稿'}).click();
+        assert.equal(await p.locator('.reader-latest-draft').inputValue(),'第一版内容');
+        await p.click('#mergeReaderDraft');
+        await p.click('#saveReaderBtn');
+      }
+      await p.waitForSelector('#distillMetaBar');
+      assert.equal(await p.inputValue('#distillVersionSelect'), id);
+      assert.equal(await p.locator('#readerBody p').last().textContent(), '编辑 ' + id);
+    }
+    assert.deepEqual(await p.evaluate(() => writes), [['v1','rev-v1'],['v1','rev-v1'],['v2','rev-v2']]);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
 test('desktop save carries the loaded revision and preserves a draft after an Agent conflict',async()=>{
   const p=await open();try{
     await p.evaluate(()=>__MOCK__.update_reader_text=(id,tab,text,revision)=>{
@@ -190,10 +234,10 @@ test('same-title documents show identifying metadata and sorting preserves the o
     assert.deepEqual(await rows.locator('.doc-title').allTextContents(),['同名文稿','同名文稿']);
     assert.equal(await rows.locator('.doc-source').count(),0);
     assert.deepEqual(await rows.locator('.doc-date').allTextContents(),['2004/11/20 14:30','2004/11/19 13:00']);
-    assert.deepEqual(await rows.first().locator('.doc-tag').allTextContents(),['生活','心理健康']);
-    assert.equal(await rows.first().locator('.doc-tag-more').textContent(),'+2');
+    assert.deepEqual(await rows.first().locator('.doc-tag').allTextContents(),['生活','心理健康','访谈','口述']);
+    assert.equal(await rows.first().locator('.doc-tag-more').count(),0);
     assert.match(await rows.first().locator('.doc-tags').getAttribute('title'),/生活、心理健康、访谈、口述/);
-    assert.deepEqual(await p.locator('.reader-tag-preview .reader-tag-pill').allTextContents(),['生活','心理健康','访谈','+1']);
+    assert.deepEqual(await p.locator('.reader-tag-preview .reader-tag-pill').allTextContents(),['生活','心理健康','访谈','口述']);
     assert(await p.locator('.reader-tag-preview').isVisible());
     await p.locator('.tag-details summary').click();
     assert.deepEqual(await p.locator('.tag-pills .tag span').allTextContents(),['生活','心理健康','访谈','口述']);
@@ -705,6 +749,134 @@ test('library AI distillation creates an independent distill tab without overwri
     // Original final tab remains intact.
     await p.locator('#readerTabs .seg[data-version="final"]').click();
     await p.waitForFunction(() => document.querySelector('#readerBody h1')?.textContent === '文本甲');
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('library supports full-document expand, multi-version distill switcher, and Agent verification report panel', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      const read = __MOCK__.get_reader;
+      __MOCK__.get_reader = (id, tab, full, versionId) => {
+        if (id === 'a' && tab === 'final' && !full) {
+          return {
+            ok: true, tab: 'final', text: '# 文本甲\n\n部分正文预览', path: 'a.md',
+            truncated: true, revision: null,
+            verify_status: 'done', verify_verdict: 'warning', verify_score: 76,
+            verify_summary: '发现 1 处疑似同音错词，建议复核。',
+            verify_checked_at: '2026-12-11T10:30:00',
+            verify_issues: [{
+              severity: 'medium', category: 'homophone', timestamp: '01:15',
+              quote: '电粉肠', issue: '疑似同音误听', suggestion: '改为「淀粉肠」',
+            }],
+          };
+        }
+        if (id === 'a' && tab === 'final' && full) {
+          return {
+            ok: true, tab: 'final', text: '# 文本甲\n\n完整展开后的全部正文内容', path: 'a.md',
+            truncated: false, full_loaded: true, revision: null,
+            verify_status: 'done', verify_verdict: 'warning', verify_score: 76,
+            verify_summary: '发现 1 处疑似同音错词，建议复核。',
+            verify_issues: [{
+              severity: 'medium', category: 'homophone', timestamp: '01:15',
+              quote: '电粉肠', issue: '疑似同音误听', suggestion: '改为「淀粉肠」',
+            }],
+          };
+        }
+        if (id === 'a' && tab === 'distill') {
+          const versions = [
+            {run_id: 'v2', mode: 'rewrite_length', target_chars: 800, actual_chars: 810, profile: 'knowledge', instruction: '适合口播', created_at: '2026-12-11T10:20:00', active: versionId !== 'v1'},
+            {run_id: 'v1', mode: 'essence', target_chars: 0, actual_chars: 320, profile: '', instruction: '', created_at: '2026-12-11T10:10:00', active: versionId === 'v1'},
+          ];
+          const chosen = versionId === 'v1' ? versions[1] : versions[0];
+          return {
+            ok: true, tab: 'distill',
+            text: chosen.run_id === 'v1' ? '# 文本甲\n\n历史第一版精华' : '# 文本甲\n\n最新第二版改写',
+            revision: 'rev-' + chosen.run_id,
+            distill_run_id: chosen.run_id,
+            distill_mode: chosen.mode,
+            distill_target_chars: String(chosen.target_chars || ''),
+            distill_actual_chars: chosen.actual_chars,
+            distill_profile: chosen.profile,
+            distill_instruction: chosen.instruction,
+            distill_created_at: chosen.created_at,
+            distill_versions: versions,
+          };
+        }
+        return read(id, tab);
+      };
+      Object.assign(__docs[0], {has_distill: true, verify_status: 'done', verify_verdict: 'warning', verify_issue_count: 1});
+    });
+    await p.evaluate(() => Library.render());
+    await p.locator('#loadFullDocument').waitFor({state: 'visible'});
+    await p.locator('#loadFullDocument').click();
+    await p.getByText('完整展开后的全部正文内容', {exact: true}).waitFor();
+    assert.equal(await p.locator('#readerPreviewNotice').isHidden(), true);
+
+    // Verification pill & report panel
+    const pill = p.locator('#readerVerifyTrigger');
+    assert.match(await pill.textContent(), /核验存疑 · 1 处/);
+    await pill.click();
+    await p.locator('#readerVerifyPanel').waitFor({state: 'visible'});
+    assert.match(await p.locator('#readerVerifyPanel').textContent(), /同音错词/);
+    assert.match(await p.locator('#readerVerifyPanel').textContent(), /淀粉肠/);
+
+    // Multi-version distill switching & rerun preset
+    await p.locator('#readerTabs .seg[data-version="distill"]').click();
+    await p.locator('#distillMetaBar').waitFor({state: 'visible'});
+    assert.match(await p.locator('#readerBody').textContent(), /最新第二版改写/);
+    await p.locator('#distillVersionSelect').selectOption('v1');
+    await p.getByText('历史第一版精华', {exact: true}).waitFor();
+    await p.locator('#distillRerunBtn').click();
+    await p.locator('.modal.is-distill-dialog').waitFor({state: 'visible'});
+    assert.equal(await p.locator('#modalTitle').textContent(), 'AI 提炼与改写');
+    await p.locator('.distill-chip', {hasText: '适合口播'}).click();
+    assert.match(await p.locator('#distillInstruction').inputValue(), /适合口播/);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('distill meta bar escapes untrusted custom profile names and metadata without executing HTML', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      window.__xssTriggered = false;
+      AppState.settings = {
+        ...(AppState.settings || {}),
+        agent_custom_profiles: [
+          {id: 'evil1', name: '<img src=x onerror="window.__xssTriggered=true">恶意风格'},
+        ],
+      };
+      const read = __MOCK__.get_reader;
+      __MOCK__.get_reader = (id, tab) => {
+        if (id === 'a' && tab === 'distill') {
+          return {
+            ok: true, tab: 'distill',
+            text: '# 文本甲\n\n安全精简正文',
+            revision: 'rev-xss',
+            distill_run_id: 'run-xss',
+            distill_mode: 'rewrite_length',
+            distill_target_chars: '300<script>window.__xssTriggered=true</script>',
+            distill_actual_chars: 120,
+            distill_profile: 'custom:evil1',
+            distill_instruction: '<b>不要执行</b>',
+            distill_created_at: '2026-12-13T10:00:00',
+            distill_versions: [
+              {run_id: 'run-xss', mode: 'rewrite_length', target_chars: 300, actual_chars: 120, profile: 'custom:evil1', created_at: '2026-12-13T10:00:00', active: true},
+            ],
+          };
+        }
+        return read(id, tab);
+      };
+      Object.assign(__docs[0], {has_distill: true});
+    });
+    await p.evaluate(() => Library.render());
+    await p.locator('#readerTabs .seg[data-version="distill"]').click();
+    await p.locator('#distillMetaBar').waitFor({state: 'visible'});
+    assert.equal(await p.evaluate(() => window.__xssTriggered), false);
+    assert.equal(await p.locator('#distillMetaBar img, #distillMetaBar script').count(), 0);
+    assert.match(await p.locator('#distillMetaBar').textContent(), /恶意风格/);
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }
 });

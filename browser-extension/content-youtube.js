@@ -116,6 +116,7 @@
     const body = document.body || document.documentElement;
     if (body && host.parentElement !== body) body.append(host);
     host.classList.add("fallback-floating");
+    globalThis.FoilPageActions?.dockInGutter(host);
   }
 
   function ensureHost() {
@@ -171,6 +172,12 @@
       event.stopPropagation();
       dismissPill();
     });
+    pill.addEventListener("focusout", () => {
+      if (!pill.classList.contains("is-hidden") && !pill.classList.contains("has-launch")) {
+        clearTimeout(pillTimers.hide);
+        armPillHide(2400);
+      }
+    });
     host.append(pill);
     mountHost(host);
     return host;
@@ -201,7 +208,8 @@
     pill.inert = false;
     pill.classList.remove("is-fading", "is-done", "is-percent", "is-hidden");
     pill.classList.toggle("is-error", Boolean(options.error));
-    pill.classList.toggle("has-launch", Boolean(options.launch));
+    const launch = options.launch || (options.error && /FoilPage|未连接|转写失败|下载失败/.test(text));
+    pill.classList.toggle("has-launch", Boolean(launch));
     pill.querySelector(".sj-text").textContent = String(text || "");
     pill.title = String(options.title || text || "");
     if (!options.launch) {
@@ -236,8 +244,8 @@
       pill.classList.add("is-percent");
       const valueEl = pill.querySelector(".sj-num b");
       if (valueEl) valueEl.textContent = String(status.percent);
-      pill.querySelector(".sj-num").setAttribute("aria-valuenow", String(status.percent));
-      pill.title = `正在下载 ${status.percent}%`;
+      globalThis.FoilPageActions?.setProgress(pill, status.percent, message);
+      armPillHide(60000);
       return;
     }
     showPillText(status.text, { error: status.mode === "error", title: message });
@@ -247,11 +255,11 @@
     try {
       chrome.runtime.sendMessage(message, callback);
     } catch {
-      callback?.(null);
+      callback?.({ __contextInvalidated: true });
     }
   }
 
-  function makeButton(action, label, glyph) {
+  function makeButton(action, label) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "shengjian-yt-button";
@@ -260,7 +268,8 @@
     button.dataset.shengjianAction = action;
     const icon = document.createElement("span");
     icon.className = "shengjian-yt-glyph";
-    icon.textContent = glyph;
+    button.dataset.foilpage = action;
+    globalThis.FoilPageActions?.drawIcon(icon, action);
     const text = document.createElement("span");
     text.textContent = label;
     button.append(icon, text);
@@ -278,12 +287,14 @@
       showPillText("未识别当前视频，请在视频播放页重试", { error: true });
       return;
     }
-    feedbackRevision++;
-    button.disabled = true;
+    const revision = ++feedbackRevision;
+    const siblings = Array.from(findHost()?.querySelectorAll?.(".shengjian-yt-button") || [button]);
+    siblings.forEach((btn) => { btn.disabled = true; });
+    button.setAttribute("aria-busy", "true");
     button.classList.add("is-busy");
-    showPillText("正在提交…");
     const restore = () => {
-      button.disabled = false;
+      siblings.forEach((btn) => { btn.disabled = false; });
+      button.removeAttribute("aria-busy");
       button.classList.remove("is-busy");
     };
     const beginSubmission = () => {
@@ -296,7 +307,7 @@
       }, (response) => {
         restore();
         if (videoIdFromLocation() !== videoId) return;
-        if (chrome.runtime.lastError) {
+        if (chrome.runtime.lastError || response?.__contextInvalidated) {
           showPillText("扩展已更新，请刷新页面后重试", { error: true });
           return;
         }
@@ -304,20 +315,32 @@
           showPillText("任务已保留，等待 FoilPage 连接", { launch: true });
           return;
         }
+        if (response?.ok && feedbackRevision === revision) {
+          const job = response.job;
+          if (job?.status === "failed") showPillText("任务失败，请在 FoilPage 查看", { error: true, launch: true });
+          else if (job?.status === "done") applyPillStatus(job.transcription_label || (job.job_id ? "转写成功" : "下载成功"), Boolean(job.transcription_error));
+          else showPillText(job?.download_complete && action === "transcribe" ? "已复用下载，正在转写" : "已提交下载");
+          return;
+        }
         if (!response?.ok) {
           if (response?.needs_connection === true) {
             showPillText("FoilPage 未连接，请连接后重试", { error: true, launch: true, title: response.message });
             return;
           }
-          if (response?.feedback_sent) return;
+          if (response?.feedback_sent && revision !== feedbackRevision) return;
           showPillText(response?.message || "FoilPage 下载任务未能创建", { error: true });
           return;
         }
         // Background reports desktop acceptance separately.
       });
     };
-    sendRuntimeMessage({ type: "shengjian-check-existing", url: canonicalUrl(videoId) }, (check) => {
+    sendRuntimeMessage({ type: "shengjian-check-existing", url: canonicalUrl(videoId), action }, async (check) => {
       if (videoIdFromLocation() !== videoId) { restore(); return; }
+      if (check?.__contextInvalidated) {
+        restore();
+        showPillText("扩展已更新，请刷新页面后重试", { error: true });
+        return;
+      }
       if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
       if (check.active && (action === "download" || check.activeTranscribing)) {
         restore();
@@ -326,11 +349,15 @@
           : "该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）");
         return;
       }
-      if (check.done && action === "download"
-          && !window.confirm("该视频已下载完成，重新下载将新增一份文件。仍要提交吗？")) {
-        restore();
-        showPillText("已取消提交");
-        return;
+      if (check.done && action === "download") {
+        const accepted = await globalThis.FoilPageActions.confirmDownload(button);
+        if (disposed || !button.isConnected || videoIdFromLocation() !== videoId) { restore(); return; }
+        if (!accepted) {
+          restore();
+          button.focus({ preventScroll: true });
+          showPillText("已取消提交");
+          return;
+        }
       }
       beginSubmission();
     });
@@ -340,10 +367,10 @@
     if (!videoIdFromLocation()) return false;
     const host = ensureHost();
     if (!host.querySelector(".shengjian-yt-button[data-shengjian-action='download']")) {
-      host.append(makeButton("download", "下载", "↓"));
+      host.append(makeButton("download", "下载"));
     }
     if (!host.querySelector(".shengjian-yt-button[data-shengjian-action='transcribe']")) {
-      host.append(makeButton("transcribe", "转写", "文"));
+      host.append(makeButton("transcribe", "转写"));
     }
     return true;
   }
@@ -371,30 +398,41 @@
   let lastKey = location.pathname + location.search;
   let checkTimer = null;
   let observer = null;
+  let checkScheduled = false;
   const teardown = () => {
     if (disposed) return;
     disposed = true;
     for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
     if (checkTimer != null) clearInterval(checkTimer);
     observer?.disconnect?.();
-    window.removeEventListener?.("popstate", check);
-    window.removeEventListener?.("yt-navigate-finish", check);
+    globalThis.FoilPageActions?.closeConfirmDialogs?.();
+    window.removeEventListener?.("popstate", queueCheck);
+    window.removeEventListener?.("yt-navigate-finish", queueCheck);
     window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
     chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
   };
   const check = () => {
+    checkScheduled = false;
     if (disposed || isContextInvalidated()) { teardown(); return; }
     const key = location.pathname + location.search;
     if (key !== lastKey) {
       lastKey = key;
       restoredVideoId = "";
       for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
+      globalThis.FoilPageActions?.closeConfirmDialogs?.();
       findHost()?.remove();
     }
     if (!ensureControls() && !videoIdFromLocation()) {
       findHost()?.remove();
     }
     restoreTaskFeedback();
+  };
+  const queueCheck = () => {
+    if (disposed || isContextInvalidated()) { teardown(); return; }
+    if (checkScheduled) return;
+    checkScheduled = true;
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(check);
+    else setTimeout(check, 16);
   };
   const onSuperseded = (event) => {
     if (event?.detail?.platform === "youtube" && event?.detail?.epoch !== SCRIPT_EPOCH) {
@@ -413,13 +451,13 @@
   };
   check();
   checkTimer = setInterval(check, 1200);
-  observer = new MutationObserver(check);
+  observer = new MutationObserver(queueCheck);
   observer.observe(document.documentElement, {
     childList: true,
     subtree: true,
   });
-  window.addEventListener("popstate", check, { passive: true });
-  window.addEventListener("yt-navigate-finish", check, { passive: true });
+  window.addEventListener("popstate", queueCheck, { passive: true });
+  window.addEventListener("yt-navigate-finish", queueCheck, { passive: true });
   window.addEventListener?.("shengjian-content-superseded", onSuperseded);
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
   globalThis.__shengjianYoutubeCleanup = teardown;

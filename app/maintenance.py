@@ -21,6 +21,7 @@ from pathlib import Path
 
 from engine.settings import SECRET_FIELDS as _SETTINGS_SECRET_FIELDS, default_logs_dir
 from engine.queue_store import SCHEMA_VERSION
+from engine.download_store import DownloadStore
 from app.backup_restore import (
     BackupRestoreError, RECOVERY_DIRECTORY, apply_backup_import,
 )
@@ -38,6 +39,16 @@ class _MissingBackupFiles(ValueError):
         super().__init__(f"备份缺少 {len(paths)} 个已登记文本文件；请先找回文件或修复资料引用，原备份未替换")
 
 
+def _artifact_references(metadata: dict):
+    """Keep backup enumeration and both restore formats on the same fields."""
+    for key in MANIFEST_ARTIFACT_PATHS:
+        if metadata.get(key):
+            yield metadata, key
+    for entry in metadata.get("distill_versions") or ():
+        if isinstance(entry, dict) and entry.get("path"):
+            yield entry, "path"
+
+
 def _database_text_paths(connection) -> list[tuple[str, str]]:
     """Use the same live text fields as the library, including older databases."""
     paths = [(job_id, value) for job_id, raw, final in connection.execute(
@@ -53,7 +64,7 @@ def _database_text_paths(connection) -> list[tuple[str, str]]:
         if metadata.get("text_outputs_cleared"):
             continue
         paths.extend((job_id, value) for value in (raw, final) if value)
-        paths.extend((job_id, metadata[key]) for key in MANIFEST_ARTIFACT_PATHS if metadata.get(key))
+        paths.extend((job_id, record[key]) for record, key in _artifact_references(metadata))
     return paths
 
 
@@ -75,7 +86,7 @@ def _backup_snapshot(controller, settings_store):
                     raise ValueError("请先完成或取消进行中的下载，再导出完整备份")
                 if gate.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='postprocess_runs'").fetchone():
                     if gate.execute("SELECT 1 FROM postprocess_runs WHERE status='running' LIMIT 1").fetchone():
-                        raise ValueError("请先等待翻译或批量整理结束，再导出完整备份")
+                        raise ValueError("请先等待翻译、提炼、核验或批量整理结束，再导出完整备份")
                 yield gate
             finally:
                 gate.rollback()
@@ -217,12 +228,12 @@ def _verify_archive(zip_file) -> dict | None:
     if not isinstance(references, dict) or not isinstance(roots, list):
         raise ValueError("备份文本路径清单无效")
     for source, name in references.items():
-        if (not isinstance(source, str) or not Path(source).is_absolute()
+        if (not isinstance(source, str) or not Path(source).expanduser().is_absolute()
                 or not isinstance(name, str) or not name.startswith("output/") or name not in files):
             raise ValueError("备份文本引用不完整")
     for root in roots:
         if (not isinstance(root, dict) or set(root) != {"source", "destination"}
-                or not isinstance(root["source"], str) or not Path(root["source"]).is_absolute()
+                or not isinstance(root["source"], str) or not Path(root["source"]).expanduser().is_absolute()
                 or not isinstance(root["destination"], str)):
             raise ValueError("备份输出根无效")
         relative = Path(root["destination"])
@@ -230,12 +241,12 @@ def _verify_archive(zip_file) -> dict | None:
             raise ValueError("备份输出根包含不安全路径")
     root_mappings = {}
     for root in roots:
-        source, destination = Path(root["source"]), Path(root["destination"])
+        source, destination = Path(root["source"]).expanduser(), Path(root["destination"])
         if source in root_mappings and root_mappings[source] != destination:
             raise ValueError("备份包含冲突的输出根映射")
         root_mappings[source] = destination
     for value, name in references.items():
-        source = Path(value)
+        source = Path(value).expanduser()
         matching = [root for root in root_mappings if source.is_relative_to(root)]
         if not matching:
             raise ValueError("备份文本引用缺少所属输出根")
@@ -277,9 +288,8 @@ def _restore_text_references(connection, manifest: dict, output: Path) -> None:
     ).fetchall():
         metadata = json.loads(payload or "{}")
         if not metadata.get("text_outputs_cleared"):
-            for key in MANIFEST_ARTIFACT_PATHS:
-                if metadata.get(key):
-                    metadata[key] = file_path(metadata[key])
+            for record, key in _artifact_references(metadata):
+                record[key] = file_path(record[key])
             connection.execute("UPDATE manifests SET raw_path=?, final_path=? WHERE rowid=?",
                                (file_path(raw), file_path(final), rowid))
         if has_metadata:
@@ -529,8 +539,8 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
                                        ("manifests", ("raw_path", "final_path"))):
                     for column in columns:
                         for rowid, value in incoming.execute(f"SELECT rowid, {column} FROM {table}").fetchall():
-                            if value and Path(value).is_relative_to(old_output):
-                                rebased = new_output / Path(value).relative_to(old_output)
+                            if value and Path(value).expanduser().is_relative_to(old_output):
+                                rebased = new_output / Path(value).expanduser().relative_to(old_output)
                                 incoming.execute(f"UPDATE {table} SET {column}=? WHERE rowid=?", (str(rebased), rowid))
                 manifest_columns = {
                     row[1] for row in incoming.execute("PRAGMA table_info(manifests)")
@@ -545,10 +555,10 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
                             continue
                         changed = False
                         if isinstance(metadata, dict):
-                            for key in MANIFEST_ARTIFACT_PATHS:
-                                value = metadata.get(key)
-                                if isinstance(value, str) and Path(value).is_relative_to(old_output):
-                                    metadata[key] = str(new_output / Path(value).relative_to(old_output))
+                            for record, key in _artifact_references(metadata):
+                                value = record[key]
+                                if isinstance(value, str) and Path(value).expanduser().is_relative_to(old_output):
+                                    record[key] = str(new_output / Path(value).expanduser().relative_to(old_output))
                                     changed = True
                         if changed:
                             incoming.execute(
@@ -556,6 +566,9 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
                                 (json.dumps(metadata, ensure_ascii=False), rowid),
                             )
             incoming.commit()
+        # The running desktop can accept browser requests as soon as import
+        # returns. Migrate legacy receipts before publishing the staged database.
+        DownloadStore(str(temp_dir / "library.db")).close()
         db_target = Path(str(controller.settings["database_path"])).expanduser()
         db_target.parent.mkdir(parents=True, exist_ok=True)
         out_root = Path(str(controller.settings["output_dir"])).expanduser()

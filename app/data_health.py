@@ -184,6 +184,9 @@ def _registered_text_missing(job: dict, manifest: dict, directory: Path) -> bool
         Path(record[key]).expanduser() for record in (job, manifest)
         for key in ("raw_path", "final_path", "translation_path", "translation_segments_path", "distill_path") if record.get(key)
     }
+    for entry in (manifest or {}).get("distill_versions") or ():
+        if isinstance(entry, dict) and entry.get("path"):
+            paths.add(Path(str(entry["path"])).expanduser())
     for path in paths:
         if not path.is_absolute() or path.parent.resolve() != directory:
             return False

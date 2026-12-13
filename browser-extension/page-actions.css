@@ -1,0 +1,145 @@
+/* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
+.shengjian-yt-host.fallback-floating.fp-dock-left,
+.shengjian-x-host.fallback-floating.fp-dock-left {
+  left: 18px !important;
+  right: auto !important;
+}
+/* Keep the native player footprint. Wide action rows have larger hit areas. */
+:is(.shengjian-bili-host, .shengjian-x-host, .shengjian-yt-host) {
+  box-sizing: border-box !important;
+  align-items: center !important;
+  pointer-events: none !important;
+}
+:is(.shengjian-bili-host, .shengjian-x-host, .shengjian-yt-host).fallback-floating {
+  max-width: calc(100vw - 44px) !important;
+  flex-wrap: wrap !important;
+  justify-content: flex-end !important;
+}
+:is(.shengjian-bili-host, .shengjian-x-host, .shengjian-yt-host, .shengjian-player-control)
+button[data-foilpage] {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  box-sizing: border-box !important;
+  pointer-events: auto !important;
+  white-space: nowrap !important;
+  font: 600 13px/1.25 system-ui, "Microsoft YaHei UI", sans-serif !important;
+  letter-spacing: normal !important;
+  border-radius: 10px !important;
+  color: #dff6e8 !important;
+  background: #183d33 !important;
+  border: 1px solid #457265 !important;
+  cursor: pointer !important;
+  gap: 5px !important;
+  height: 34px !important;
+  padding: 0 11px !important;
+  transition: background-color 120ms ease, transform 90ms ease !important;
+}
+:is(.shengjian-bili-host, .shengjian-x-host, .shengjian-yt-host, .shengjian-player-control)
+button[data-foilpage="transcribe"] {
+  color: #123c30 !important;
+  background: #b4ebce !important;
+  border-color: #78bfa1 !important;
+}
+:is(.shengjian-bili-host, .shengjian-x-host, .shengjian-yt-host, .shengjian-player-control)
+button[data-foilpage]:hover { background: #285848 !important; }
+:is(.shengjian-bili-host, .shengjian-x-host, .shengjian-yt-host, .shengjian-player-control)
+button[data-foilpage="transcribe"]:hover { background: #cbf6df !important; }
+.shengjian-bili-host.in-controls button[data-foilpage],
+xg-icon.shengjian-player-control button[data-foilpage] {
+  font-size: 12px !important;
+  height: 27px !important;
+  gap: 3px !important;
+  padding: 0 3px !important;
+  border-radius: 7px !important;
+}
+.shengjian-bili-host.in-controls button[data-foilpage] { width: 60px !important; }
+button[data-foilpage] > span:first-child {
+  display: inline-flex !important;
+  width: 16px !important;
+  height: 16px !important;
+  align-items: center !important;
+  flex-shrink: 0 !important;
+}
+xg-icon.shengjian-player-control button[data-foilpage] > span:first-child { width: 13px !important; }
+button[data-foilpage] > span:first-child svg { width: 100% !important; height: 100% !important; }
+button[data-foilpage]:focus-visible,
+dialog.foilpage-reload-dialog button:focus-visible {
+  outline: 2px solid #e6fff1 !important;
+  outline-offset: 1px !important;
+  box-shadow: 0 0 0 4px #235a46 !important;
+}
+button[data-foilpage]:disabled { opacity: .68 !important; cursor: wait !important; }
+@media (prefers-reduced-motion: no-preference) {
+  button[data-foilpage]:active { transform: scale(.96) !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  button[data-foilpage][data-foilpage] { transition: none !important; }
+}
+
+:is(.shengjian-bili-pill, .shengjian-yt-pill, .shengjian-x-pill) {
+  box-sizing: border-box !important;
+  font: 500 13px/1.45 system-ui,"Microsoft YaHei UI",sans-serif !important;
+  pointer-events: auto !important;
+  border-radius: 10px !important;
+  font-variant-numeric: tabular-nums !important;
+}
+:is(.shengjian-bili-pill, .shengjian-yt-pill, .shengjian-x-pill):not(.is-done):not(.is-error) {
+  background: #17382f !important;
+  border-color: #456f61 !important;
+  color: #effff5 !important;
+}
+:is(.shengjian-bili-pill, .shengjian-yt-pill, .shengjian-x-pill).is-percent:not(.is-done) .sj-num::before {
+  content: attr(data-stage);
+  margin-inline-end: 6px;
+  font-weight: 500;
+}
+:is(.shengjian-bili-pill, .shengjian-yt-pill, .shengjian-x-pill).is-percent:not(.is-done) .sj-stage {
+  padding-block-end: 3px !important;
+  background: linear-gradient(90deg,#a6eac7 var(--fp-progress,0%),#557165 0) left bottom/100% 2px no-repeat !important;
+}
+:is(.shengjian-bili-pill, .shengjian-yt-pill, .shengjian-x-pill).is-done {
+  background: #d4f4e1 !important;
+  color: #154933 !important;
+  border-color: #8accac !important;
+}
+:is(.shengjian-bili-pill, .shengjian-yt-pill, .shengjian-x-pill).is-error .sj-launch {
+  color: #fff1ef !important;
+}
+:is(.shengjian-bili-pill, .shengjian-yt-pill, .shengjian-x-pill).is-fading { pointer-events: none !important; }
+.shengjian-bili-host.above-player .shengjian-bili-pill { margin-inline-end: 4px !important; }
+
+dialog.foilpage-reload-dialog {
+  position: fixed !important;
+  inset: 0 !important;
+  width: min(310px, calc(100vw - 24px)) !important;
+  height: fit-content !important;
+  max-height: calc(100vh - 20px) !important;
+  overflow: auto !important;
+  box-sizing: border-box !important;
+  margin: auto !important;
+  padding: 18px !important;
+  border: 1px solid #466d60 !important;
+  border-radius: 16px !important;
+  background: #16382f !important;
+  box-shadow: 0 12px 30px rgb(0 0 0 / 20%) !important;
+  color: #effff5 !important;
+  font: 14px/1.5 system-ui,"Microsoft YaHei UI",sans-serif !important;
+  text-align: right !important;
+}
+dialog.foilpage-reload-dialog::backdrop { background: rgb(9 22 18 / 30%); }
+dialog.foilpage-reload-dialog strong { display: block !important; text-align: left !important; font: 650 16px/1.35 system-ui,sans-serif !important; }
+dialog.foilpage-reload-dialog p { margin: 7px 0 16px !important; color: #cde3d9 !important; text-align: left !important; font: inherit !important; }
+dialog.foilpage-reload-dialog button {
+  color: #effff5 !important;
+  background: transparent !important;
+  border: 1px solid #719588 !important;
+  border-radius: 9px !important;
+  margin-left: 8px !important;
+  padding: 7px 14px !important;
+  font: 600 13px/1.5 system-ui,sans-serif !important;
+  cursor: pointer !important;
+  white-space: nowrap !important;
+}
+dialog.foilpage-reload-dialog button:last-child { background: #b4ebce !important; color: #143c30 !important; }
+dialog.foilpage-reload-dialog button:hover { filter: brightness(1.12) !important; }

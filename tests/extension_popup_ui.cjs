@@ -9,6 +9,7 @@ const {chromium} = require('playwright');
 const root = path.resolve(__dirname, '..');
 const output = process.env.FOILPAGE_POPUP_SCREENSHOTS || path.join(root, '.ui-audit', 'extension-popup');
 const source = path.join(root, 'browser-extension');
+const extensionVersion = require('../browser-extension/manifest.json').version;
 const popupOrigin = 'http://127.0.0.1:49091';
 const desktopOrigin = 'http://127.0.0.1:18765';
 const longTitle = '把访谈变成可以反复阅读的笔记，保留真实的上下文与一个很长的中英混合标题而不挤出任务操作';
@@ -26,7 +27,7 @@ async function openPopup(browser, options = {}) {
   page.setDefaultTimeout(6000);
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
-  await page.addInitScript(({options, token, video, defaultJobs}) => {
+  await page.addInitScript(({options, token, video, defaultJobs, extensionVersion}) => {
     const fixture = window.fixture = {
       tasks:options.jobs || defaultJobs,
       statusReads:0,
@@ -42,9 +43,12 @@ async function openPopup(browser, options = {}) {
         get:async () => ({localApiToken:fixture.storedToken}),
         set:async values => { fixture.storedToken = values.localApiToken; },
       }},
-      tabs:{query:async () => [options.tab || video]},
+      tabs:{
+        query:async () => [options.tab || video],
+        sendMessage:async (_,message) => message.type === "shengjian-current-x-video" ? {url:options.xVideo || ""} : {},
+      },
       runtime:{
-        getManifest:() => ({version:'0.1.5'}),
+        getManifest:() => ({version:extensionVersion}),
         async sendMessage(message, callback) {
           let reply = {ok:true};
           if (message.type === 'shengjian-authorized-status') {
@@ -59,6 +63,7 @@ async function openPopup(browser, options = {}) {
             if (fixture.cancelFailure) reply = {ok:false,message:'暂时无法取消，请稍后重试'};
             else {task.status = 'cancelled'; reply = {ok:true,job:structuredClone(task)};}
           }
+          if (message.type === 'shengjian-check-existing') reply = {ok:true,done:Boolean(options.downloaded)};
           if (message.type === 'shengjian-page-submit') {
             fixture.submissions.push(message);
             reply = fixture.connection === 'offline' ? {ok:true,job:{queued:true}} : {ok:true,job:{}};
@@ -68,14 +73,14 @@ async function openPopup(browser, options = {}) {
         },
       },
     };
-  }, {options,token:fixtureToken,video,defaultJobs:[firstJob,secondJob,doneJob]});
+  }, {options,token:fixtureToken,video,extensionVersion,defaultJobs:[firstJob,secondJob,doneJob]});
   const approved = {value:options.connection !== 'unpaired'};
   const showCalls = [];
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
     if (url.origin === popupOrigin) {
       const name = url.pathname.slice(1);
-      if (!['popup.html','brand.css','popup.css','popup.js','popup-model.js','ui-contract.js','api.js','icons/icon-32.png','icons/icon-48.png','icons/icon-128.png'].includes(name)) {
+      if (!['popup.html','page-actions.js','page-actions.css','brand.css','popup.css','popup.js','popup-model.js','ui-contract.js','api.js','icons/icon-32.png','icons/icon-48.png','icons/icon-128.png'].includes(name)) {
         return route.abort();
       }
       const contentType = name.endsWith('.css') ? 'text/css'
@@ -93,7 +98,7 @@ async function openPopup(browser, options = {}) {
     const json = (body,status=200) => route.fulfill({json:body,status,headers});
     if (url.pathname === '/health') return json({
       service:'VideoToArticle',api_version:'1',configured:approved.value,
-      extension_latest:options.latest || '0.1.5',
+      extension_latest:options.latest || extensionVersion,
     });
     if (url.pathname === '/v1/downloads') {
       if (method === 'OPTIONS') return route.fulfill({status:204,headers});
@@ -343,6 +348,41 @@ async function exerciseRecovery(browser) {
   } finally { await offline.page.close(); }
 }
 
+async function verifyPageTargets(browser) {
+  const status = 'https://x.com/original/status/123456';
+  const part = 'https://www.bilibili.com/video/BV1234567890?p=2';
+  for (const [url, expected, options] of [
+    [status, null, {}],
+    [status, status, {xVideo:status}],
+    ['https://www.youtube.com/shorts/abcdefghijk?feature=share','https://www.youtube.com/watch?v=abcdefghijk',{}],
+    ['https://www.bilibili.com/list/ml1234?bvid=BV1234567890&p=2',part,{downloaded:true}],
+  ]) {
+    const {page,pageErrors} = await openPopup(browser, {
+      ...options,tab:{id:1,url,title:'视频导入与分集管理'},jobs:[],
+    });
+    try {
+      await page.locator('#pagePanel').waitFor();
+      if (!expected) {
+        assert.equal(await page.locator('#pageActions').isVisible(),false);
+        continue;
+      }
+      await page.locator('#pageDownload').click();
+      if (options.downloaded) {
+        await page.getByRole('dialog').waitFor();
+        await page.keyboard.press('Escape');
+        await page.getByText('已取消提交').waitFor();
+        assert.equal(await page.evaluate(()=>fixture.submissions.length),0);
+        await capture(page,'bili-part');
+        await page.locator('#pageDownload').click();
+        await page.getByRole('button',{name:'重新下载',exact:true}).click();
+      }
+      await page.locator('#pageState').getByText(/已提交/).waitFor();
+      assert.deepEqual(await page.evaluate(()=>fixture.submissions.map(m=>m.url)),[expected]);
+      assert.deepEqual(pageErrors,[]);
+    } finally { await page.close(); }
+  }
+}
+
 async function captureUnsupported(browser) {
   const {page,pageErrors} = await openPopup(browser, {
     width:320,
@@ -367,6 +407,7 @@ async function main() {
       online[theme] = await captureOnline(browser, theme, 360, `online-${theme}`);
       optimal[theme] = await captureOnline(browser, theme, 448, `online-448-${theme}`);
     }
+    await verifyPageTargets(browser);
     const jobs = await exerciseJobs(browser);
     await exerciseRecovery(browser);
     const unsupported = await captureUnsupported(browser);

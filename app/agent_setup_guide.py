@@ -23,9 +23,11 @@ _ENUM_FIELDS = {
     "agent_billing_mode": {"byok", "hosted"},
     "agent_provider": set(AGENT_PROVIDER_PRESETS),
     "agent_editing_level": {"light", "balanced", "structured"},
+    "download_quality": {"best-available", "1080p", "720p", "480p", "audio-only"},
 }
-_BOOL_FIELDS = ("agent_enabled", "title_optimization_enabled", "agent_vision_enabled",
-                "local_api_enabled", "worker_auto_start", "close_to_tray", "task_notifications")
+_BOOL_FIELDS = ("agent_enabled", "title_optimization_enabled", "agent_vision_enabled", "agent_verify_enabled",
+                "local_api_enabled", "worker_auto_start", "close_to_tray", "task_notifications",
+                "notify_on_download_complete", "notify_on_transcribe_complete", "notify_on_postprocess_complete")
 
 
 def _path(value: str | Path) -> str:

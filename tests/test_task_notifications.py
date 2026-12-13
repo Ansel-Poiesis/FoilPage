@@ -45,6 +45,12 @@ def test_linked_download_completion_stays_visible_to_notification_monitor():
     assert len(rows) == 2
     assert rows[0]["kind"] == "transcription" and rows[0]["status"] == "running"
     assert rows[1]["kind"] == "download" and rows[1]["status"] == "done"
+    monitor = TaskNotifications(Mock(return_value=True))
+    monitor.update([])
+    event, = monitor.update(rows, notify_download=False)
+    assert event["task_id"] == "dl:dl"
+    assert event["task_ids"] == ["job:asr"]
+    assert event["external_muted"]
 
 
 def test_active_progress_and_handoffs_remain_quiet_until_success():
@@ -115,3 +121,43 @@ def test_quota_exhausted_terminal_label_names_the_reason_and_action():
     events = monitor.update([row])
     assert events[0]["title"] == "转写完成，云端积分已用完，请到订阅页充值后重试整理"
     assert "任务页" in events[0]["message"]  # failed 语义：详情引导
+
+
+def test_separate_download_and_transcribe_external_toggles():
+    notify = Mock(return_value=True)
+    beeps = []
+    monitor = TaskNotifications(notify, beep=beeps.append)
+    monitor.update([task("running", "dl:1", "download"), task("running", "job:1", "transcription")])
+
+    events = monitor.update(
+        [task("done", "dl:1", "download"), task("done", "job:1", "transcription")],
+        enabled=True,
+        notify_download=False,
+        notify_transcribe=True,
+    )
+    assert len(events) == 2
+    assert events[0]["task_kind"] == "download" and events[0]["external_muted"] is True
+    assert events[1]["task_kind"] == "transcription" and events[1]["external_muted"] is False
+    assert events[1]["target_view"] == "library"
+    # Only transcription triggers desktop notification + sound
+    assert notify.call_count == 1 and notify.call_args[0][0] == "转写成功"
+    assert beeps == ["success"]
+
+
+def test_same_kind_burst_coalesces_into_single_summary_notification():
+    notify = Mock(return_value=True)
+    beeps = []
+    monitor = TaskNotifications(notify, beep=beeps.append)
+    monitor.update([task("running", f"job:{i}") for i in range(3)])
+
+    events = monitor.update([
+        {**task("done", "job:0"), "display_title": "第一讲"},
+        {**task("done", "job:1"), "display_title": "第二讲"},
+        {**task("failed", "job:2"), "display_title": "第三讲"},
+    ])
+    assert len(events) == 1
+    assert events[0]["count"] == 3
+    assert "成功 2 项" in events[0]["title"] and "失败 1 项" in events[0]["title"]
+    assert events[0]["failed"] is True and events[0]["target_view"] == "workbench"
+    assert notify.call_count == 1
+    assert beeps == ["error"]

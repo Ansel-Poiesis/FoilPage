@@ -131,8 +131,14 @@ window.AppApi = (() => {
     openAlipayCashier: (orderId) => call("open_alipay_cashier", orderId),
     runSubscriptionAcceptance: () => call("run_subscription_acceptance"),
     documents: (query, filter) => call("get_documents", query, filter),
-    reader: (taskId, tab) => call("get_reader", taskId, tab),
-    updateReaderText: (taskId, tab, text, revision) => call("update_reader_text", taskId, tab, text, revision),
+    reader: (taskId, tab, full = false, versionId = "") =>
+      (full || versionId)
+        ? call("get_reader", taskId, tab, Boolean(full), versionId || "")
+        : call("get_reader", taskId, tab),
+    updateReaderText: (taskId, tab, text, revision, versionId = "") =>
+      versionId
+        ? call("update_reader_text", taskId, tab, text, revision, versionId)
+        : call("update_reader_text", taskId, tab, text, revision),
     setTags: (taskId, tags) => call("set_job_tags", taskId, tags),
     tagIndex: () => call("get_tag_index"),
     exportSubtitles: (taskId, fmt, path) => call("export_subtitles", taskId, fmt, path),
@@ -151,12 +157,17 @@ window.AppApi = (() => {
     distillText: (id, mode = "essence", targetChars = 0, profile = "", instruction = "") =>
       call("distill_text", id, mode, targetChars, profile, instruction),
     distillStatus: (id) => call("get_distill_status", id),
+    verifyText: (id) => call("verify_transcript_text", id),
+    verifyStatus: (id) => call("get_verify_status", id),
     batchAgentStatus: () => call("get_batch_agent_status"),
     transcribeDownload: (id) => call("transcribe_download", id),
     deleteTasks: (ids) => call("delete_tasks", ids),
     deleteTexts: (ids) => call("delete_texts", ids),
     deleteLibraryItems: (ids, removeRecords) => call("delete_library_items", ids, removeRecords),
     deleteFiles: (ids) => call("delete_files", ids),
+    deleteTaskVideos: (ids) => call("delete_task_videos", ids),
+    cleanFailedTasks: () => call("clean_failed_tasks"),
+    cleanEmptyShellJobs: () => call("clean_empty_shell_jobs"),
     clearCompleted: () => call("clear_completed"),
     setCategory: (ids, cat) => call("set_category", ids, cat),
     workerToggle: () => call("worker_toggle"),
@@ -178,6 +189,12 @@ window.AppApi = (() => {
     installGpuPack: (path) => call("install_gpu_pack", path || ""),
     cacheStatus: () => call("cache_status"),
     cleanupCache: () => call("cleanup_cache"),
+    storageOverview: () => call("get_storage_overview"),
+    listCleanupCandidates: (kind = "videos", filterMode = "all", sortBy = "size_desc", tagFilter = "") =>
+      call("list_cleanup_candidates", kind, filterMode, sortBy, tagFilter),
+    slimStorage: (options = null) => call("slim_storage", options),
+    autoCleanupPreview: () => call("get_auto_cleanup_preview"),
+    runAutoCleanupNow: () => call("run_auto_cleanup_now"),
     openPath: (p) => call("open_path", p),
     openDir: (p) => call("open_directory", p),
     playMedia: (t) => call("play_media", t),
@@ -185,7 +202,10 @@ window.AppApi = (() => {
     browserStatus: () => call("browser_status"),
     beginBrowserPairing: () => call("begin_browser_pairing"),
     systemNotify: (title, message) => call("system_notify", title || "", message || ""),
-    downloadFromUrl: (url, title, transcribe) => call("download_from_url", url, title || "", Boolean(transcribe)),
+    downloadFromUrl: (url, title, transcribe, quality = "") => (quality
+      ? call("download_from_url", url, title || "", Boolean(transcribe), quality)
+      : call("download_from_url", url, title || "", Boolean(transcribe))),
+    deinterlaceVideo: (mediaId) => call("deinterlace_video", mediaId),
     checkUpdate: () => call("check_update"),
     downloadAndLaunchUpdate: (url, sha256) => call("download_and_launch_update", url, sha256 || ""),
     batchTranscribeVideos: (ids) => call("batch_transcribe_videos", ids),

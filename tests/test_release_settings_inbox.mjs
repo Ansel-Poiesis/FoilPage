@@ -71,8 +71,8 @@ const snapshot=()=>({ok:true,events:[
   {event_id:'expired',kind:'notice',title:'过期',expires_at:'2000-01-01T00:00:00Z'},
   {event_id:'plain',kind:'notice',title:'<img src=x onerror=alert(1)>',message:'按原样显示',created_at:'2026-10-09T02:00:00Z'},
 ],updates:[
-  {event_id:'update-formal',kind:'software_update',channel:'stable',version:'1.0.1',url:'https://github.com/Ansel-Poiesis/FoilPage-source/releases/tag/v1.0.1',title:'FoilPage 1.0.1',message:'新的更新已发布',created_at:'2026-10-09T03:00:00Z'},
-  {event_id:'update-test',kind:'software_update',channel:'test',version:'1.1.0',url:'https://github.com/Ansel-Poiesis/FoilPage-source/releases',title:'测试更新',created_at:'2026-10-09T03:00:00Z'},
+  {event_id:'update-formal',kind:'software_update',channel:'stable',version:'1.0.1',url:'https://github.com/Ansel-Poiesis/FoilPage/releases/tag/v1.0.1',title:'FoilPage 1.0.1',message:'新的更新已发布',created_at:'2026-10-09T03:00:00Z'},
+  {event_id:'update-test',kind:'software_update',channel:'test',version:'1.1.0',url:'https://github.com/Ansel-Poiesis/FoilPage/releases',title:'测试更新',created_at:'2026-10-09T03:00:00Z'},
   {event_id:'update-unsafe',kind:'software_update',channel:'stable',version:'1.0.2',url:'javascript:alert(1)',title:'无有效下载链接',created_at:'2026-10-09T02:00:00Z'},
 ]});
 test('notification snapshot updates the folded inbox without toasts, duplicate, expired or opposite-channel entries',async()=>{
@@ -86,7 +86,7 @@ test('notification snapshot updates the folded inbox without toasts, duplicate, 
     await page.evaluate(value=>window.dispatchEvent(new CustomEvent('shengjian:product-notifications',{detail:value})),snapshot());
     assert.equal(await list.locator('li:first-child').getAttribute('data-retained'),'true','unchanged periodic snapshots keep reading and text selection stable');
     assert.equal(await list.getByRole('button',{name:'查看更新'}).count(),1);
-    await list.getByRole('button',{name:'查看更新'}).click();assert.deepEqual(await page.evaluate(()=>__openedUrls),['https://github.com/Ansel-Poiesis/FoilPage-source/releases/tag/v1.0.1']);
+    await list.getByRole('button',{name:'查看更新'}).click();assert.deepEqual(await page.evaluate(()=>__openedUrls),['https://github.com/Ansel-Poiesis/FoilPage/releases/tag/v1.0.1']);
     await page.evaluate(()=>window.dispatchEvent(new CustomEvent('shengjian:product-notifications',{detail:{ok:false}})));assert.match(await inbox.textContent(),/暂时无法读取/);
     await page.evaluate(value=>window.dispatchEvent(new CustomEvent('shengjian:product-notifications',{detail:value})),snapshot());assert.equal(await list.locator(':scope > li').count(),4,'recovery restores the previous valid snapshot');
     assert.equal(await page.locator('.toast').isVisible(),false);assert.deepEqual(page.errors,[]);

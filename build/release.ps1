@@ -266,7 +266,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Desktop third-party materials could not be collected' }
     Copy-Item -LiteralPath (Join-Path $projectRoot 'LICENSE') -Destination $desktopDist -ErrorAction Stop
     Copy-Item -LiteralPath (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md') -Destination $desktopDist -ErrorAction Stop
-    'https://github.com/Ansel-Poiesis/FoilPage-source' | Set-Content -LiteralPath (Join-Path $desktopDist 'SOURCE.txt') -Encoding utf8
+    'https://github.com/Ansel-Poiesis/FoilPage' | Set-Content -LiteralPath (Join-Path $desktopDist 'SOURCE.txt') -Encoding utf8
 
     $desktopExe = Join-Path $desktopDist 'FoilPage-Desktop.exe'
     $workerExe = Join-Path $workerBundle 'FoilPage-Worker.exe'
@@ -278,9 +278,13 @@ try {
     $extensionManifest = Join-Path $extensionBundle 'manifest.json'
     $extensionFont = Join-Path $extensionBundle 'fonts\LXGWWenKaiScreen.woff2'
     $extensionIcon = Join-Path $extensionBundle 'icons\icon-128.png'
+    $extensionXJs = Join-Path $extensionBundle 'content-x.js'
+    $extensionXCss = Join-Path $extensionBundle 'content-x.css'
+    $extensionPageActionsJs = Join-Path $extensionBundle 'page-actions.js'
+    $extensionPageActionsCss = Join-Path $extensionBundle 'page-actions.css'
     $desktopTitleSkill = Join-Path $desktopDist '_internal\app\skills\concise-accurate-title\SKILL.md'
     $workerTitleSkill = Join-Path $workerBundle '_internal\app\skills\concise-accurate-title\SKILL.md'
-    foreach ($required in ($desktopExe, $workerExe, $agentExe, $extensionManifest, $extensionFont, $extensionIcon, $desktopTitleSkill, $workerTitleSkill)) {
+    foreach ($required in ($desktopExe, $workerExe, $agentExe, $extensionManifest, $extensionFont, $extensionIcon, $extensionXJs, $extensionXCss, $extensionPageActionsJs, $extensionPageActionsCss, $desktopTitleSkill, $workerTitleSkill)) {
         if (-not (Test-Path -LiteralPath $required)) {
             throw "Release file is missing: $required"
         }

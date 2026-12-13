@@ -180,10 +180,24 @@ async function detectCurrentPage() {
     const isBili = /^https:\/\/(www\.)?bilibili\.com\/(video|bangumi\/play|list|medialist\/play)\//i.test(url);
     const isDouyin = /^https:\/\/(www\.)?douyin\.com\/(video|share\/video)\//i.test(url);
     // YouTube 与 content-youtube.js 的 videoIdFromLocation 保持同一页面集合。
-    const isYoutube = /^https:\/\/(www\.|m\.)?youtube\.com\/watch/i.test(url)
-      || /^https:\/\/youtu\.be\/[A-Za-z0-9_-]{6,}/i.test(url);
-    const platform = isBili ? "B 站" : isDouyin ? "抖音" : isYoutube ? "YouTube" : "";
+    const youtubeUrl = /^https:\/\/(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)\//i.test(url) ? new URL(url) : null;
+    const youtubeId = youtubeUrl?.hostname === "youtu.be" ? youtubeUrl.pathname.split("/")[1]
+      : youtubeUrl?.pathname === "/watch" ? youtubeUrl.searchParams.get("v")
+      : youtubeUrl?.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]+)/)?.[1];
+    const isYoutube = /^[A-Za-z0-9_-]{6,}$/.test(youtubeId || "");
+    // X (Twitter) 与 content-x.js 的 statusInfoFromLocation 保持同一页面集合。
+    const xMatch = url.match(/^https:\/\/(?:(?:www|mobile)\.)?(?:x|twitter)\.com\/(i\/web|i|[A-Za-z0-9_]{1,32})\/status(?:es)?\/(\d{5,24})(?:\/video\/(\d{1,2}))?(?:\/?(?:[?#].*)?)?$/i);
+    let isX = Boolean(xMatch);
+    if (isX && !xMatch[3]) {
+      // A status URL alone cannot distinguish the original video from video replies.
+      const info = await chrome.tabs.sendMessage(tab.id, { type: "shengjian-current-x-video" }).catch(() => null);
+      isX = info?.url === `https://x.com/${xMatch[1]}/status/${xMatch[2]}`;
+      // Do not lock the negative probe in cache when the page may still be hydrating.
+      if (!isX) currentPageKey = "";
+    }
+    const platform = isBili ? "B 站" : isDouyin ? "抖音" : isYoutube ? "YouTube" : isX ? "X" : "";
     let submitUrl = url;
+    let part = "";
     if (isBili) {
       try {
         const parsed = new URL(url);
@@ -192,16 +206,31 @@ async function detectCurrentPage() {
           const aid = String(parsed.searchParams.get("aid") || parsed.searchParams.get("oid") || "").trim();
           if (bvid) submitUrl = `https://www.bilibili.com/video/${bvid}`;
           else if (/^\d{4,}$/.test(aid)) submitUrl = `https://www.bilibili.com/video/av${aid}`;
+        } else if (parsed.pathname.startsWith("/video/")) {
+          submitUrl = `https://www.bilibili.com${parsed.pathname.replace(/\/$/, "")}`;
+        }
+        if (/^https:\/\/www\.bilibili\.com\/video\//.test(submitUrl)) {
+          part = globalThis.FoilPageContract.biliPartQuery(parsed.search);
+          submitUrl += part;
         }
       } catch { /* keep original url */ }
+    } else if (isYoutube) {
+      submitUrl = `https://www.youtube.com/watch?v=${youtubeId}`;
+    } else if (isX && xMatch) {
+      submitUrl = `https://x.com/${xMatch[1]}/status/${xMatch[2]}${xMatch[3] ? `/video/${xMatch[3]}` : ""}`;
     }
+    $("#pagePart").hidden = !part;
+    $("#pagePart").textContent = part ? `第 ${part.slice(3)} P` : "";
     $("#pagePlatform").textContent = platform;
     $("#pagePlatform").hidden = !platform;
     $("#pageActions").hidden = !platform;
     $("#pageHint").hidden = Boolean(platform);
     $("#pageState").hidden = true;
     panel.classList.toggle("is-idle", !platform);
-    const title = tab?.title?.replace(/\s*[-_]\s*(YouTube|哔哩哔哩|抖音).*$/u, "").trim() || "当前视频";
+    const title = tab?.title
+      ?.replace(/\s*[-_]\s*(YouTube|哔哩哔哩|抖音).*$/u, "")
+      ?.replace(/\s*(?:\/|\bon)\s*(?:X|Twitter)\s*$/iu, "")
+      .trim() || "当前视频";
     $("#pageDesc").textContent = platform ? title : "当前标签页没有可提交的视频";
     $("#pageDesc").title = platform ? title : "";
     panel.hidden = false;
@@ -255,17 +284,30 @@ async function detectCurrentPage() {
         });
       };
       // 已下载的文件需要确认重下，进行中的下载仍可追加转写。
-      chrome.runtime.sendMessage({ type: "shengjian-check-existing", url: submitUrl }, (check) => {
+      chrome.runtime.sendMessage({
+        type: "shengjian-check-existing",
+        url: submitUrl,
+        action: transcribe ? "transcribe" : "download",
+      }, async (check) => {
         if (chrome.runtime.lastError || !check?.ok) { startBegin(); return; }
         if (check.active && (!transcribe || check.activeTranscribing)) {
           restore();
           onPageState("该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）");
           return;
         }
-        if (check.done && !transcribe && !window.confirm("该视频已下载完成，重新下载将新增一份文件。仍要提交吗？")) {
-          restore();
-          onPageState("已取消提交");
-          return;
+        if (check.done && !transcribe) {
+          if (!await globalThis.FoilPageActions.confirmDownload(controls[0])) {
+            restore();
+            onPageState("已取消提交");
+            return;
+          }
+          const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+          if (active?.id !== tab.id || active.url !== url) {
+            restore();
+            await detectCurrentPage();
+            onPageState("当前页面已切换，请核对视频后再提交。", true);
+            return;
+          }
         }
         startBegin();
       });
@@ -318,7 +360,9 @@ function paintJob(row, job) {
   cancel.setAttribute("aria-disabled", String(cancelling.has(job.id) || Boolean(job.cancel_requested)));
   cancel.setAttribute("aria-label", `取消任务：${name}`);
   setText(cancel, cancelling.has(job.id) ? "取消中…" : "取消");
-  setText(row.querySelector(".job-error"), cancelErrors.get(job.id) || "");
+  const issue = job.status === "failed" || job.transcription_error
+    ? "打开 FoilPage 查看原因，回到视频页后可以重试。" : "";
+  setText(row.querySelector(".job-error"), cancelErrors.get(job.id) || issue);
 }
 
 function renderJobs(jobs) {

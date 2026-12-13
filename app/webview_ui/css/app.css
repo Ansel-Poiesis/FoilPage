@@ -1150,20 +1150,34 @@ input.ctrl[type="number"] { text-align: right; font-variant-numeric: tabular-num
 .dlg-billing { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; white-space: normal; }
 .dlg-billing strong { color: var(--text); }
 
-.toast {
+.toast-stack {
   position: fixed;
-  top: 22px;
-  right: 24px;
-  background: var(--text);
-  color: var(--bg);
-  font-size: 13px;
-  font-weight: 550;
-  padding: 10px 16px;
-  border-radius: var(--radius-control);
-  box-shadow: var(--shadow);
+  right: 20px;
+  bottom: 20px;
   z-index: var(--z-toast);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: min(388px, calc(100vw - 32px));
+  pointer-events: none;
 }
-.toast.err { background: var(--danger); color: var(--on-danger); }
+.toast {
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  padding: 10px 12px;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow);
+}
+.toast[hidden] { display: none; }
+.toast.err {
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  color: var(--text);
+}
 
 .ctx-menu {
   position: fixed;

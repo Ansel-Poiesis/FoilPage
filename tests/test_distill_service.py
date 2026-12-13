@@ -113,6 +113,24 @@ def test_distill_essence_and_rewrite_length_preserve_original_and_allow_editing(
         assert "800 字" in captured_prompts[0][0]["content"]
         assert "突出数据" in captured_prompts[0][1]["content"]
         assert final_path.read_text(encoding="utf-8") == original_final
+
+        # Multi-version history keeps both versions readable and cleans all of them on text deletion.
+        latest_read = bridge.get_reader(f"job:{job_id}", tab="distill")
+        assert latest_read["ok"] is True
+        versions = latest_read.get("distill_versions") or []
+        assert len(versions) == 2
+        assert versions[0]["mode"] == "rewrite_length" and versions[1]["mode"] == "essence"
+        older_read = bridge.get_reader(f"job:{job_id}", tab="distill", version_id=versions[1]["run_id"])
+        assert older_read["ok"] is True and "手动微调精简稿" in older_read["text"]
+        # Missing explicit history IDs must never select or modify the newest file.
+        missing = bridge.get_reader(f"job:{job_id}", tab="distill", version_id="removed")
+        assert missing["ok"] is False and missing["code"] == "version_missing"
+        assert not bridge.update_reader_text(f"job:{job_id}", "distill", "不可写入", version_id="removed")["ok"]
+        for entry in versions:
+            selected = bridge.get_reader(job_id, "distill", version_id=entry["run_id"])
+            changed = selected["text"] + "本版修订"
+            assert bridge.update_reader_text(job_id, "distill", changed, selected["revision"], entry["run_id"])["ok"]
+            assert bridge.get_reader(job_id, "distill", version_id=entry["run_id"])["text"] == changed
     finally:
         bridge.close_postprocessing()
         controller.close()

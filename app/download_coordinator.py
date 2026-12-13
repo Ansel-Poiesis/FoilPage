@@ -3,13 +3,16 @@
 """Bridge browser download jobs into the existing media and ASR queues."""
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import hashlib
 import shutil
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
@@ -19,8 +22,10 @@ from app.controller import AppController
 from app.network_diagnostics import active_vpn_tunnel
 from app.task_notifications import TaskNotifications
 from engine.audio import validate_media_streams
-from engine.contracts import DownloadJob, DownloadOptions, EngineError
-from engine.download_store import DownloadNotFoundError, DownloadStateError
+from engine.contracts import DOWNLOAD_QUALITIES, DownloadJob, DownloadOptions, EngineError
+from engine.download_store import (
+    DownloadClaimBusy, DownloadNotFoundError, DownloadReceiptError, DownloadStateError, download_variant,
+)
 from engine.downloader import (
     DownloadAdapter,
     DownloadAdapterError,
@@ -33,6 +38,7 @@ from engine.downloader import (
     is_douyin_cover_url,
     is_hls_media_url,
     is_play_endpoint_url,
+    prepare_download_output,
     proxy_route_for_platform,
     sanitize_download_filename,
     sanitize_douyin_session_cookies,
@@ -110,12 +116,19 @@ def _both_channels_blocked(current: dict, error: dict) -> bool:
     return local_blocked and browser_forbidden
 
 
-def matching_submission_receipt(receipt: DownloadJob, url: str, transcribe: bool, *, accepted_transcribe: bool, allow_any_url: bool = False) -> DownloadJob:
+def matching_submission_receipt(
+    receipt: DownloadJob, url: str, transcribe: bool, *, accepted_transcribe: bool,
+    allow_any_url: bool = False, request_options: dict | None = None,
+) -> DownloadJob:
     """A receipt can replay its accepted request, never change its identity."""
     if not isinstance(transcribe, bool):
         raise DownloadAdapterError("invalid_options", "transcribe_after_download 必须是布尔值")
     normalized = validate_supported_url(url, allow_any_url=allow_any_url)
-    if receipt["url"] != normalized or accepted_transcribe != transcribe:
+    explicit = request_options or {}
+    # Replaying a click that followed the default must survive settings changes.
+    explicit_variant = explicit.get("audio_only") or explicit.get("quality") not in (None, "", "default")
+    if (receipt["url"] != normalized or accepted_transcribe != transcribe
+            or (explicit_variant and download_variant(receipt["options"]) != download_variant(explicit))):
         raise DownloadAdapterError("invalid_client_request_id", "提交凭据与原任务不一致")
     return receipt
 
@@ -201,6 +214,8 @@ class DownloadCoordinator:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+        self._lifecycle_lock = threading.Lock()
+        self._browser_resolutions = 0
         # 代理隧道探针（先生 2026-11-19）：60s 节流；隧道关闭（含启动时本就
         # 关闭）即统一重下被拦截的任务。
         self._vpn_probe_at = 0.0
@@ -225,30 +240,58 @@ class DownloadCoordinator:
         return callable(enabled) and bool(enabled())
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        self.download_dir.mkdir(parents=True, exist_ok=True)
-        # A process restart loses only ephemeral URLs and credentials. Keep the
-        # durable task and resume public-page resolution or its browser handoff.
-        for item in self.store.list(("resolving", "downloading"), limit=500):
-            self.store.transition(item["id"], "received", progress=0.0)
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._loop, name="browser-download-worker", daemon=True,
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread and self._thread.is_alive():
+                if self._stop.is_set():
+                    raise OSError("下载服务正在停止，请稍后重试")
+                return
+            if self._browser_resolutions:
+                raise OSError("浏览器下载请求正在解析，请稍后重试")
+            self.download_dir.mkdir(parents=True, exist_ok=True)
+            # A process restart loses only ephemeral URLs and credentials. Keep the
+            # durable task and resume public-page resolution or its browser handoff.
+            for item in self.store.list(("resolving", "downloading"), limit=500):
+                self.store.transition(item["id"], "received", progress=0.0)
+            self._stop.clear()
+            self._thread = threading.Thread(
+                target=self._worker_main, name="browser-download-worker", daemon=True,
+            )
+            self._thread.start()
+
+    def _worker_main(self) -> None:
+        try:
+            self._loop()
+        finally:
+            self._clear_transient_data()
 
     def stop(self, timeout: float = 3.0) -> None:
-        self._stop.set()
-        self._wake.set()
-        if self._thread:
-            self._thread.join(timeout=timeout)
+        with self._lifecycle_lock:
+            self._stop.set()
+            self._wake.set()
+            worker = self._thread
+            if worker is None or not worker.is_alive():
+                self._clear_transient_data()
+                return
+        worker.join(timeout=timeout)
+        if worker.is_alive():
+            log.warning("Download worker still stopping; session cleanup is deferred until exit")
+
+    def _clear_transient_data(self) -> None:
         with self._session_lock:
             sessions = tuple(self._transient_sessions.values())
             self._transient_sessions.clear()
             self._transient_media_hints.clear()
         for session in sessions:
             self._erase_session(session)
+
+    @contextmanager
+    def _submission(self, session):
+        with self._submission_lock, self.controller.media_action_lock:
+            try:
+                yield
+            except DownloadReceiptError as exc:
+                self._erase_session(session)
+                raise DownloadAdapterError(exc.code, str(exc)) from exc
 
     def submit(
         self,
@@ -279,11 +322,18 @@ class DownloadCoordinator:
         if options is not None and not isinstance(options, dict):
             raise DownloadAdapterError("invalid_options", "下载选项必须是对象")
         merged: DownloadOptions = dict(DEFAULT_DOWNLOAD_OPTIONS)
-        # 全局默认“下载后自动转写”由设置控制；显式传入的选项优先。
+        # 全局默认画质与“下载后自动转写”由设置控制；显式传入的选项优先。
+        default_quality = str(self.controller.settings.get("download_quality") or "best-available")
+        merged["quality"] = default_quality if default_quality in DOWNLOAD_QUALITIES else "best-available"
         merged["transcribe_after_download"] = bool(
             self.controller.settings.get("transcribe_after_download", False)
         )
-        merged.update(options or {})
+        incoming = dict(options or {})
+        if incoming.get("quality") in (None, "", "default"):
+            incoming.pop("quality", None)
+        merged.update(incoming)
+        if merged.get("quality") == "audio-only":
+            merged["audio_only"] = True
         if mode not in ("local", "browser"):
             raise DownloadAdapterError("invalid_mode", "下载模式仅支持 local/browser")
         merged["mode"] = mode
@@ -338,7 +388,7 @@ class DownloadCoordinator:
             media_hints.insert(0, media_hint)
         elif media_hints and not media_hint:
             media_hint = media_hints[0]
-        with self._submission_lock, self.controller.media_action_lock:
+        with self._submission(transient_session):
             request_id = merged.get("client_request_id", "")
             if request_id and self.store.client_request_cancelled(request_id):
                 self._erase_session(transient_session)
@@ -347,20 +397,33 @@ class DownloadCoordinator:
             if receipt is not None:
                 matching_submission_receipt(receipt, normalized, bool(merged.get("transcribe_after_download")),
                     accepted_transcribe=self.store.accepted_transcription_intent(request_id, receipt),
+                    request_options=incoming,
                     allow_any_url=bool(self.controller.settings.get("allow_any_url", False)))
                 self._erase_session(transient_session)
                 return receipt
             transcribe = bool(merged.get("transcribe_after_download"))
-            active = self.store.list(_DEDUP_ACTIVE_STATUSES, url=normalized, limit=1)
-            if active:
-                existing = active[0]
+            variant = download_variant(merged)
+
+            def _variant_satisfies(existing_variant: str) -> bool:
+                if existing_variant == variant:
+                    return True
+                # A full video download satisfies an audio-only transcription request;
+                # never let an audio-only record replace a video download request.
+                return transcribe and variant == "audio-only" and existing_variant != "audio-only"
+
+            existing = next((row for row in self.store.list(_DEDUP_ACTIVE_STATUSES, url=normalized, limit=None)
+                             if _variant_satisfies(download_variant(row["options"]))), None)
+            if existing:
                 if transcribe and not existing["options"].get("transcribe_after_download"):
-                    existing = self.store.promote_transcription(existing["id"])
-                self.store.remember_client_request(request_id, existing["id"], transcribe)
+                    existing = self.store.promote_transcription(existing["id"], request_id=request_id)
+                else:
+                    self.store.remember_client_request(request_id, existing["id"], transcribe)
                 self._erase_session(transient_session)
                 return existing
             if transcribe:
-                for existing in self.store.list(("done",), url=normalized, limit=500):
+                for existing in self.store.list(("done",), url=normalized, limit=None):
+                    if not _variant_satisfies(download_variant(existing["options"])):
+                        continue
                     if not existing.get("media_id") or not existing.get("downloaded_path"):
                         continue
                     if not Path(existing["downloaded_path"]).is_file():
@@ -369,26 +432,60 @@ class DownloadCoordinator:
                     linked = queued.created[0] if queued.created else self._active_job_for_media(existing["media_id"])
                     if not linked:
                         continue
-                    self.store.promote_transcription(existing["id"])
+                    self.store.promote_transcription(existing["id"], request_id=request_id)
                     promoted = self.store.transition(existing["id"], "queued", job_id=linked)
-                    self.store.remember_client_request(request_id, existing["id"], True)
                     self._erase_session(transient_session)
                     self._wake.set()
                     return promoted
-            item = self.store.create(normalized, title, platform, merged)
+            item, created = self.store.create_or_replay(normalized, title, platform, merged)
+            if not created:
+                self._erase_session(transient_session)
+                return item
             # Reserve the browser handoff before the local worker can claim it.
             if mode == "browser":
-                item = self.store.transition(item["id"], "resolving")
-            if transient_session:
+                item = self._reserve_browser_job(item["id"])
+            if transient_session and mode == "local":
                 with self._session_lock:
                     self._transient_sessions[item["id"]] = transient_session
             if media_hints and mode == "local":
                 with self._session_lock:
                     self._transient_media_hints[item["id"]] = tuple(media_hints)
         if mode == "browser":
-            return self._resolve_browser_job(item, media_url=media_hint)
+            return self._resolve_browser_job(item, media_url=media_hint, session=transient_session)
         self._wake.set()
         return item
+
+    def _copy_browser_output(self, current: DownloadJob, source: Path) -> Path:
+        from engine.media_store import _sha256
+
+        settings = self.controller.settings
+        root = Path(current["options"].get("managed_download_root") or settings["download_dir"]).expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        target = root / (current["id"] + "-" + source.name)
+        with tempfile.TemporaryDirectory(prefix=".browser-import-", dir=root) as staging:
+            platform = str(current.get("platform_hint") or detect_platform(current.get("url", "")))
+            output = prepare_download_output(
+                source, Path(staging), download_variant(current["options"]),
+                lambda: self.store.is_cancel_requested(current["id"]),
+                ffmpeg_path=str(settings.get("ffmpeg_path") or ""),
+                allow_single_stream_fallback=(platform == "douyin"),
+            )
+            if output != source:
+                target = target.with_suffix(output.suffix)
+            if target.exists():
+                if not target.is_file() or _sha256(target) != _sha256(output):
+                    raise DownloadAdapterError("file_conflict", "保存目录内已有同名文件，请更改目录后重试。")
+            else:
+                created = False
+                try:
+                    with output.open("rb") as incoming, target.open("xb") as outgoing:
+                        created = True
+                        shutil.copyfileobj(incoming, outgoing)
+                except Exception:
+                    if created:
+                        target.unlink(missing_ok=True)
+                    raise
+        return target
 
     def submit_local_file(
         self,
@@ -429,27 +526,21 @@ class DownloadCoordinator:
         # Paired browser downloads are retained by Chrome; the application
         # stores its own managed copy in the selected folder.
         current = self.store.get(download_id) if download_id else None
-        if validate_media and current and current["status"] == "awaiting_browser" and current["options"].get("mode") == "browser":
-            source = Path(path).expanduser().resolve(strict=True)
-            root = Path(current["options"].get("managed_download_root") or self.controller.settings["download_dir"]).expanduser().resolve()
-            root.mkdir(parents=True, exist_ok=True)
-            destination = root / (current["id"] + "-" + source.name)
-            if source != destination:
-                from engine.media_store import _sha256
-                if destination.exists():
-                    if not destination.is_file() or _sha256(destination) != _sha256(source):
-                        raise DownloadAdapterError("file_conflict", "保存目录内已有同名文件，请更改目录后重试。")
-                else:
-                    created = False
-                    try:
-                        with source.open("rb") as incoming, destination.open("xb") as outgoing:
-                            created = True
-                            shutil.copyfileobj(incoming, outgoing)
-                    except Exception:
-                        if created:
-                            destination.unlink(missing_ok=True)
-                        raise
-                path = str(destination)
+        terminal_import_error = isinstance(current.get("error"), dict) and current["error"].get("code") in (
+            "audio_extract_failed", "quality_unavailable", "media_processing_failed",
+        ) if current else False
+        if (validate_media and current and current["options"].get("mode") == "browser"
+                and (current["status"] == "awaiting_browser" or (
+                    current["status"] == "failed"
+                    and not terminal_import_error
+                    and download_variant(current["options"]) != "best-available"
+                ))):
+            try:
+                path = str(self._copy_browser_output(current, Path(path).expanduser().resolve(strict=True)))
+            except DownloadAdapterError as exc:
+                if exc.code in ("audio_extract_failed", "quality_unavailable", "media_processing_failed"):
+                    self._fail(current["id"], exc.code, exc.message, exc.retryable)
+                raise
         # 封面在网络侧取回（不占媒体锁）；Chrome 导入轨与 worker 轨同款落位。
         browser_cover = (
             self._fetch_task_cover(dict(current.get("options") or {}), Path(path))
@@ -493,9 +584,9 @@ class DownloadCoordinator:
                         self.store.transition(download_id, "done")
             return result
 
-    def list(self, *, statuses=None, limit: int = 100) -> list[DownloadJob]:
+    def list(self, *, statuses=None, url: str | None = None, limit: int = 100) -> list[DownloadJob]:
         self.refresh_linked_jobs()
-        return [self._decorate_linked_job(item) for item in self.store.list(statuses, limit=limit)]
+        return [self._decorate_linked_job(item) for item in self.store.list(statuses, url=url, limit=limit)]
 
     def get(self, download_id: str) -> DownloadJob | None:
         self.refresh_linked_jobs(download_id)
@@ -806,17 +897,16 @@ class DownloadCoordinator:
                 media_url = selected
             options.update(mode="browser" if stage == "browser" else "local", fallback_stage=stage)
             self._discard_transient_session(download_id)
-            if session_cookies is not None:
-                session = sanitize_douyin_session_cookies(session_cookies)
+            session = sanitize_douyin_session_cookies(session_cookies) if session_cookies is not None else ()
+            self._discard_transient_media_hint(download_id)
+            changes = dict(options=options, error=None, progress=0.0, bytes_done=0, bytes_total=None)
+            if stage == "browser":
+                item = self._reserve_browser_job(download_id, **changes)
+                return self._resolve_browser_job(item, media_url=media_url, session=session)
+            item = self.store.transition(download_id, "received", **changes)
+            if session:
                 with self._session_lock:
                     self._transient_sessions[download_id] = session
-            self._discard_transient_media_hint(download_id)
-            item = self.store.transition(
-                download_id, "resolving" if stage == "browser" else "received",
-                options=options, error=None, progress=0.0, bytes_done=0, bytes_total=None,
-            )
-            if stage == "browser":
-                return self._resolve_browser_job(item, media_url=media_url)
             self._wake.set()
             return item
 
@@ -843,13 +933,32 @@ class DownloadCoordinator:
                 raise DownloadStateError("只有可重试的失败下载才能重试")
             with self._submission_lock:
                 self.store.retry(download_id)
-                retried = self.store.transition(download_id, "resolving")
+                retried = self._reserve_browser_job(download_id)
             return self._resolve_browser_job(retried)
         item = self.store.retry(download_id)
         self._wake.set()
         return item
 
-    def _resolve_browser_job(self, item: DownloadJob, *, media_url: str = "") -> DownloadJob:
+    def _reserve_browser_job(self, download_id: str, **changes) -> DownloadJob:
+        # Startup recovery may only reclaim a resolving row after its request exits.
+        with self._lifecycle_lock:
+            item = self.store.transition(download_id, "resolving", **changes)
+            self._browser_resolutions += 1
+            return item
+
+    def _resolve_browser_job(
+        self, item: DownloadJob, *, media_url: str = "", session: tuple[dict[str, object], ...] = (),
+    ) -> DownloadJob:
+        try:
+            return self._resolve_browser_url(item, media_url, session)
+        finally:
+            self._erase_session(session)
+            with self._lifecycle_lock:
+                self._browser_resolutions -= 1
+
+    def _resolve_browser_url(
+        self, item: DownloadJob, media_url: str, session: tuple[dict[str, object], ...],
+    ) -> DownloadJob:
         """Resolve a direct URL synchronously and wait for the browser download."""
         download_id = item["id"]
         if item["platform_hint"] != "douyin":
@@ -863,15 +972,20 @@ class DownloadCoordinator:
             )
             error.download_id = download_id
             raise error
+        # The request owns this session before handoff and can outlive worker shutdown.
         try:
             if media_url:
                 resolved = self._browser_media_hint(item, media_url)
             else:
+                quality_args = {}
+                if "quality" in inspect.signature(self.adapter.resolve).parameters:
+                    quality_args["quality"] = download_variant(item["options"])
                 resolved = self.adapter.resolve(
                     item["url"],
+                    **quality_args,
                     referer=str(item["options"].get("referer", "")),
                     user_agent=str(item["options"].get("user_agent", "")),
-                    session_cookies=self._transient_session(download_id),
+                    session_cookies=session,
                     js_runtime_path=str(
                         self.controller.settings.get("js_runtime_path") or ""
                     ),
@@ -957,8 +1071,6 @@ class DownloadCoordinator:
             error = DownloadAdapterError("resolve_failed", message, retryable=True)
             error.download_id = download_id
             raise error from exc
-        finally:
-            self._discard_transient_session(download_id)
 
     @staticmethod
     def _browser_media_hint(item: DownloadJob, media_url: str) -> dict[str, str]:
@@ -1014,25 +1126,21 @@ class DownloadCoordinator:
             minutes = 120
         minutes = min(max(minutes, 5), 1440)
         cutoff = datetime.now() - timedelta(minutes=minutes)
+        error = {
+            "code": "download_pending_timeout",
+            "message": (
+                f"任务悬挂超过 {minutes} 分钟，已自动停止：视频页的下载地址有时效，"
+                "放置过久会失效。请收藏该视频，刷新页面等画面加载后重新下载；"
+                "悬挂时限可在 设置 → 下载 中调整。"
+            ),
+            "retryable": True,
+        }
         swept: list[str] = []
-        for item in self.store.list(("awaiting_browser",), limit=500):
-            try:
-                updated = datetime.fromisoformat(str(item.get("updated_at") or ""))
-            except ValueError:
-                continue
-            if updated >= cutoff:
-                continue
-            self.store.transition(item["id"], "failed", cancel_requested=False, error={
-                "code": "download_pending_timeout",
-                "message": (
-                    f"任务悬挂超过 {minutes} 分钟，已自动停止：视频页的下载地址有时效，"
-                    "放置过久会失效。请收藏该视频，刷新页面等画面加载后重新下载；"
-                    "悬挂时限可在 设置 → 下载 中调整。"
-                ),
-                "retryable": True,
-            })
-            log.info("download %s swept: awaiting_browser older than %s minutes", item["id"], minutes)
-            swept.append(item["id"])
+        while not self._stop.is_set():
+            expired = self.store.expire_pending_batch(cutoff.isoformat(), error)
+            if not expired:
+                break
+            swept.extend(expired)
         return swept
 
     def retry_vpn_blocked_tasks(self, *, max_age_hours: float = 48.0, limit: int = 20) -> list[str]:
@@ -1093,13 +1201,14 @@ class DownloadCoordinator:
             self._wake.set()
 
     def _loop(self) -> None:
+        backoff = 0.1
         while not self._stop.is_set():
             # Handoff waits for a paired extension, not for a fixed wall-clock
             # deadline. Browser channels are bounded by attempted candidate hashes;
             # a temporary offline browser/service must not consume those attempts.
             now = time.monotonic()
-            sweep_interval = 120.0 if self._standby else 0.0
-            if sweep_interval <= 0.0 or (now - self._stale_sweep_at >= sweep_interval):
+            sweep_interval = 120.0 if self._standby else 30.0
+            if not self._stale_sweep_at or now - self._stale_sweep_at >= sweep_interval:
                 self._stale_sweep_at = now
                 try:
                     self.sweep_stale_pending()
@@ -1109,8 +1218,14 @@ class DownloadCoordinator:
                 self._probe_vpn_state()
             except Exception:
                 log.exception("vpn state probe failed")
-            with self._submission_lock:
-                item = self.store.claim_next()
+            try:
+                with self._submission_lock:
+                    item = self.store.claim_next()
+            except DownloadClaimBusy:
+                self._stop.wait(backoff)
+                backoff = min(2.0, backoff * 2)
+                continue
+            backoff = 0.1
             if item is None:
                 wait_seconds = 30.0 if self._standby else 1.5
                 self._wake.wait(wait_seconds)
@@ -1150,7 +1265,8 @@ class DownloadCoordinator:
             # guarded — verified against douyinvod directly), so it downloads
             # without any browser login state. Douyin cookies are only demanded
             # when yt-dlp must resolve the page itself.
-            if item["platform_hint"] == "douyin" and not session_cookies and not media_hints:
+            if (item["platform_hint"] == "douyin" and not session_cookies and not media_hints
+                    and not is_direct_media_url(item["url"])):
                 raise DownloadAdapterError(
                     "authorization_required",
                     "抖音下载需要在视频页面重新授权；FoilPage 不会保存浏览器登录态。",
@@ -1186,21 +1302,28 @@ class DownloadCoordinator:
                 and not str(item["options"].get("cover_url") or "")
             )
 
+            variant = download_variant(item["options"])
+
             def adapter_download(target_url: str) -> Path:
-                return self.adapter.download(
-                    target_url, download_dir,
-                    audio_only=bool(item["options"]["audio_only"]),
-                    rate_limit_bps=int(settings.get("download_rate_limit_kib", 0)) * 1024 or None,
-                    referer=str(item["options"].get("referer") or item["url"]),
-                    user_agent=str(item["options"].get("user_agent", "")),
-                    session_cookies=session_cookies,
-                    progress=progress,
-                    cancel_check=cancelled,
-                    js_runtime_path=str(settings.get("js_runtime_path") or ""),
-                    proxy_policy=proxy_policy,
-                    proxy_url=proxy_url,
-                    with_cover=wants_cover,
-                )
+                dl_kwargs = {
+                    "audio_only": bool(item["options"]["audio_only"]) or item["options"].get("quality") == "audio-only",
+                    "rate_limit_bps": int(settings.get("download_rate_limit_kib", 0)) * 1024 or None,
+                    "referer": str(item["options"].get("referer") or item["url"]),
+                    "user_agent": str(item["options"].get("user_agent", "")),
+                    "session_cookies": session_cookies,
+                    "progress": progress,
+                    "cancel_check": cancelled,
+                    "js_runtime_path": str(settings.get("js_runtime_path") or ""),
+                    "proxy_policy": proxy_policy,
+                    "proxy_url": proxy_url,
+                    "with_cover": wants_cover,
+                }
+                params = inspect.signature(self.adapter.download).parameters
+                if isinstance(self.adapter, YtDlpAdapter) or "quality" in params:
+                    dl_kwargs["quality"] = str(item["options"].get("quality") or "best-available")
+                if isinstance(self.adapter, YtDlpAdapter) or "ffmpeg_path" in params:
+                    dl_kwargs["ffmpeg_path"] = str(settings.get("ffmpeg_path") or "")
+                return self.adapter.download(target_url, download_dir, **dl_kwargs)
 
             if media_hints:
                 def download_media_hint(hint: str) -> Path:
@@ -1216,6 +1339,9 @@ class DownloadCoordinator:
                     try:
                         return download_direct_media(
                             hint, download_dir,
+                            quality=variant,
+                            ffmpeg_path=str(settings.get("ffmpeg_path") or ""),
+                            allow_single_stream_fallback=True,
                             referer=str(item["options"].get("referer") or item["url"]),
                             user_agent=str(item["options"].get("user_agent", "")),
                             session_cookies=session_cookies,
@@ -1244,6 +1370,7 @@ class DownloadCoordinator:
                         if exc.code not in {
                             "media_forbidden", "media_http_error", "media_not_video",
                             "media_empty", "media_download_failed", "media_redirect_denied",
+                            "audio_extract_failed",
                         }:
                             raise
                         last_candidate_error = exc
@@ -1261,6 +1388,8 @@ class DownloadCoordinator:
             elif is_direct_media_url(item["url"]):
                 media_path = download_direct_media(
                     item["url"], download_dir,
+                    quality=variant,
+                    ffmpeg_path=str(settings.get("ffmpeg_path") or ""),
                     referer=str(item["options"].get("referer", "")),
                     user_agent=str(item["options"].get("user_agent", "")),
                     session_cookies=session_cookies,
@@ -1614,8 +1743,8 @@ class DownloadCoordinator:
             raise DownloadAdapterError("invalid_options", "browser_fallback 必须是布尔值")
         if options.get("fallback_stage") not in (None, "browser", "resolver"):
             raise DownloadAdapterError("invalid_options", "下载通道无效")
-        if options.get("quality") != "best-available":
-            raise DownloadAdapterError("invalid_options", "暂只支持最佳可用质量")
+        if options.get("quality") not in DOWNLOAD_QUALITIES:
+            raise DownloadAdapterError("invalid_options", "不支持的下载画质档位")
         if options.get("mode") not in ("local", "browser"):
             raise DownloadAdapterError("invalid_options", "mode 必须是 local/browser")
         if not isinstance(options.get("audio_only"), bool):

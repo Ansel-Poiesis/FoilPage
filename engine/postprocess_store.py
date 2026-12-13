@@ -66,7 +66,7 @@ class PostprocessStore:
                 "SELECT run_id,kind,subject,status,state_json FROM postprocess_runs"
             ):
                 state = json.loads(payload)
-                if (not isinstance(state, dict) or kind not in {"translation", "batch", "distill"}
+                if (not isinstance(state, dict) or kind not in {"translation", "batch", "distill", "verify"}
                         or not isinstance(run_id, str) or len(run_id) != 24
                         or any(char not in "0123456789abcdef" for char in run_id)
                         or not isinstance(subject, str) or status not in {"running", "done", "failed"}
@@ -75,14 +75,14 @@ class PostprocessStore:
                         or state["running"] != (status == "running")):
                     raise ValueError("invalid receipt state")
                 for key in ("task_id", "direction", "source_revision", "source_tab", "prompt_version",
-                            "error", "message", "code", "lang", "mode", "profile"):
+                            "error", "message", "code", "lang", "mode", "profile", "verdict", "summary", "checked_at"):
                     if key in state and not isinstance(state[key], str):
                         raise ValueError("invalid receipt text")
                 for key in ("task_ids", "processed_ids", "failed_ids", "errors"):
                     if key in state and (not isinstance(state[key], list)
                                          or any(not isinstance(value, str) for value in state[key])):
                         raise ValueError("invalid receipt list")
-                for key in ("done", "failed", "skipped", "target_chars"):
+                for key in ("done", "failed", "skipped", "target_chars", "score", "issue_count"):
                     if key in state and (type(state[key]) is not int or state[key] < 0):
                         raise ValueError("invalid receipt count")
         except (ValueError, TypeError, sqlite3.DatabaseError) as exc:
@@ -128,7 +128,7 @@ class PostprocessStore:
                 state = json.loads(row["state_json"])
                 state.update(running=False, status="failed", code="interrupted", retryable=True)
                 message = "上次处理已中断，可重新执行；已完成的资料保留"
-                if row["kind"] == "translation":
+                if row["kind"] in ("translation", "distill", "verify"):
                     state["error"] = message
                 else:
                     pending = [value for value in state.get("task_ids", [])

@@ -107,3 +107,33 @@ def test_youtube_extractor_resolves_formats() -> None:
         info = client.extract_info(url, download=False)
     formats = [f for f in (info or {}).get("formats") or [] if f.get("url")]
     assert formats, "YouTube extractor 未解析到任何可下载格式；检查 JS 运行时与上游变化"
+
+
+@_requires_smoke
+def test_x_extractor_resolves_formats() -> None:
+    """X (Twitter) 解析轨：需要网络可达 X；受限/访客限流时显式提示跳过或失败。"""
+    import yt_dlp
+
+    url = _smoke_url(
+        "SHENGJIAN_SMOKE_X_URL",
+        "https://x.com/NASA/status/1845873208926597324",
+    )
+    assert detect_platform(url) == "x"
+    options = {
+        "format": YtDlpAdapter._format_selector(url, audio_only=False),
+        "skip_download": True,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 20,
+    }
+    try:
+        with yt_dlp.YoutubeDL(options) as client:
+            info = client.extract_info(url, download=False)
+    except Exception as exc:  # noqa: BLE001
+        message = str(exc).casefold()
+        if any(token in message for token in ("429", "rate limit", "guest token", "login", "nsfw")):
+            pytest.skip(f"X 解析被平台限流或要求登录: {exc}")
+        pytest.fail(f"X 解析失败: {exc}")
+    formats = [f for f in (info or {}).get("formats") or [] if f.get("url")]
+    assert formats, "X extractor 未解析到任何可下载格式；评估上游变化后再升级发版"

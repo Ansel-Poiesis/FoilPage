@@ -7,18 +7,27 @@ xg-icon.shengjian-player-control {
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
-  width: 56px !important;
-  min-width: 56px !important;
+  width: 50px !important;
+  min-width: 50px !important;
   height: 32px !important;
   margin: 0 2px !important;
+}
+
+xg-icon.shengjian-player-control:not(.shengjian-floating-control):not(.shengjian-page-floating) {
+  top: auto !important;
+  bottom: auto !important;
+  left: auto !important;
+  right: auto !important;
+  transform: none !important;
+  align-self: center !important;
 }
 
 .shengjian-player-button {
   display: inline-flex !important;
   align-items: center !important;
   justify-content: center !important;
-  gap: 4px !important;
-  width: 54px !important;
+  gap: 3px !important;
+  width: 48px !important;
   height: 28px !important;
   padding: 0 3px !important;
   border: 0 !important;
@@ -28,7 +37,7 @@ xg-icon.shengjian-player-control {
   cursor: pointer !important;
   font-family: inherit !important;
   font-weight: 600 !important;
-  font-size: 13px !important;
+  font-size: 12.5px !important;
   line-height: 28px !important;
   letter-spacing: 0 !important;
   white-space: nowrap !important;
@@ -47,8 +56,11 @@ xg-icon.shengjian-player-control {
 .shengjian-player-button.is-busy .shengjian-player-glyph { animation: shengjian-pulse 720ms ease-in-out infinite alternate; }
 .shengjian-player-glyph { width: 12px !important; text-align: center !important; font-size: 14px !important; }
 
+xg-controls .xg-inner-controls .xg-right-grid[data-shengjian-grid="true"],
+.xgplayer .xg-right-grid[data-shengjian-grid="true"],
 .xg-right-grid[data-shengjian-grid="true"] {
   flex-wrap: nowrap !important;
+  align-items: center !important;
   overflow: visible !important;
 }
 
@@ -56,27 +68,28 @@ xg-icon.shengjian-player-control {
   position: relative !important;
 }
 
-/* 播放器内兜底浮动位：固定在播放器右上角安全区，彻底避开底栏原生控制图标、
-   右侧点赞/评论/收藏竖列以及底部字幕，不再与任何原生图标重叠。 */
+/* 播放器内兜底浮动位：仅在原生底栏确实与左侧弹幕输入区冲突时启用，停靠在
+   播放器底栏进度条正上方、右侧互动竖列左侧的安全空位（不飘到右上角，不挡弹幕、
+   不挡评论抽屉关闭键，也不压住底栏原生控制图标）。 */
 xg-icon.shengjian-floating-control {
   position: absolute !important;
   z-index: 2147483000 !important;
-  top: 14px !important;
-  right: 14px !important;
-  bottom: auto !important;
+  top: auto !important;
+  bottom: 52px !important;
+  right: 78px !important;
   margin: 0 !important;
   opacity: 1 !important;
   visibility: visible !important;
 }
 
 xg-icon.shengjian-floating-control.shengjian-download {
-  right: 74px !important;
+  right: 132px !important;
 }
 
 /* 浮动兜底位没有原生控件行的深色背景，给一层轻底保证可读，仍不带投影。 */
 .shengjian-floating-control .shengjian-player-button,
 .shengjian-page-floating .shengjian-player-button {
-  background: rgb(18 24 20 / 64%) !important;
+  background: rgb(18 24 20 / 72%) !important;
   border: 1px solid rgb(255 255 255 / 16%) !important;
   backdrop-filter: blur(6px) !important;
 }
@@ -94,18 +107,19 @@ xg-icon.shengjian-floating-control.shengjian-download {
   .shengjian-player-button.is-busy .shengjian-player-glyph { animation: none !important; }
 }
 
-/* 页面级固定兜底位：置于顶部导航栏下方右侧安全区，既远离底部控制栏也避开右侧互动栏。 */
+/* 页面级固定兜底位：仅在完全识别不到播放器容器时启用；停靠在底部控制区上方
+   而非视口右上角，避免遮挡顶栏导航与评论抽屉标签/关闭按钮。 */
 xg-icon.shengjian-page-floating {
   position: fixed !important;
   z-index: 2147483600 !important;
-  top: 72px !important;
-  right: 18px !important;
-  bottom: auto !important;
+  top: auto !important;
+  bottom: 64px !important;
+  right: 86px !important;
   margin: 0 !important;
   opacity: 1 !important;
   visibility: visible !important;
 }
 
 xg-icon.shengjian-page-floating.shengjian-download {
-  right: 78px !important;
+  right: 140px !important;
 }

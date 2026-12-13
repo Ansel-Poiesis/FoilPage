@@ -3,13 +3,20 @@
 """Browser download queue persistence and state-machine tests."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import sqlite3
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
 
 from engine.download_store import (
+    SCHEMA_VERSION,
+    DownloadClaimBusy,
     DownloadNotFoundError,
+    DownloadReceiptError,
     DownloadStateError,
     DownloadStore,
 )
@@ -129,15 +136,15 @@ def test_schema_version_registration_is_idempotent_and_guards_future_versions(tm
     first = DownloadStore(str(db))
     first.create("https://example.com/a", "A", "generic", {})
     first.close()
-    # 重开（含桌面与 Worker 双进程各自打开）幂等：组件版本保持 2，不重复迁移。
+    # Reopening the shared database keeps the registered component version.
     second = DownloadStore(str(db))
     try:
         version = second._conn.execute(
             "SELECT version FROM app_schema WHERE component='downloads'"
         ).fetchone()["version"]
-        assert version == 2
+        assert version == SCHEMA_VERSION
         # 未来版本拒绝：模拟更高版本的库被当前程序打开。
-        second._conn.execute("UPDATE app_schema SET version=3 WHERE component='downloads'")
+        second._conn.execute("UPDATE app_schema SET version=? WHERE component='downloads'", (SCHEMA_VERSION + 1,))
         second._conn.commit()
         second.close()
         try:
@@ -151,3 +158,74 @@ def test_schema_version_registration_is_idempotent_and_guards_future_versions(tm
             second.close()
         except Exception:
             pass
+
+
+def test_locked_claim_rolls_back_and_can_be_claimed_once(tmp_path):
+    store = DownloadStore(str(tmp_path / "jobs.db"), busy_timeout_ms=1)
+    item = store.create("https://youtu.be/example", "", "youtube", OPTIONS)
+    other = sqlite3.connect(store.db_path)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        with pytest.raises(DownloadClaimBusy):
+            store.claim_next()
+        assert not store._conn.in_transaction
+        other.rollback()
+        assert store.claim_next()["id"] == item["id"]
+        assert store.claim_next() is None
+        assert store.get(item["id"])["attempts"] == 1
+    finally:
+        other.close()
+        store.close()
+
+
+def test_receipt_migration_rolls_back_before_reopening(tmp_path):
+    path = str(tmp_path / "legacy.db")
+    with closing(DownloadStore(path)) as store:
+        assert store._conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        live = store.create("https://example.com/live", "", "generic", {"client_request_id": "live"})
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("DROP TRIGGER tombstone_deleted_download")
+        db.execute("UPDATE app_schema SET version=2 WHERE component='downloads'")
+        db.execute("INSERT INTO download_requests VALUES ('removed', 'missing-job')")
+        db.executemany("INSERT INTO download_request_intents VALUES (?, 1)", [("removed",), ("intent-only",)])
+        db.execute("""CREATE TRIGGER interrupt_upgrade BEFORE UPDATE OF version ON app_schema
+                      WHEN OLD.component='downloads' BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    with pytest.raises(sqlite3.DatabaseError, match="interrupted"):
+        DownloadStore(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("SELECT version FROM app_schema WHERE component='downloads'").fetchone() == (2,)
+        assert db.execute("SELECT COUNT(*) FROM cancelled_download_requests").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM download_requests").fetchone() == (2,)
+        assert db.execute("SELECT COUNT(*) FROM download_request_intents").fetchone() == (3,)
+        db.execute("DROP TRIGGER interrupt_upgrade")
+    for _ in range(2):
+        with closing(DownloadStore(path)) as store:
+            assert store.list() == [live]
+            assert store.find_by_client_request_id("live") == live
+            assert store._conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            for key in ("removed", "intent-only"):
+                with pytest.raises(DownloadReceiptError) as replay:
+                    store.create("https://example.com/gone", "", "generic", {"client_request_id": key})
+                assert replay.value.code == "cancelled"
+            assert store.list() == [live]
+
+
+def test_independent_writers_cannot_rebind_a_receipt(tmp_path):
+    path = str(tmp_path / "library.db")
+    gate = threading.Barrier(2)
+    with closing(DownloadStore(path)) as first, closing(DownloadStore(path)) as second:
+        def submit(store):
+            gate.wait(timeout=5)
+            return store.create("https://example.com/one", "", "generic", {"client_request_id": "shared"})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            left, right = pool.map(submit, (first, second))
+        assert left == right and first.list() == [left]
+        other = first.create("https://example.com/two", "", "generic", {})
+        for download_id, transcribe in ((other["id"], False), (left["id"], True)):
+            with pytest.raises(DownloadReceiptError) as changed:
+                second.remember_client_request("shared", download_id, transcribe)
+            assert changed.value.code == "invalid_client_request_id"
+        assert first.find_by_client_request_id("shared") == left
+        assert not first.accepted_transcription_intent("shared", left)
