@@ -131,6 +131,8 @@ window.AppApi = (() => {
     openAlipayCashier: (orderId) => call("open_alipay_cashier", orderId),
     runSubscriptionAcceptance: () => call("run_subscription_acceptance"),
     documents: (query, filter) => call("get_documents", query, filter),
+    searchDocuments: (query, offset, limit) => call("search_documents", query, offset, limit),
+    transcriptTimeline: (taskId) => call("get_transcript_timeline", taskId),
     reader: (taskId, tab, full = false, versionId = "") =>
       (full || versionId)
         ? call("get_reader", taskId, tab, Boolean(full), versionId || "")
@@ -139,9 +141,13 @@ window.AppApi = (() => {
       versionId
         ? call("update_reader_text", taskId, tab, text, revision, versionId)
         : call("update_reader_text", taskId, tab, text, revision),
+    recordDocumentOpen: (taskId) => call("record_document_open", taskId),
     setTags: (taskId, tags) => call("set_job_tags", taskId, tags),
+    batchUpdateTags: (ids, addTags = [], removeTags = [], replaceTags = null) =>
+      call("batch_update_tags", ids, addTags || [], removeTags || [], replaceTags),
     tagIndex: () => call("get_tag_index"),
     exportSubtitles: (taskId, fmt, path) => call("export_subtitles", taskId, fmt, path),
+    transcriptClip: (taskId, start, end) => call("get_transcript_clip", taskId, start, end),
     importFiles: (paths) => call("import_files", paths),
     pickImport: () => call("pick_and_import"),
     pickFolderImport: () => call("pick_folder_and_import"),
@@ -149,6 +155,8 @@ window.AppApi = (() => {
     requeue: (ids) => call("requeue_tasks", ids),
     retranscribe: (ids, mode = "default", editingLevel = "") => call("retranscribe_tasks", ids, mode, editingLevel),
     retryDownloads: (ids) => call("retry_downloads", ids),
+    resolveFailedTranscription: (id, action) => call("resolve_failed_transcription", id, action),
+    retryRefinement: (id, stage) => call("retry_refinement_stage", id, stage),
     openVideoPage: (id) => call("open_video_page", id),
     openChromeExtensions: () => call("open_chrome_extensions"),
     batchAgentTranslate: (ids, editingLevel = "", profile = "") => call("batch_agent_translate", ids, editingLevel, profile),
@@ -159,6 +167,10 @@ window.AppApi = (() => {
     distillStatus: (id) => call("get_distill_status", id),
     verifyText: (id) => call("verify_transcript_text", id),
     verifyStatus: (id) => call("get_verify_status", id),
+    resolveVerifyIssue: (id, issueIndex = -1, action = "dismiss", replacement = "") =>
+      call("resolve_verify_issue", id, issueIndex, action, replacement),
+    stripDoubtSection: (id) => call("strip_doubt_section", id),
+    batchClearDoubts: (ids) => call("batch_clear_doubts", ids),
     batchAgentStatus: () => call("get_batch_agent_status"),
     transcribeDownload: (id) => call("transcribe_download", id),
     deleteTasks: (ids) => call("delete_tasks", ids),
@@ -166,12 +178,12 @@ window.AppApi = (() => {
     deleteLibraryItems: (ids, removeRecords) => call("delete_library_items", ids, removeRecords),
     deleteFiles: (ids) => call("delete_files", ids),
     deleteTaskVideos: (ids) => call("delete_task_videos", ids),
-    cleanFailedTasks: () => call("clean_failed_tasks"),
+    cleanFailedTasks: ids => call("clean_failed_tasks", ids),
     cleanEmptyShellJobs: () => call("clean_empty_shell_jobs"),
-    clearCompleted: () => call("clear_completed"),
+    clearCompleted: ids => call("clear_completed", ids),
     setCategory: (ids, cat) => call("set_category", ids, cat),
     workerToggle: () => call("worker_toggle"),
-    resourceStatus: () => call("get_resource_status"),
+    resourceStatus: (includeHistory = true) => includeHistory ? call("get_resource_status") : call("get_resource_status", false),
     curbResources: (mode = "") => call("curb_resources_now", mode),
     wakeServices: () => call("wake_local_services"),
     armServiceWindow: (minutes, mode = "") => call("arm_service_window", minutes, mode),

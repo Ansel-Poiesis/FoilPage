@@ -80,6 +80,32 @@ test("local API errors retain backend code and HTTP status for failure reports",
   });
 });
 
+test("unstructured 404 from another local service on 18765 reports a clear port conflict", async () => {
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 404,
+    async json() { return { ok: false, error: "not found" }; },
+  });
+  await assert.rejects(api.request("/v1/downloads"), (error) => {
+    assert.equal(error.code, "local_api_port_conflict");
+    assert.equal(error.status, 404);
+    assert.match(error.message, /端口 18765/);
+    return true;
+  });
+
+  globalThis.fetch = async () => ({
+    ok: false,
+    status: 404,
+    async json() { return { error: { code: "not_found", message: "下载任务不存在" } }; },
+  });
+  await assert.rejects(api.request("/v1/downloads/missing"), (error) => {
+    assert.equal(error.code, "not_found");
+    assert.equal(error.status, 404);
+    assert.equal(error.message, "下载任务不存在");
+    return true;
+  });
+});
+
 test("one-click setup stores the token", async () => {
   globalThis.fetch = async () => ({
     ok: true,
@@ -173,7 +199,7 @@ test("background submits Douyin pages to the local downloader and watches progre
   assert.match(background, /type === "shengjian-capture-diagnostic"/);
   assert.match(background, /\/v1\/diagnostics\/douyin-capture/);
   assert.match(background, /mode: "local"/);
-  assert.match(background, /session = isDouyinPageUrl\(rawUrl\) && !mediaUrl \? await oneShotDouyinSession\(\) : null/);
+  assert.match(background, /if \(douyin && !mediaUrl && !playUrl\) session = await oneShotDouyinSession\(\)/);
   assert.match(background, /if \(session\) payload\.browser_session = session/);
   assert.match(background, /if \(mediaUrl\) payload\.media_url = mediaUrl/);
   assert.match(background, /if \(session\) session\.length = 0/);
@@ -550,13 +576,13 @@ test("background collects Douyin cookies only when no media hint is available", 
     } finally { clearTimeout(deadline); }
   };
 
-  // A captured progressive stream goes to Chrome first, without cookie export.
+  // A captured progressive stream goes to the desktop, without cookie export.
   cookiesGetAllCalls = 0;
   submittedBodies.length = 0;
   const douyin = await submit({
     type: "shengjian-page-submit",
     url: "https://www.douyin.com/video/1234567890",
-    title: "抖音浏览器优先下载",
+    title: "抖音本地优先下载",
     mediaUrl: "https://v3-web.douyinvod.com/video/tos/example.mp4?token=test",
     mediaCandidates: [
       "https://v3-web.douyinvod.com/video/tos/example.mp4?token=test",
@@ -568,7 +594,7 @@ test("background collects Douyin cookies only when no media hint is available", 
   assert.equal(douyin.ok, true, douyin.message);
   assert.equal(cookiesGetAllCalls, 0, "a media hint must not trigger cookie collection");
   assert.equal(submittedBodies[0].url, "https://www.douyin.com/video/1234567890");
-  assert.equal(submittedBodies[0].mode, "browser");
+  assert.equal(submittedBodies[0].mode, "local");
   assert.equal(submittedBodies[0].options.referer, "https://www.douyin.com/video/1234567890");
   assert.equal(submittedBodies[0].media_url, "https://v3-web.douyinvod.com/video/tos/example.mp4?token=test");
   assert.deepEqual(submittedBodies[0].media_candidates, [
@@ -577,7 +603,7 @@ test("background collects Douyin cookies only when no media hint is available", 
     "https://v3-web.douyinvod.com/video/tos/index.m3u8?token=hls",
   ]);
   assert.equal("browser_session" in submittedBodies[0], false);
-  assert.equal(browserTransfers.length, 1, "Chrome starts the first transfer before any local fallback");
+  assert.equal(browserTransfers.length, 0, "a playable CDN URL needs no Chrome transfer");
 
   submittedBodies.length = 0;
   const hlsWithVideo = await submit({type:"shengjian-page-submit",
@@ -585,8 +611,14 @@ test("background collects Douyin cookies only when no media hint is available", 
     mediaUrl:"https://v3-web.douyinvod.com/video/index.m3u8",
     mediaCandidates:["https://v26-web.douyinvod.com/video/full.mp4"]});
   assert.equal(hlsWithVideo.ok, true);
-  assert.equal(submittedBodies[0].mode, "browser");
+  assert.equal(submittedBodies[0].mode, "local");
   assert.equal(submittedBodies[0].media_url, "https://v26-web.douyinvod.com/video/full.mp4");
+  assert.deepEqual(submittedBodies[0].media_candidates, [
+    "https://v26-web.douyinvod.com/video/full.mp4", "https://v3-web.douyinvod.com/video/index.m3u8",
+  ]);
+  assert.equal(submittedBodies[0].options.audio_only, false);
+  assert.equal(submittedBodies[0].options.browser_fallback, true);
+  assert.equal(browserTransfers.length, 0);
   assert.equal(submittedBodies[0].options.transcribe_after_download, true);
 
   // A standalone playlist requires segment assembly, not a Chrome file save.
@@ -599,10 +631,7 @@ test("background collects Douyin cookies only when no media hint is available", 
   assert.equal(submittedBodies[0].mode, "local");
   assert.equal(browserTransfers.length, beforePlaylist);
 
-  // Case 1b: without a media hint there is nothing chrome.downloads can fetch
-  // safely — the page button now routes this shape to the browser-handoff
-  // resolver (mode=browser), which still takes a one-shot Douyin session for
-  // yt-dlp resolve. Cookies are collected once and never persisted.
+  // Without any captured address the desktop resolver uses a one-shot session.
   cookiesGetAllCalls = 0;
   submittedBodies.length = 0;
   const douyinResolve = await submit({
@@ -613,7 +642,7 @@ test("background collects Douyin cookies only when no media hint is available", 
   });
   assert.equal(douyinResolve.ok, true, douyinResolve.message);
   assert.equal(cookiesGetAllCalls, 1, "resolve fallback collects one-shot session");
-  assert.equal(submittedBodies[0].mode, "browser");
+  assert.equal(submittedBodies[0].mode, "local");
   assert.equal(Array.isArray(submittedBodies[0].browser_session), true);
   assert.equal(submittedBodies[0].browser_session.length, 1);
   assert.equal(submittedBodies[0].browser_session[0].name, "sessionid");
@@ -630,6 +659,7 @@ test("background collects Douyin cookies only when no media hint is available", 
     transcribe: false,
   });
   assert.equal(douyinPlay.ok, true, douyinPlay.message);
+  assert.equal(browserTransfers.length, 1, "only the cookie-gated endpoint uses Chrome");
   assert.equal(cookiesGetAllCalls, 0, "play endpoint with media hint must not collect cookies");
   assert.equal(submittedBodies[0].mode, "browser");
   assert.equal(
@@ -1903,6 +1933,7 @@ test("content gates duplicate downloads behind a confirm card", async () => {
   await new Promise((r) => setTimeout(r, 0));
   const types = sandbox.__runtimeMessages.map((m) => m.type);
   assert.equal(types.join(","), "shengjian-check-existing", "must stop at the confirm card");
+  assert.equal(sandbox.__runtimeMessages[0].action, "download", "an audio-only record must not prompt to download the video again");
   // 确认后才真正提交。
   internals.pendingConfirm().confirm();
   await new Promise((r) => setTimeout(r, 20));
@@ -1935,7 +1966,7 @@ test("content cancels duplicate downloads and skips confirm for transcribe", asy
   sandbox.__runtimeMessages.length = 0;
   internals.submit(button, "transcribe");
   await new Promise((r) => setTimeout(r, 20));
-  assert.ok(sandbox.__runtimeMessages.some((m) => m.type === "shengjian-check-existing"), "transcribe preflights for instant feedback");
+  assert.ok(sandbox.__runtimeMessages.some((m) => m.type === "shengjian-check-existing" && m.action === "transcribe"), "transcribe preflights for instant feedback");
   assert.ok(sandbox.__runtimeMessages.some((m) => m.type === "shengjian-page-submit" && m.transcribe === true));
   // 进行中且已带转写：提示后不再重复提交。
   sandbox.__runtimeMessages.length = 0;
@@ -2451,28 +2482,18 @@ test("submission failure notices always carry actionable guidance", async () => 
   }
 });
 
-test("a long-lived page gets one proactive stale hint before the next click", async () => {
-  // 先生 2026-10-14：两小时采集窗口的边界要主动告知——页面年龄超 100
-  // 分钟时，下一次点击前提示一次 F5 恢复；新鲜页面与重复点击不提示。
+test("a long-lived page does not ask for a refresh before the download has even started", async () => {
   const source = await readFile(new URL("../browser-extension/content.js", import.meta.url), "utf8");
   const sandbox = buildContentSandboxV2();
+  sandbox.performance = { timeOrigin: Date.now() - 121 * 60 * 1000 };
+  sandbox.chrome.runtime.sendMessage = (msg) => sandbox.__runtimeMessages.push(msg);
   vm.createContext(sandbox);
   vm.runInContext(await readFile(new URL("../browser-extension/douyin-hosts.js", import.meta.url), "utf8"), sandbox, { filename: "douyin-hosts.js" });
   vm.runInContext(source, sandbox, { filename: "content.js" });
-  const internals = sandbox.__shengjianContentInternals;
-  assert.equal(typeof internals.maybeShowPageStaleHint, "function", "hint hook exposed");
-  // 新鲜页面：无提示。
-  internals.maybeShowPageStaleHint();
-  assert.equal(sandbox.__toastMessages.length, 0, "fresh page stays quiet");
-  // 页面老化到 100 分钟：提示恰好一次，重复调用不再提示。
-  sandbox.performance = { timeOrigin: Date.now() - 101 * 60 * 1000 };
-  internals.maybeShowPageStaleHint();
-  internals.maybeShowPageStaleHint();
-  const staleHints = sandbox.__toastMessages.filter((text) => String(text).includes("F5"));
-  assert.equal(staleHints.length, 1, "exactly one stale-page hint");
-  assert.match(staleHints[0], /等待视频画面加载后重试/);
-  assert.match(staleHints[0], /任务页查看原因/);
-  assert.doesNotMatch(staleHints[0], /即可恢复|顺畅下载|不受影响/);
+  const button = { disabled: false, classList: { add() {}, remove() {} } };
+  sandbox.__shengjianContentInternals.submit(button, "download");
+  assert.deepEqual(sandbox.__toastMessages, ["正在提交…"]);
+  assert.equal(sandbox.__runtimeMessages[0].type, "shengjian-check-existing");
 });
 
 test("repeat transcribe gets instant feedback and fallback start reassures the page once", async () => {

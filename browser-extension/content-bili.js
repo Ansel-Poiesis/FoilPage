@@ -202,7 +202,11 @@
     launch.className = "sj-launch";
     launch.href = "foilpage://launch";
     launch.textContent = "打开 FoilPage";
-    launch.addEventListener("click", (event) => event.stopPropagation());
+    launch.addEventListener("click", (event) => {
+      event.stopPropagation();
+      showPillText("正在打开 FoilPage…", { launch: true });
+      sendRuntimeMessage({ type: "shengjian-launch-attempt", source: "page" }, () => {});
+    });
     const close = document.createElement("button");
     close.type = "button";
     close.className = "sj-dismiss";
@@ -426,6 +430,12 @@
         return;
       }
       if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
+      if (action === "transcribe" && check.document) {
+        restore();
+        globalThis.FoilPageActions?.refreshLibrary?.(targetUrl);
+        showPillText("已有文稿，点「打开文稿」查看");
+        return;
+      }
       if (check.active && (action === "download" || check.activeTranscribing)) {
         restore();
         showPillText(check.activeTranscribing && action === "transcribe"
@@ -582,13 +592,15 @@
 
   function ensureControls() {
     const videoId = videoIdFromLocation();
-    if (!videoId) return false;
+    if (!videoId) { globalThis.FoilPageActions?.clearLibrary?.(); return false; }
     const player = findPlayerMount();
     let host = document.querySelector(".shengjian-bili-host");
     if (!host) {
       host = document.createElement("div");
       host.className = "shengjian-bili-host";
     }
+    const targetUrl = canonicalUrl(videoId);
+    globalThis.FoilPageActions?.watchLibrary?.(host, targetUrl, () => canonicalUrl(videoIdFromLocation()) === targetUrl);
     if (!host.querySelector?.(".shengjian-bili-button[data-shengjian-action='download']")) {
       host.append?.(makeButton("download", "下载"));
     }
@@ -677,7 +689,7 @@
     sendRuntimeMessage({type:"shengjian-task-state",url:targetUrl}, response => {
       if (revision !== feedbackRevision || canonicalUrl(videoIdFromLocation()) !== targetUrl || !response?.job) return;
       const job = response.job;
-      if (job.status === "done") showPillText(job.transcription_label || (job.job_id ? "已转写" : "已下载"),{error:job.transcription_error === true});
+      if (job.status === "done") return; // Only a verified desktop asset can restore a saved indicator.
       else if (job.status === "failed") showPillText(job.download_complete ? "转写失败，请在 FoilPage 查看" : "下载失败，请在 FoilPage 查看",{error:true});
       else if (job.status === "cancelled") showPillText("任务已取消");
       else if (job.queued || job.waiting_connection) showPillText("任务已保留，等待 FoilPage 连接", { launch: true });
@@ -691,6 +703,7 @@
   let observer = null;
   const teardown = () => {
     if (disposed) return;
+    globalThis.FoilPageActions?.clearLibrary?.();
     disposed = true;
     clearPillTimers();
     if (checkTimer != null) clearInterval(checkTimer);
@@ -744,6 +757,7 @@
     if (disposed || isContextInvalidated()) { teardown(); return undefined; }
     if (message?.type === "shengjian-toast") {
       if (message.taskUrl && message.taskUrl !== canonicalUrl(videoIdFromLocation())) return undefined;
+      if (["submitted", "download", "transcribe", "failure"].includes(message.stage)) globalThis.FoilPageActions?.refreshLibrary?.(message.taskUrl);
       feedbackRevision++;
       applyPillStatus(String(message?.message || ""), Boolean(message?.error));
       sendResponse?.({ ok: true });

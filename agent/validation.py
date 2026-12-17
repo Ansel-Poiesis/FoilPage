@@ -32,6 +32,16 @@ def tab(value: str) -> str:
     return value
 
 
+def read_options(tab_name: str, version_id: str = "") -> dict[str, str]:
+    if tab_name not in ("final", "raw", "distill", "timeline"):
+        raise AgentError("invalid_argument", "正文类型只能是 final、raw、distill 或 timeline")
+    if version_id:
+        if tab_name != "distill" or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", version_id):
+            raise AgentError("invalid_argument", "精简稿版本标识无效")
+        return {"tab": tab_name, "version_id": version_id}
+    return {"tab": tab_name}
+
+
 def text(value: str) -> str:
     if not isinstance(value, str):
         raise AgentError("invalid_argument", "正文必须是文本")

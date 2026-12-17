@@ -212,7 +212,8 @@ test('out of order filter responses never replace the latest filtered list',asyn
 test('idle library hides noisy document count and menu trigger toggles cleanly on reclick',async()=>{
   const p=await open();try{
     assert.equal(await p.locator('#libResultsBar').isHidden(),true);
-    assert.equal(await p.locator('#libSearch').count(),0);
+    assert.equal(await p.locator('#libSearch').isVisible(),true);
+    assert.equal(await p.locator('#libSearch').inputValue(),'');
     await p.locator('#readerMenuBtn').click();
     await p.waitForSelector('.doc-context-menu');
     assert.equal(await p.locator('#readerMenuBtn').getAttribute('aria-expanded'),'true');
@@ -220,6 +221,106 @@ test('idle library hides noisy document count and menu trigger toggles cleanly o
     assert.equal(await p.locator('.doc-context-menu').count(),0);
     assert.equal(await p.locator('#readerMenuBtn').getAttribute('aria-expanded'),'false');
     assert(await p.locator('#readerMenuBtn').evaluate(node=>node===document.activeElement));
+    assert.deepEqual(p.errors,[]);
+  }finally{await p.close();}
+});
+test('full text results locate highlighted Markdown, raw text and a historical draft without changing the file',async()=>{
+  const p=await open();
+  try {
+    await p.evaluate(()=>{
+      __docs[1].has_distill=true;
+      const leading='普通的上下文。\n\n'.repeat(40);
+      const words='风吹过';
+      const versions={final:leading+'风**吹**过山野。', raw:'录音里，风吹过树梢。', distill:'有风吹过。'};
+      const matches=Object.entries(versions).map(([tab,text])=>{
+        const snippet=text.replaceAll('**','').slice(-20);
+        const begin=snippet.indexOf(words);
+        return {tab, snippet, start:text.indexOf('风'), end:text.indexOf('过')+1,
+          version_id:tab==='distill'?'v1':'', match_start:begin,match_end:begin+words.length};
+      });
+      __MOCK__.search_documents=(query,offset,limit)=>({ok:true,total:1,has_more:false,
+        items:query===words?[{task_id:'b',matches}]:[]});
+      __MOCK__.get_reader=(id,tab,full,version)=>({ok:true,tab,revision:'original',
+        text:tab==='distill'&&version!=='v1'?'最新稿':versions[tab],distill_run_id:version,
+        distill_versions:[{run_id:'v2'},{run_id:'v1'}]});
+    });
+    await p.keyboard.press('Control+k');
+    await p.waitForFunction(()=>document.activeElement.id==='libSearch');
+    await p.keyboard.type('风吹过');
+    await p.locator('.doc-hit mark').waitFor();
+    assert.deepEqual(await p.locator('.doc-title').allTextContents(),['文本乙']);
+    assert.equal(await p.locator('.doc-hit mark').innerText(),'风吹过');
+    assert.equal(await p.locator('#readerBody h1').innerText(),'文本甲');
+    await p.keyboard.press('Enter');
+    await p.locator('#readerMatches').waitFor();
+    const highlighted=()=>p.evaluate(()=>Array.from(CSS.highlights.get('foilpage-hit')||[],r=>r.toString()));
+    assert.deepEqual(await highlighted(),['风吹过']);
+    assert(await p.locator('#readerBody').evaluate(el=>el.scrollTop>0));
+    const next=p.locator('#readerMatches [data-step="1"]');
+    await next.click();await p.locator('#readerMatches').getByText(/原始转写/).waitFor();
+    assert.deepEqual(await highlighted(),['风吹过']);
+    await next.click();await p.locator('#readerMatches').getByText(/精简稿/).waitFor();
+    assert.equal(await p.locator('#distillVersionSelect').inputValue(),'v1');
+    assert.deepEqual(await highlighted(),['风吹过']);
+    await p.click('#libSearchClear');
+    await p.waitForFunction(()=>document.querySelectorAll('.doc').length===2);
+    assert.deepEqual(await highlighted(),[]);
+    assert.equal(await p.locator('#distillVersionSelect').inputValue(),'v1');
+    assert.deepEqual(p.errors,[]);
+  }finally{await p.close();}
+});
+test('a hit in retained subtitle cues opens a read-only timeline in a narrow window',async()=>{
+  const p=await open({width:560});
+  try {
+    await p.evaluate(()=>{
+      const text='风吹过桥面。\n窗外是一行白鹭。';
+      Object.assign(__docs[1],{has_raw:false,has_replay_timeline:true});
+      __MOCK__.search_documents=()=>({ok:true,total:1,items:[{task_id:'b',
+        matches:[{tab:'timeline',start:5,end:7,snippet:'窗外是一行白鹭。',match_start:5,match_end:7}]}]});
+      __MOCK__.get_transcript_timeline=()=>({ok:true,tab:'timeline',text,readonly:true,
+        replay:{code:'ready',duration:5,cues:[[0,2,6],[2,4,8]]}});
+      __MOCK__.get_transcript_clip=(id,start,end)=>{
+        window.clipRequest=[id,start,end];return {ok:false,code:'missing_source'};
+      };
+    });
+    await p.keyboard.press('Control+k');
+    await p.fill('#libSearch','白鹭');
+    await p.click('.doc-hit mark');
+    await p.locator('#readerMatches').getByText(/原声时间轴/).waitFor();
+    assert.equal(await p.locator('#editReaderBtn').isHidden(),true);
+    assert.equal(await p.locator('.reader-editor').count(),0);
+    await p.locator('[data-replay-index="1"]').first().click();
+    await p.waitForFunction(()=>window.clipRequest);
+    assert.deepEqual(await p.evaluate(()=>window.clipRequest),['b',2,4]);
+    await p.keyboard.press('Control+k');
+    await p.waitForFunction(()=>document.activeElement.id==='libSearch');
+    assert.equal(await p.locator('#libSearch').inputValue(),'白鹭');
+    assert.deepEqual(p.errors,[]);
+  }finally{await p.close();}
+});
+test('full text search protects typing, filters, page boundaries and untrusted snippets',async()=>{
+  const p=await open();
+  try {
+    await p.evaluate(()=>{
+      const match={tab:'raw',snippet:'<img src=x onerror=alert(1)> 🐦',match_start:0,match_end:4,start:0,end:4};
+      __MOCK__.search_documents=(query,offset)=>query==='旧'
+        ?new Promise(resolve=>window.releaseOld=()=>resolve({ok:true,items:[]}))
+        :{ok:true,total:2,has_more:!offset,items:[{task_id:offset?'b':'a',matches:offset?[match]:[]}]};
+    });
+    await p.click('#editReaderBtn');await p.fill('.reader-editor','私人草稿');
+    const field=p.locator('#libSearch');
+    await field.fill('旧');await p.waitForFunction(()=>window.releaseOld);
+    await field.fill('新');await p.locator('.doc-hit').waitFor();
+    await p.evaluate(()=>window.releaseOld());
+    await p.selectOption('#libTagFilter','乙');
+    await p.waitForFunction(()=>document.querySelectorAll('.doc').length===1);
+    assert.deepEqual(await p.locator('.doc-title').allTextContents(),['文本乙']);
+    assert.equal(await p.locator('.doc-hit img').count(),0);
+    assert.equal(await p.locator('.doc-hit mark').innerText(),'<img');
+    await field.press('Escape');
+    assert.equal(await p.locator('#libTagFilter').inputValue(),'乙');
+    assert.equal(await field.inputValue(),'');
+    assert.equal(await p.locator('.reader-editor').inputValue(),'私人草稿');
     assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
@@ -877,6 +978,267 @@ test('distill meta bar escapes untrusted custom profile names and metadata witho
     assert.equal(await p.evaluate(() => window.__xssTriggered), false);
     assert.equal(await p.locator('#distillMetaBar img, #distillMetaBar script').count(), 0);
     assert.match(await p.locator('#distillMetaBar').textContent(), /恶意风格/);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('library verification panel supports apply replacement, dismiss, dismiss-all, and strip doubt section', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      let bodyText = '# 文本甲\n\n今天买了电粉肠和直直木。\n\n## 存疑\n\n- 「？」电粉肠 [00:12]（推测：淀粉肠）\n- 「？」直直木 [00:25]（推测：植脂末）\n';
+      let issues = [
+        {severity: 'medium', category: 'homophone', timestamp: '00:12', quote: '电粉肠', replacement: '淀粉肠', issue: '疑似同音错词', suggestion: '改为「淀粉肠」'},
+        {severity: 'low', category: 'homophone', timestamp: '00:25', quote: '直直木', replacement: '植脂末', issue: '疑似同音错词', suggestion: '改为「植脂末」'},
+      ];
+      let verdict = 'warning';
+      let score = 78;
+      window.__verifyCalls = [];
+      const read = __MOCK__.get_reader;
+      __MOCK__.get_reader = (id, tab) => {
+        if (id === 'a' && tab === 'final') {
+          return {
+            ok: true, tab: 'final', text: bodyText, path: 'a.md', revision: 'rev-v1',
+            has_doubt_section: /^## 存疑$/m.test(bodyText),
+            verify_status: 'done', verify_verdict: verdict, verify_score: score,
+            verify_summary: issues.length ? `发现 ${issues.length} 处待确认问题` : '所有核验存疑项均已确认处理完毕。',
+            verify_issues: issues,
+          };
+        }
+        return read(id, tab);
+      };
+      __MOCK__.resolve_verify_issue = async (id, idx, action, replacement) => {
+        window.__verifyCalls.push([id, idx, action, replacement]);
+        if (action === 'apply') {
+          const item = issues[idx];
+          bodyText = bodyText.replace(item.quote, replacement || item.replacement);
+          issues = issues.filter((_, i) => i !== idx);
+          return {
+            ok: true, task_id: id, verify_status: 'done',
+            verify_verdict: issues.length ? 'warning' : 'pass',
+            verify_score: issues.length ? 78 : 95,
+            verify_summary: issues.length ? `剩余 ${issues.length} 处待确认问题，建议重点抽查。` : '所有核验存疑项均已确认处理完毕。',
+            verify_issues: issues, issue_count: issues.length,
+            text: bodyText, revision: 'rev-v2', has_doubt_section: /^## 存疑$/m.test(bodyText),
+          };
+        }
+        if (action === 'dismiss_all') {
+          issues = [];
+          verdict = 'pass';
+          score = 95;
+        } else {
+          issues = issues.filter((_, i) => i !== idx);
+          if (!issues.length) { verdict = 'pass'; score = 95; }
+        }
+        return {
+          ok: true, task_id: id, verify_status: 'done', verify_verdict: verdict, verify_score: score,
+          verify_summary: issues.length ? `剩余 ${issues.length} 处待确认问题，建议重点抽查。` : '所有核验存疑项均已确认处理完毕。',
+          verify_issues: issues, issue_count: issues.length,
+        };
+      };
+      __MOCK__.strip_doubt_section = async (id) => {
+        window.__verifyCalls.push([id, 'strip']);
+        bodyText = bodyText.replace(/\n*## 存疑[\s\S]*$/, '\n');
+        return {ok: true, task_id: id, removed: true, text: bodyText, revision: 'rev-v3', has_doubt_section: false};
+      };
+      Object.assign(__docs[0], {verify_status: 'done', verify_verdict: 'warning', verify_issue_count: 2});
+    });
+
+    await p.evaluate(() => Library.render());
+    await p.locator('#readerStripDoubtBtn').waitFor({state: 'visible'});
+    await p.locator('#readerVerifyTrigger').click();
+    await p.locator('#readerVerifyPanel').waitFor({state: 'visible'});
+    assert.equal(await p.locator('.verify-issue-item').count(), 2);
+
+    // 1) Apply first replacement
+    await p.locator('.verify-apply-btn').first().click();
+    await p.waitForFunction(() => document.querySelectorAll('.verify-issue-item').length === 1);
+    assert.match(await p.locator('#readerBody').textContent(), /今天买了淀粉肠和直直木/);
+
+    // 2) Dismiss remaining via dismiss-all
+    await p.locator('#verifyDismissAllBtn').click();
+    await p.waitForFunction(() => document.querySelectorAll('.verify-issue-item').length === 0);
+    assert.match(await p.locator('#readerVerifyTrigger').textContent(), /已核验 · 准确（95）/);
+
+    // 3) Strip trailing ## 存疑 section
+    await p.locator('#readerStripDoubtBtn').click();
+    await p.locator('#readerStripDoubtBtn').waitFor({state: 'detached'});
+    assert.doesNotMatch(await p.locator('#readerBody').textContent(), /直直木 \[00:25\]/);
+
+    const calls = await p.evaluate(() => window.__verifyCalls);
+    assert.deepEqual(calls, [
+      ['a', 0, 'apply', '淀粉肠'],
+      ['a', -1, 'dismiss_all', ''],
+      ['a', 'strip'],
+    ]);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('library row menu button renders Zheng tally strokes on the right without overlapping title and records opens', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      const counts = {a: 0, b: 4};
+      __docs[0].title = '这是一篇标题很长的测试文章用来确认右侧正字计数按钮绝不会遮挡标题任何文字';
+      __docs[0].open_count = counts.a;
+      __docs[1].title = '另一篇已反复阅读四次的超长标题文章确认满五笔与超五笔展示清晰';
+      __docs[1].open_count = counts.b;
+      window.__openCalls = [];
+      __MOCK__.record_document_open = async (id) => {
+        window.__openCalls.push(id);
+        counts[id] = (counts[id] || 0) + 1;
+        return {ok: true, task_id: id, open_count: counts[id]};
+      };
+    });
+    await p.evaluate(() => Library.render());
+
+    const rowA = p.locator('.doc[data-doc-id="a"]');
+    const rowB = p.locator('.doc[data-doc-id="b"]');
+    const triggerA = rowA.locator('.doc-menu-trigger');
+    const triggerB = rowB.locator('.doc-menu-trigger');
+
+    // Non-overlapping right-side geometry check against the title box
+    const titleBox = await rowA.locator('.doc-title').boundingBox();
+    const triggerBox = await triggerA.boundingBox();
+    assert.ok(titleBox && triggerBox);
+    assert.ok(triggerBox.x >= titleBox.x + titleBox.width - 1, `trigger x=${triggerBox.x} must be right of title right=${titleBox.x + titleBox.width}`);
+
+    // Initial strokes: A has 0, B has 4
+    assert.equal(await triggerA.getAttribute('data-open-count'), '0');
+    assert.equal(await triggerA.locator('.zheng-stroke').count(), 0);
+    assert.equal(await triggerB.getAttribute('data-open-count'), '4');
+    assert.equal(await triggerB.locator('.zheng-stroke').count(), 4);
+
+    // Clicking B opens it and completes the 5th stroke of 正 (no numeric badge at 5)
+    await rowB.locator('.doc-open').click();
+    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="b"] .doc-menu-trigger')?.dataset.openCount === '5');
+    assert.equal(await triggerB.locator('.zheng-stroke').count(), 5);
+    assert.equal(await triggerB.locator('.doc-tally-count').count(), 0);
+
+    // Clicking A opens it and draws stroke 1
+    await rowA.locator('.doc-open').click();
+    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="a"] .doc-menu-trigger')?.dataset.openCount === '1');
+    assert.equal(await triggerA.locator('.zheng-stroke').count(), 1);
+
+    // Clicking B again brings count to 6: 1 stroke of next 正 + compact count badge "6"
+    await rowB.locator('.doc-open').click();
+    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="b"] .doc-menu-trigger')?.dataset.openCount === '6');
+    assert.equal(await triggerB.locator('.zheng-stroke').count(), 1);
+    assert.equal(await triggerB.locator('.doc-tally-count').textContent(), '6');
+
+    // Clicking the 正 button opens the context menu to the right (never covering list titles) and does NOT increment A's open count
+    await triggerA.click();
+    const menu = p.getByRole('menu', {name: '文本操作'});
+    await menu.waitFor({state: 'visible'});
+    const menuBox = await menu.boundingBox();
+    assert.ok(menuBox && menuBox.x >= triggerBox.x + triggerBox.width - 1, `menu x=${menuBox?.x} must open right of trigger right=${triggerBox.x + triggerBox.width}`);
+    assert.equal(await triggerA.getAttribute('data-open-count'), '1');
+    assert.deepEqual(await p.evaluate(() => window.__openCalls), ['b', 'a', 'b']);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('library multi-select supports Ctrl/Shift/Ctrl+A/Esc, batch tag editing, export selected ZIP, clear doubts, and partial-failure delete', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      window.__docs = [
+        {task_id:'job:1', title:'文稿一', status:'done', has_final:true, has_raw:true, source_path:'1.mp4', source_available:true, updated_at:'2026-11-01 10:00:00', tags:['共有', '独甲'], verify_status:'done', verify_verdict:'warning', verify_issue_count:2},
+        {task_id:'job:2', title:'文稿二', status:'done', has_final:true, has_raw:true, source_path:'2.mp4', source_available:true, updated_at:'2026-11-02 10:00:00', tags:['共有']},
+        {task_id:'job:3', title:'文稿三', status:'done', has_final:false, has_raw:true, source_path:'', source_available:false, updated_at:'2026-11-03 10:00:00', tags:['独丙']},
+      ];
+      window.__texts = {'job:1':'# 文稿一', 'job:2':'# 文稿二', 'job:3':'# 文稿三'};
+      window.__batchTagCalls = [];
+      window.__batchExportCalls = [];
+      window.__batchClearDoubtsCalls = [];
+      __MOCK__.get_tag_index = () => [{tag:'共有', count:2}, {tag:'常用建议', count:5}];
+      __MOCK__.batch_update_tags = (ids, addTags = [], removeTags = [], replaceTags = null) => {
+        window.__batchTagCalls.push({ids, addTags, removeTags, replaceTags});
+        const removeSet = new Set(removeTags || []);
+        const tagsById = {};
+        for (const id of ids) {
+          const doc = __docs.find(d => d.task_id === id);
+          if (!doc) continue;
+          if (Array.isArray(replaceTags)) doc.tags = [...replaceTags];
+          else {
+            const next = (doc.tags || []).filter(t => !removeSet.has(t));
+            for (const t of (addTags || [])) if (!next.includes(t)) next.push(t);
+            doc.tags = next;
+          }
+          tagsById[id] = [...doc.tags];
+        }
+        return {ok: true, updated: Object.keys(tagsById).length, skipped: 0, tags_by_id: tagsById};
+      };
+      __MOCK__.batch_clear_doubts = (ids) => {
+        window.__batchClearDoubtsCalls.push(ids);
+        for (const id of ids) {
+          const doc = __docs.find(d => d.task_id === id);
+          if (doc) { doc.verify_verdict = 'pass'; doc.verify_issue_count = 0; }
+        }
+        return {ok: true, updated: 1, stripped: 1, skipped: 0, updated_ids: [ids[0]]};
+      };
+      __MOCK__.pick_save_file = () => ({ok: true, path: 'C:\\tmp\\selected.zip'});
+      __MOCK__.export_documents_zip = (ids, path, plain) => {
+        window.__batchExportCalls.push({ids, path, plain});
+        return {ok: true, count: ids.length, path};
+      };
+    });
+    await p.evaluate(() => Library.render());
+    await p.waitForSelector('.doc[data-doc-id="job:1"]');
+
+    // Normal mode has no checkboxes
+    assert.equal(await p.locator('.doc-check-input').count(), 0);
+
+    // Ctrl+Click enters multi-select and selects clicked doc; Shift+Click selects range
+    await p.locator('.doc[data-doc-id="job:3"]').click({modifiers: ['Control']});
+    await p.waitForSelector('#libBatchPanel:not([hidden])');
+    assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
+    await p.locator('.doc[data-doc-id="job:1"] .doc-check-input').click({modifiers: ['Shift']});
+    assert.equal(await p.locator('.doc-check-input:checked').count(), 3);
+    assert.match(await p.locator('.lib-batch-title').textContent(), /已选 3 篇文稿/);
+
+    // Batch add tag via input + Enter
+    await p.locator('#libBatchTagInput').fill('批量新标签, 运营');
+    await p.locator('#libBatchTagInput').press('Enter');
+    await p.waitForFunction(() => window.__batchTagCalls.length === 1);
+    assert.deepEqual(await p.evaluate(() => window.__batchTagCalls[0].addTags), ['批量新标签', '运营']);
+
+    // Partial tag promote (+) applies to all selected
+    await p.locator('.lib-batch-tag-partial', {hasText: '独甲'}).locator('.lib-batch-tag-promote').click();
+    await p.waitForFunction(() => window.__batchTagCalls.length === 2);
+    assert.deepEqual(await p.evaluate(() => window.__batchTagCalls[1].addTags), ['独甲']);
+
+    // Batch export selected ZIP exports ONLY selected IDs
+    await p.locator('.doc[data-doc-id="job:3"] .doc-check-input').click();
+    assert.equal(await p.locator('.doc-check-input:checked').count(), 2);
+    await p.locator('#libBatchExportBtn').click();
+    await p.locator('#batchExportConfirm').click();
+    await p.waitForFunction(() => window.__batchExportCalls.length === 1);
+    assert.equal(await p.evaluate(() => window.__batchExportCalls[0].ids.length), 2);
+
+    // Batch clear doubts
+    await p.locator('#libBatchClearDoubtsBtn').click();
+    await p.waitForFunction(() => window.__batchClearDoubtsCalls.length === 1);
+
+    // Partial deletion failure keeps ONLY the failed doc checked
+    await p.evaluate(() => {
+      __MOCK__.delete_texts = (ids) => {
+        __docs = __docs.filter(d => d.task_id !== 'job:2');
+        return {ok: false, removed: ['job:2'], error: '部分文件被占用'};
+      };
+    });
+    await p.locator('#libBatchDeleteBtn').click();
+    await p.locator('#dlgOk').click();
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 2);
+    assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-check-input').isChecked(), true);
+    assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
+
+    // Escape exits multi-select cleanly and restores reader
+    await p.locator('#docList .doc-open').first().focus();
+    await p.keyboard.press('Escape');
+    assert.equal(await p.locator('#libBatchPanel').isHidden(), true);
+    assert.equal(await p.locator('.doc-check-input').count(), 0);
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }
 });

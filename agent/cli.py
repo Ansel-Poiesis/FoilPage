@@ -64,7 +64,10 @@ def _parser() -> argparse.ArgumentParser:
             "update": "保存正文", "update-metadata": "保存标题、标签或分类",
         }[name])
         action.add_argument("task_id")
-        if name in ("read", "update"):
+        if name == "read":
+            action.add_argument("--tab", default="final", choices=("final", "raw", "distill", "timeline"))
+            action.add_argument("--version-id", default="", help="读取搜索命中的精简稿版本，省略则读取当前版本")
+        if name == "update":
             action.add_argument("--tab", default="final", choices=("final", "raw"))
         if name in ("update", "update-metadata"):
             action.add_argument("--expected-revision", required=True, help="最近读取返回的 revision；过期时拒绝覆盖")
@@ -194,7 +197,9 @@ def _operation(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
         if operation == "list":
             return "documents.list", validate.listing(args.query, args.limit, args.cursor)
         params = {"task_id": validate.task_id(args.task_id)}
-        if operation in ("read", "update"):
+        if operation == "read":
+            params.update(validate.read_options(args.tab, args.version_id))
+        if operation == "update":
             params["tab"] = validate.tab(args.tab)
         if operation in ("update", "update-metadata"):
             params["expected_revision"] = validate.revision(args.expected_revision)

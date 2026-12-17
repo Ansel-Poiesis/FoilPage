@@ -172,7 +172,7 @@ _MANIFEST_FLOAT_FIELDS = frozenset({
     "asr_avg_logprob", "asr_no_speech_prob",
 })
 _MANIFEST_INT_FIELDS = frozenset({
-    "agent_vision_frames", "distill_actual_chars", "verify_score",
+    "agent_vision_frames", "distill_actual_chars", "verify_score", "open_count",
 })
 _MANIFEST_METADATA_FIELDS = (
     _MANIFEST_STRING_FIELDS | _MANIFEST_BOOL_FIELDS | _MANIFEST_INT_FIELDS |
@@ -187,7 +187,7 @@ def _valid_verify_issues(items: object) -> bool:
     for entry in items:
         if not isinstance(entry, dict):
             return False
-        for key in ("severity", "category", "timestamp", "quote", "issue", "suggestion"):
+        for key in ("severity", "category", "timestamp", "quote", "replacement", "issue", "suggestion"):
             if key in entry and not isinstance(entry[key], str):
                 return False
     return True
@@ -446,12 +446,17 @@ class QueueStore:
             yield
 
     def enqueue(self, job: Job) -> None:
+        with self._lock, self._conn:
+            self._insert_queued(self._conn, job)
+
+    @staticmethod
+    def _insert_queued(connection: sqlite3.Connection, job: Job) -> None:
+        """Insert into an existing transaction in the shared library database."""
         item = validate.coerce_job(job)
         validate.validate_job(item)
         if item["status"] != "queued":
             raise QueueStateError("enqueue 只接受 queued 作业")
-        with self._lock, self._conn:
-            self._conn.execute(
+        connection.execute(
                 """
                 INSERT INTO jobs
                   (id, source_path, output_dir, status, whisper_model, device,
@@ -465,8 +470,8 @@ class QueueStore:
                         :claimed_at, :heartbeat_at, :attempts, :max_attempts,
                         :cancel_requested, :body_enabled_override, :agent_level_override)
                 """,
-                self._job_row(item),
-            )
+                QueueStore._job_row(item),
+        )
 
     def update_status(
         self,
@@ -522,6 +527,19 @@ class QueueStore:
             completed_tags = row["tags"]
             if manifest.get("agent_status") == "done" and manifest.get("agent_tags"):
                 completed_tags = json.dumps(validate.coerce_tags(manifest["agent_tags"]), ensure_ascii=False)
+            manifest_to_save = manifest
+            if "open_count" not in manifest:
+                prev_row = self._conn.execute(
+                    "SELECT metadata_json FROM manifests WHERE job_id=?", (manifest["job_id"],)
+                ).fetchone()
+                if prev_row is not None:
+                    try:
+                        prev_meta = json.loads(prev_row["metadata_json"] or "{}")
+                    except (ValueError, TypeError):
+                        prev_meta = {}
+                    prev_count = prev_meta.get("open_count") if isinstance(prev_meta, dict) else None
+                    if isinstance(prev_count, int) and not isinstance(prev_count, bool) and prev_count > 0:
+                        manifest_to_save = {**manifest, "open_count": prev_count}
             self._conn.execute(
                 """
                 INSERT INTO manifests
@@ -545,7 +563,7 @@ class QueueStore:
                     created_at=excluded.created_at,
                     metadata_json=excluded.metadata_json
                 """,
-                self._manifest_row(manifest),
+                self._manifest_row(manifest_to_save),
             )
             cursor = self._conn.execute(
                 """
@@ -601,6 +619,35 @@ class QueueStore:
                  _now(), manifest["job_id"]),
             )
             self._write_stage_metadata(manifest["job_id"], manifest)
+
+    def record_document_open(self, job_id: str) -> int:
+        """Atomically increment the open count in manifest metadata without altering jobs.updated_at."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT metadata_json FROM manifests WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return 0
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except (ValueError, TypeError):
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            raw_count = meta.get("open_count")
+            current = (
+                raw_count
+                if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 0
+                else 0
+            )
+            next_count = current + 1
+            meta["open_count"] = next_count
+            self._conn.execute(
+                "UPDATE manifests SET metadata_json=? WHERE job_id=?",
+                (json.dumps(meta, ensure_ascii=False), job_id),
+            )
+            return next_count
 
     def _write_stage_metadata(self, job_id: str, changes: dict) -> None:
         row = self._require_job_row(job_id)
@@ -665,6 +712,61 @@ class QueueStore:
                 (json.dumps(cleaned, ensure_ascii=False), _now(), job_id),
             )
             return cleaned
+
+    def batch_update_tags(
+        self,
+        job_ids: list[str],
+        *,
+        add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
+        replace_tags: list[str] | None = None,
+    ) -> tuple[dict[str, list[str]], list[str]]:
+        """Atomically add/remove/replace tags across completed jobs without bumping updated_at.
+
+        Returns ``(tags_by_job_id, skipped_job_ids)``.
+        """
+        unique_ids = list(dict.fromkeys(jid for jid in job_ids if isinstance(jid, str) and jid))
+        if not unique_ids:
+            return {}, []
+        replace_list = validate.coerce_tags(replace_tags) if replace_tags is not None else None
+        add_list = validate.coerce_tags(add_tags or []) if replace_list is None else []
+        remove_set = set(validate.coerce_tags(remove_tags or [])) if replace_list is None else set()
+        updated: dict[str, list[str]] = {}
+        skipped: list[str] = []
+        with self._write_transaction():
+            for job_id in unique_ids:
+                row = self._conn.execute(
+                    "SELECT id, status, tags FROM jobs WHERE id=?", (job_id,)
+                ).fetchone()
+                if row is None or row["status"] != "done":
+                    skipped.append(job_id)
+                    continue
+                if replace_list is not None:
+                    next_tags = list(replace_list)
+                else:
+                    try:
+                        current = json.loads(row["tags"]) if row["tags"] else []
+                    except (ValueError, TypeError):
+                        current = []
+                    if not isinstance(current, list):
+                        current = []
+                    merged = [t for t in current if isinstance(t, str) and t not in remove_set]
+                    seen = set(merged)
+                    for tag in add_list:
+                        if tag not in seen:
+                            seen.add(tag)
+                            merged.append(tag)
+                    try:
+                        next_tags = validate.coerce_tags(merged)
+                    except validate.ContractValidationError:
+                        skipped.append(job_id)
+                        continue
+                self._conn.execute(
+                    "UPDATE jobs SET tags=? WHERE id=?",
+                    (json.dumps(next_tags, ensure_ascii=False), job_id),
+                )
+                updated[job_id] = next_tags
+        return updated, skipped
 
     def update_document_metadata(
         self, job_id: str, *, expected_revision: str,

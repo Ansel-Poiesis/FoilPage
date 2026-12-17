@@ -394,7 +394,7 @@ def test_model_manager_local_files_only_download() -> None:
         assert calls[1]["filename"] == "model.bin"
 
 
-def test_model_manager_passes_endpoint_without_mutating_environment() -> None:
+def test_model_manager_passes_endpoint_without_mutating_environment(monkeypatch) -> None:
     with tempfile.TemporaryDirectory(prefix="models_endpoint_") as temp:
         manager = ModelManager(temp, endpoint="https://mirror.example")
         hub_calls = []
@@ -421,10 +421,8 @@ def test_model_manager_passes_endpoint_without_mutating_environment() -> None:
             model_info=lambda *_a, **_k: fake_api
         ))
         fake_hub = SimpleNamespace(HfApi=api_ctor, hf_hub_download=fake_download)
-        with (
-            mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}),
-            mock.patch.dict(os.environ, {"HF_ENDPOINT": "keep-me"}),
-        ):
+        monkeypatch.setenv("HF_ENDPOINT", "keep-me")
+        with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
             manager.download("tiny")
             assert os.environ["HF_ENDPOINT"] == "keep-me"
         assert api_ctor.call_args.kwargs == {"endpoint": "https://mirror.example"}

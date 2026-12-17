@@ -12,12 +12,15 @@ import stat
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
 
 from engine.library_location import (
     INITIALIZED_MARKER, LibraryLocationError, default_library_root, preflight_library, validate_storage_path,
 )
+from engine.local_file_lock import metadata_lock
+from engine.resource_settings import RESOURCE_FIELDS, ResourceSettingsHistory
 
 try:
     import win32crypt
@@ -171,7 +174,9 @@ class SettingsStore:
             else default_app_data_dir(environment)
         )
         self.path = self.base_dir / "settings.json"
+        self.resource_history = ResourceSettingsHistory(self.base_dir)
         self._lock = threading.RLock()
+        self._in_write = False
         try:
             validate_storage_path(self.base_dir, environment=environment)
         except LibraryLocationError as exc:
@@ -313,6 +318,21 @@ class SettingsStore:
         "onboarding_chapter_progress": {"schema_version": 1, "chapters": {}},
         }
 
+    @contextmanager
+    def write_transaction(self):
+        """Serialize read-modify-write across processes, including nested save/load."""
+        with self._lock:
+            # The instance RLock keeps this branch specific to the owning thread.
+            if self._in_write:
+                yield
+                return
+            with metadata_lock(self.path):
+                self._in_write = True
+                try:
+                    yield
+                finally:
+                    self._in_write = False
+
     def load(self) -> dict[str, Any]:
         with self._lock:
             if not self.path.exists():
@@ -338,16 +358,22 @@ class SettingsStore:
                 for field in _SECRET_FIELDS
             )
             if migrated != decrypted or needs_secret_upgrade:
+                if not self._in_write:
+                    # Another instance may have upgraded or edited the file since
+                    # our initial read. Only publish a snapshot read under lock.
+                    with self.write_transaction():
+                        return self.load()
                 if migrated.get("library_id") or (self.base_dir / INITIALIZED_MARKER).exists():
                     try:
                         preflight_library(self, migrated)
                     except LibraryLocationError as exc:
                         raise SettingsError(str(exc)) from exc
                 self.save(migrated)
+                self.resource_history.observe(migrated, "migration", before=decrypted)
             return migrated
 
     def save(self, settings: Mapping[str, Any]) -> dict[str, Any]:
-        with self._lock:
+        with self.write_transaction():
             data = dict(settings)
             data["schema_version"] = CURRENT_SETTINGS_VERSION
             self.validate(data)
@@ -396,11 +422,14 @@ class SettingsStore:
                 decrypted[field] = _unprotect_secret(value)
         return decrypted
 
-    def update(self, **changes: Any) -> dict[str, Any]:
-        with self._lock:
+    def update(self, *, _source: str = "local", **changes: Any) -> dict[str, Any]:
+        # Keep independent writers in the same order in both settings and history.
+        with self.write_transaction():
             settings = self.load()
-            settings.update(changes)
-            return self.save(settings)
+            saved = self.save({**settings, **changes})
+            if any(field in changes for field in RESOURCE_FIELDS):
+                self.resource_history.observe(saved, _source, before=settings)
+            return saved
 
     def ensure_runtime_directories(self) -> None:
         settings = self.load()
@@ -467,8 +496,7 @@ class SettingsStore:
             raise SettingsValidationError("idle_curb_minutes 必须是 0–1440 的整数分钟")
         if settings.get("idle_curb_mode") not in ("standard", "deep"):
             raise SettingsValidationError("idle_curb_mode 必须是 standard 或 deep")
-        # 悬挂任务判失败时限（先生 2026-10-25：默认两小时交给用户设置；
-        # 页面采集窗口约两小时，超龄地址必然失效，早判早重试）。
+        # 仅限制浏览器接续等待时间，不能据此推断视频地址的有效期。
         pending_timeout = settings.get("download_pending_timeout_minutes")
         if (
             not isinstance(pending_timeout, int) or isinstance(pending_timeout, bool)
@@ -786,7 +814,7 @@ class SettingsStore:
                 settings[field] = str(target)
 
     def ensure_local_api_token(self) -> str:
-        with self._lock:
+        with self.write_transaction():
             settings = self.load()
             token = settings.get("local_api_token", "").strip()
             if not token:

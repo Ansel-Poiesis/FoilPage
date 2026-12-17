@@ -104,7 +104,7 @@ def _fake_result(text: str = "hello") -> dict:
     }
 
 
-def test_source_cleanup_only_removes_browser_downloads() -> None:
+def test_source_cleanup_without_database_preserves_all_files() -> None:
     with tempfile.TemporaryDirectory(prefix="worker_source_cleanup_") as temp:
         root = Path(temp)
         download_dir = root / "downloads"
@@ -118,7 +118,7 @@ def test_source_cleanup_only_removes_browser_downloads() -> None:
         worker.Worker._delete_downloaded_source(str(downloaded), settings)
         worker.Worker._delete_downloaded_source(str(imported), settings)
 
-        assert not downloaded.exists()
+        assert downloaded.exists()
         assert imported.exists()
 
 

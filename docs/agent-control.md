@@ -64,6 +64,8 @@ $sjAgent = "$env:LOCALAPPDATA/Programs/FoilPage/agent/FoilPage-Agent.exe"
 & $sjAgent tasks list --limit 20
 & $sjAgent documents list --query "人工智能" --limit 10
 & $sjAgent documents read job:0123456789ab --tab final
+& $sjAgent documents read job:0123456789ab --tab distill --version-id "从匹配项读取的版本标识"
+& $sjAgent documents read job:0123456789ab --tab timeline
 & $sjAgent documents metadata job:0123456789ab
 & $sjAgent application operations --category settings
 & $sjAgent application call settings.read

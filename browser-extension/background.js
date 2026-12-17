@@ -92,6 +92,31 @@ async function storeClientConfig(entry) {
   return true;
 }
 
+function reloadStorageKeys() {
+  return [DOWNLOAD_JOB_MAP_KEY, PENDING_IMPORTS_KEY, WATCHED_TASKS_KEY, SUBMISSION_QUEUE_KEY,
+    'shengjianExtensionRevision', 'shengjianSelfReloadAt', 'shengjianSelfReloadTarget'];
+}
+
+// Only roll back update markers. A download may have written new queue data
+// while the popup, storage or the delayed manual reload was awaiting a reply.
+function restoreReloadMarkers(saved, markers) {
+  const previous = Object.fromEntries(Object.keys(markers).map(key => [key, saved[key] ?? null]));
+  return chrome.storage.local.set(previous);
+}
+
+async function finishReload(saved, markers, activity, manual = false) {
+  try {
+    const pending = hasRecentPersistentWork(await chrome.storage.local.get(reloadStorageKeys()));
+    if (!pending && (manual || !await extensionPopupIsOpen())
+        && !hasActiveExtensionWork() && activity === extensionActivityRevision) {
+      chrome.runtime.reload();
+      return true;
+    }
+  } catch { /* Failed reads and refused reloads must leave the update retryable. */ }
+  await restoreReloadMarkers(saved, markers);
+  return false;
+}
+
 async function selfUpdateCheck(options = {}) {
   const force = Boolean(options?.force);
   const now = Date.now();
@@ -117,61 +142,23 @@ async function selfUpdateCheck(options = {}) {
     // 首次遇到指纹（存量扩展无记录）也会触发一次重载，自愈「文件已更新
     // 但扩展未重载」的状态。旧桌面不返回指纹则整段跳过。
     const contentRevision = String(data?.extension_revision || "");
-    if (data?.ok && contentRevision) {
-      const saved = await chrome.storage.local.get([
-        'shengjianExtensionRevision', 'shengjianSelfReloadAt',
-        DOWNLOAD_JOB_MAP_KEY, PENDING_IMPORTS_KEY, WATCHED_TASKS_KEY, SUBMISSION_QUEUE_KEY,
-      ]);
-      if (String(saved.shengjianExtensionRevision ?? "") !== contentRevision
-          && !hasActiveExtensionWork() && !hasRecentPersistentWork(saved)
-          && now - (Number(saved.shengjianSelfReloadAt) || 0) >= SELF_RELOAD_DEBOUNCE_MS
-          && !await extensionPopupIsOpen()) {
-        const previousRevision = saved.shengjianExtensionRevision ?? null;
-        const activitySnapshot = extensionActivityRevision;
-        await chrome.storage.local.set({
-          shengjianExtensionRevision: contentRevision,
-          shengjianSelfReloadAt: now,
-        });
-        if (await extensionPopupIsOpen() || hasActiveExtensionWork()
-            || activitySnapshot !== extensionActivityRevision) {
-          await chrome.storage.local.set({ shengjianExtensionRevision: previousRevision });
-          return false;
-        }
-        try { chrome.runtime.reload(); return true; } catch { return false; }
-      }
-    }
-    if (!data?.ok || !isNewerExtensionVersion(latest, mine)) return false;
+    const newer = isNewerExtensionVersion(latest, mine);
+    if (!data?.ok || (!contentRevision && !newer)) return false;
     if (hasActiveExtensionWork() || await extensionPopupIsOpen()) return false;
-    const saved = await chrome.storage.local.get([
-      'shengjianSelfReloadAt', 'shengjianSelfReloadTarget',
-      DOWNLOAD_JOB_MAP_KEY, PENDING_IMPORTS_KEY, WATCHED_TASKS_KEY, SUBMISSION_QUEUE_KEY,
-    ]);
+    const activity = extensionActivityRevision;
+    const saved = await chrome.storage.local.get(reloadStorageKeys());
     if (hasActiveExtensionWork() || hasRecentPersistentWork(saved)) return false;
-    const previousAt = Number(saved.shengjianSelfReloadAt) || 0;
-    const previousTarget = saved.shengjianSelfReloadTarget || null;
+    if (now - (Number(saved.shengjianSelfReloadAt) || 0) < SELF_RELOAD_DEBOUNCE_MS) return false;
+    const changed = contentRevision && saved.shengjianExtensionRevision !== contentRevision;
+    const previousTarget = saved.shengjianSelfReloadTarget;
     // A stale unpacked directory cannot be updated by repeated reloads. One
     // attempt per running/installed version pair leaves manual reload available.
-    if (previousTarget?.from === mine && previousTarget?.to === latest) return false;
-    if (now - previousAt < SELF_RELOAD_DEBOUNCE_MS) return false;
-    const revision = extensionActivityRevision;
-    const rollback = () => chrome.storage.local.set({
-      shengjianSelfReloadAt: previousAt, shengjianSelfReloadTarget: previousTarget,
-    });
-    await chrome.storage.local.set({
-      shengjianSelfReloadAt: now, shengjianSelfReloadTarget: { from: mine, to: latest },
-    });
-    // A submission or recovery can start during the asynchronous storage write.
-    if (await extensionPopupIsOpen() || hasActiveExtensionWork() || revision !== extensionActivityRevision) {
-      await rollback();
-      return false;
-    }
-    try {
-      chrome.runtime.reload();
-      return true;
-    } catch {
-      await rollback();
-      return false;
-    }
+    if (!changed && (!newer || (previousTarget?.from === mine && previousTarget?.to === latest))) return false;
+    const markers = { shengjianSelfReloadAt: now };
+    if (changed) markers.shengjianExtensionRevision = contentRevision;
+    if (newer) markers.shengjianSelfReloadTarget = { from: mine, to: latest };
+    await chrome.storage.local.set(markers);
+    return await finishReload(saved, markers, activity);
   } catch {
     // Offline, blocked popup or debounce waits are retryable on a later event.
     return false;
@@ -187,29 +174,41 @@ void Promise.resolve().then(selfUpdateCheck);
 // 响应先送达弹窗。若用户加载的是旧目录而非固定安装目录，重启后弹窗会识别已尝试
 // 标记并转为「重新加载固定目录」提示，不会形成重载死循环。
 async function handleManualReloadExtension(message = {}) {
-  if (hasActiveExtensionWork()) {
-    return { ok: false, busy: true, message: "当前有进行中的任务，完成后将自动重载更新。" };
+  const busy = { ok: false, busy: true, message: "当前有进行中的任务，完成后将自动重载更新。" };
+  if (hasActiveExtensionWork()) return busy;
+  if (_selfUpdateChecking) return { ok: false, message: "正在检查扩展更新，请稍后重试。" };
+  _selfUpdateChecking = true;
+  let scheduled = false;
+  try {
+    const activity = extensionActivityRevision;
+    const saved = await chrome.storage.local.get(reloadStorageKeys());
+    if (hasRecentPersistentWork(saved) || hasActiveExtensionWork() || activity !== extensionActivityRevision) return busy;
+    const mine = String(chrome.runtime.getManifest?.().version || "");
+    const latest = String(message?.latest || "");
+    const revision = String(message?.revision || "");
+    const markers = { shengjianSelfReloadAt: Date.now() };
+    if (revision) markers.shengjianExtensionRevision = revision;
+    if (isNewerExtensionVersion(latest, mine)) markers.shengjianSelfReloadTarget = { from: mine, to: latest };
+    await chrome.storage.local.set(markers);
+    if (hasActiveExtensionWork() || activity !== extensionActivityRevision) {
+      await restoreReloadMarkers(saved, markers);
+      return busy;
+    }
+    setTimeout(async () => {
+      let reloaded = false;
+      try { reloaded = await finishReload(saved, markers, activity, true); }
+      catch { /* Extension storage may be unavailable while the browser closes. */ }
+      finally { _selfUpdateChecking = false; }
+      if (!reloaded) {
+        try { await chrome.runtime.sendMessage({ type: "shengjian-reload-deferred" }); }
+        catch { /* The popup may already be closed. */ }
+      }
+    }, 80);
+    scheduled = true;
+    return { ok: true, reloading: true };
+  } finally {
+    if (!scheduled) _selfUpdateChecking = false;
   }
-  const saved = await chrome.storage.local.get([
-    DOWNLOAD_JOB_MAP_KEY, PENDING_IMPORTS_KEY, WATCHED_TASKS_KEY, SUBMISSION_QUEUE_KEY,
-  ]);
-  if (hasRecentPersistentWork(saved)) {
-    return { ok: false, busy: true, message: "当前有进行中的任务，完成后将自动重载更新。" };
-  }
-  const now = Date.now();
-  const mine = String(chrome.runtime.getManifest?.().version || "");
-  const latest = String(message?.latest || "");
-  const revision = String(message?.revision || "");
-  const nextState = { shengjianSelfReloadAt: now };
-  if (revision) nextState.shengjianExtensionRevision = revision;
-  if (isNewerExtensionVersion(latest, mine)) {
-    nextState.shengjianSelfReloadTarget = { from: mine, to: latest };
-  }
-  await chrome.storage.local.set(nextState);
-  setTimeout(() => {
-    try { chrome.runtime.reload(); } catch { /* ignore reload failure */ }
-  }, 80);
-  return { ok: true, reloading: true };
 }
 
 // 路线 B：扩展重载/更新后，自动向已打开的 B 站 / YouTube / 抖音标签页重新注入
@@ -309,6 +308,7 @@ function safeFailurePageUrl(value) {
     const allowed = ["douyin.com", "bilibili.com", "b23.tv", "youtube.com", "youtu.be", "x.com", "twitter.com"]
       .some((domain) => host === domain || host.endsWith(`.${domain}`));
     if (!allowed || !["http:", "https:"].includes(parsed.protocol)) return "";
+    if (parsed.username || parsed.password) return "";
     // Keep only query fields that select the video. Tracking and signed media parameters never enter the queue.
     const videoId = host.endsWith("youtube.com") ? parsed.searchParams.get("v") : "";
     parsed.search = host.endsWith("bilibili.com") ? globalThis.FoilPageContract.biliPartQuery(parsed.search)
@@ -424,7 +424,13 @@ async function reportDownloadFailure(input = {}) {
 
 chrome.alarms?.create?.(FAILURE_REPORT_ALARM, { periodInMinutes: 1 });
 chrome.alarms?.onAlarm?.addListener?.((alarm) => {
-  if (alarm?.name === FAILURE_REPORT_ALARM) void flushPendingFailureReports();
+  if (alarm?.name === FAILURE_REPORT_ALARM) {
+    void flushPendingFailureReports();
+    if (desktopConnectionState !== "online" || [...submissionQueue.values()].some(entry => !entry.taskId && !isTerminalTask(entry.status))) {
+      void connectDesktopEvents().catch(() => {});
+      void resumeBackgroundQueue().catch(() => {});
+    }
+  }
 });
 chrome.runtime?.onStartup?.addListener?.(() => void flushPendingFailureReports());
 chrome.runtime?.onInstalled?.addListener?.((details) => {
@@ -501,34 +507,26 @@ async function handleDesktopDouyinDownload(message) {
     // 后台开一个标签等捕获（签名地址只能来自真实页面会话），候选随回执
     // 交桌面走直下通道。
     const canonicalVideoId = videoIdFromPageUrl(url);
-    const hasMedia = value => Boolean(value && (value.mediaUrl || (value.mediaCandidates || []).some(Boolean)));
-    let fresh = canonicalVideoId ? await askTabsForFreshMedia(canonicalVideoId).catch(() => null) : null;
-    if (canonicalVideoId && !hasMedia(fresh) && typeof chrome.tabs?.create === "function") {
-      await notifyTabs("正在后台打开视频页以获取下载地址…").catch(() => {});
-      try { await chrome.tabs.create({ url, active: false }); } catch { /* 开不了标签就只能走解析墙 */ }
-      const deadline = Date.now() + 30000;
-      while (Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 1500));
-        fresh = await askTabsForFreshMedia(canonicalVideoId).catch(() => null);
-        if (hasMedia(fresh)) break;
-      }
+    let fresh = canonicalVideoId ? await askTabsForFreshMedia(canonicalVideoId) : null;
+    if (canonicalVideoId && !douyinSources(fresh).mediaUrl) {
+      fresh = await captureDetailInBackground(canonicalVideoId);
     }
+    const { mediaUrl, mediaCandidates } = douyinSources(fresh);
     phase = "extension_authorization";
-    if (hasMedia(fresh)) capturePathUsed = true;
+    if (mediaUrl) capturePathUsed = true;
     else session = await oneShotDouyinSession();
     phase = "local_api_submit";
     const result = await request(`/v1/desktop-downloads/${requestId}`, {
       method: "POST",
       body: JSON.stringify({
-        browser_session: session || [],
+        ...(session ? { browser_session: session } : {}),
         user_agent: String(globalThis.navigator?.userAgent || "").slice(0, 512),
-        ...(fresh?.mediaUrl ? { media_url: String(fresh.mediaUrl).slice(0, 4096) } : {}),
-        ...(Array.isArray(fresh?.mediaCandidates) && fresh.mediaCandidates.length
-          ? { media_candidates: fresh.mediaCandidates.slice(0, 8) } : {}),
+        ...(mediaUrl ? { media_url: mediaUrl, media_candidates: mediaCandidates } : {}),
       }),
     });
     const job = result?.job;
     if (!job?.id) throw new Error("FoilPage 没有返回下载任务");
+    if (fresh) rememberSubmitMedia(job.id, fresh);
     notifyIfDeduplicated(job);
     watchLocalTask(job);
   } catch (error) {
@@ -574,13 +572,18 @@ async function handleDesktopDouyinDownload(message) {
   }
 }
 
+const PROBE_TIMEOUT_MS = 2500;
+const DESKTOP_RECONNECT_INITIAL_MS = 2000;
+const DESKTOP_RECONNECT_MAX_MS = 15000;
+let desktopEventsLastSeen = 0;
 let desktopEventsConnectPromise = null;
-let desktopEventsReconnectDelay = 5000;
+let desktopEventsReconnectDelay = DESKTOP_RECONNECT_INITIAL_MS;
 let desktopConnectionState = "offline";
+let lastFocusPokeAt = 0;
 function scheduleDesktopEventsReconnect() {
   if (desktopEventsReconnectTimer) return;
   const delay = desktopEventsReconnectDelay;
-  desktopEventsReconnectDelay = Math.min(60000, delay * 2);
+  desktopEventsReconnectDelay = Math.min(DESKTOP_RECONNECT_MAX_MS, delay * 2);
   desktopEventsReconnectTimer = setTimeout(() => {
     desktopEventsReconnectTimer = null;
     void connectDesktopEvents().catch(() => {});
@@ -592,55 +595,82 @@ function reconnectDesktopNow({ flush = true } = {}) {
     clearTimeout(desktopEventsReconnectTimer);
     desktopEventsReconnectTimer = null;
   }
-  desktopEventsReconnectDelay = 5000;
+  desktopEventsReconnectDelay = DESKTOP_RECONNECT_INITIAL_MS;
   void connectDesktopEvents().catch(() => {});
   if (flush) void resumeBackgroundQueue().catch(() => {});
+}
+function pokeDesktopOnBrowserFocus() {
+  if (desktopConnectionState === "online") return;
+  const now = Date.now();
+  if (now - lastFocusPokeAt < 3000) return;
+  lastFocusPokeAt = now;
+  const hasQueued = [...submissionQueue.values()].some(entry => !entry.taskId && !isTerminalTask(entry.status));
+  reconnectDesktopNow({ flush: hasQueued });
 }
 async function connectDesktopEvents() {
   if (typeof WebSocket !== "function") return;
   if (desktopEventsConnectPromise) return desktopEventsConnectPromise;
-  if (desktopEventsSocket && [WebSocket.CONNECTING, WebSocket.OPEN].includes(desktopEventsSocket.readyState)) return;
+  if (desktopEventsSocket && [WebSocket.CONNECTING, WebSocket.OPEN].includes(desktopEventsSocket.readyState)) {
+    // A suspended laptop can leave an OPEN socket that missed multiple 20s heartbeats.
+    if (Date.now() - desktopEventsLastSeen < 60000) return;
+    const stale = desktopEventsSocket;
+    desktopEventsSocket = null;
+    stale.close();
+  }
   desktopEventsConnectPromise = (async () => {
     const token = await getToken().catch(() => "");
     if (!token) { desktopConnectionState = "unpaired"; return; }
     try {
       // HTTP preflight prevents repeated WebSocket connection-refused errors
       // while the desktop app is closed. A race with shutdown is still handled.
-      await request("/v1/downloads?limit=1");
+      await request("/v1/downloads?limit=1", {}, PROBE_TIMEOUT_MS);
       desktopConnectionState = "connecting";
       const socket = new WebSocket(DESKTOP_EVENTS_URL, [DESKTOP_EVENTS_PROTOCOL, token]);
       desktopEventsSocket = socket;
+      desktopEventsLastSeen = Date.now();
       socket.onopen = () => {
+        if (desktopEventsSocket !== socket) return;
+        desktopEventsLastSeen = Date.now();
         desktopConnectionState = "online";
-        desktopEventsReconnectDelay = 5000;
+        desktopEventsReconnectDelay = DESKTOP_RECONNECT_INITIAL_MS;
         if (desktopEventsReconnectTimer) clearTimeout(desktopEventsReconnectTimer);
         desktopEventsReconnectTimer = null;
         void resumeBackgroundQueue().catch(() => {});
         void selfUpdateCheck({ force: true });
       };
       socket.onmessage = (event) => {
+        if (desktopEventsSocket !== socket) return;
+        desktopEventsLastSeen = Date.now();
         let message;
         try { message = JSON.parse(String(event.data || "")); } catch { return; }
         if (message?.type === "desktop-douyin-download") {
           void handleDesktopDouyinDownload(message).catch(() => {});
+        } else if (message?.type === "douyin-recovery" && /^[a-f0-9]{12}$/.test(message.task_id)) {
+          // Only an ID is pushed. Re-read the current generation and status
+          // over the authenticated API before contacting any page.
+          watchLocalTask({id: message.task_id, status: "awaiting_browser"});
+        } else if (message?.type === "open-douyin-recovery" && /^[a-f0-9]{12}$/.test(message.task_id)) {
+          void openRecoveryPage(message.task_id).catch(() => {});
         } else if (message?.type === "extension_update") {
           desktopConnectionState = "online";
-          desktopEventsReconnectDelay = 5000;
+          desktopEventsReconnectDelay = DESKTOP_RECONNECT_INITIAL_MS;
           void selfUpdateCheck({ force: true });
         } else if (message?.type === "heartbeat" && socket.readyState === WebSocket.OPEN) {
           desktopConnectionState = "online";
-          desktopEventsReconnectDelay = 5000;
+          desktopEventsReconnectDelay = DESKTOP_RECONNECT_INITIAL_MS;
           try { socket.send('{"type":"heartbeat"}'); } catch { socket.close(); }
           void resumeBackgroundQueue().catch(() => {});
           void selfUpdateCheck();
         }
       };
       socket.onclose = () => {
-        if (desktopEventsSocket === socket) desktopEventsSocket = null;
+        if (desktopEventsSocket !== socket) return;
+        desktopEventsSocket = null;
         desktopConnectionState = "offline";
         scheduleDesktopEventsReconnect();
       };
       socket.onerror = () => {
+        if (desktopEventsSocket !== socket) return;
         desktopConnectionState = "offline";
         try { socket.close(); } catch { scheduleDesktopEventsReconnect(); }
       };
@@ -667,6 +697,12 @@ void connectDesktopEvents();
 chrome.storage?.onChanged?.addListener?.((changes, area) => {
   if (area === "local" && changes.localApiToken) void connectDesktopEvents();
 });
+chrome.windows?.onFocusChanged?.addListener?.((windowId) => {
+  if (windowId !== chrome.windows?.WINDOW_ID_NONE) pokeDesktopOnBrowserFocus();
+});
+chrome.tabs?.onActivated?.addListener?.(() => {
+  pokeDesktopOnBrowserFocus();
+});
 
 // 先生 2026-11-18：候选签名年龄（观测）与自动重捕获的取代血缘随载荷下发，
 // 形状由桌面 options 白名单复核。
@@ -675,118 +711,9 @@ function captureAgeOptions(message) {
     ? message.candidateAgesMs.slice(0, 8)
         .map(value => Math.max(0, Math.min(2147483647, Math.round(Number(value) || 0))))
     : [];
-  const recaptureOf = /^[a-f0-9]{12}$/.test(String(message?.recaptureOf || "")) ? String(message.recaptureOf) : "";
   return {
     ...(ages.length ? { media_candidate_ages_ms: ages } : {}),
-    ...(recaptureOf ? { recapture_of: recaptureOf } : {}),
   };
-}
-
-async function performAuthorizedDownload(message) {
-  const videoId = String(message?.videoId || "");
-  if (!validVideoId(videoId)) throw new Error("未识别当前视频");
-  const detailUrl = canonicalDetailUrl(videoId);
-  const mediaUrl = String(message?.mediaUrl || "").trim().slice(0, 4096);
-  const userAgent = String(message?.userAgent || globalThis.navigator?.userAgent || "").slice(0, 512);
-  const title = String(message?.title || "").trim().slice(0, 240);
-  console.log("[FoilPage] 提交浏览器下载，videoId", videoId);
-  // Least privilege: a usable player media hint is handed straight to
-  // chrome.downloads and never reaches the yt-dlp resolve path, so that path must
-  // not collect Douyin cookies at all. Cookies are only gathered when the extension
-  // could not observe a media address and the backend has to resolve it itself.
-  let session = null;
-  let job = null;
-  let phase = "extension_authorization";
-  try {
-    session = mediaUrl ? null : await oneShotDouyinSession();
-    if (session) console.log("[FoilPage] 已取得抖音授权 Cookie 数量", session.length);
-    phase = "local_api_submit";
-    const payload = {
-      url: detailUrl,
-      title,
-      client_request_id: message.clientRequestId,
-      mode: "browser",
-      media_url: mediaUrl,
-      media_candidates: Array.isArray(message?.mediaCandidates) ? message.mediaCandidates.slice(0, 8) : [],
-      // TASK-8.17：封面地址由桌面做白名单复核，非法即静默丢弃（增强项）。
-      cover_url: String(message?.coverUrl || "").trim().slice(0, 4096),
-      options: {
-        audio_only: false,
-        transcribe_after_download: Boolean(message?.transcribe),
-        browser_fallback: true,
-        language: "zh",
-        referer: detailUrl,
-        user_agent: userAgent,
-        ...captureAgeOptions(message),
-      },
-    };
-    if (session) payload.browser_session = session;
-    const result = await request("/v1/downloads", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-    job = result.job || null;
-    console.log("[FoilPage] 浏览器下载任务已创建", job?.id || "");
-    await acceptQueuedJob(message.clientRequestId, job);
-    if (submissionQueue.get(message.clientRequestId)?.cancelRequested) {
-      const result = await request("/v1/downloads", {method:"POST",body:JSON.stringify({cancel_request_id:message.clientRequestId})});
-      if (result.job) { await updateQueuedTask(result.job); watchLocalTask(result.job); return result.job; }
-      return job;
-    }
-    rememberSubmitMedia(job?.id, message);
-    // The resolver can fail synchronously while the desktop service still
-    // creates the durable row. Treat that row as the result of this click;
-    // do not submit a second, detached failure report for the same incident.
-    if (job?.status === "failed" || job?.error?.diagnostic?.fallback_pending) {
-      watchLocalTask(job);
-      return job;
-    }
-    const direct = job?.browser_download;
-    if (!direct?.download_url && job?.id) { watchLocalTask(job); return job; }
-    if (!direct?.download_url) {
-      const error = new Error("FoilPage 未返回可直接下载的视频地址");
-      error.code = "browser_download_url_missing";
-      throw error;
-    }
-    phase = "browser_download_start";
-    await startBrowserDownload(job, direct, Boolean(message?.transcribe), {
-      videoId,
-      title: String(message?.title || "").trim().slice(0, 240),
-      userAgent,
-      recoveryToYtDlp: message?.recoveryToYtDlp !== false,
-    });
-    watchLocalTask(job);
-    return job;
-  } catch (error) {
-    if (["login_required"].includes(error?.code)) throw error;
-    if (isTemporaryOffline(error)) { if (job?.id) { watchLocalTask(job); return job; } throw error; }
-    if (job?.id && phase === "browser_download_start") {
-      const result = await request(`/v1/downloads/${job.id}/browser-failure`, {
-        method: "POST", body: JSON.stringify({ phase, browser_error: "BROWSER_INTERRUPTED_UNKNOWN", browser_detail: safeFailureText(error?.message || "浏览器未能启动下载") }),
-      }).catch(() => null);
-      if (result?.job) { watchLocalTask(result.job); return result.job; }
-    }
-    await reportDownloadFailure({
-      task_id: job?.id,
-      url: detailUrl,
-      title,
-      phase,
-      channel: phase === "browser_download_start" ? "chrome.downloads" : "browser_extension",
-      code: error?.code || (phase === "browser_download_start" ? "browser_download_start_failed" : "extension_error"),
-      message: error?.detail || error?.message || "扩展未能提交下载任务。",
-      diagnostic: {
-        error_name: String(error?.name || "Error"),
-        http_status: Number(error?.status) || undefined,
-        resolver_code: String(error?.code || ""),
-        browser_detail: phase === "browser_download_start" ? String(error?.detail || error?.message || "") : "",
-        extension_version: String(chrome.runtime.getManifest?.().version || ""),
-      },
-    });
-    throw error;
-  } finally {
-    // Do not retain the per-click credential set in extension memory.
-    if (session) session.length = 0;
-  }
 }
 
 /* 去重感知通知：0.12.12 起后端对同 URL 活跃任务直接复用。返回的 job
@@ -1039,7 +966,8 @@ async function notifyTabs(message, error = false, job = null, stage = "progress"
   }
   let acknowledged = false;
   const requiresReceiptAck = isDouyinPageUrl(job?.url) && ["submitted", "download"].includes(stage);
-  for (const tab of tabs) {
+  // An idle page can freeze after the query. Never let it hold up the queue.
+  const deliveries = tabs.filter(canMessageTab).map(async tab => {
     try {
       const response = await chrome.tabs.sendMessage(tab.id, {
         type: "shengjian-toast",
@@ -1054,8 +982,13 @@ async function notifyTabs(message, error = false, job = null, stage = "progress"
     } catch {
       // The tab may have navigated or the content script may not be ready.
     }
-  }
+  });
+  await withTimeout(Promise.all(deliveries), 800, "页面回执超时").catch(() => {});
   return acknowledged;
+}
+
+function canMessageTab(tab) {
+  return typeof tab?.id === "number" && !tab.discarded && !tab.frozen;
 }
 
 function isDouyinPageUrl(value) {
@@ -1105,10 +1038,11 @@ function rememberSubmitMedia(taskId, message) {
   });
 }
 
-function askTabForFreshMedia(tabId, expectedVideoId = "") {
+function askTabForFreshMedia(tabId, expectedVideoId = "", passive = false) {
   return new Promise((resolve) => {
     try {
-      chrome.tabs.sendMessage(tabId, { type: "shengjian-fresh-media", videoId: expectedVideoId }, (response) => {
+      chrome.tabs.sendMessage(tabId, { type: "shengjian-fresh-media", videoId: expectedVideoId,
+        ...(passive ? {passive: true} : {}) }, (response) => {
         // 只有媒体地址时可用；只有 play 端点时同样有用（回退序会用到）；
         // 图集应答带整组图片地址（TASK-8.18），三者皆空才算无效。
         if (chrome.runtime.lastError || !response?.ok) { resolve(null); return; }
@@ -1141,7 +1075,7 @@ function askActiveTabForFreshMedia() {
   });
 }
 
-async function askTabsForFreshMedia(expectedVideoId) {
+async function askTabsForFreshMedia(expectedVideoId, passive = false) {
   // host_permissions 覆盖 douyin.com，因此可以按 URL 匹配该站标签（无需
   // tabs 权限即可见这些标签的 url）。目标视频页未必是当前活动标签（弹窗
   // 提交、多窗口、页面在后台）。详情页和当前正在显示原视频的标签优先，
@@ -1151,18 +1085,22 @@ async function askTabsForFreshMedia(expectedVideoId) {
       const tabs = await new Promise((resolve) => {
         chrome.tabs.query({ url: ["https://*.douyin.com/*"] }, (result) => resolve(result));
       });
-      const ordered = (Array.isArray(tabs) ? tabs : []).filter(tab => typeof tab?.id === "number");
+      const ordered = (Array.isArray(tabs) ? tabs : []).filter(canMessageTab);
       const priority = tab => videoIdFromPageUrl(tab.url) === expectedVideoId ? 2 : Number(Boolean(tab.active));
       ordered.sort((a, b) => priority(b) - priority(a));
       let cached = null;
+      const deadline = Date.now() + 10000;
       for (const tab of ordered.slice(0, 8)) {
-        const response = await askTabForFreshMedia(tab.id, expectedVideoId);
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const response = await withTimeout(askTabForFreshMedia(tab.id, expectedVideoId, passive),
+          Math.min(remaining, 3500), "读取页面超时").catch(() => null);
         if (response && String(response.videoId || "") === String(expectedVideoId)) {
           if (response.activeTarget === true || (response.activeTarget == null && priority(tab) === 2)) return response;
           cached ??= response;
         }
       }
-      return cached;
+      return passive ? null : cached;
     } catch { return null; }
   }
   return expectedVideoId ? null : askActiveTabForFreshMedia();
@@ -1175,15 +1113,6 @@ function videoIdFromPageUrl(value) {
 
 const fallbacksInFlight = new Set();
 const fallbackReassured = new Set();
-
-// 先生 2026-11-18 风控波：终态双通道失败后的自动重捕获重试（每任务一次，
-// 30s 退避——短时高频重试会加剧平台拦截）。跨 SW 重启经提交队列的
-// recaptureRetried 旗标持久去重。
-const recaptureRetried = new Set();
-function recaptureAlreadyScheduled(taskId) {
-  return recaptureRetried.has(taskId)
-    || [...submissionQueue.values()].some(entry => entry.taskId === taskId && entry.recaptureRetried);
-}
 
 async function sha256Hex(value) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(value || "")));
@@ -1215,51 +1144,102 @@ async function withoutRejectedCandidates(fresh, job) {
   };
 }
 
-// 重试用 chrome.alarms（MV3 SW 空闲 ~30s 即挂起，setTimeout 会被一起杀掉
-// ——2026-11-18 22:34 实测重试未触发，改为 0.5 分钟一次性闹钟）。
-const RECAPTURE_ALARM_PREFIX = "shengjianRecaptureRetry-";
-
-async function runRecaptureRetry(taskId) {
+// A fresh detail page is a last resort after in-page capture. Never navigate
+// the user's tab. Only close our temporary tab if the user has not taken it over.
+async function captureDetailInBackground(videoId) {
+  if (!validVideoId(videoId) || !chrome.tabs?.create) return null;
+  const url = canonicalDetailUrl(videoId);
+  let id, takenOver = false;
+  const onActivated = info => { if (info.tabId === id) takenOver = true; };
   try {
-    const result = await request(`/v1/downloads/${encodeURIComponent(taskId)}`);
-    const job = result?.job;
-    const videoId = videoIdFromPageUrl(String(job?.url || ""));
-    if (!videoId || String(job?.status || "") !== "failed") return;
-    const tabs = await new Promise((resolve) => {
-      chrome.tabs.query({ url: ["https://*.douyin.com/*"] }, (queryResult) => resolve(queryResult));
-    });
-    const tab = (Array.isArray(tabs) ? tabs : [])
-      .filter(entry => typeof entry?.id === "number" && videoIdFromPageUrl(entry.url) === videoId)
-      .sort((left, right) => (right.active ? 1 : 0) - (left.active ? 1 : 0))[0];
-    if (!tab) return;
-    chrome.tabs.sendMessage(tab.id, { type: "shengjian-recapture-retry", videoId, taskId }, (response) => {
-      if (chrome.runtime.lastError || !response?.ok) return;
-      console.log("[FoilPage] 自动重捕获重试已派发，原任务", taskId,
-        response?.reload ? "（页面重载重取）" : "");
-    });
-  } catch { /* 桌面离线/任务不存在：静默，任务页保留失败指引 */ }
-}
-
-chrome.alarms?.onAlarm?.addListener?.((alarm) => {
-  if (alarm?.name && alarm.name.startsWith(RECAPTURE_ALARM_PREFIX)) {
-    void runRecaptureRetry(alarm.name.slice(RECAPTURE_ALARM_PREFIX.length));
+    const tab = await chrome.tabs.create({ url, active: false });
+    id = tab?.id;
+    if (typeof id !== "number" || tab.active) return null;
+    chrome.tabs.onActivated?.addListener(onActivated);
+    await chrome.tabs.update(id, { muted: true });
+    for (let attempt = 0; attempt < 12 && !takenOver; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 750));
+      const result = await withTimeout(askTabForFreshMedia(id, videoId), 2000, "读取视频地址超时");
+      if (result?.videoId === videoId && result.activeTarget !== false && douyinSources(result).mediaUrl) return result;
+    }
+  } catch { /* Tab unavailable or closed. Continue with the other existing channels. */ }
+  finally {
+    try {
+      if (typeof id === "number" && !takenOver) {
+        const tab = await chrome.tabs.get(id);
+        if (!takenOver && !tab.active && !tab.pinned && tab.url === url && !tab.pendingUrl) {
+          await chrome.tabs.remove(id);
+        }
+      }
+    } catch { /* Already gone or no longer ours. */ }
+    chrome.tabs.onActivated?.removeListener(onActivated);
   }
-});
-
-function scheduleRecaptureRetry(job) {
-  const taskId = String(job?.id || "");
-  if (!taskId || recaptureAlreadyScheduled(taskId)) return;
-  if (String(job?.error?.code || "") !== "douyin_verification_required") return;
-  // 本任务若已是重捕获重试的产物，不再链式触发下一轮（每视频至多自动两次
-  // 提交：原始＋重捕获一次；再失败交还用户手动处理）。
-  if (job?.options?.recapture_of) return;
-  const videoId = videoIdFromPageUrl(String(job?.url || ""));
-  if (!videoId) return;
-  recaptureRetried.add(taskId);
-  void markTaskNotification(taskId, "recaptureRetried").catch(() => {});
-  void notifyTabs("下载被平台风控拦截，稍后将自动重新获取地址重试一次", false, job, "fallback").catch(() => {});
-  chrome.alarms?.create?.(`${RECAPTURE_ALARM_PREFIX}${taskId}`, { delayInMinutes: 0.5 });
+  return null;
 }
+
+const openingRecoveryPages = new Set();
+async function openRecoveryPage(taskId) {
+  if (openingRecoveryPages.has(taskId)) return;
+  openingRecoveryPages.add(taskId);
+  try {
+    const {job} = await request(`/v1/downloads/${taskId}`);
+    if (job?.status !== "awaiting_browser" || job.error?.code !== "douyin_recovery"
+        || job.error?.diagnostic?.recovery_stage !== "verify" || !isDouyinPageUrl(job.url)) return;
+    const id = videoIdFromPageUrl(job.url);
+    if (!validVideoId(id)) return;
+    // Never trust a URL supplied by a socket message or navigate another tab.
+    const tabs = await chrome.tabs.query({url: ["https://*.douyin.com/*"]});
+    const current = tabs.find(tab => canMessageTab(tab) && isDouyinPageUrl(tab.url)
+      && videoIdFromPageUrl(tab.url) === id && !tab.pendingUrl);
+    if (current) {
+      await chrome.tabs.update(current.id, {active: true});
+      if (Number.isInteger(current.windowId)) await chrome.windows?.update?.(current.windowId, {focused: true});
+    } else {
+      await chrome.tabs.create({url: canonicalDetailUrl(id), active: true});
+    }
+    watchLocalTask(job);
+  } finally {
+    openingRecoveryPages.delete(taskId);
+  }
+}
+
+async function recoverDouyinVideo(job, state) {
+  const videoId = videoIdFromPageUrl(job.url);
+  if (!isDouyinPageUrl(job.url) || !validVideoId(videoId)) return;
+  const path = `/v1/downloads/${job.id}/recover`;
+  let diagnostic = job.error.diagnostic;
+  const send = (action, fields = {}) => request(path, {
+    method: "POST", body: JSON.stringify({
+      recovery_id: diagnostic.recovery_id, video_id: videoId, action, ...fields,
+    }),
+  });
+  const automatic = diagnostic.recovery_stage === "capture";
+  if (automatic) {
+    const claimed = await send("claim");
+    if (!claimed?.accepted) return;
+    diagnostic = claimed.job.error.diagnostic;
+  }
+  if (diagnostic.recovery_stage !== "verify") return;
+  // After the single claimed lookup, only observe the exact visible video.
+  // No background tab, cookies or repeated active refreshes while waiting.
+  let fresh = await withoutRejectedCandidates(await askTabsForFreshMedia(videoId, !automatic), job);
+  if (automatic && !douyinSources(fresh).mediaUrl) {
+    fresh = await withoutRejectedCandidates(await captureDetailInBackground(videoId), job);
+  }
+  if (fresh?.videoId !== videoId) return;
+  const {mediaCandidates} = douyinSources(fresh);
+  if (!mediaCandidates.length) return;
+  const key = diagnostic.recovery_id + ":" + await sha256Hex(JSON.stringify(mediaCandidates));
+  if (state.rejectedCapture === key) return;
+  try {
+    const response = await send("resume", {media_candidates: mediaCandidates});
+    if (response?.job) await updateQueuedTask(response.job);
+  } catch (error) {
+    if (error?.code === "invalid_media_url") state.rejectedCapture = key;
+    else throw error;
+  }
+}
+
 async function handleLocalTaskFailed(job) {
   const taskId = String(job?.id || "");
   const pending = job?.error?.diagnostic?.fallback_pending;
@@ -1275,13 +1255,29 @@ async function handleLocalTaskFailed(job) {
       await notifyTabs("正在重试下载", false, job, "fallback").catch(() => {});
     }
     const expectedVideoId = videoIdFromPageUrl(job.url);
-    const fresh = pending === "browser" ? await askTabsForFreshMedia(expectedVideoId) : null;
+    const canTryBrowser = pending === "browser" && !job.options?.browser_attempted?.length;
     const remembered = submitMediaHints.get(taskId) || {};
-    // 先生 2026-11-18：fresh-media 应答前页面已尝试刷新捕获；这里再剔除
-    // 桌面已拒/已试的地址，让 8 条候选预算全部留给新签名。
-    const usableFresh = fresh ? await withoutRejectedCandidates(fresh, job) : null;
-    const matchingFresh = String(usableFresh?.videoId || "") === expectedVideoId ? usableFresh : null;
-    const mediaCandidates = pending === "browser" ? browserFallbackMediaUrls({
+    let matchingFresh = canTryBrowser && validVideoId(expectedVideoId)
+      ? await withoutRejectedCandidates(await askTabsForFreshMedia(expectedVideoId), job) : null;
+    // The desktop advertises support on the first rejection only. Older
+    // desktops keep using their existing browser/resolver handoff protocol.
+    if (canTryBrowser && job.error.diagnostic.can_refresh_media && validVideoId(expectedVideoId)) {
+      if (!douyinSources(matchingFresh).mediaUrl) {
+        const detail = await captureDetailInBackground(expectedVideoId);
+        if (detail) matchingFresh = await withoutRejectedCandidates(detail, job);
+      }
+      const sources = douyinSources(matchingFresh);
+      if (sources.mediaCandidates.length) {
+        await request(`/v1/downloads/${taskId}/fallback`, {
+          method: "POST", body: JSON.stringify({ stage: "refresh", media_candidates: sources.mediaCandidates }),
+        });
+        rememberSubmitMedia(taskId, { ...sources, playUrl: sources.playUrl || remembered.playUrl });
+        return;
+      }
+    }
+    // Use at most one Chrome transfer per task. Its own resumable network
+    // interruption can still resume the same download ID.
+    const mediaCandidates = canTryBrowser ? browserFallbackMediaUrls({
       code: String(job?.error?.code || ""), remembered, matchingFresh,
     }) : [];
     const stage = mediaCandidates.length ? "browser" : "resolver";
@@ -1345,7 +1341,8 @@ async function pollLocalTask(taskId) {
     }
     state.lastJob = safeTaskSnapshot(job);
     await updateQueuedTask(job);
-    if (state.recoverHandoff && job.status === "awaiting_browser" && !job.error?.diagnostic?.fallback_pending && job.options?.mode === "browser") {
+    if (state.recoverHandoff && job.status === "awaiting_browser" && job.error?.code !== "douyin_recovery"
+        && !job.error?.diagnostic?.fallback_pending && job.options?.mode === "browser") {
       const receipt = [...submissionQueue.values()].find(entry => entry.taskId === taskId);
       if (!receipt?.submitting && !browserRecoveryRunning) {
         const stored = await chrome.storage.local.get([DOWNLOAD_JOB_MAP_KEY, PENDING_IMPORTS_KEY]);
@@ -1354,7 +1351,10 @@ async function pollLocalTask(taskId) {
         state.recoverHandoff = false;
       }
     }
-    if (job.status === "awaiting_browser" && job?.error?.diagnostic?.fallback_pending) {
+    if (job.status === "awaiting_browser" && job.error?.code === "douyin_recovery") {
+      await saveWatchedTasks();
+      await recoverDouyinVideo(job, state);
+    } else if (job.status === "awaiting_browser" && job?.error?.diagnostic?.fallback_pending) {
       await saveWatchedTasks();
       await handleLocalTaskFailed(job);
     } else {
@@ -1362,6 +1362,7 @@ async function pollLocalTask(taskId) {
       const percent = taskPercent(job);
       const bucket = Math.floor(percent / 10) * 10;
       const terminal = isTerminalTask(job.status);
+      if (downloaded) submitMediaHints.delete(taskId);
       if (downloaded && !state.downloadNotified) {
         state.downloadNotified = true;
         await saveWatchedTasks();
@@ -1390,7 +1391,6 @@ async function pollLocalTask(taskId) {
       await saveWatchedTasks();
       if (terminal) {
         if (job.status === "cancelled") await cancelOwnedBrowserDownloads(taskId);
-        if (job.status === "failed") scheduleRecaptureRetry(job);
         localTaskWatchers.delete(taskId);
         submitMediaHints.delete(taskId);
         fallbackReassured.delete(taskId);
@@ -1411,7 +1411,8 @@ async function pollLocalTask(taskId) {
     // durable watcher and last progress; the existing alarm/heartbeat resumes it.
   } finally { state.polling = false; }
   if (!localTaskWatchers.has(taskId)) return;
-  const delay = Math.min(30000, 1500 * (2 ** Math.min(state.misses || 0, 5)));
+  const passive = state.lastJob?.error?.diagnostic?.recovery_stage === "verify";
+  const delay = Math.min(30000, (passive ? 5000 : 1500) * (2 ** Math.min(state.misses || 0, 5)));
   state.timer = setTimeout(() => void pollLocalTask(taskId).catch(() => {}), delay);
   state.timer?.unref?.();
 }
@@ -1641,9 +1642,17 @@ function isPlayEndpointMediaUrl(value) {
   }
 }
 
-// B 站 / 其他页面提交：交给桌面 yt-dlp 下载轨（mode=local）。与抖音的
-// browser handoff 不同，这里不读播放器地址也不采 Cookie——B 站防盗链需要
-// Referer，由后端本地下载带出；公开视频免登录。
+// 抖音签名直链与清单交桌面下载。只有登录态播放端点需要 Chrome 自带的会话。
+function douyinSources(message) {
+  const candidates = Array.isArray(message?.mediaCandidates) ? message.mediaCandidates : [];
+  const urls = [...new Set([message?.mediaUrl, ...candidates, message?.playUrl]
+    .map(value => String(value || "").trim().slice(0, 4096)).filter(Boolean))];
+  const playUrl = urls.find(isPlayEndpointMediaUrl) || "";
+  const mediaCandidates = urls.filter(url => !isPlayEndpointMediaUrl(url))
+    .sort((a, b) => Number(isHlsMediaUrl(a)) - Number(isHlsMediaUrl(b))).slice(0, 8);
+  return { mediaUrl: mediaCandidates[0] || "", mediaCandidates, playUrl };
+}
+
 // TASK-8.18 图集提交：无媒体提示、无 Cookie——图片是签名直链（取证④），
 // 整组地址直接交桌面逐张下载。
 async function performGalleryDownload(message) {
@@ -1688,89 +1697,78 @@ async function performPageDownload(message) {
   }
   const rawUrl = String(message?.url || "").trim().slice(0, 4096);
   if (!rawUrl) throw new Error("未识别当前页面链接");
-  const playUrl = String(message?.playUrl || "").trim().slice(0, 4096);
-  const mediaCandidates = Array.isArray(message?.mediaCandidates)
-    ? [...new Set(message.mediaCandidates.map((value) => String(value || "").trim().slice(0, 4096)).filter(Boolean))].slice(0, 8)
-    : [];
-  const mediaUrl = String(message?.mediaUrl || mediaCandidates[0] || "").trim().slice(0, 4096);
-  const selectedMediaUrl = mediaUrl || playUrl;
+  const douyin = isDouyinPageUrl(rawUrl);
+  const videoId = douyin ? videoIdFromPageUrl(rawUrl) : "";
+  if (douyin && !videoId) throw new Error("未识别当前视频");
+  const url = douyin ? canonicalDetailUrl(videoId) : rawUrl;
+  const { mediaUrl, mediaCandidates, playUrl } = douyin ? douyinSources(message) : {};
+  const browserOnly = Boolean(!mediaUrl && playUrl);
+  const userAgent = String(message?.userAgent || globalThis.navigator?.userAgent || "").slice(0, 512);
   const title = String(message?.title || "").trim().slice(0, 240);
-  // Prefer Chrome for every observed single-file Douyin stream. A playlist
-  // alone still needs yt-dlp to assemble segments; never save it as a video.
-  if (isDouyinPageUrl(rawUrl)) {
-    const videoId = videoIdFromPageUrl(rawUrl);
-    if (!videoId) throw new Error("未识别当前视频");
-    const browserMediaUrl = [mediaUrl, ...mediaCandidates, playUrl]
-      .find(value => value && !isHlsMediaUrl(value)) || "";
-    if (browserMediaUrl || !selectedMediaUrl) {
-      return performAuthorizedDownload({
-        videoId,
-        title,
-        mediaUrl: browserMediaUrl,
-        mediaCandidates, playUrl, clientRequestId: message.clientRequestId,
-        coverUrl: String(message?.coverUrl || ""),
-        transcribe: Boolean(message?.transcribe),
-        userAgent: String(message?.userAgent || globalThis.navigator?.userAgent || "").slice(0, 512),
-        candidateAgesMs: message.candidateAgesMs,
-        recaptureOf: message.recaptureOf,
-        recoveryToYtDlp: true,
-      });
-    }
-  }
-  // Least privilege, mirroring the authorized-download path: a captured player
-  // URL lets the local worker download straight from the CDN (signed URLs,
-  // Referer-guarded), so no Douyin cookies are collected at all. The cookie
-  // bridge is only armed when the backend must resolve the page itself.
   let session = null;
   let job = null;
   let phase = "extension_authorization";
   try {
-    session = isDouyinPageUrl(rawUrl) && !mediaUrl ? await oneShotDouyinSession() : null;
+    // Only a page without any captured stream needs a one-shot resolver session.
+    if (douyin && !mediaUrl && !playUrl) session = await oneShotDouyinSession();
     phase = "local_api_submit";
     const payload = {
-      url: rawUrl,
-      title,
-      client_request_id: message.clientRequestId,
-      mode: "local",
+      url, title, client_request_id: message.clientRequestId,
+      mode: browserOnly ? "browser" : "local",
       options: {
-        // 转写意图只取音轨（B 站 bestaudio 通常比整段视频小一个量级）；
-        // 「下载」按钮按桌面默认画质设置下载完整视频文件。
-        audio_only: Boolean(message?.transcribe),
+        // 抖音保留视频供再次转写；其他站点转写仍只取音轨。
+        audio_only: message.audioOnly ?? (!douyin && Boolean(message?.transcribe)),
+        ...(validQuality(message.quality) ? { quality: message.quality } : {}),
         transcribe_after_download: Boolean(message?.transcribe),
-        browser_fallback: isDouyinPageUrl(rawUrl),
+        browser_fallback: douyin,
         language: "zh",
-        referer: rawUrl,
-        user_agent: String(message?.userAgent || globalThis.navigator?.userAgent || "").slice(0, 512),
+        referer: url,
+        user_agent: userAgent,
         ...captureAgeOptions(message),
       },
     };
+    if (douyin) payload.cover_url = String(message?.coverUrl || "").trim().slice(0, 4096);
     if (mediaUrl) payload.media_url = mediaUrl;
-    if (mediaCandidates.length) payload.media_candidates = mediaCandidates;
+    if (browserOnly) payload.media_url = playUrl;
+    if (mediaCandidates?.length) payload.media_candidates = mediaCandidates;
     if (session) payload.browser_session = session;
     const result = await request("/v1/downloads", {
       method: "POST",
       body: JSON.stringify(payload),
     });
     job = result.job || null;
-    console.log("[FoilPage] 页面本地下载任务已创建", job?.id || "");
+    console.log("[FoilPage] 下载任务已创建", payload.mode, job?.id || "");
     await acceptQueuedJob(message.clientRequestId, job);
     if (submissionQueue.get(message.clientRequestId)?.cancelRequested) {
       const result = await request("/v1/downloads", {method:"POST",body:JSON.stringify({cancel_request_id:message.clientRequestId})});
       if (result.job) { await updateQueuedTask(result.job); watchLocalTask(result.job); return result.job; }
       return job;
     }
-    rememberSubmitMedia(job?.id, message);
+    if (douyin) rememberSubmitMedia(job.id, { mediaUrl, mediaCandidates, playUrl });
+    if (browserOnly && job.browser_download?.download_url && !job.error?.diagnostic?.fallback_pending) {
+      phase = "browser_download_start";
+      try {
+        await startBrowserDownload(job, job.browser_download, Boolean(message?.transcribe), {
+          videoId, title, userAgent, recoveryToYtDlp: true,
+        });
+      } catch (error) {
+        const failure = await request(`/v1/downloads/${job.id}/browser-failure`, {
+          method: "POST", body: JSON.stringify({
+            phase, browser_error: "BROWSER_INTERRUPTED_UNKNOWN",
+            browser_detail: safeFailureText(error?.message || "浏览器未能启动下载"),
+          }),
+        });
+        if (failure?.job) job = failure.job;
+      }
+    }
     watchLocalTask(job);
     return job;
   } catch (error) {
-    if (["login_required"].includes(error?.code)) throw error;
+    if (error?.code === "login_required") throw error;
+    if (job?.id) { watchLocalTask(job); return job; }
     if (isTemporaryOffline(error)) throw error;
     await reportDownloadFailure({
-      task_id: job?.id,
-      url: rawUrl,
-      title,
-      phase,
-      channel: "browser_extension",
+      url, title, phase, channel: "browser_extension",
       code: error?.code || "extension_error",
       message: error?.detail || error?.message || "扩展未能提交下载任务。",
       diagnostic: {
@@ -1795,8 +1793,13 @@ function safeTaskSnapshot(job) {
     ...Object.fromEntries(["body_enabled_snapshot", "title_enabled_snapshot"].filter(key => typeof job[key] === "boolean").map(key => [key, job[key]])),
     ...Object.fromEntries(["body_status", "title_status"].filter(key => ["pending", "running", "done", "skipped", "disabled", "cancelled", "failed"].includes(job[key])).map(key => [key, job[key]])),
     ...(job.transcription_label ? { transcription_label: safeFailureText(job.transcription_label, 120), transcription_error: job.transcription_error === true } : {}),
-    options: { transcribe_after_download: Boolean(job.options?.transcribe_after_download), mode: job.options?.mode || "local" },
-    error: job.error ? { code: String(job.error.code || ""), message:safeFailureText(job.error.message || "",240), diagnostic: { fallback_pending: job.error.diagnostic?.fallback_pending || "" } } : null,
+    options: { transcribe_after_download: Boolean(job.options?.transcribe_after_download), mode: job.options?.mode || "local",
+      ...(typeof job.options?.audio_only === "boolean" ? {audio_only: job.options.audio_only} : {}),
+      ...(validQuality(job.options?.quality) ? {quality: job.options.quality} : {}) },
+    error: job.error ? { code: String(job.error.code || ""), message:safeFailureText(job.error.message || "",240),
+      diagnostic: { fallback_pending: job.error.diagnostic?.fallback_pending || "",
+        ...(["capture", "verify"].includes(job.error.diagnostic?.recovery_stage)
+          ? {recovery_stage: job.error.diagnostic.recovery_stage} : {}) } } : null,
   };
 }
 async function loadSubmissionQueue() {
@@ -1816,7 +1819,8 @@ function saveSubmissionQueue() {
     // Use an explicit allowlist: no credentials, signed media URLs or local paths.
     const safe = [...submissionQueue.values()].map(entry => ({
       clientId: entry.clientId, url: entry.url, videoId: entry.videoId, title: entry.title,
-      transcribe: entry.transcribe, createdAt: entry.createdAt, taskId: entry.taskId || "",
+      transcribe: entry.transcribe, audioOnly: entry.audioOnly, quality: entry.quality,
+      createdAt: entry.createdAt, taskId: entry.taskId || "",
       status: entry.status, cancelRequested: Boolean(entry.cancelRequested), submissionAttempted: Boolean(entry.submissionAttempted),
       submittedNotified: Boolean(entry.submittedNotified), waitingNotified: Boolean(entry.waitingNotified),
       downloadNotified: Boolean(entry.downloadNotified), transcribeNotified: Boolean(entry.transcribeNotified),
@@ -1832,7 +1836,9 @@ function receiptJustAccepted(taskId) { const entry=[...submissionQueue.values()]
 function queuedTaskView(entry) {
   if (entry.lastJob) return { ...entry.lastJob, submission_failed: !entry.taskId && entry.status === "failed", client_request_id: entry.clientId, waiting_connection: desktopConnectionState === "offline", cancel_requested: Boolean(entry.cancelRequested) };
   return { id: entry.clientId, client_request_id: entry.clientId, url: entry.url, title: entry.title,
-    status: entry.status || "handoff_pending", progress: 0, queued: !entry.taskId, cancel_requested:Boolean(entry.cancelRequested), options: {transcribe_after_download:entry.transcribe} };
+    status: entry.status || "handoff_pending", progress: 0, queued: !entry.taskId, cancel_requested:Boolean(entry.cancelRequested),
+    options: {transcribe_after_download:entry.transcribe, audio_only: queuedVariant(entry) === "audio-only",
+      ...(entry.quality ? {quality: entry.quality} : {})} };
 }
 async function updateQueuedTask(job) {
   const snapshot = safeTaskSnapshot(job);
@@ -1840,7 +1846,7 @@ async function updateQueuedTask(job) {
   for (const entry of submissionQueue.values()) {
     if (entry.taskId !== job.id) continue;
     entry.lastJob = snapshot; entry.status = job.status; changed = true;
-    if (isTerminalTask(job.status)) queuedMediaHints.delete(entry.clientId);
+    if (job.download_complete || isTerminalTask(job.status)) queuedMediaHints.delete(entry.clientId);
   }
   if (changed) await saveSubmissionQueue();
 }
@@ -1870,6 +1876,46 @@ async function acceptQueuedJob(clientId, job) {
     await saveSubmissionQueue();
   }
 }
+// Connection loss must not depend on a second click or on the next minute alarm.
+// Only retry unaccepted receipts. The durable queue survives MV3 suspension.
+let submissionRetryTimer = null;
+let submissionRetryDelay = 1000;
+const SUBMISSION_RETRY_MAX_MS = 5000;
+function scheduleSubmissionRetry() {
+  if (submissionRetryTimer) return;
+  const delay = Math.min(SUBMISSION_RETRY_MAX_MS, submissionRetryDelay);
+  submissionRetryTimer = setTimeout(() => {
+    submissionRetryTimer = null;
+    void flushSubmissionQueue().catch(() => {});
+  }, delay);
+  submissionRetryDelay = Math.min(SUBMISSION_RETRY_MAX_MS, submissionRetryDelay < 2000 ? 2000 : submissionRetryDelay < 3000 ? 3000 : SUBMISSION_RETRY_MAX_MS);
+  submissionRetryTimer?.unref?.();
+}
+
+function clearSubmissionRetry() {
+  if (submissionRetryTimer) clearTimeout(submissionRetryTimer);
+  submissionRetryTimer = null;
+  submissionRetryDelay = 1000;
+}
+
+async function queuedDownloadHints(entry) {
+  const hints = queuedMediaHints.get(entry.clientId) || {};
+  if (!entry.videoId || hints.galleryImages) return hints;
+  const waitMs = Math.max(0, Date.now() - (hints.queuedAt ?? entry.createdAt));
+  const ages = (hints.candidateAgesMs || []).map(age => age + waitMs);
+  const hasAddress = Boolean(hints.mediaUrl || hints.playUrl || hints.mediaCandidates?.length);
+  // The page already tried to refresh at click time. Re-read after queueing,
+  // including media that aged while the desktop was asleep.
+  if (!hasAddress || (waitMs > 3000 && (ages[0] ?? waitMs) > 180000)) {
+    const fresh = await askTabsForFreshMedia(entry.videoId);
+    if (fresh?.videoId === entry.videoId && (!hasAddress || douyinSources(fresh).mediaUrl)) {
+      return { ...hints, ...fresh, mediaUrl: fresh.mediaUrl || "", mediaCandidates: fresh.mediaCandidates || [],
+        candidateAgesMs: fresh.candidateAgesMs || [], coverUrl: fresh.coverUrl || hints.coverUrl };
+    }
+  }
+  return { ...hints, candidateAgesMs: ages };
+}
+
 async function flushSubmissionQueue() {
   if (submissionQueueFlushPromise) return submissionQueueFlushPromise;
   submissionQueueFlushPromise = (async () => {
@@ -1925,25 +1971,25 @@ async function flushSubmissionQueue() {
       try {
         // Read credentials or fresh page candidates only after the desktop is
         // reachable. The source identity stays fixed if another video is active.
-        await request("/v1/downloads?limit=1");
+        await request("/v1/downloads?limit=1", {}, PROBE_TIMEOUT_MS);
         desktopConnectionState = "online";
-        let hints = queuedMediaHints.get(entry.clientId) || {};
-        // 图集提交自带整组地址，无需向页面要媒体提示（fresh 响应也不含图集）。
-        if (entry.videoId && !hints.mediaUrl && !hints.playUrl && !hints.galleryImages) {
-          const fresh = await askTabsForFreshMedia(entry.videoId);
-          if (String(fresh?.videoId || "") === entry.videoId) hints = { ...hints, ...fresh };
-        }
+        const hints = await queuedDownloadHints(entry);
         if (entry.cancelRequested) continue;
         entry.submissionAttempted = true; await saveSubmissionQueue();
         const job = await performPageDownload({ ...hints, url: entry.url, title: entry.title,
-          videoId: entry.videoId, transcribe: entry.transcribe, clientRequestId: entry.clientId });
+          videoId: entry.videoId, transcribe: entry.transcribe, audioOnly: entry.audioOnly,
+          quality: entry.quality, clientRequestId: entry.clientId });
         if (job?.id) { entry.taskId = job.id; entry.lastJob = safeTaskSnapshot(job); entry.status = job.status; }
         if (entry.cancelRequested && entry.taskId) {
           const result = await request(`/v1/downloads/${entry.taskId}/cancel`, {method:"POST", body:"{}"});
           if (result.job) await updateQueuedTask(result.job);
         }
       } catch (error) {
-        if (isTemporaryOffline(error)) { desktopConnectionState = "offline"; break; }
+        if (isTemporaryOffline(error)) {
+          desktopConnectionState = "offline";
+          scheduleSubmissionRetry();
+          break;
+        }
         entry.status = "failed";
         const notice = submissionFailureNotice(error);
         entry.lastJob = { id: entry.taskId || entry.clientId, url:entry.url, title:entry.title, status:"failed", progress:0, error:{code:error?.code || "submission_failed",message:safeFailureText(notice,240)} };
@@ -1953,7 +1999,12 @@ async function flushSubmissionQueue() {
     }
   })();
   try { return await submissionQueueFlushPromise; }
-  finally { submissionQueueFlushPromise = null; }
+  finally {
+    submissionQueueFlushPromise = null;
+    if (![...submissionQueue.values()].some(entry => !entry.taskId && !isTerminalTask(entry.status))) {
+      clearSubmissionRetry();
+    }
+  }
 }
 async function resumeBackgroundQueue() {
   await flushSubmissionQueue();
@@ -1962,6 +2013,22 @@ async function resumeBackgroundQueue() {
   await flushPendingImports().catch(() => {});
   await flushPendingFailureReports().catch(() => {});
 }
+function validQuality(value) {
+  return ["best-available", "1080p", "720p", "480p", "audio-only"].includes(value);
+}
+
+function queuedVariant(entry) {
+  const options = entry.lastJob?.options;
+  const audio = options?.audio_only ?? entry.audioOnly ?? (entry.transcribe && !isDouyinPageUrl(entry.url));
+  return audio ? "audio-only" : options?.quality || entry.quality || "default";
+}
+
+function compatibleVariant(current, wanted, transcribe) {
+  if (current === wanted) return true;
+  if (wanted === "audio-only") return transcribe && current !== "gallery";
+  return current !== "audio-only" && current !== "gallery" && wanted === "default";
+}
+
 async function submitPageDownload(message) {
   await loadSubmissionQueue();
   if (!await getToken()) { const error = new Error("请先在扩展中连接 FoilPage"); error.code = "local_api_token_missing"; throw error; }
@@ -1969,16 +2036,29 @@ async function submitPageDownload(message) {
   const parsed = new URL(url);
   if (!["douyin.com", "bilibili.com", "b23.tv", "youtube.com", "youtu.be", "x.com", "twitter.com"].some(domain => parsed.hostname === domain || parsed.hostname.endsWith(`.${domain}`))) throw new Error("不支持此视频页面");
   const transcribe = Boolean(message?.transcribe);
-  // 先生 2026-11-15：同 URL 的未终态队列身份只保留一条——不再比较转写
-  // 意图（先「下载」后「转写」原来会新建第二条）。未发出的凭据直接并入
-  // 转写旗标；已发出的不动原身份（换旗标重放同凭据会被服务端回执校验拒
-  // 绝），此时放行走新凭据，靠服务端「活跃任务就地补转写旗标」合并。
-  const activeForUrl = [...submissionQueue.values()].filter(entry => entry.url === url && !isTerminalTask(entry.lastJob?.status || entry.status));
-  const existing = activeForUrl.find(entry => entry.transcribe) || activeForUrl[0];
+  const choice = recentQuality.get(url);
+  const quality = validQuality(message.quality) ? message.quality
+    : ((!transcribe || isDouyinPageUrl(url)) && choice && Date.now() - choice.at < 30000 ? choice.quality : "");
+  const audioOnly = quality === "audio-only" || (!quality && !isDouyinPageUrl(url) && transcribe);
+  const wanted = audioOnly ? "audio-only" : quality || "default";
+  // A full video can also supply speech. The reverse would lose the picture.
+  // Once a client receipt has gone over the wire, never change its meaning.
+  const activeForUrl = [...submissionQueue.values()].filter(entry => entry.url === url && !entry.cancelRequested
+    && !isTerminalTask(entry.lastJob?.status || entry.status));
+  const compatible = activeForUrl.filter(entry => {
+    const variant = queuedVariant(entry);
+    // An offline default has not yet been resolved by the desktop. Once
+    // reconnected, compare against that same default, not a new quality choice.
+    if (variant === "default" && !entry.submissionAttempted && !entry.taskId
+        && choice?.quality === wanted && Date.now() - choice.at < 30000) return true;
+    return compatibleVariant(variant, wanted, transcribe);
+  });
+  const existing = compatible.find(entry => entry.transcribe) || compatible[0];
   if (existing) {
     const notDispatched = !existing.submitting && !existing.taskId && !existing.submissionAttempted;
     if (!transcribe || existing.transcribe || notDispatched) {
       if (transcribe && !existing.transcribe && notDispatched) {
+        existing.audioOnly = queuedVariant(existing) === "audio-only";
         existing.transcribe = true;
         await saveSubmissionQueue();
       }
@@ -1986,10 +2066,21 @@ async function submitPageDownload(message) {
       return queuedTaskView(existing);
     }
   }
+  if (!transcribe && !audioOnly) {
+    const pending = activeForUrl.find(entry => entry.transcribe && !entry.quality && queuedVariant(entry) === "audio-only"
+      && !entry.submitting && !entry.taskId && !entry.submissionAttempted);
+    if (pending) {
+      pending.audioOnly = false;
+      pending.quality = quality;
+      await saveSubmissionQueue();
+      await flushSubmissionQueue();
+      return queuedTaskView(pending);
+    }
+  }
   if ([...submissionQueue.values()].filter(entry => !isTerminalTask(entry.lastJob?.status || entry.status)).length >= 100) throw new Error("后台任务已满，请先完成或取消部分任务");
   const clientId = globalThis.crypto?.randomUUID?.() || `sj_${Date.now().toString(36)}_${Math.random().toString(36).slice(2,14)}`;
   const entry = { clientId, url, videoId: videoIdFromPageUrl(url), title:String(message?.title || "").trim().slice(0,240),
-    transcribe, createdAt:Date.now(), status:"handoff_pending", submittedNotified:false, waitingNotified:false };
+    transcribe, audioOnly, quality, createdAt:Date.now(), status:"handoff_pending", submittedNotified:false, waitingNotified:false };
   submissionQueue.set(clientId, entry);
   // TASK-8.18：图集整组随队列中转（内存态，不落盘；形状在桌面端再验）。
   const galleryImages = Array.isArray(message?.galleryImages)
@@ -1997,17 +2088,16 @@ async function submitPageDownload(message) {
         .map(row => (Array.isArray(row) ? row.map(v => String(v || "").slice(0, 4096)).filter(Boolean).slice(0, 8) : []))
         .filter(row => row.length).slice(0, 60)
     : null;
-  queuedMediaHints.set(clientId, { mediaUrl:String(message?.mediaUrl || "").slice(0,4096),
+  clearSubmissionRetry();
+  queuedMediaHints.set(clientId, { queuedAt: Date.now(), mediaUrl:String(message?.mediaUrl || "").slice(0,4096),
     mediaCandidates:Array.isArray(message?.mediaCandidates) ? message.mediaCandidates.slice(0,8) : [], playUrl:String(message?.playUrl || "").slice(0,4096), userAgent:message?.userAgent,
     // TASK-8.17：封面地址随提交提示进队列中转（内存态，与签名媒体地址同待遇
     // 不落盘）；漏存这一跳会把 cover_url 在 flush 时丢成空串。
     coverUrl:String(message?.coverUrl || "").slice(0,4096),
-    // 先生 2026-11-18：候选签名年龄（观测）与重捕获血缘同走此跳，漏存即丢。
+    // 候选年龄随内存提示保留，队列等待时长在实际提交时计入。
     candidateAgesMs:Array.isArray(message?.candidateAgesMs)
       ? message.candidateAgesMs.slice(0,8).map(value => Math.max(0, Math.min(2147483647, Math.round(Number(value) || 0))))
       : [],
-    ...(String(message?.recaptureOf || "").match(/^([a-f0-9]{12})$/)?.[1]
-      ? { recaptureOf: String(message.recaptureOf) } : {}),
     ...(galleryImages ? { galleryImages, kind: "gallery" } : {}) });
   await saveSubmissionQueue(); // The click is durable before any network request.
   await flushSubmissionQueue();
@@ -2044,27 +2134,105 @@ async function cancelQueuedTask(taskId) {
   await flushSubmissionQueue();
   return queuedTaskView(entry);
 }
-async function checkExistingDownloads(url, action = "") {
-  // 提交前预检（先生 2026-10-08）：同视频已有任务时页面先确认再提交。
-  // 以桌面任务库为准——扩展自己的队列看不到其他入口（桌面粘贴/弹窗/
-  // 上次会话）。失败视为无既有任务，服务端去重仍兜底。
-  const target = String(url || "").trim();
+const recentQuality = new Map();
+const availability = new Map();
+chrome.storage.onChanged?.addListener?.((changes, area) => {
+  if (area === "local" && changes?.localApiToken) {
+    availability.clear();
+    recentQuality.clear();
+  }
+});
+
+function rememberLookup(cache, target, value) {
+  cache.delete(target);
+  cache.set(target, value);
+  while (cache.size > 48) cache.delete(cache.keys().next().value);
+}
+
+// Never expose document IDs, titles, paths or text to a tab. Only the worker
+// resolves an explicit open action to an authorized and freshly checked ID.
+async function lookupVideo(target, passive = false, preflight = false) {
+  const cached = availability.get(target);
+  if (passive && cached && Date.now() - cached.at < 20000) return cached.value;
+  const value = (async () => {
+    const result = await request(`/v1/downloads?limit=50&url=${encodeURIComponent(target)}`, {}, PROBE_TIMEOUT_MS);
+    const scoped = (Array.isArray(result?.jobs) ? result.jobs : [])
+      .filter(job => job?.url && safeFailurePageUrl(job.url) === target);
+    if (preflight) {
+      // A worker may still have a "downloading" receipt when the desktop has
+      // already finished. Do not let that stale identity swallow a new click.
+      await loadSubmissionQueue();
+      const finished = new Map(scoped.filter(job => isTerminalTask(job.status) && /^[a-f0-9]{12}$/.test(job.id))
+        .map(job => [job.id, job]));
+      let changed = false;
+      for (const entry of submissionQueue.values()) {
+        const job = finished.get(entry.taskId);
+        if (!job || entry.url !== target || isTerminalTask(entry.lastJob?.status || entry.status)) continue;
+        entry.status = job.status;
+        entry.lastJob = safeTaskSnapshot(job);
+        entry.submittedNotified = true;
+        queuedMediaHints.delete(entry.clientId);
+        changed = true;
+      }
+      if (changed) await saveSubmissionQueue();
+    }
+    const jobs = scoped.map(job => ({
+        id: /^[a-f0-9]{12}$/.test(job.id) ? job.id : "",
+        document: job.document_available === true && /^[a-f0-9]{12}$/.test(job.job_id) ? job.job_id : "",
+        saved: job.saved_available === true, status: job.status,
+        done: job.saved_available ?? (job.status === "done"),
+        transcribe: Boolean(job.options?.transcribe_after_download),
+        variant: job.options?.audio_only ? "audio-only" : job.options?.quality || "best-available",
+      }));
+    return { jobs, quality: validQuality(result.download_quality) ? result.download_quality : "" };
+  })();
+  rememberLookup(availability, target, {at: Date.now(), value});
+  return value;
+}
+
+function destinations(jobs) {
+  const document = jobs.find(job => job.document)?.document;
+  const active = jobs.find(job => job.id && !isTerminalTask(job.status));
+  const saved = jobs.find(job => job.id && job.saved && job.variant !== "audio-only");
+  const audio = jobs.find(job => job.id && job.saved && job.variant === "audio-only");
+  return {document, active, saved, audio};
+}
+
+async function videoLibrary(message) {
+  const target = safeFailurePageUrl(message.url);
+  if (!target || !await getToken()) return {ok: false};
+  const open = message.type === "shengjian-open-existing";
+  if (open && !["document", "download"].includes(message.destination)) return {ok:false};
+  const {jobs} = await lookupVideo(target, !open && !message.refresh);
+  const {document, active, saved, audio} = destinations(jobs);
+  if (open) {
+    const id = message.destination === "document" ? document : (saved || audio || active)?.id;
+    if (!id) return {ok: false, missing: true};
+    const page = (message.destination === "document" ? "document:" : "download:") + id;
+    const response = await request("/v1/show", {method: "POST", body: JSON.stringify({page})}, PROBE_TIMEOUT_MS);
+    return {ok: response?.shown === true};
+  }
+  return {ok: true, saved: Boolean(saved), audio: Boolean(audio), active: Boolean(active), document: Boolean(document)};
+}
+
+async function checkExistingDownloads(url, action = "", quality = "") {
+  const target = safeFailurePageUrl(url);
   if (!target) return { ok: true, active: false, done: false };
   try {
-    const result = await request(`/v1/downloads?limit=50&url=${encodeURIComponent(target)}`);
-    const allJobs = Array.isArray(result?.jobs) ? result.jobs : [];
-    const wantsVideo = action === "download";
-    const isAudioOnly = (job) => Boolean(job?.options?.audio_only) || job?.options?.quality === "audio-only";
-    // Requesting a full video download must not be blocked or prompted as a duplicate by an audio-only transcription job.
-    const jobs = wantsVideo ? allJobs.filter((job) => !isAudioOnly(job)) : allJobs;
+    const result = await lookupVideo(target, false, true);
+    const transcribe = action === "transcribe";
+    const wanted = validQuality(quality) ? quality : transcribe && !isDouyinPageUrl(target)
+      ? "audio-only" : result.quality || "default";
+    if (result.quality) rememberLookup(recentQuality, target, {quality: result.quality, at: Date.now()});
+    const jobs = result.jobs.filter(job => !action || compatibleVariant(job.variant, wanted, transcribe));
     const activeJobs = jobs.filter((job) => !["done", "failed", "cancelled"].includes(String(job?.status || "")));
     const active = activeJobs.length > 0;
     // 先生 2026-10-18：重复点「转写」要即时反馈——预检需区分
     // 「进行中且已带转写」（提示后无需再提交）与「进行中未带转写」（照常提交，
     // 服务端就地补置转写旗标）。
-    const activeTranscribing = activeJobs.some((job) => Boolean(job?.options?.transcribe_after_download));
-    const done = jobs.some((job) => String(job?.status || "") === "done");
-    return { ok: true, active, done, activeTranscribing };
+    const activeTranscribing = activeJobs.some(job => job.transcribe);
+    return {ok: true, active, done: jobs.some(job => job.done), activeTranscribing,
+      document: Boolean(destinations(result.jobs).document)};
   } catch {
     return { ok: true, active: false, done: false };
   }
@@ -2086,6 +2254,9 @@ function submissionFailureNotice(error) {
   const failure = errorInfo(code, error?.status, error?.retryable);
   const detail = safeFailureText(error?.message || "", 160);
   if (code === "login_required") return "当前操作需要登录账号，请在 FoilPage 桌面端登录后再试。";
+  if (code === "local_api_port_conflict") {
+    return "端口 18765 已被本机其他程序占用，FoilPage 暂无法接管连接。请关闭占用 18765 端口的程序后重试。";
+  }
   if (needsDesktopConnection(code)) {
     return "扩展尚未配对或授权已失效。请在 FoilPage「浏览器」页点击「允许连接」，再打开扩展点「连接 FoilPage」重新连接。";
   }
@@ -2117,6 +2288,10 @@ function pageSubmissionFailure(error) {
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "shengjian-library-status" || message?.type === "shengjian-open-existing") {
+    void videoLibrary(message).then(sendResponse).catch(() => sendResponse({ok: false}));
+    return true;
+  }
   if (message?.type === "shengjian-reload-extension") {
     void handleManualReloadExtension(message)
       .then((result) => sendResponse(result))
@@ -2142,12 +2317,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message?.type === "shengjian-launch-attempt") {
-    // 唤醒 FoilPage 后立即结束长退避并每秒探测 /health，本地服务一就绪就立刻连回
+    // 唤醒 FoilPage 后立即结束长退避并每 600ms 探测 /health，本地服务一就绪就立刻连回
     // WebSocket 并冲刷队列；同时保留 20s 启动失败兜底提示定时器。
     let probeDone = false;
     reconnectDesktopNow({ flush: true });
     const probeReconnect = (attempt = 0) => {
-      if (probeDone || attempt >= 18) return;
+      if (probeDone || attempt >= 35) return;
       const timer = setTimeout(async () => {
         if (probeDone) return;
         if (desktopConnectionState === "online") {
@@ -2162,7 +2337,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           return;
         } catch { /* 仍在启动中 */ }
         probeReconnect(attempt + 1);
-      }, 1000);
+      }, 600);
       timer?.unref?.();
     };
     probeReconnect(0);
@@ -2189,7 +2364,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message?.type === "shengjian-check-existing") {
-    void checkExistingDownloads(String(message.url || ""), String(message.action || ""))
+    void checkExistingDownloads(String(message.url || ""), String(message.action || ""), message.quality)
       .then(result => sendResponse(result))
       .catch(() => sendResponse({ ok: false }));
     return true;

@@ -1,0 +1,65 @@
+/* Copyright (c) 2026 Ansel
+ * SPDX-License-Identifier: MPL-2.0 */
+.reader-body .replay-cue {
+  cursor: pointer;
+  user-select: text;
+  border-radius: .18em;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+.reader-body .replay-cue[data-replay-time]::before {
+  content: attr(data-replay-time);
+  display: inline-block;
+  margin-inline: .35em .55em;
+  color: var(--primary);
+  font: 500 .72em/1.6 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  vertical-align: .08em;
+  user-select: none;
+}
+.reader-body .replay-cue:hover,
+.reader-body .replay-cue:focus-visible {
+  background: color-mix(in srgb, var(--primary) 10%, transparent);
+}
+.reader-body :is(.replay-cue, .verify-issue-ts).is-replaying {
+  background: color-mix(in srgb, var(--primary) 19%, transparent);
+  box-shadow: inset 0 -2px var(--primary);
+}
+.reader-body button.verify-issue-ts {
+  border: 0;
+  border-radius: 5px;
+  padding: 2px 7px;
+  font-size: inherit;
+  background: color-mix(in srgb, var(--primary) 9%, transparent);
+  color: var(--primary);
+  cursor: pointer;
+}
+.reader-body button.verify-issue-ts:hover { text-decoration: underline; }
+.transcript-replay[hidden],
+.transcript-replay [hidden] { display: none; }
+.transcript-replay, .replay-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  min-width: 0;
+}
+.transcript-replay {
+  flex: none;
+  padding: 8px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text2);
+  font: 500 12px/1.5 var(--font-ui);
+  overflow-wrap: anywhere;
+}
+.transcript-replay[data-state="playing"] [role="status"],
+.transcript-replay .replay-actions [data-replay-action="again"] { color: var(--primary); }
+.transcript-replay[data-state="error"] [role="status"] { color: var(--danger); }
+.replay-actions { margin-inline-start: auto; gap: 4px; }
+.replay-actions .btn { font-size: inherit; padding: 5px 8px; }
+.replay-range { font-variant-numeric: tabular-nums; color: var(--text); }
+@container library-reader (max-width: 580px) {
+  .transcript-replay { padding: 7px 12px; }
+  .replay-actions { flex-basis: 100%; }
+}

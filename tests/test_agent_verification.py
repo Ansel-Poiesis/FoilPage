@@ -119,20 +119,24 @@ def test_verify_transcript_normalizes_issues_and_enforces_fabrication_floor():
                 "category": "homophone",
                 "timestamp": "00:12",
                 "quote": "电粉肠",
+                "replacement": "淀粉肠",
                 "issue": "疑似同音误听为淀粉肠",
                 "suggestion": "改为「淀粉肠」",
             }
         ],
     }, ensure_ascii=False)
     raw_text = "今天吃了电粉肠，味道还不错。"
-    # Deliberately introduce two fabricated numerals absent from raw_text.
-    final_text = "今天花了 38 元买了 12 根淀粉肠，味道还不错。"
+    # Deliberately introduce two fabricated numerals absent from raw_text while leaving "电粉肠" unfixed.
+    final_text = "今天花了 38 元买了 12 根电粉肠，味道还不错。"
     with mock.patch("engine.agent_client._chat", return_value=fake_reply):
         result = verify_transcript(raw_text, final_text, settings, title="街头小吃")
     assert result.verdict == "warning"
     assert result.score <= 74
     assert any(item["category"] == "fabrication" for item in result.issues)
-    assert any(item["category"] == "homophone" and item["timestamp"] == "00:12" for item in result.issues)
+    assert any(
+        item["category"] == "homophone" and item["timestamp"] == "00:12" and item["replacement"] == "淀粉肠"
+        for item in result.issues
+    )
 
 
 def test_verify_transcript_bridge_persists_report_and_emits_notification(tmp_path):
@@ -252,3 +256,226 @@ def test_verification_defaults_billing_isolation_sampling_and_recovery(tmp_path)
         ]
     }
     assert "严格使用条列式输出" in _resolve_style_prompt(custom_settings, "custom:p1")
+
+
+def test_verify_transcript_filters_already_fixed_raw_homophones_and_upgrades_verdict():
+    settings = {"agent_billing_mode": "byok", "agent_api_key": "sk-test", "agent_model": "deepseek-flash"}
+    raw_text = "清扫落页的时候顺手买了电粉肠。"
+    final_text = "# 街头见闻\n\n清扫落叶的时候顺手买了淀粉肠。\n"
+
+    # Case 1: Model erroneously flags raw-ASR homophones that final_text already fixed.
+    all_fixed_reply = json.dumps({
+        "verdict": "warning",
+        "score": 82,
+        "summary": "原始转写存在 2 处同音错词。",
+        "issues": [
+            {
+                "severity": "medium",
+                "category": "homophone",
+                "timestamp": "00:02",
+                "quote": "落页",
+                "replacement": "落叶",
+                "issue": "原转写同音错字，应为落叶",
+                "suggestion": "改为「落叶」",
+            },
+            {
+                "severity": "low",
+                "category": "homophone",
+                "timestamp": "00:06",
+                "quote": "电粉肠",
+                "replacement": "淀粉肠",
+                "issue": "整理稿已改为「淀粉肠」",
+                "suggestion": "保留整理稿修正",
+            },
+        ],
+    }, ensure_ascii=False)
+    with mock.patch("engine.agent_client._chat", return_value=all_fixed_reply):
+        res = verify_transcript(raw_text, final_text, settings, title="街头见闻")
+    assert res.verdict == "pass"
+    assert res.score >= 90
+    assert res.issues == ()
+    assert res.prompt_version == "verify-v2"
+
+    # Case 2: Mixed issues — drop fixed raw error, keep unfixed final error and mistranslation warning.
+    final_with_bug = "# 街头见闻\n\n清扫落叶的时候顺手买了直直木，不是淀粉肠。\n"
+    mixed_reply = json.dumps({
+        "verdict": "warning",
+        "score": 76,
+        "summary": "发现 3 处问题。",
+        "issues": [
+            {
+                "severity": "low",
+                "category": "homophone",
+                "timestamp": "00:02",
+                "quote": "落页",
+                "replacement": "落叶",
+                "issue": "原转写误听为落页",
+                "suggestion": "改为「落叶」",
+            },
+            {
+                "severity": "medium",
+                "category": "homophone",
+                "timestamp": "00:08",
+                "quote": "直直木",
+                "replacement": "植脂末",
+                "issue": "整理稿中仍保留疑似同音错词直直木",
+                "suggestion": "改为「植脂末」",
+            },
+            {
+                "severity": "high",
+                "category": "homophone",
+                "timestamp": "00:09",
+                "quote": "电粉肠",
+                "replacement": "",
+                "issue": "整理稿误改为相反表述",
+                "suggestion": "对照原音频核对",
+            },
+        ],
+    }, ensure_ascii=False)
+    with mock.patch("engine.agent_client._chat", return_value=mixed_reply):
+        mixed = verify_transcript(raw_text, final_with_bug, settings, title="街头见闻")
+    assert mixed.verdict == "warning"
+    assert len(mixed.issues) == 2
+    assert mixed.issues[0]["quote"] == "直直木" and mixed.issues[0]["replacement"] == "植脂末"
+    assert "误改" in mixed.issues[1]["issue"]
+
+
+def test_byok_deepseek_flash_enables_subtitle_vision_automatically():
+    from engine.agent_client import _vision_capable
+
+    assert _vision_capable({
+        "agent_billing_mode": "byok",
+        "agent_provider": "deepseek",
+        "agent_model": "deepseek-flash",
+        "agent_vision_model": "",
+    }) is True
+    assert _vision_capable({
+        "agent_billing_mode": "byok",
+        "agent_provider": "deepseek",
+        "agent_model": "DeepSeek-Flash",
+        "agent_vision_model": "",
+    }) is True
+    assert _vision_capable({
+        "agent_billing_mode": "byok",
+        "agent_provider": "deepseek",
+        "agent_model": "deepseek-chat",
+        "agent_vision_model": "",
+    }) is False
+
+
+def test_resolve_verify_issue_apply_dismiss_and_strip_doubt_section(tmp_path):
+    _store, controller, bridge, job_id, _raw_path, final_path, _notifier, _beeper = _make_done_job(tmp_path)
+    try:
+        final_path.write_text(
+            "# 示例\n\n今天买了电粉肠，又聊了直直木的问题。\n\n## 存疑\n\n"
+            "- 「？」电粉肠 [00:03]（推测：淀粉肠）\n"
+            "- 「？」直直木 [00:08]（推测：植脂末）\n",
+            encoding="utf-8",
+        )
+        manifest = controller.queue.get_manifest(job_id)
+        manifest.update({
+            "verify_status": "done",
+            "verify_verdict": "warning",
+            "verify_score": 78,
+            "verify_summary": "发现 2 处同音错词。",
+            "verify_issues": [
+                {
+                    "severity": "medium",
+                    "category": "homophone",
+                    "timestamp": "00:03",
+                    "quote": "电粉肠",
+                    "replacement": "淀粉肠",
+                    "issue": "疑似同音错词",
+                    "suggestion": "改为「淀粉肠」",
+                },
+                {
+                    "severity": "low",
+                    "category": "homophone",
+                    "timestamp": "00:08",
+                    "quote": "直直木",
+                    "replacement": "植脂末",
+                    "issue": "疑似同音错词",
+                    "suggestion": "改为「植脂末」",
+                },
+            ],
+        })
+        controller.queue.replace_manifest(manifest)
+
+        reader = bridge.get_reader(f"job:{job_id}", tab="final")
+        assert reader["has_doubt_section"] is True
+
+        # 1) Apply first replacement: replaces body text, prunes matching doubt bullet, keeps remaining doubt.
+        applied = bridge.resolve_verify_issue(f"job:{job_id}", 0, "apply")
+        assert applied["ok"] is True
+        assert applied["replaced_count"] == 1
+        assert applied["issue_count"] == 1
+        assert applied["has_doubt_section"] is True
+        disk_text = final_path.read_text(encoding="utf-8")
+        assert "今天买了淀粉肠，又聊了直直木的问题。" in disk_text
+        assert "电粉肠" not in disk_text
+        assert "- 「？」直直木 [00:08]（推测：植脂末）" in disk_text
+
+        # 2) Dismiss remaining issue: clears issue list and upgrades verdict to pass.
+        dismissed = bridge.resolve_verify_issue(f"job:{job_id}", 0, "dismiss")
+        assert dismissed["ok"] is True
+        assert dismissed["verify_verdict"] == "pass"
+        assert dismissed["verify_score"] >= 95
+        assert dismissed["verify_issues"] == []
+
+        # 3) Strip trailing ## 存疑 section cleanly without modifying prose.
+        stripped = bridge.strip_doubt_section(f"job:{job_id}")
+        assert stripped["ok"] is True and stripped["removed"] is True
+        assert stripped["has_doubt_section"] is False
+        clean_disk = final_path.read_text(encoding="utf-8")
+        assert "今天买了淀粉肠，又聊了直直木的问题。" in clean_disk
+        assert "## 存疑" not in clean_disk
+
+        # 4) Repeating strip when no doubt section exists is an idempotent no-op.
+        again = bridge.strip_doubt_section(f"job:{job_id}")
+        assert again["ok"] is True and again["removed"] is False
+
+        # 5) Applying a quote absent from body fails cleanly with quote_not_found.
+        manifest2 = controller.queue.get_manifest(job_id)
+        manifest2.update({
+            "verify_verdict": "warning",
+            "verify_issues": [{
+                "severity": "medium", "category": "homophone", "timestamp": "",
+                "quote": "不存在的词", "replacement": "目标词", "issue": "错词", "suggestion": "",
+            }],
+        })
+        controller.queue.replace_manifest(manifest2)
+        missing = bridge.resolve_verify_issue(f"job:{job_id}", 0, "apply")
+        assert missing["ok"] is False and missing.get("code") == "quote_not_found"
+
+        # 6) Dismiss all clears everything and upgrades to pass.
+        cleared = bridge.resolve_verify_issue(f"job:{job_id}", -1, "dismiss_all")
+        assert cleared["ok"] is True and cleared["verify_verdict"] == "pass" and cleared["issue_count"] == 0
+    finally:
+        bridge.close_postprocessing()
+        controller.close()
+
+
+def test_record_document_open_persists_without_bumping_updated_at(tmp_path):
+    _store, controller, bridge, job_id, _raw_path, _final_path, _notifier, _beeper = _make_done_job(tmp_path)
+    try:
+        before_updated = controller.queue.get_job(job_id)["updated_at"]
+        docs0 = bridge.get_documents()
+        assert docs0[0]["open_count"] == 0
+
+        for expected in (1, 2, 3):
+            res = bridge.record_document_open(f"job:{job_id}")
+            assert res == {"ok": True, "task_id": f"job:{job_id}", "open_count": expected}
+
+        # Opening a doc must NOT bump jobs.updated_at (would disrupt "最近更新" sort).
+        assert controller.queue.get_job(job_id)["updated_at"] == before_updated
+        assert bridge.get_documents()[0]["open_count"] == 3
+
+        # Preserved across manifest metadata updates (e.g. verification).
+        manifest = controller.queue.get_manifest(job_id)
+        assert manifest["open_count"] == 3
+        manifest["verify_summary"] = "ok"
+        controller.queue.replace_manifest(manifest)
+        assert bridge.get_documents()[0]["open_count"] == 3
+    finally:
+        bridge.close_postprocessing()
+        controller.close()

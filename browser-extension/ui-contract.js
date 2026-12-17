@@ -44,6 +44,7 @@
     douyin_verification_required: "verification",
     media_forbidden: "permission",
     agent_proxy_unsupported: "configuration",
+    local_api_port_conflict: "configuration",
     local_api_http_error: "http",
   });
 

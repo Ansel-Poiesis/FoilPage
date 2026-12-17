@@ -9,7 +9,7 @@ import types
 import pytest
 
 from app.controller import AppController
-from app.download_coordinator import DownloadCoordinator
+from app.download_coordinator import DownloadCoordinator, DownloadStateError
 from engine.downloader import DownloadAdapterError, DownloadCancelled, YtDlpAdapter
 from engine.settings import SettingsStore
 from app.task_notifications import TaskNotifications
@@ -171,6 +171,55 @@ def test_browser_completion_uses_latest_transcription_intent_and_ignores_late_fa
     assert repeated == imported
     assert len(coordinator.store.list()) == 1
     assert len(coordinator.controller.queue.list_jobs()) == 1
+
+
+def test_rejected_capture_gets_one_fresh_local_pool_with_original_transcription(coordinator, monkeypatch):
+    tried = []
+
+    def direct(url, directory, **kwargs):
+        tried.append(url)
+        if url == FIRST:
+            return failed_direct()
+        assert not kwargs.get("session_cookies")
+        result = directory / "fresh.mp4"
+        result.write_bytes(b"fixture" * 100)
+        return result
+
+    monkeypatch.setattr("app.download_coordinator.download_direct_media", direct)
+    task = coordinator.submit(PAGE, media_url=FIRST, options={
+        "browser_fallback": True, "transcribe_after_download": True, "client_request_id": "fixture-reconnect-1",
+    })
+    coordinator._run_one(coordinator.store.claim_next())
+    pending = coordinator.get(task["id"])
+    assert public_download_job(pending)["error"]["diagnostic"]["can_refresh_media"]
+    for invalid in ([FIRST], [PLAY], ["https://example.invalid/media.mp4"], [SECOND] * 9, []):
+        with pytest.raises(DownloadAdapterError):
+            coordinator.continue_fallback(task["id"], stage="refresh", media_candidates=invalid)
+    resumed = coordinator.continue_fallback(task["id"], stage="refresh", media_candidates=[FIRST, SECOND])
+    assert resumed["id"] == task["id"] and resumed["status"] == "received"
+    assert resumed["options"]["mode"] == "local" and "browser_download" not in resumed
+    coordinator._run_one(coordinator.store.claim_next())
+    final = coordinator.get(task["id"])
+    assert final["status"] == "queued" and final["job_id"]
+    assert len(coordinator.controller.queue.list_jobs()) == len(coordinator.store.list()) == 1
+    assert tried == [FIRST, SECOND]
+    assert "signature=" not in str(final)
+    assert not coordinator._transient_media_hints_for(task["id"])
+
+
+def test_second_rejection_cannot_refresh_again_or_replay_either_url(coordinator, monkeypatch):
+    monkeypatch.setattr("app.download_coordinator.download_direct_media", failed_direct)
+    task = coordinator.submit(PAGE, media_url=FIRST, options={"browser_fallback": True})
+    coordinator._run_one(coordinator.store.claim_next())
+    coordinator.continue_fallback(task["id"], stage="refresh", media_candidates=[SECOND])
+    coordinator._run_one(coordinator.store.claim_next())
+    pending = coordinator.get(task["id"])
+    assert not pending["error"]["diagnostic"].get("can_refresh_media")
+    with pytest.raises(DownloadStateError):
+        coordinator.continue_fallback(task["id"], stage="refresh", media_candidates=[SECOND])
+    handoff = coordinator.continue_fallback(task["id"], stage="browser", media_candidates=[FIRST, SECOND, PLAY])
+    assert handoff["browser_download"]["download_url"] == PLAY
+    assert handoff["id"] == task["id"]
 
 
 def test_all_channels_continue_one_task_without_intermediate_notification(coordinator, monkeypatch):

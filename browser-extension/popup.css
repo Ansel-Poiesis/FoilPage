@@ -271,6 +271,8 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   box-shadow: 0 3px 10px rgb(13 43 33 / 13%);
 }
 .page-panel:not(.is-idle) .page-desc { color: #f5fff9; font-size: 15px; }
+#pageLibrary:empty { display: none; }
+#pageLibrary:not(:empty) { margin: 5px 0 1px -6px; }
 .page-panel .page-platform {
   color: #bdeed4;
   background: transparent;

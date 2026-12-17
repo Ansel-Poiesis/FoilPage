@@ -31,6 +31,7 @@ window.Setup = (() => {
     { value: 'base', label: 'base（轻量档，约 145 MB）' },
     { value: 'small', label: 'small（均衡档，约 488 MB）' },
     { value: 'medium', label: 'medium（进阶档，约 1.5 GB）' },
+    { value: 'large-v3-turbo', label: 'large-v3-turbo（高速旗舰档，约 1.6 GB）' },
     { value: 'large-v3', label: 'large-v3（旗舰档，约 3 GB）' },
   ];
 
@@ -585,7 +586,7 @@ window.Setup = (() => {
     const line = el('div', 'model-guide', '本机推荐 ' + rec.name + '（' + rec.tier_label + '档，' + (model ? model.size_label : '') + '）');
     const download = el('button', 'btn primary small', '下载推荐模型');
     download.id = 'setupDownloadRec';
-    download.onclick = () => (rec.name === 'medium' || rec.name === 'large-v3')
+    download.onclick = () => (rec.name === 'medium' || rec.name === 'large-v3-turbo' || rec.name === 'large-v3')
       ? confirmBigDownload(rec.name)
       : startDownload(rec.name);
     const wrap = el('div', 'setup-rec');
@@ -652,7 +653,7 @@ window.Setup = (() => {
         pill.dataset.state = 'idle';
         pill.disabled = modelProtected();
         pill.innerHTML = `<span class="thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12"/><path d="m6 12 6 6 6-6"/><path d="M5 20h14"/></svg></span><span class="label">下载</span>`;
-        pill.onclick = (t.name === 'medium' || t.name === 'large-v3')
+        pill.onclick = (t.name === 'medium' || t.name === 'large-v3-turbo' || t.name === 'large-v3')
           ? () => confirmBigDownload(t.name)
           : () => startDownload(t.name);
         act.append(pill);

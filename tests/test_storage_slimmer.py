@@ -391,6 +391,33 @@ def test_list_cleanup_candidates_filters_and_protects_external_and_active(env, t
     assert docs["items"][0]["video_size_bytes"] == 10000
 
 
+def test_workbench_acts_only_on_confirmed_rows_and_counts_merged_failures_once(env, tmp_path):
+    controller, bridge, _ = env
+    original = tmp_path / "original.mp4"
+    original.write_bytes(b"input")
+    done, hidden = [_make_job(controller, original, status="done", with_text=True) for _ in range(2)]
+    failed, other = [_make_job(controller, original, status="failed", with_text=False) for _ in range(2)]
+    linked, standalone = [controller.downloads.create(
+        f"https://www.bilibili.com/video/BV{uuid.uuid4().hex[:8]}", "sample", "bilibili", {}
+    )["id"] for _ in range(2)]
+    for task_id in (linked, standalone):
+        controller.downloads.transition(task_id, "resolving")
+    controller.downloads.transition(linked, "failed", job_id=failed)
+    controller.downloads.transition(standalone, "failed")
+    assert bridge.clear_completed([])["removed"] == 0
+    assert bridge.clean_failed_tasks([])["removed"] == 0
+    assert bridge.clear_completed(["job:" + done, "job:" + failed])["removed"] == 1
+    assert controller.queue.get_job(done)["archived"]
+    assert not controller.queue.get_job(hidden)["archived"]
+    result = bridge.clean_failed_tasks(["job:" + failed, "job:" + hidden])
+    assert result["removed_visible"] == 1 and result["removed"] == 2
+    assert controller.downloads.get(linked) is None and controller.queue.get_job(failed) is None
+    assert controller.queue.get_job(other) and controller.queue.get_job(hidden)
+    assert controller.downloads.get(standalone)
+    assert bridge.clean_failed_tasks(["dl:" + standalone])["removed_visible"] == 1
+    assert controller.queue.get_job(other) and original.is_file()
+
+
 def test_delete_task_videos_only_and_clean_helpers(env, tmp_path):
     controller, bridge, _ = env
     managed = _make_managed_video(controller, "managed.mp4", content=b"m" * 4096, transcribed=True)

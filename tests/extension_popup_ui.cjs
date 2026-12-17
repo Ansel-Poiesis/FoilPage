@@ -33,6 +33,7 @@ async function openPopup(browser, options = {}) {
       statusReads:0,
       cancelIds:[],
       submissions:[],
+      opened:[],
       connection:options.connection || 'online',
       statusFailure:false,
       cancelFailure:true,
@@ -63,7 +64,9 @@ async function openPopup(browser, options = {}) {
             if (fixture.cancelFailure) reply = {ok:false,message:'暂时无法取消，请稍后重试'};
             else {task.status = 'cancelled'; reply = {ok:true,job:structuredClone(task)};}
           }
-          if (message.type === 'shengjian-check-existing') reply = {ok:true,done:Boolean(options.downloaded)};
+          if (message.type === 'shengjian-library-status') reply = {ok:true,...options.existing};
+          if (message.type === 'shengjian-open-existing') fixture.opened.push([message.url,message.destination]);
+          if (message.type === 'shengjian-check-existing') reply = {ok:true,done:Boolean(options.downloaded),document:options.existing?.document};
           if (message.type === 'shengjian-page-submit') {
             fixture.submissions.push(message);
             reply = fixture.connection === 'offline' ? {ok:true,job:{queued:true}} : {ok:true,job:{}};
@@ -159,6 +162,24 @@ async function captureOnline(browser, theme, width = 360, label = '') {
     }
     assert.deepEqual(pageErrors,[]);
     return bounds;
+  } finally { await page.close(); }
+}
+
+async function exerciseLibrary(browser) {
+  const {page,pageErrors} = await openPopup(browser,{width:360,theme:'dark',existing:{audio:true,document:true}});
+  try {
+    const links = page.locator('#pageLibrary');
+    await links.getByRole('button',{name:/已有音频/}).click();
+    await links.getByRole('button',{name:/打开文稿/}).click();
+    assert.deepEqual(await page.evaluate(()=>fixture.opened),[[video.url,'download'],[video.url,'document']]);
+    await page.locator('#pageTranscribe').click();
+    await page.locator('#pageState').getByText(/已有文稿/).waitFor();
+    assert.equal(await page.evaluate(()=>fixture.submissions.length),0);
+    await capture(page,'existing-audio-document');
+    await page.locator('#pageDownload').click();
+    await page.waitForFunction(()=>fixture.submissions.length===1);
+    assert.equal(await page.evaluate(()=>fixture.submissions[0].transcribe),false);
+    assert.deepEqual(pageErrors,[]);
   } finally { await page.close(); }
 }
 
@@ -408,6 +429,7 @@ async function main() {
       optimal[theme] = await captureOnline(browser, theme, 448, `online-448-${theme}`);
     }
     await verifyPageTargets(browser);
+    await exerciseLibrary(browser);
     const jobs = await exerciseJobs(browser);
     await exerciseRecovery(browser);
     const unsupported = await captureUnsupported(browser);

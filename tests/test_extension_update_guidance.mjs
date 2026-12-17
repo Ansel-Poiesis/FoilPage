@@ -82,7 +82,8 @@ async function openPopup(options = {}, theme = 'light', width = 360) {
           return options.reloadReply || {ok:true, reloading:true};
         }
         return {ok:true,tasks:[]};
-      }, reload:() => __extensionActions.push(['reload'])},
+      }, reload:() => __extensionActions.push(['reload']),
+      onMessage:{addListener(listener) { window.__popupMessage = listener; }}},
       storage:{local:{get:async key => {
         if (key === 'localApiToken') return {localApiToken:'fixture-only'};
         if (options.storageThrows) throw new Error('fixture storage unavailable');
@@ -271,6 +272,21 @@ test('popup update advice fits the 360 pixel popup in both schemes and keeps act
       assert.deepEqual(page.errors, []);
     } finally {await page.close();}
   }
+});
+
+test('a deferred same-version reload leaves the existing popup usable after acknowledgement', async () => {
+  const page = await openPopup({storedRevision:'rev1111111111111', healthRevision:'rev2222222222222'});
+  try {
+    const button = page.locator('#reloadExtension');
+    await button.click();
+    await page.waitForFunction(() => document.getElementById('versionNoteText').textContent.includes('正在重载'));
+    await page.evaluate(() => __popupMessage({type:'shengjian-reload-deferred'}));
+    assert.match(await page.locator('#versionNoteText').textContent(), /暂缓.*空闲时重试/);
+    assert.equal(await button.getAttribute('aria-disabled'), null);
+    assert.equal(await button.textContent(), '立即重载');
+    assert.equal(await page.locator('#pageDownload').isVisible(), true);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
 });
 
 test('popup offers one-click reload when update is pending and respects busy refusal', async () => {

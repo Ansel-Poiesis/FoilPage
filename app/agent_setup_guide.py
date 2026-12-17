@@ -18,7 +18,7 @@ from engine.settings import AGENT_PROVIDER_PRESETS, default_logs_dir
 _IDENTIFIER = re.compile(r"[\w./:-]{1,100}\Z")
 _SECRET_LIKE = re.compile(r"(?:\b(?:sk-|Bearer\s)|(?:token|api[_-]?key|cookie|secret)(?:=|:))", re.I)
 _ENUM_FIELDS = {
-    "whisper_model": {"tiny", "base", "small", "medium", "large-v3"},
+    "whisper_model": {"tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"},
     "device": {"cpu", "cuda"},
     "agent_billing_mode": {"byok", "hosted"},
     "agent_provider": set(AGENT_PROVIDER_PRESETS),

@@ -47,7 +47,8 @@ async function harness(options = {}) {
   }
   const runtime = {
     getManifest: () => ({ version: options.mine || RUNNING_VERSION }),
-    reload() { reloads.push(now); },
+    reload() { options.beforeReload?.(); reloads.push(now); },
+    async sendMessage(message) { sent.push(message); },
     lastError: null,
     onMessage: event(), onStartup: event(), onInstalled: event(),
     async getContexts() {
@@ -148,7 +149,7 @@ async function harness(options = {}) {
   let source = await readFile(new URL('../browser-extension/background.js', import.meta.url), 'utf8');
   source = source.replace(/^import .*;\r?\n/gm, '');
   vm.runInNewContext(contractSource, context);
-  vm.runInNewContext(source + '\nglobalThis.fixture = { selfUpdateCheck, withExtensionOperation, localTaskWatchers, inFlightBrowserDownloads, desktopRequestsInFlight, fallbacksInFlight, scheduleRecaptureRetry, handleManualReloadExtension, reinjectSupportedVideoTabs };', context);
+  vm.runInNewContext(source + '\nglobalThis.fixture = { selfUpdateCheck, withExtensionOperation, watchLocalTask, localTaskWatchers, inFlightBrowserDownloads, desktopRequestsInFlight, fallbacksInFlight, handleManualReloadExtension, reinjectSupportedVideoTabs };', context);
   await settle();
   return {
     ...context.fixture, saved, requests, healthCalls, reloads, alarms, timers, sent, scriptingCalls,
@@ -471,6 +472,34 @@ test('a changed content revision reloads without a version bump', async () => {
   assert.equal(fixture.saved.shengjianExtensionRevision, REVISION_B);
 });
 
+test('a refused same-version reload restores the revision and debounce, then retries', async () => {
+  let attempts = 0;
+  const original = { shengjianExtensionRevision: REVISION_A, shengjianSelfReloadAt: START_TIME - 90_000 };
+  const fixture = await harness({
+    healthRevision: REVISION_B, saved: original,
+    beforeReload() { if (++attempts === 1) throw new Error('reload refused'); },
+  });
+  assert.equal(attempts, 1);
+  assert.equal(fixture.reloads.length, 0);
+  assert.equal(fixture.saved.shengjianExtensionRevision, original.shengjianExtensionRevision);
+  assert.equal(fixture.saved.shengjianSelfReloadAt, original.shengjianSelfReloadAt);
+  fixture.advance(30_000);
+  await fixture.message();
+  assert.equal(fixture.reloads.length, 1);
+  assert.equal(fixture.saved.shengjianExtensionRevision, REVISION_B);
+});
+
+test('a version and revision change together cannot trigger two reloads from a stale directory', async () => {
+  const first = await harness({ latest: NEXT_VERSION, healthRevision: REVISION_A });
+  assert.equal(first.reloads.length, 1);
+  const stale = await harness({ latest: NEXT_VERSION, healthRevision: REVISION_A,
+    now: START_TIME + 120_000, saved: first.saved });
+  assert.equal(stale.reloads.length, 0);
+  stale.setHealthRevision(REVISION_B);
+  await stale.wsOpen();
+  assert.equal(stale.reloads.length, 1, 'a distinct patch remains eligible');
+});
+
 test('an empty revision keeps the legacy version-only behavior', async () => {
   const fixture = await harness({ latest: NEXT_VERSION, healthRevision: '' });
   assert.equal(fixture.reloads.length, 1);
@@ -487,38 +516,18 @@ test('revision reload defers while the popup is open and retries after it closes
   assert.equal(fixture.saved.shengjianExtensionRevision, REVISION_A);
 });
 
-// 先生 2026-11-18 22:34 实测：MV3 SW 的 30s setTimeout 随 SW 挂起被杀，
-// 自动重试从未触发——改为 chrome.alarms 一次性闹钟，闹钟触发后向仍在
-// 显示该视频的标签派发重捕获重试。
-test('terminal douyin failure retries via a chrome.alarm, not a SW timer', async () => {
-  const RECAPTURE_VIDEO = '1234567890123456';
+test('failed jobs never reload a user tab or silently submit another download', async () => {
+  const source = await readFile(new URL('../browser-extension/content.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /location\.reload\(|shengjianRecaptureIntent/);
   const fixture = await harness({
-    douyinTab: RECAPTURE_VIDEO,
-    requestHandler: (path) => {
-      if (path.startsWith('/v1/downloads/')) {
-        return { job: { id: TASK_ID, status: 'failed',
-          url: `https://www.douyin.com/video/${RECAPTURE_VIDEO}`, options: {} } };
-      }
-      if (path === '/v1/downloads?limit=6') return { jobs: [] };
-      return { ok: true };
-    },
+    requestHandler: path => path.startsWith('/v1/downloads/')
+      ? { job: { id: TASK_ID, url: "https://www.douyin.com/video/1234567890123456",
+          status: "failed", error: { code: "douyin_verification_required" } } } : { jobs: [] },
   });
-  fixture.scheduleRecaptureRetry({
-    id: TASK_ID, url: `https://www.douyin.com/video/${RECAPTURE_VIDEO}`,
-    error: { code: 'douyin_verification_required' }, options: {},
-  });
-  const alarm = fixture.alarms.find(entry => entry.name.startsWith('shengjianRecaptureRetry-'));
-  assert.ok(alarm, '重试必须排程为闹钟');
-  assert.ok(alarm.schedule.delayInMinutes >= 0.5, '退避至少 0.5 分钟');
-  await fixture.fireAlarm(alarm.name);
-  const retryMessage = fixture.sent.find(entry => entry.type === 'shengjian-recapture-retry');
-  assert.ok(retryMessage, '闹钟触发后必须派发重捕获重试');
-  assert.equal(retryMessage.videoId, RECAPTURE_VIDEO);
-  assert.equal(retryMessage.taskId, TASK_ID);
-  // 每任务一次：再次排程被持久旗标/内存集合挡住。
-  fixture.scheduleRecaptureRetry({ id: TASK_ID, url: `https://www.douyin.com/video/${RECAPTURE_VIDEO}`,
-    error: { code: 'douyin_verification_required' }, options: {} });
-  assert.equal(fixture.alarms.filter(entry => entry.name.startsWith('shengjianRecaptureRetry-')).length, 1);
+  fixture.watchLocalTask({ id: TASK_ID, status: "downloading" });
+  await settle();
+  assert.equal(fixture.localTaskWatchers.size, 0);
+  assert.ok(!fixture.alarms.some(entry => entry.name.startsWith('shengjianRecaptureRetry-')));
 });
 
 // ---------------------------------------------------------------------------
@@ -568,9 +577,51 @@ test('manual reload message reloads when idle even with popup open, and refuses 
   assert.equal(fixture.saved.shengjianExtensionRevision, REVISION_A);
   const reloadTimer = [...fixture.timers.values()].find((t) => t.delay === 80);
   assert.ok(reloadTimer, 'reload must be scheduled right after sendResponse');
-  reloadTimer.callback();
+  await reloadTimer.callback();
   assert.equal(fixture.reloads.length, 1);
+  assert.equal(fixture.sent.some(message => message.type === 'shengjian-reload-deferred'), false);
 });
+
+test('manual reload aborts and restores all markers if a transfer starts during storage write', async () => {
+  const original = {
+    shengjianExtensionRevision: REVISION_A, shengjianSelfReloadAt: START_TIME - 120_000,
+    shengjianSelfReloadTarget: { from: '0.13.0', to: RUNNING_VERSION },
+  };
+  const fixture = await harness({ popupOpen: true, saved: original });
+  fixture.setWriteHandler(async data => {
+    if (data.shengjianExtensionRevision === REVISION_B) fixture.inFlightBrowserDownloads.set(7, { taskId: TASK_ID });
+  });
+  const reply = await fixture.sendMessage({ type: 'shengjian-reload-extension', latest: NEXT_VERSION, revision: REVISION_B });
+  assert.equal(reply.busy, true);
+  assert.equal(fixture.reloads.length, 0);
+  assert.equal([...fixture.timers.values()].some(timer => timer.delay === 80), false);
+  for (const key of Object.keys(original)) assert.deepEqual(fixture.saved[key], original[key]);
+});
+
+for (const reason of ['watcher', 'persistent import', 'completed operation', 'runtime refusal']) {
+  test(`manual reload stays retryable when the 80 ms acknowledgement window races a ${reason}`, async () => {
+    const fixture = await harness({
+      popupOpen: true, healthRevision: REVISION_B, saved: { shengjianExtensionRevision: REVISION_A },
+      beforeReload() { if (reason === 'runtime refusal') throw new Error('reload refused'); },
+    });
+    const reply = await fixture.sendMessage({ type: 'shengjian-reload-extension', latest: RUNNING_VERSION, revision: REVISION_B });
+    assert.equal(reply.ok, true);
+    if (reason === 'watcher') fixture.localTaskWatchers.set(TASK_ID, {status: 'downloading'});
+    if (reason === 'persistent import') fixture.saved.shengjianPendingImports = [{ taskId: TASK_ID, queuedAt: START_TIME }];
+    if (reason === 'completed operation') await fixture.withExtensionOperation(async () => {});
+    await [...fixture.timers.values()].find(timer => timer.delay === 80).callback();
+    assert.equal(fixture.reloads.length, 0);
+    assert.equal(fixture.sent.filter(message => message.type === 'shengjian-reload-deferred').length, 1);
+    assert.equal(fixture.saved.shengjianExtensionRevision, REVISION_A);
+    if (reason === 'persistent import') assert.equal(fixture.saved.shengjianPendingImports[0].taskId, TASK_ID);
+    fixture.saved.shengjianPendingImports = [];
+    fixture.localTaskWatchers.clear();
+    fixture.setPopup(false);
+    fixture.advance(30_000);
+    await fixture.message();
+    assert.equal(fixture.reloads.length, reason === 'runtime refusal' ? 0 : 1);
+  });
+}
 
 test('onInstalled update re-injects isolated scripts into open video tabs only and never MAIN world', async () => {
   const fixture = await harness({

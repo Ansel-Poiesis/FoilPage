@@ -1,0 +1,40 @@
+/* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
+.lib-query {
+  display: flex; align-items: center; min-width: 0; gap: 7px; padding: 0 6px 0 11px;
+  border-radius: 11px; box-shadow: var(--neo-inset-soft); background: var(--bg);
+  color: var(--muted); border: 1px solid var(--border);
+}
+.lib-query:focus-within { outline: 2px solid var(--primary); outline-offset: 1px; }
+.lib-query > svg {
+  width: 16px; height: 16px; flex-shrink: 0;
+  stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; fill: none;
+}
+.lib-query #libSearch {
+  flex: 1; min-width: 0; width: 100%; min-height: 36px; padding: 5px 0;
+  border: 0; outline: 0; background: transparent; box-shadow: none; color: var(--text);
+  font: 13px/1.5 var(--font-ui);
+}
+#libSearch::placeholder { color: var(--muted); opacity: 1; }
+#libSearch::-webkit-search-cancel-button { display: none; }
+.lib-query .icon-btn, .reader-matches .icon-btn {
+  box-shadow: none; background: transparent; border: none; color: var(--muted);
+  width: 26px; height: 26px; padding: 4px; flex: none;
+}
+.lib-query .icon-btn:hover, .reader-matches .icon-btn:hover { color: var(--primary); background: var(--primary-dim); }
+.lib-query .icon-btn[hidden], .reader-matches[hidden], .is-selecting .reader-matches { display: none; }
+.doc-hit {
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere; white-space: normal; margin: 5px 0; color: var(--muted);
+  font-size: 12.5px; line-height: 1.65; font-weight: 400;
+}
+.doc-hit-source { color: var(--primary); font-weight: 600; margin-inline-end: 6px; font-size: 12px; }
+.doc-hit mark { background: #f5d887; color: #3c2d0c; border-radius: 3px; }
+::highlight(foilpage-hit) { background-color: #f5d887; color: #3c2d0c; }
+.reader-matches {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  background: var(--primary-dim); border-bottom: 1px solid var(--border);
+  padding: 5px 12px; color: var(--text); font-size: 12.5px;
+}
+.reader-hit-status { margin-inline-end: auto; font-weight: 550; }
+.reader-matches .icon-btn { font-size: 19px; line-height: 1; }
+.reader-matches .btn { height: auto; min-height: 28px; padding: 3px 7px; font-size: 12px; }

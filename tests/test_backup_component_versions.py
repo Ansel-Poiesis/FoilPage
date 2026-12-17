@@ -70,6 +70,7 @@ def test_restored_version_two_receipts_migrate_when_reopened(tmp_path):
         legacy.write_bytes(contents["library.db"])
         with closing(sqlite3.connect(legacy)) as db, db:
             db.execute("DROP TRIGGER tombstone_deleted_download")
+            db.execute("DROP TABLE download_request_variants")
             db.execute("UPDATE app_schema SET version=2 WHERE component='downloads'")
             db.execute("INSERT INTO download_requests VALUES ('old-receipt', 'old-task')")
             db.execute("INSERT INTO download_request_intents VALUES ('old-receipt', 0)")
@@ -91,3 +92,22 @@ def test_restored_version_two_receipts_migrate_when_reopened(tmp_path):
             reopened.downloads.create("https://example.com/old", "", "generic", {"client_request_id": "old-receipt"})
         assert replay.value.code == "cancelled"
         assert reopened.downloads.list() == []
+
+
+def test_restored_audio_alias_keeps_its_own_receipt_after_backup_and_delete(tmp_path):
+    settings = SettingsStore(base_dir=tmp_path / "data")
+    with closing(AppController(settings)) as controller:
+        store = controller.downloads
+        row = store.create("https://youtu.be/qualtest001", "", "youtube", {"quality": "720p"})
+        store.promote_transcription(row["id"], request_id="audio-alias-0001", variant="audio-only")
+        store.request_cancel(row["id"])
+        archive = tmp_path / "alias.zip"
+        assert export_backup(controller, settings, str(archive))["ok"]
+        store.delete(row["id"])
+        assert import_backup(controller, settings, str(archive))["ok"]
+        store = controller.downloads
+        restored = store.find_by_client_request_id("audio-alias-0001")
+        assert restored["id"] == row["id"]
+        assert store.accepted_variant("audio-alias-0001", restored) == "audio-only"
+        store.delete(row["id"])
+        assert not store._conn.execute("SELECT * FROM download_request_variants").fetchall()

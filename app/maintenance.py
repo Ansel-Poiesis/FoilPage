@@ -20,6 +20,7 @@ from pathlib import Path
 
 
 from engine.settings import SECRET_FIELDS as _SETTINGS_SECRET_FIELDS, default_logs_dir
+from engine.resource_settings import RESOURCE_FIELDS
 from engine.queue_store import SCHEMA_VERSION
 from engine.download_store import DownloadStore
 from app.backup_restore import (
@@ -438,7 +439,11 @@ def export_backup(controller, settings_store, dest_path: str) -> dict:
                     zf.writestr(member, content)
                     manifest["files"][member] = {"size_bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
 
-                write_bytes("settings.json", _sanitize_settings(dict(controller.settings)))
+                # The controller may still be running with pre-restore settings.
+                saved = settings_store.load()
+                snapshot_settings = dict(controller.settings)
+                snapshot_settings.update({key: saved[key] for key in RESOURCE_FIELDS})
+                write_bytes("settings.json", _sanitize_settings(snapshot_settings))
                 write_bytes("library.db", _sqlite_backup_bytes(str(controller.settings["database_path"])))
                 for member, path in sorted(files.items()):
                     before = path.stat()
@@ -468,7 +473,7 @@ def export_backup(controller, settings_store, dest_path: str) -> dict:
 
 def import_backup(controller, settings_store, zip_path: str) -> dict:
     """Serialize the complete restore against application, settings and store writes."""
-    with (controller.media_action_lock, controller._settings_lock, settings_store._lock,
+    with (controller.media_action_lock, controller._settings_lock, settings_store.write_transaction(),
           controller.media._lock, controller.queue._lock, controller.downloads._lock):
         if getattr(controller, "_backup_restore_blocked", False):
             return {"ok": False, "recovery_required": True,
@@ -500,6 +505,10 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
             manifest = _verify_archive(zf)
             _safe_extract(zf, temp_dir)
         settings_raw = json.loads((temp_dir / "settings.json").read_text(encoding="utf-8"))
+        before = settings_store.load()
+        # Legacy archives have no choice to restore for these preferences.
+        for key in RESOURCE_FIELDS:
+            settings_raw.setdefault(key, before[key])
         old_output = Path(str(settings_raw.get("output_dir", ""))).expanduser()
         new_output = Path(str(controller.settings["output_dir"])).expanduser()
         # Restore into this installation, never switch to a path embedded by another machine.
@@ -575,6 +584,9 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
         out_root.mkdir(parents=True, exist_ok=True)
         apply_backup_import(settings_store, db_target, out_root, temp_dir / "library.db",
                             temp_dir / "output", settings_raw)
+        # The import transaction can still roll back after publishing settings.
+        # Record the replacement only after all three stores have committed.
+        settings_store.resource_history.observe(settings_raw, "restore", before=before)
         controller.settings["library_id"] = settings_raw["library_id"]
         return {
             "ok": True,

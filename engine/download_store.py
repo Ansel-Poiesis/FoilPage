@@ -31,7 +31,7 @@ _TRANSITIONS = {
     # A terminally failed browser task can still be completed out-of-band: the
     # original Chrome transfer may auto-resume and finish after every fallback
     # channel was exhausted. Its import resurrects the same task row.
-    "failed": frozenset({"received", "cancelled", "imported"}),
+    "failed": frozenset({"received", "cancelled", "imported", "awaiting_browser"}),
     "cancelled": frozenset({"received"}),
 }
 
@@ -77,6 +77,10 @@ CREATE INDEX IF NOT EXISTS idx_download_requests_download ON download_requests(d
 CREATE TABLE IF NOT EXISTS download_request_intents (
     client_request_id TEXT PRIMARY KEY REFERENCES download_requests(client_request_id) ON DELETE CASCADE,
     transcribe INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS download_request_variants (
+    client_request_id TEXT PRIMARY KEY REFERENCES download_requests(client_request_id) ON DELETE CASCADE,
+    variant TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS cancelled_download_requests (
     client_request_id TEXT PRIMARY KEY
@@ -216,6 +220,7 @@ class DownloadStore:
     ) -> tuple[DownloadJob, bool]:
         """Return the durable task and whether this caller owns its first submission."""
         now = _now()
+        desktop_pending = bool(options.get("desktop_page"))
         item: DownloadJob = {
             "id": uuid.uuid4().hex[:12],
             "url": url,
@@ -225,14 +230,14 @@ class DownloadStore:
             "requested_at": now,
             "updated_at": now,
             "options": options,
-            "status": "received",
+            "status": "awaiting_browser" if desktop_pending else "received",
             "progress": 0.0,
             "bytes_total": None,
             "bytes_done": 0,
             "downloaded_path": None,
             "media_id": None,
             "job_id": None,
-            "error": None,
+            "error": self.desktop_waiting() if desktop_pending else None,
             "cancel_requested": False,
             "attempts": 0,
             "cover_path": None,
@@ -243,7 +248,8 @@ class DownloadStore:
             if request_id:
                 existing = self._begin_request(request_id, bool(options.get("transcribe_after_download")))
                 if existing is not None:
-                    if existing["url"] != url or download_variant(existing["options"]) != download_variant(options):
+                    if (url not in (existing["url"], existing["options"].get("desktop_page"))
+                            or self.accepted_variant(request_id, existing) != download_variant(options)):
                         raise DownloadReceiptError("invalid_client_request_id", "提交凭据与原任务不一致")
                     return existing, False
             self._conn.execute(
@@ -264,6 +270,35 @@ class DownloadStore:
                 self._conn.execute("INSERT INTO download_request_intents VALUES (?,?)",
                                    (request_id, bool(options.get("transcribe_after_download"))))
         return item, True
+
+    @staticmethod
+    def desktop_waiting(attempts: int = 0) -> dict:
+        return {"code": "desktop_pending", "message": "", "retryable": False,
+                "diagnostic": {"dispatch_attempts": attempts}}
+
+    def next_desktop_link(self) -> DownloadJob | None:
+        """The same SQLite row owns the intent before and after browser handoff."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM download_jobs WHERE status='awaiting_browser' AND cancel_requested=0 "
+                "AND json_extract(error, '$.code')='desktop_pending' ORDER BY updated_at,id LIMIT 1"
+            ).fetchone()
+            return self._from_row(row) if row else None
+
+    def dispatch_desktop_link(self, download_id: str, page: str) -> DownloadJob:
+        """Replace a share URL with its public detail page, retaining the original receipt."""
+        with self._lock, self._conn:
+            item = self._from_row(self._require(download_id))
+            error = item.get("error") or {}
+            if (item["status"] != "awaiting_browser" or item.get("cancel_requested")
+                    or error.get("code") != "desktop_pending"):
+                raise DownloadStateError("链接任务已更新")
+            attempts = int(error["diagnostic"]["dispatch_attempts"])
+            self._conn.execute(
+                "UPDATE download_jobs SET url=?, error=?, updated_at=? WHERE id=? AND status='awaiting_browser'",
+                (page, json.dumps(self.desktop_waiting(attempts + 1)), _now(), download_id),
+            )
+            return self._from_row(self._require(download_id))
 
     def get(self, download_id: str) -> DownloadJob | None:
         with self._lock:
@@ -299,6 +334,14 @@ class DownloadStore:
         # Older installations only stored the intent on the task.
         return bool(row["transcribe"]) if row else bool(receipt["options"].get("transcribe_after_download"))
 
+    def accepted_variant(self, request_id: str, receipt: DownloadJob) -> str:
+        """Only cross-variant receipts differ from the target file's format."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT variant FROM download_request_variants WHERE client_request_id=?", (request_id,)
+            ).fetchone()
+        return row["variant"] if row else download_variant(receipt["options"])
+
     def _begin_request(self, request_id: str, transcribe: bool) -> DownloadJob | None:
         # Serialize against cancellation, deletion and other submitters, including
         # those using a different connection to the shared library.
@@ -310,21 +353,23 @@ class DownloadStore:
             raise DownloadReceiptError("invalid_client_request_id", "提交凭据与原任务不一致")
         return existing
 
-    def remember_client_request(self, request_id: str, download_id: str, transcribe: bool) -> None:
+    def remember_client_request(self, request_id: str, download_id: str, transcribe: bool, variant: str = "") -> None:
         if not request_id:
             return
         with self._lock, self._conn:
-            self._bind_request(request_id, download_id, transcribe)
+            self._bind_request(request_id, download_id, transcribe, variant)
 
-    def _bind_request(self, request_id: str, download_id: str, transcribe: bool) -> None:
+    def _bind_request(self, request_id: str, download_id: str, transcribe: bool, variant: str) -> None:
         existing = self._begin_request(request_id, transcribe)
         if existing is not None:
-            if existing["id"] != download_id:
+            if existing["id"] != download_id or (variant and self.accepted_variant(request_id, existing) != variant):
                 raise DownloadReceiptError("invalid_client_request_id", "提交凭据与原任务不一致")
             return
-        self._require(download_id)
+        target = self._from_row(self._require(download_id))
         self._conn.execute("INSERT INTO download_requests VALUES (?,?)", (request_id, download_id))
         self._conn.execute("INSERT INTO download_request_intents VALUES (?,?)", (request_id, transcribe))
+        if variant and variant != download_variant(target["options"]):
+            self._conn.execute("INSERT INTO download_request_variants VALUES (?,?)", (request_id, variant))
 
     def list(self, statuses: Iterable[str] | None = None, *, limit: int | None = 100, url: str | None = None) -> list[DownloadJob]:
         selected = tuple(dict.fromkeys(statuses or ()))
@@ -337,8 +382,8 @@ class DownloadStore:
             conditions.append(f"status IN ({marks})")
             parameters.extend(selected)
         if url is not None:
-            conditions.append("url=?")
-            parameters.append(url)
+            conditions.append("(url=? OR (platform_hint='douyin' AND json_extract(options,'$.desktop_page')=?))")
+            parameters.extend((url, url))
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         if limit is not None:
             parameters.append(max(1, min(int(limit), 500)))
@@ -375,7 +420,11 @@ class DownloadStore:
     def expire_pending_batch(self, cutoff: str, error: dict) -> list[str]:
         # Read-only idle sweep. Recheck eligibility in the write statement
         # because Chrome may have resumed the transfer on another connection.
-        eligible = "status='awaiting_browser' AND julianday(updated_at) < julianday(?)"
+        # Before the first handoff an offline desktop link is a queued intent.
+        # Existing browser transfers still use the configured wait deadline.
+        eligible = ("status='awaiting_browser' AND julianday(updated_at) < julianday(?) "
+                    "AND NOT (coalesce(json_extract(error,'$.code'),'')='desktop_pending' "
+                    "AND coalesce(json_extract(error,'$.diagnostic.dispatch_attempts'),0)=0)")
         with self._lock, self._conn:
             ids = [row[0] for row in self._conn.execute(
                 f"SELECT id FROM download_jobs WHERE {eligible} ORDER BY updated_at,id LIMIT 500", (cutoff,),
@@ -429,7 +478,8 @@ class DownloadStore:
                     raise DownloadClaimBusy(str(exc)) from exc
                 raise
 
-    def transition(self, download_id: str, status: str, **changes: Any) -> DownloadJob:
+    def transition(self, download_id: str, status: str, *, expected_status: str | None = None,
+                   **changes: Any) -> DownloadJob:
         if status not in DOWNLOAD_STATUSES:
             raise DownloadStateError(f"下载状态非法: {status}")
         allowed_fields = {
@@ -442,6 +492,8 @@ class DownloadStore:
             raise DownloadStoreError(f"下载更新字段非法: {sorted(unknown)}")
         with self._lock, self._conn:
             current = self._from_row(self._require(download_id))
+            if expected_status is not None and current["status"] != expected_status:
+                raise DownloadStateError("下载状态已改变")
             if status != current["status"] and status not in _TRANSITIONS[current["status"]]:
                 raise DownloadStateError(f"非法下载状态转换: {current['status']} -> {status}")
             current.update(changes)
@@ -461,11 +513,53 @@ class DownloadStore:
             )
             return current
 
-    def promote_transcription(self, download_id: str, *, request_id: str = "") -> DownloadJob:
+    def resolve_failed_transcription(self, download_id: str, job_id: str, source: str,
+                                     media_id: str, replacement: dict | None, *, expected_hash: str) -> None:
+        """Keep the same file and receipt. Move the link and archive the failed attempt atomically."""
+        from engine.queue_store import QueueStore
+
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            item = self._from_row(self._require(download_id))
+            if (item["status"] not in ("failed", "queued", "transcribing", "done")
+                    or item.get("job_id") != job_id or item.get("media_id") != media_id
+                    or item.get("downloaded_path") != source
+                    or self._conn.execute(
+                        "SELECT 1 FROM jobs WHERE source_path=? AND status IN ('queued','running','retryable')",
+                        (source,),
+                    ).fetchone()):
+                raise DownloadStateError("任务状态已改变，请刷新后重试")
+            changed = self._conn.execute(
+                """UPDATE jobs SET archived=1 WHERE id=? AND status='failed' AND archived=0
+                   AND source_path=? AND COALESCE(raw_path,'')='' AND COALESCE(final_path,'')=''
+                   AND NOT EXISTS (SELECT 1 FROM manifests WHERE job_id=jobs.id)
+                   AND EXISTS (SELECT 1 FROM media WHERE id=? AND source_path=jobs.source_path AND content_sha256=?)""",
+                (job_id, source, media_id, expected_hash),
+            )
+            if changed.rowcount != 1:
+                raise DownloadStateError("该任务不能仅保留下载或重试转写")
+            if replacement is not None:
+                if replacement.get("source_path") != source or replacement.get("body_enabled_override") is not False:
+                    raise DownloadStateError("仅支持从已保存的文件重试转写")
+                QueueStore._insert_queued(self._conn, replacement)
+            self._conn.execute(
+                "INSERT OR IGNORE INTO download_request_intents "
+                "SELECT client_request_id,? FROM download_requests WHERE download_id=?",
+                (bool(item["options"].get("transcribe_after_download")), download_id),
+            )
+            options = dict(item["options"], transcribe_after_download=replacement is not None)
+            self._conn.execute(
+                """UPDATE download_jobs SET status=?, job_id=?, options=?, error=NULL,
+                   updated_at=?, progress=1, cancel_requested=0 WHERE id=?""",
+                ("queued" if replacement else "done", replacement["id"] if replacement else None,
+                 json.dumps(options, ensure_ascii=False), _now(), download_id),
+            )
+
+    def promote_transcription(self, download_id: str, *, request_id: str = "", variant: str = "") -> DownloadJob:
         """Keep worker progress when a second click upgrades a live task."""
         with self._lock, self._conn:
             if request_id:
-                self._bind_request(request_id, download_id, True)
+                self._bind_request(request_id, download_id, True, variant)
             current = self._from_row(self._require(download_id))
             # Preserve the original click for pre-upgrade receipts too.
             self._conn.execute(
@@ -495,6 +589,8 @@ class DownloadStore:
         if current is None:
             raise DownloadNotFoundError(download_id)
         error = current.get("error") or {}
+        if current.get("job_id") and current.get("downloaded_path"):
+            raise DownloadStateError("下载已完成，请从原文件重试转写")
         if current["status"] != "failed" or not error.get("retryable"):
             raise DownloadStateError("只有可重试的失败下载才能重试")
         return self.transition(

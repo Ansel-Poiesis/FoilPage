@@ -23,6 +23,138 @@ async function open() {
 }
 const selected = page => page.evaluate(() => [...AppState.selected]);
 
+test('reason and text filters compose, and only matching tasks can be selected', async () => {
+  const page = await open();
+  try {
+    await page.evaluate(() => {
+      const tasks = AppState.tasks.map((t,i) => i < 3 ? {
+        ...t, platform:'douyin', status:'failed', updated_at:new Date().toISOString(),
+        error_details:{code:i === 0 ? 'no_speech' : 'verification_required'},
+      } : t);
+      window.__onState({tasks});
+    });
+    assert.equal(await page.locator('.overview-stats strong').last().textContent(), '3');
+    await page.locator('[data-overview=verify]').click();
+    assert.equal(await page.locator('.job').count(), 2);
+    await page.keyboard.press('Control+f');
+    const field = page.locator('#taskQuery');
+    assert(await field.evaluate(el => el === document.activeElement));
+    await field.fill('抖音 ＪＯＢ:１');
+    await page.keyboard.press('Enter');
+    assert.equal(await page.locator('.job').count(), 1);
+    await page.keyboard.press('Control+a');
+    assert.deepEqual(await selected(page), ['job:1']);
+    await page.keyboard.press('Escape');
+    await field.focus();
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('.job').count(), 2);
+    await page.locator('#taskReason').click();
+    assert.equal(await page.locator('.job').count(), 9);
+    await field.fill('not-in-the-list');
+    await page.getByRole('button', {name:'清除筛选'}).click();
+    assert.equal(await page.locator('.job').count(), 9);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('progress pushes preserve composing input, long titles fit narrow screens and reading returns to search', async () => {
+  const page = await open();
+  try {
+    for (const width of [1280,960,560]) {
+      await page.setViewportSize({width,height:700});
+      assert(await page.locator('#inspector').evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    }
+    const field = page.locator('#taskQuery');
+    await field.fill('创作');
+    await page.keyboard.press('Enter');
+    await field.focus();
+    await page.evaluate(() => {
+      const field = document.querySelector('#taskQuery');
+      field.value = '创作p';
+      field.dispatchEvent(new InputEvent('input', {isComposing:true}));
+      AppState.tasks[1].progress = .72;
+      window.Workbench.render();
+    });
+    assert.equal(await field.inputValue(), '创作p');
+    assert(await field.evaluate(el => el === document.activeElement));
+    await field.fill('创作');
+    await page.keyboard.press('Enter');
+    await page.locator('.overview-document').first().click();
+    await page.waitForFunction(() => Library.currentTaskId() === 'job:0');
+    await page.locator('#materialBack').click();
+    assert.equal(await field.inputValue(), '创作');
+    assert.equal(await page.locator('.overview-document .overview-value').first().textContent(), '接着读');
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('cleanup and archive never broaden the confirmed filter or selection when a push arrives', async () => {
+  const page = await open();
+  try {
+    await page.evaluate(() => {
+      window.__cleanupCalls = [];
+      __MOCK__.clean_failed_tasks = ids => { __cleanupCalls.push(ids); return {ok:true,removed:2,removed_visible:1}; };
+      __MOCK__.clear_completed = ids => { __cleanupCalls.push(ids); return {ok:true,removed:1}; };
+      AppState.tasks[1].status = AppState.tasks[2].status = 'failed';
+      __MOCK__.get_tasks = () => [...AppState.tasks];
+      Workbench.render();
+    });
+    await page.locator('#taskQuery').fill('job:1');
+    await page.keyboard.press('Enter');
+    await page.locator('#cleanFailedTasksBtn').click();
+    await page.getByText('清理当前列表中的 1 条失败或取消记录？保留文稿和媒体文件。').waitFor();
+    await page.evaluate(() => {
+      AppState.tasks.push({...AppState.tasks[1],task_id:'job:10'});
+      Workbench.render();
+    });
+    await page.locator('#dlgOk').click();
+    await page.waitForFunction(() => __cleanupCalls.length === 1);
+    await page.locator('#taskQuery').focus();
+    await page.keyboard.press('Escape');
+    await page.locator('[data-task-id="job:4"] .job-open').click();
+    await page.locator('.clear-completed').click();
+    await page.getByText('归档所选任务中的 1 条已完成转写？保留文稿和媒体文件。').waitFor();
+    await page.locator('#dlgOk').click();
+    await page.waitForFunction(() => __cleanupCalls.length === 2);
+    assert.deepEqual(await page.evaluate(() => __cleanupCalls), [['job:1'],['job:4']]);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('a missing local file can return to its source without starting another job', async () => {
+  const page = await open();
+  try {
+    await page.evaluate(() => {
+      window.__opened = [];
+      __MOCK__.open_video_page = id => { __opened.push(id); return {ok:true}; };
+      Object.assign(AppState.tasks[0], {status:'failed', raw_path:'', final_path:'', platform:'douyin',
+        error:'无语音', error_details:{code:'no_speech'}, download_saved:false});
+      Workbench.enter({taskIds:['job:0']});
+    });
+    assert.equal(await page.getByRole('button',{name:'只重试转写'}).count(), 0);
+    await page.getByRole('button',{name:'回到原视频页'}).click();
+    assert.deepEqual(await page.evaluate(() => __opened), ['job:0']);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('native task jumps accept the merged row, clear filters and ignore invalid targets', async () => {
+  const page = await open();
+  try {
+    await page.locator('#taskQuery').fill('nothing');
+    await page.keyboard.press('Enter');
+    await page.evaluate(async () => {
+      AppState.tasks[0].task_id = 'job:123456abc789';
+      await openNativeTarget({view:'workbench', taskIds:['dl:000000000000','job:123456abc789']});
+      await openNativeTarget({view:'library', taskIds:['job:invalid']});
+    });
+    assert.deepEqual(await selected(page), ['job:123456abc789']);
+    assert.equal(await page.locator('#taskQuery').inputValue(), '');
+    assert.equal(await page.locator('.job.selected').count(), 1);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
 test('single clicks select and cancel rows without replacing the list or moving its scroll', async () => {
   const page = await open();
   try {
@@ -34,7 +166,7 @@ test('single clicks select and cancel rows without replacing the list or moving 
     assert.deepEqual(await selected(page), []); assert(!(await checkbox.isChecked()));
     assert.equal(await button.getAttribute('aria-pressed'), 'false');
     assert(await page.evaluate(() => __selectionList === document.querySelector('#jobList') && __selectionRow === document.querySelector('.job')));
-    assert(await page.getByText('查看任务详情', {exact: true}).isVisible());
+    assert(await page.getByText('任务概览', {exact: true}).isVisible());
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
 });

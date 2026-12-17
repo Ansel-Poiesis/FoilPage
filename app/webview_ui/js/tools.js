@@ -11,6 +11,12 @@ window.Tools = (() => {
     'audio-only': '仅下载音频',
   };
   let linkBusy = false, linkMessage = '', linkError = false, pairingBusy = false;
+  let queuedLinkId = '';
+  function linkReceipt(result, fallback) {
+    if (result?.queued_for === 'extension') return '已保存链接，配对浏览器连接后自动继续。';
+    if (result?.queued_for === 'service') return '已保存链接，本地服务恢复后自动继续。';
+    return fallback;
+  }
   let browserPollTimer = null, browserCountdownTimer = null, browserPairingDeadline = 0;
   function stopBrowserTimers() {
     clearTimeout(browserPollTimer); browserPollTimer = null;
@@ -22,6 +28,7 @@ window.Tools = (() => {
     form.querySelectorAll('button,input,textarea,select').forEach(control => control.disabled = linkBusy);
     const state = form.querySelector('#linkState'); state.textContent = linkMessage;
     state.setAttribute('role', linkError ? 'alert' : 'status');
+    form.querySelector('#viewQueuedLink').hidden = !queuedLinkId;
   }
   let importBusy = false, importMessage = '', importError = false, dropEvents = null;
   let importedTaskIds = [];
@@ -117,9 +124,20 @@ window.Tools = (() => {
           <div class="tool-quality-field"><label for="linkQuality">下载画质</label><select id="linkQuality" class="ctrl" aria-label="下载画质">${qualityOptions}</select></div>
           <label class="check-row"><input id="linkTranscribe" type="checkbox" ${drafts.transcribe ? 'checked' : ''}>下载后转写</label>
         </div>
-        <div class="tool-footer"><p id="linkState" role="status" aria-live="polite"></p><button class="btn primary" type="submit">开始下载</button></div></form>
+        <div class="tool-footer"><p id="linkState" role="status" aria-live="polite"></p><button id="viewQueuedLink" class="btn ghost small" type="button" hidden>查看或取消任务</button><button class="btn primary" type="submit">开始下载</button></div></form>
         <p class="tool-note">抖音建议从浏览器视频页添加，识别更稳定；默认画质可在「设置 → 数据」调整。</p></div>`;
       const form = host.querySelector('form');
+      form.querySelector('#viewQueuedLink').onclick = async () => {
+        const id = queuedLinkId, before = AppState.tasks;
+        try {
+          const tasks = await AppApi.tasks();
+          if (id !== queuedLinkId || !id || !form.isConnected) return;
+          if (Array.isArray(tasks) && before === AppState.tasks) AppState.tasks = tasks;
+          MaterialNavigation.go('workbench', {taskIds: [id]});
+        } catch {
+          if (id === queuedLinkId) { linkError = true; linkMessage = '无法查看本次任务，请重试'; paintLinks(); }
+        }
+      };
       const syncDrafts = () => { drafts.url = host.querySelector('#linkUrl').value; drafts.title = host.querySelector('#linkTitle').value; drafts.quality = host.querySelector('#linkQuality').value; drafts.transcribe = host.querySelector('#linkTranscribe').checked; linkMessage = ''; linkError = false; paintLinks(); };
       form.oninput = syncDrafts;
       form.onchange = syncDrafts;
@@ -129,7 +147,7 @@ window.Tools = (() => {
       paintLinks();
       form.onsubmit = async e => {
         e.preventDefault(); if (linkBusy) return;
-        linkBusy = true; linkError = false;
+        linkBusy = true; linkError = false; queuedLinkId = '';
         const request = {...drafts};
         linkMessage = needsDouyinBrowserAuth(request.url)
           ? '正在请求已配对浏览器提供一次性抖音授权…'
@@ -147,7 +165,8 @@ window.Tools = (() => {
             if (urlField) urlField.value = '';
             if (titleField) titleField.value = '';
           }
-          linkMessage = '已加入任务';
+          queuedLinkId = res.queued_for ? res.task_id || '' : '';
+          linkMessage = linkReceipt(res, '已加入任务');
         } catch (error) { linkError = true; linkMessage = error?.message || '提交失败，请重试'; }
         finally { linkBusy = false; if (AppState.currentView === 'links') paintLinks(); }
       };
@@ -403,5 +422,5 @@ window.Tools = (() => {
       await check();
     }
   }
-  return { render, beginNativeDrop, finishNativeDrop, showBrowserStep: () => {} };
+  return { render, beginNativeDrop, finishNativeDrop, linkReceipt, showBrowserStep: () => {} };
 })();

@@ -29,7 +29,7 @@
 
 **FoilPage** is a local-first Windows desktop workbench that turns videos and recordings into searchable, editable documents: download videos, run local Whisper transcription without an account, keep raw transcripts alongside polished drafts and AI-distilled summaries, and integrate with your Chrome/Edge browser or AI coding agents via CLI & MCP.
 
-Source version **0.1.10** · Licensed under **MPL-2.0**.
+Source version **0.1.12** · Licensed under **MPL-2.0**.
 
 ## Highlights
 
@@ -74,7 +74,7 @@ Source version **0.1.10** · Licensed under **MPL-2.0**.
 Community open-source installers without a commercial Authenticode certificate may trigger Windows SmartScreen on first launch. Verify the installer hash against `SHA256SUMS.txt` on the matching GitHub Release:
 
 ```powershell
-Get-FileHash .\FoilPage-Setup-0.1.10.exe -Algorithm SHA256
+Get-FileHash .\FoilPage-Setup-0.1.12.exe -Algorithm SHA256
 ```
 
 Once verified, choose **More info → Run anyway**. You can also build directly from source below.
@@ -99,7 +99,7 @@ Requires Windows 10/11 (64-bit), Python 3.11, Microsoft Edge WebView2 Runtime, a
 ```powershell
 git clone https://github.com/Ansel-Poiesis/FoilPage.git
 cd FoilPage
-git checkout v0.1.10
+git checkout v0.1.12
 
 py -3.11 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-base.lock.txt

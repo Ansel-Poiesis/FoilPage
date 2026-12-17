@@ -13,6 +13,7 @@ import json
 import logging
 import logging.handlers
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -148,17 +149,89 @@ def _signal_named_event(name: str) -> bool:
         return False
 
 
+def _allow_set_foreground_window() -> None:
+    """Grant any running FoilPage process permission to take foreground focus on Windows."""
+    if os.name != "nt":
+        return
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.AllowSetForegroundWindow.argtypes = [ctypes.wintypes.DWORD]
+        user32.AllowSetForegroundWindow.restype = ctypes.wintypes.BOOL
+        user32.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY
+    except Exception:
+        pass
+
+
+def _bring_window_to_front(window: object) -> None:
+    """Reliably restore and surface the WinForms/WebView2 window above the browser on Windows."""
+    if os.name != "nt" or window is None:
+        return
+    native = getattr(window, "native", None)
+    if native is None:
+        return
+
+    def _activate_hwnd() -> None:
+        try:
+            raw_handle = getattr(native, "Handle", None)
+            if raw_handle is None:
+                return
+            hwnd = int(raw_handle.ToInt64()) if hasattr(raw_handle, "ToInt64") else int(raw_handle)
+            if not hwnd:
+                return
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            SW_RESTORE = 9
+            SW_SHOW = 5
+            HWND_TOPMOST = ctypes.c_void_p(-1)
+            HWND_NOTOPMOST = ctypes.c_void_p(-2)
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_SHOWWINDOW = 0x0040
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            else:
+                user32.ShowWindow(hwnd, SW_SHOW)
+            fg_hwnd = user32.GetForegroundWindow()
+            cur_tid = kernel32.GetCurrentThreadId()
+            fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+            try:
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(fg_tid, cur_tid, False)
+            if callable(getattr(native, "Activate", None)):
+                native.Activate()
+        except Exception:
+            pass
+
+    try:
+        if callable(getattr(native, "BeginInvoke", None)):
+            import System.Windows.Forms as WinForms
+            native.BeginInvoke(WinForms.MethodInvoker(_activate_hwnd))
+            return
+    except Exception:
+        pass
+    _activate_hwnd()
+
+
 def _activate_running_instance(data_dir: str | None, *, show: bool) -> bool:
     store = SettingsStore(base_dir=data_dir) if data_dir else SettingsStore()
     show_event, wake_event = _instance_event_names(store.base_dir)
     if not show:
         _signal_named_event(wake_event)
         return True
+    _allow_set_foreground_window()
     settings = store.load()
     token = settings.get("local_api_token", "")
     if token:
         connection = http.client.HTTPConnection(
-            "127.0.0.1", int(settings.get("local_api_port", 18765)), timeout=2,
+            "127.0.0.1", int(settings.get("local_api_port", 18765)), timeout=0.5,
         )
         try:
             connection.request(
@@ -261,9 +334,10 @@ class WebDesktopApp:
             worker_running_probe=lambda: bool(self.worker.running),
             stop_worker=self._stop_worker_for_curb,
             start_worker=self.worker.start,
-            local_api_running_probe=lambda: bool(self.local_api is not None and self.local_api.running),
+            local_api_running_probe=lambda: bool(self.local_api is not None and self.local_api.healthy),
             stop_local_api=self._stop_local_api_for_curb,
             start_local_api=self._start_local_api_for_curb,
+            recover_local_api=lambda: self._start_local_api_for_curb(recover=True),
             set_download_standby=self._set_download_standby,
             media_preview_running_probe=self.bridge.media_preview_running,
             close_media_preview=self.bridge.close_media_preview,
@@ -304,20 +378,7 @@ class WebDesktopApp:
 
         if demo:
             self._seed_demo()
-        if not demo and settings.get("local_api_enabled", True):
-            try:
-                self.local_api = LocalApiServer(
-                    self.controller,
-                    show_callback=self._show_from_api,
-                    quit_callback=self._quit,
-                    desktop_login_callback=self.bridge._web_login_proof,
-                    agent_operations=self.bridge.agent_operations_facade(),
-                    app_version=CLIENT_CONFIG_COMPATIBILITY_VERSION,
-                )
-                self.local_api.start()
-            except OSError:
-                log.exception("本地连接服务启动失败，扩展任务将等待应用恢复")
-                self.local_api = None
+        self._start_local_api_for_curb()
         if start_worker and settings.get("worker_auto_start", True) and not demo:
             log.info("starting worker")
             self.worker.start()
@@ -368,30 +429,43 @@ class WebDesktopApp:
 
     def _stop_local_api_for_curb(self) -> None:
         api = self.local_api
-        if api is not None and api.running:
+        if api is not None:
             api.stop(timeout=2)
 
-    def _start_local_api_for_curb(self) -> bool:
-        if self.demo or not self.controller.settings.get("local_api_enabled", True):
+    def _local_api_allowed(self) -> bool:
+        return (not self.demo and not self._closed and not self._notification_stop.is_set()
+                and self.controller.settings.get("local_api_enabled", True)
+                and self.bridge._restore_entry_error() is None)
+
+    def _start_local_api_for_curb(self, *, recover: bool = False) -> bool:
+        if not self._local_api_allowed():
             return False
-        if self.local_api is not None:
-            if not self.local_api.running:
-                self.local_api.start()
-            return bool(self.local_api.running)
         try:
-            self.local_api = LocalApiServer(
-                self.controller,
-                show_callback=self._show_from_api,
-                quit_callback=self._quit,
-                desktop_login_callback=self.bridge._web_login_proof,
-                agent_operations=self.bridge.agent_operations_facade(),
-                app_version=CLIENT_CONFIG_COMPATIBILITY_VERSION,
-            )
-            self.local_api.start()
-            return bool(self.local_api.running)
-        except OSError:
-            log.exception("资源收束恢复本地 API 失败")
-            self.local_api = None
+            if self.local_api is None:
+                self.local_api = LocalApiServer(
+                    self.controller,
+                    show_callback=self._show_from_api,
+                    quit_callback=self._quit,
+                    desktop_login_callback=self.bridge._web_login_proof,
+                    agent_operations=self.bridge.agent_operations_facade(),
+                    app_version=CLIENT_CONFIG_COMPATIBILITY_VERSION,
+                    watchdog_allowed=self._local_api_allowed,
+                )
+                recover = False
+            self.local_api.start(recover=recover)
+            if self.local_api.healthy:
+                self._port_conflict_notified = False
+                return True
+            return False
+        except OSError as exc:
+            log.warning("本地连接服务启动失败，将在后台重试 (%s)", exc)
+            if not getattr(self, "_port_conflict_notified", False):
+                self._port_conflict_notified = True
+                port = int(self.controller.settings.get("local_api_port", 18765))
+                self._notify_bubble(
+                    "FoilPage 本地端口被占用",
+                    f"端口 {port} 已被本机其他程序占用，浏览器扩展暂无法连接；关闭冲突程序后将自动恢复。",
+                )
             return False
 
     def _set_download_standby(self, enabled: bool) -> None:
@@ -799,6 +873,7 @@ class WebDesktopApp:
         try:
             window.show()
             window.restore()
+            _bring_window_to_front(window)
         except Exception:
             pass
         if not self._closed:
@@ -810,11 +885,28 @@ class WebDesktopApp:
                 except Exception:
                     pass
             threading.Thread(target=_push_after_show, name="shengjian-show-push", daemon=True).start()
-        # 插件唤起时可直达指定页（如浏览器连接页）；页面键白名单防注入。
-        if page in {"setup", "subscription", "workbench", "videos", "library", "browser", "links", "import", "settings"}:
+        # Keep native navigation restricted to known pages and opaque local IDs.
+        target = re.fullmatch(r"(document|download):([0-9a-f]{12})", page)
+        if target or page in {"setup", "subscription", "workbench", "videos", "library", "browser", "links", "import", "settings"}:
             def _navigate() -> None:
-                js = (f"if (window.__appReady && typeof switchView === 'function') {{ switchView('{page}'); }} "
-                      f"else {{ window.__pendingNativeView = '{page}'; }} true;")
+                if target:
+                    kind, key = target.groups()
+                    ids = ["job:" + key] if kind == "document" else ["dl:" + key]
+                    if kind == "download":
+                        # Imported downloads share the transcription's row.
+                        try:
+                            row = self.controller.downloads.get(key) or {}
+                            linked = str(row.get("job_id") or "")
+                            if re.fullmatch(r"[0-9a-f]{12}", linked):
+                                ids.append("job:" + linked)
+                        except Exception:
+                            log.debug("Could not resolve the linked task", exc_info=True)
+                    payload = json.dumps({"view": "library" if kind == "document" else "workbench", "taskIds": ids})
+                    js = (f"if (window.__appReady && window.openNativeTarget) {{ window.openNativeTarget({payload}); }} "
+                          f"else {{ window.__pendingNativeView = {payload}; }} true;")
+                else:
+                    js = (f"if (window.__appReady && typeof switchView === 'function') {{ switchView('{page}'); }} "
+                          f"else {{ window.__pendingNativeView = '{page}'; }} true;")
                 for _ in range(6):
                     try:
                         window.evaluate_js(js)
@@ -1139,6 +1231,10 @@ def _main(argv: list[str] | None = None) -> int:
     log.info("desktop_web starting, args=%s", argv)
     if args.smoke:
         import yt_dlp
+        from engine.agent_client import _simplified_chinese
+
+        if _simplified_chinese("軟體開發與學習") != "软体开发与学习":
+            raise RuntimeError("桌面端繁简转换打包验证失败")
 
         if not getattr(yt_dlp, "version", None):
             raise RuntimeError("yt-dlp 打包验证失败")
