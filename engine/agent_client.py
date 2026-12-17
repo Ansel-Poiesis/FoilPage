@@ -481,10 +481,44 @@ def rewrite_transcript(
     )
 
 
-VERIFY_PROMPT_VERSION = "verify-v1"
+VERIFY_PROMPT_VERSION = "verify-v2"
 _VERIFY_VERDICTS = frozenset({"pass", "warning", "fail"})
 _VERIFY_SEVERITIES = frozenset({"high", "medium", "low"})
 _VERIFY_CATEGORIES = frozenset({"hallucination", "homophone", "omission", "fabrication", "language", "garbled"})
+_VERIFY_FIXABLE_CATEGORIES = frozenset({"homophone", "language", "hallucination", "garbled"})
+_FINAL_ERROR_HINTS = (
+    "误改", "改错", "篡改", "漏掉", "遗漏", "丢失", "删掉", "删去",
+    "相反", "矛盾", "未修正", "仍为", "仍有", "保留了错误", "未能修正",
+)
+_ALREADY_FIXED_RE = re.compile(
+    r"整理稿已(?:经)?(?:改为|修正|纠正|统一|更正|删除|去除|清理|修复|改回)"
+    r"|保留整理稿(?:的)?(?:修正|修改|写法|改法)"
+)
+
+
+def _compact_verify_text(value: str) -> str:
+    """Strip whitespace and punctuation for deterministic quote comparison."""
+    return re.sub(r"[^\w]", "", str(value or "")).replace("_", "").casefold()
+
+
+def _is_already_fixed_issue(
+    item: Mapping[str, str],
+    compact_raw: str,
+    compact_final_body: str,
+) -> bool:
+    """Filter raw-ASR errors that were already corrected in the delivered final text."""
+    category = str(item.get("category") or "")
+    if category not in _VERIFY_FIXABLE_CATEGORIES:
+        return False
+    detail = f"{item.get('issue') or ''} {item.get('suggestion') or ''}"
+    if any(hint in detail for hint in _FINAL_ERROR_HINTS):
+        return False
+    if _ALREADY_FIXED_RE.search(detail):
+        return True
+    compact_quote = _compact_verify_text(str(item.get("quote") or ""))
+    if len(compact_quote) >= 2 and compact_quote not in compact_final_body and compact_quote in compact_raw:
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -550,20 +584,36 @@ def verify_transcript(
     if fabricated:
         signals.append(f"代码前置核查发现整理稿出现原始转写中未出现的数字：{', '.join(fabricated[:6])}")
 
+    if has_distinct_final:
+        delivery_rules = (
+            "核心核验原则（必须遵守）：\n"
+            "- 【AI 整理稿】是最终交付文本，【原始转写】仅作为事实核对基准。\n"
+            "- 如果【原始转写】中的同音错词、口语错字、语气重复或疑似片尾幻听已经在【AI 整理稿】中被正确修正或去除，绝不要将其列入 issues，也不要扣分。\n"
+            "- 只报告目前仍残留在【AI 整理稿】正文中的未修正错词/幻听/乱码/语种异常，或整理稿相对原始转写发生的漏段（omission）、编造（fabrication）与误改。\n"
+            "- 对于 homophone / hallucination / language / garbled 问题，quote 必须是当前【AI 整理稿】正文里的原样片段（不要引用已被修正的原始转写错词）。\n"
+        )
+    else:
+        delivery_rules = (
+            "核心核验原则：quote 必须是待核验文稿中的原样片段；仅报告有明确依据的真实问题。\n"
+        )
+
     system_prompt = (
-        "你是 FoilPage 的转写质量核验员。请严格核查语音转写结果（及可选整理稿）是否准确可信，"
+        "你是 FoilPage 的转写质量核验员。请严格核查交付文稿是否准确可信，"
         "重点排查六类问题：\n"
         "1. hallucination（疑似幻听）：Whisper 重复循环、无中生有的片尾套话（如字幕组署名/关注订阅）或纯噪声乱词；\n"
-        "2. homophone（同音错词）：结合上下文明显识别错误的常用词、专有名词、人名、品牌或数字；\n"
+        "2. homophone（同音错词）：结合上下文明显识别错误且尚未修正的常用词、专有名词、人名、品牌或数字；\n"
         "3. omission（疑似漏段）：整理稿相对原始转写丢失关键论点、数据、案例或限定条件；\n"
         "4. fabrication（疑似编造）：整理稿引入了原始转写中并不存在的数字、型号、结论或事实；\n"
         "5. language（语种异常）：识别成错误语言或混入异常外文乱码；\n"
         "6. garbled（文本乱码）：严重断句错乱导致整句语义不通。\n"
-        "必须只输出严格 JSON（不要加 markdown 代码块或额外文字）：\n"
+        + delivery_rules
+        + "必须只输出严格 JSON（不要加 markdown 代码块或额外文字）：\n"
         '{"verdict":"pass|warning|fail","score":0到100整数,"summary":"一句简洁结论（<=80字）",'
         '"issues":[{"severity":"high|medium|low","category":"hallucination|homophone|omission|fabrication|language|garbled",'
-        '"timestamp":"mm:ss或空串","quote":"原文或整理稿中的问题片段（<=60字）","issue":"问题说明（<=100字）","suggestion":"建议修正或复核方式（<=100字）"}]}\n'
-        "判定标准：内容准确、仅轻微口语瑕疵判 pass（85-100分，issues可为空数组）；存在若干错词/存疑点/轻微遗漏判 warning（60-84分）；"
+        '"timestamp":"mm:ss或空串","quote":"交付文稿中当前存在的问题原样片段（<=60字）","replacement":"若可直接替换修正则填精准替换词句（<=60字），否则空串",'
+        '"issue":"问题说明（<=100字）","suggestion":"建议修正或复核方式（<=100字）"}]}\n'
+        "判定标准：交付文稿内容准确、仅轻微口语瑕疵（或原始错词均已在整理稿中修妥）判 pass（85-100分，issues为空数组）；"
+        "交付文稿仍存在若干未修正错词/存疑点/轻微遗漏判 warning（60-84分）；"
         "存在严重幻听、大段乱码、关键编造或大面积失真判 fail（0-59分）。issues 最多 8 条，只列有依据的真实问题，不要吹毛求疵。"
     )
     user_parts = []
@@ -632,15 +682,32 @@ def verify_transcript(
                 category = "homophone"
             timestamp = " ".join(str(entry.get("timestamp") or "").split()).strip()[:24]
             quote = " ".join(str(entry.get("quote") or "").split()).strip()[:80]
+            replacement = " ".join(str(entry.get("replacement") or "").split()).strip()[:80]
+            if replacement == quote:
+                replacement = ""
             suggestion = " ".join(str(entry.get("suggestion") or "").split()).strip()[:160]
             normalized_issues.append({
                 "severity": severity,
                 "category": category,
                 "timestamp": timestamp,
                 "quote": quote,
+                "replacement": replacement,
                 "issue": issue_text,
                 "suggestion": suggestion,
             })
+
+    filtered_fixed = 0
+    if has_distinct_final and normalized_issues:
+        compact_raw = _compact_verify_text(clean_raw)
+        final_body = _DOUBT_SECTION_RE.split(clean_final)[0]
+        compact_final_body = _compact_verify_text(final_body)
+        kept_issues: list[dict[str, str]] = []
+        for item in normalized_issues:
+            if _is_already_fixed_issue(item, compact_raw, compact_final_body):
+                filtered_fixed += 1
+                continue
+            kept_issues.append(item)
+        normalized_issues = kept_issues
 
     # Deterministic floor: never silently pass when code-level checks detected fabricated numerals or low ASR confidence.
     if len(fabricated) >= 2 and not any(item["category"] == "fabrication" for item in normalized_issues):
@@ -649,6 +716,7 @@ def verify_transcript(
             "category": "fabrication",
             "timestamp": "",
             "quote": "、".join(fabricated[:4]),
+            "replacement": "",
             "issue": "整理稿中出现了原始转写未提及的多组数字，请核对是否误改或新增数据",
             "suggestion": "切至「对照改动」或「原始转写」核对原数字",
         })
@@ -664,11 +732,19 @@ def verify_transcript(
                 "category": "hallucination",
                 "timestamp": "",
                 "quote": "",
+                "replacement": "",
                 "issue": "语音识别置信度偏低（背景音较强或人声较弱），建议抽查关键段落",
                 "suggestion": "可结合原视频复核关键专名与数据",
             })
 
     summary = " ".join(str(parsed.get("summary") or "").split()).strip()[:160]
+    if filtered_fixed > 0:
+        if not normalized_issues and verdict == "warning":
+            verdict = "pass"
+            score = max(score, 90)
+            summary = "已核验整理稿，原始转写中的同音错词均已正确修正，未发现残留问题。"
+        elif normalized_issues:
+            summary = f"核验发现 {len(normalized_issues)} 处待确认问题，其余原始错词已在整理稿中修正。"
     if not summary:
         if verdict == "pass":
             summary = "已核验转写与整理内容，未发现明显幻听、错词或事实偏差。"
@@ -1224,6 +1300,99 @@ def _normalize_doubt_section(markdown: str, timestamped: str) -> str:
     return body.rstrip() + "\n\n" + "\n".join(lines)
 
 
+def has_doubt_section(markdown: str) -> bool:
+    """Return True when the document contains a ## 存疑 checklist heading."""
+    return bool(_DOUBT_SECTION_RE.search(str(markdown or "")))
+
+
+def strip_doubt_section_text(markdown: str) -> tuple[str, bool]:
+    """Remove any ## 存疑 section and its checklist lines while preserving article prose."""
+    text = str(markdown or "")
+    if not _DOUBT_SECTION_RE.search(text):
+        return text, False
+    lines = text.splitlines()
+    kept: list[str] = []
+    in_section = False
+    removed = False
+    for line in lines:
+        stripped = line.strip()
+        if _DOUBT_SECTION_RE.fullmatch(stripped):
+            in_section = True
+            removed = True
+            continue
+        if in_section:
+            if not stripped:
+                continue
+            if stripped.startswith(("- ", "* ", "• ")):
+                continue
+            in_section = False
+            if kept and kept[-1].strip():
+                kept.append("")
+            kept.append(line)
+            continue
+        kept.append(line)
+    if not removed:
+        return text, False
+    while kept and not kept[-1].strip():
+        kept.pop()
+    suffix = "\n" if text.endswith("\n") and kept else ""
+    return "\n".join(kept) + suffix, True
+
+
+def prune_doubt_item(markdown: str, quote: str) -> str:
+    """Drop a matching bullet from ## 存疑 after fixing quote in prose; drop empty heading."""
+    text = str(markdown or "")
+    needle = _compact_verify_text(quote)
+    if not needle or not _DOUBT_SECTION_RE.search(text):
+        return text
+    lines = text.splitlines()
+    out: list[str] = []
+    in_section = False
+    section_heading = ""
+    section_items: list[str] = []
+
+    def _flush_section() -> None:
+        nonlocal section_heading, section_items
+        if section_heading and section_items:
+            if out and out[-1].strip():
+                out.append("")
+            out.append(section_heading)
+            out.append("")
+            out.extend(section_items)
+        section_heading = ""
+        section_items = []
+
+    for line in lines:
+        stripped = line.strip()
+        if _DOUBT_SECTION_RE.fullmatch(stripped):
+            if in_section:
+                _flush_section()
+            in_section = True
+            section_heading = line
+            section_items = []
+            continue
+        if in_section:
+            if not stripped:
+                continue
+            if stripped.startswith(("- ", "* ", "• ")):
+                if needle not in _compact_verify_text(stripped):
+                    section_items.append(line)
+                continue
+            _flush_section()
+            in_section = False
+            if out and out[-1].strip():
+                out.append("")
+            out.append(line)
+            continue
+        out.append(line)
+    if in_section:
+        _flush_section()
+    while out and not out[-1].strip():
+        out.pop()
+    suffix = "\n" if text.endswith("\n") and out else ""
+    return "\n".join(out) + suffix
+
+
 def _vision_notes_block(vision_notes: Sequence[Mapping[str, object]] | None) -> str:
     if not vision_notes:
         return ""
@@ -1406,6 +1575,11 @@ def _vision_capable(settings: Mapping[str, object]) -> bool:
         # (先生 2026-11-02：qwen 别名舰队视觉能力不可靠，文本 DS 兜底 +
         # 专用视觉模型是预期用法). Failing calls degrade gracefully anyway.
         return True
+    model = str(settings.get("agent_model") or "").strip().casefold()
+    # Native multimodal models (e.g. deepseek-flash) handle subtitle frame checks
+    # even when the provider preset defaults to a text-only model (deepseek-chat).
+    if model.startswith("deepseek-flash"):
+        return True
     # 先生 2026-11-16：视觉能力改查预设表；custom（vision=None）保留
     # 旧启发式（mimo 船队判定）。
     from engine.settings import AGENT_PROVIDER_PRESETS
@@ -1413,7 +1587,6 @@ def _vision_capable(settings: Mapping[str, object]) -> bool:
     if preset is not None and preset["vision"] is not None:
         return bool(preset["vision"])
     provider = str(settings.get("agent_provider") or "").casefold()
-    model = str(settings.get("agent_model") or "").casefold()
     base = str(settings.get("agent_base_url") or "").casefold()
     return provider in {"mimo", "xiaomi-mimo"} or "mimo" in model or "xiaomimimo.com" in base
 

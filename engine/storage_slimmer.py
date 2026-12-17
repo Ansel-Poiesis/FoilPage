@@ -658,6 +658,14 @@ def list_cleanup_candidates(
         manifest = manifests.get(job_id)
         has_final, has_raw, has_any = _job_has_any_text_artifact(row, manifest, dir_cache)
         if not has_any:
+            job_out = str(row.get("output_dir") or "").strip()
+            if job_out:
+                out_ok = dir_cache.get(job_out)
+                if out_ok is None:
+                    out_ok = os.path.isdir(os.path.expanduser(job_out))
+                    dir_cache[job_out] = out_ok
+                if not out_ok:
+                    continue
             empty_shells += 1
             continue
         size_bytes = 0
@@ -705,7 +713,9 @@ def list_cleanup_candidates(
     matched = list(docs)
     if tag_clean:
         matched = [d for d in matched if tag_clean in d["tags"]]
-    if filter_mode == "older_30d":
+    if filter_mode == "older_7d":
+        matched = [d for d in matched if d["age_days"] >= 7.0]
+    elif filter_mode == "older_30d":
         matched = [d for d in matched if d["age_days"] >= 30.0]
     elif filter_mode == "older_90d":
         matched = [d for d in matched if d["age_days"] >= 90.0]

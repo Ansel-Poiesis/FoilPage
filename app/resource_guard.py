@@ -16,8 +16,15 @@ log = logging.getLogger("shengjian.desktop")
 IDLE_CURB_MODES = ("standard", "deep")
 DEFAULT_IDLE_CURB_MINUTES = 15
 DEFAULT_IDLE_CURB_MODE = "standard"
+LOCAL_API_RETRY_SECONDS = 10.0
 MIN_WINDOW_MINUTES = 5
 MAX_WINDOW_MINUTES = 480
+
+# A download may be waiting for the browser for hours. Only known work
+# outside the transcription process can safely overlap its idle shutdown.
+_NON_WORKER_ACTIVITY = frozenset({
+    "download", "postprocess", "model_download", "video_scan", "browser_pairing",
+})
 
 
 def trim_process_working_set() -> bool:
@@ -77,6 +84,7 @@ class ResourceGuard:
         local_api_running_probe: Callable[[], bool],
         stop_local_api: Callable[[], Any],
         start_local_api: Callable[[], bool],
+        recover_local_api: Callable[[], bool] | None = None,
         set_download_standby: Callable[[bool], Any] | None = None,
         media_preview_running_probe: Callable[[], bool] | None = None,
         close_media_preview: Callable[[], Any] | None = None,
@@ -96,6 +104,8 @@ class ResourceGuard:
         self._local_api_running_probe = local_api_running_probe
         self._stop_local_api = stop_local_api
         self._start_local_api = start_local_api
+        self._recover_local_api = recover_local_api
+        self._next_api_retry = 0.0
         self._set_download_standby = set_download_standby or (lambda _standby: None)
         self._media_preview_running_probe = media_preview_running_probe or (lambda: False)
         self._close_media_preview = close_media_preview or (lambda: None)
@@ -110,6 +120,7 @@ class ResourceGuard:
         self.wake_event = threading.Event()
         now = float(self._clock())
         self._last_active_at = now
+        self._last_worker_active_at = now
         self._curbed = False
         self._curb_level = ""
         self._last_curbed_at: float | None = None
@@ -172,6 +183,8 @@ class ResourceGuard:
         """Record interactive or API activity and optionally wake suspended services."""
         with self._lock:
             self._last_active_at = float(self._clock())
+            if wake_worker:
+                self._last_worker_active_at = self._last_active_at
             should_wake_api = wake_local_api and self._local_api_idle_suspended
             should_wake_worker = (
                 wake_worker
@@ -179,7 +192,7 @@ class ResourceGuard:
                 and not self._user_stopped_worker
                 and not self._is_restore_blocked()
             )
-            if self._curbed and (should_wake_api or should_wake_worker):
+            if should_wake_api or should_wake_worker:
                 self._wake_locked(
                     start_worker=should_wake_worker,
                     start_local_api=should_wake_api,
@@ -195,7 +208,7 @@ class ResourceGuard:
     def on_user_worker_toggle(self, running: bool) -> None:
         """Keep manual Worker start/stop authoritative over auto-sleep."""
         with self._lock:
-            self._last_active_at = float(self._clock())
+            self._last_worker_active_at = self._last_active_at = float(self._clock())
             self._worker_idle_suspended = False
             self._user_stopped_worker = not bool(running)
             if running and self._curbed:
@@ -208,6 +221,8 @@ class ResourceGuard:
         woke = False
         with self._lock:
             self._last_active_at = float(self._clock())
+            if kind == "transcription":
+                self._last_worker_active_at = self._last_active_at
             if self._local_api_idle_suspended and self._local_api_enabled():
                 woke |= self._resume_local_api_locked()
             try:
@@ -236,12 +251,24 @@ class ResourceGuard:
             self._last_active_at = float(self._clock())
             if self._local_api_idle_suspended and self._local_api_enabled():
                 changed |= self._resume_local_api_locked()
+            elif (
+                self._local_api_enabled()
+                and self._recover_local_api is not None
+                and not self._is_restore_blocked()
+                and not self._local_api_running()
+            ):
+                self._next_api_retry = 0.0
+                try:
+                    if self._recover_local_api():
+                        changed = True
+                except Exception:
+                    pass
             try:
                 self._set_download_standby(False)
             except Exception:
                 pass
             if changed:
-                if self._worker_idle_suspended:
+                if self._curbed and self._worker_idle_suspended:
                     self._curb_level = "standard"
                 else:
                     self._curbed = False
@@ -253,7 +280,7 @@ class ResourceGuard:
     def on_settings_changed(self) -> None:
         """Re-anchor idle clock when the user updates curb settings."""
         with self._lock:
-            self._last_active_at = float(self._clock())
+            self._last_worker_active_at = self._last_active_at = float(self._clock())
             if self._configured_minutes() == 0 and self._window_deadline is None:
                 self._pending_curb = False
                 self._pending_curb_mode = ""
@@ -301,6 +328,8 @@ class ResourceGuard:
             self._window_minutes = 0
             self._window_mode = ""
             self._last_active_at = float(self._clock())
+            if start_worker:
+                self._last_worker_active_at = self._last_active_at
             woke_api = False
             woke_worker = False
             if self._local_api_idle_suspended and self._local_api_enabled():
@@ -341,7 +370,7 @@ class ResourceGuard:
                 self._window_mode = ""
                 self._pending_curb = False
                 self._pending_curb_mode = ""
-                self._last_active_at = float(self._clock())
+                self._last_worker_active_at = self._last_active_at = float(self._clock())
                 snapshot = self.status()
                 snapshot["ok"] = True
                 snapshot["message"] = "已取消限时收束"
@@ -358,7 +387,7 @@ class ResourceGuard:
             self._pending_curb = False
             self._pending_curb_mode = ""
             now = float(self._clock())
-            self._last_active_at = now
+            self._last_worker_active_at = self._last_active_at = now
             self._window_minutes = minutes
             self._window_deadline = now + minutes * 60.0
             self._window_mode = chosen
@@ -401,14 +430,15 @@ class ResourceGuard:
                     pass
                 self._curbed = False
                 self._curb_level = ""
-                self._last_active_at = now
+                self._last_worker_active_at = self._last_active_at = now
                 changed = True
                 action = "woke_for_transcription"
-                snapshot = self.status()
             else:
-                busy, _reasons = self._safe_busy_probe()
+                busy, reasons = self._safe_busy_probe()
                 if busy:
                     self._last_active_at = now
+                    if not reasons or not _NON_WORKER_ACTIVITY.issuperset(reasons):
+                        self._last_worker_active_at = now
                     if self._window_deadline is not None and now >= self._window_deadline:
                         self._pending_curb = True
                         self._pending_curb_mode = self._window_mode or self._configured_mode()
@@ -443,7 +473,14 @@ class ResourceGuard:
                             self._apply_curb_locked(target_mode)
                             changed = True
                             action = f"idle_curbed:{target_mode}"
-                snapshot = self.status() if changed else None
+                if action == "noop" and self._curb_idle_worker_locked(now):
+                    changed = True
+                    action = "worker_idle_curbed"
+            if self._recover_local_api_locked(now):
+                changed = True
+                if action == "noop":
+                    action = "recovered_local_api"
+            snapshot = self.status() if changed else None
         if changed and snapshot is not None:
             self._emit_state(snapshot)
         return action
@@ -457,11 +494,11 @@ class ResourceGuard:
             log.exception("resource guard busy probe failed; assuming busy for safety")
             return True, ["probe_error"]
 
-    def _safe_pending_transcription_probe(self) -> bool:
+    def _safe_pending_transcription_probe(self, *, on_error: bool = False) -> bool:
         try:
             return bool(self._pending_transcription_probe())
         except Exception:
-            return False
+            return on_error
 
     def _worker_running(self) -> bool:
         try:
@@ -493,17 +530,35 @@ class ResourceGuard:
             return False
 
     def _resume_local_api_locked(self) -> bool:
+        if self._is_restore_blocked():
+            return False
+        # This is an explicit wake. Even if the port is still occupied,
+        # future ticks should retry instead of treating the API as suspended.
+        self._local_api_idle_suspended = False
         try:
             if not self._local_api_running():
                 started = self._start_local_api()
                 if started is False:
                     return False
-            self._local_api_idle_suspended = False
             log.info("resource guard resumed LocalApiServer")
             return True
         except Exception:
             log.exception("resource guard failed to resume LocalApiServer")
             return False
+
+    def _recover_local_api_locked(self, now: float) -> bool:
+        if (self._recover_local_api is None or self._local_api_idle_suspended
+                or now < self._next_api_retry or not self._local_api_enabled()
+                or self._local_api_running() or self._is_restore_blocked()):
+            return False
+        self._next_api_retry = now + LOCAL_API_RETRY_SECONDS
+        if not self._recover_local_api():
+            return False
+        if self._curbed:
+            self._curb_level = "standard"
+            self._set_download_standby(True)
+        log.info("resource guard recovered LocalApiServer")
+        return True
 
     def _wake_locked(self, *, start_worker: bool, start_local_api: bool, clear_window: bool) -> None:
         if clear_window:
@@ -522,17 +577,40 @@ class ResourceGuard:
             self._curbed = False
             self._curb_level = ""
 
+    def _curb_idle_worker_locked(self, now: float) -> bool:
+        """Release only the model in standard mode, leaving other services active."""
+        if (self._curbed or self._worker_idle_suspended or self._user_stopped_worker
+                or self._pending_curb or self._window_deadline is not None):
+            return False
+        minutes = self._configured_minutes()
+        if (minutes <= 0 or now - self._last_worker_active_at < minutes * 60
+                or self._configured_mode() != "standard" or not self._worker_running()
+                or self._is_restore_blocked()):
+            return False
+        # A download may have queued transcription since the busy snapshot.
+        if self._safe_pending_transcription_probe(on_error=True):
+            self._last_worker_active_at = self._last_active_at = now
+            return False
+        if not self._suspend_worker_locked():
+            return False
+        log.info("resource guard suspended idle Worker independently after %s minutes", minutes)
+        return True
+
+    def _suspend_worker_locked(self) -> bool:
+        try:
+            self._stop_worker()
+            self._worker_idle_suspended = True
+            return True
+        except Exception:
+            log.exception("resource guard failed to stop Worker")
+            return False
+
     def _apply_curb_locked(self, mode: str) -> list[str]:
         actions: list[str] = []
         self._pending_curb = False
         self._pending_curb_mode = ""
-        if self._worker_running():
-            try:
-                self._stop_worker()
-                self._worker_idle_suspended = True
-                actions.append("worker_stopped")
-            except Exception:
-                log.exception("resource guard failed to stop Worker")
+        if self._worker_running() and self._suspend_worker_locked():
+            actions.append("worker_stopped")
         try:
             if self._media_preview_running():
                 actions.append("media_preview_closed")
@@ -540,7 +618,7 @@ class ResourceGuard:
         except Exception:
             log.exception("resource guard failed to close MediaPreviewServer")
         if mode == "deep":
-            if self._local_api_running():
+            if self._local_api_running() or self._local_api_enabled():
                 try:
                     self._stop_local_api()
                     self._local_api_idle_suspended = True
@@ -628,8 +706,13 @@ class ResourceGuard:
             else:
                 state = "active"
                 label = "正常待命"
-                if idle_minutes <= 0:
+                if self._worker_idle_suspended and not worker_running:
+                    label = "转写已休眠"
+                    summary = "新的转写任务会自动唤醒转写服务"
+                elif idle_minutes <= 0:
                     summary = "自动收束已关闭（可在下方开启闲置收束或临时限时）"
+                elif busy and idle_mode == "standard":
+                    summary = f"转写空闲 {idle_minutes} 分钟后休眠，其他任务继续运行"
                 elif busy:
                     summary = f"任务运行中；全部空闲 {idle_minutes} 分钟后自动收束"
                 else:

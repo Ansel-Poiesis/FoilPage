@@ -88,7 +88,7 @@ class DownloadOptions(TypedDict):
     browser_fallback: NotRequired[bool]
     browser_attempted: NotRequired[list[str]]
     rejected_media: NotRequired[list[str]]
-    fallback_stage: NotRequired[Literal["browser", "resolver"]]
+    fallback_stage: NotRequired[Literal["browser", "resolver", "refresh"]]
     share_body: NotRequired[str]
     share_hashtags: NotRequired[list[str]]
     share_raw: NotRequired[str]

@@ -201,7 +201,47 @@ module.exports = function installMock(options = {}) {
           };
         },
         get_documents:()=>docs,
-        get_tag_index:()=>[{tag:'阅读',count:9}],
+        get_tag_index:()=>{
+          const counts = new Map();
+          docs.forEach(d => (d.tags || []).forEach(t => counts.set(t, (counts.get(t) || 0) + 1)));
+          return [...counts.entries()].map(([tag, count]) => ({tag, count}));
+        },
+        batch_update_tags:(ids, addTags = [], removeTags = [], replaceTags = null)=>{
+          const list = Array.isArray(ids) ? ids : [];
+          const removeSet = new Set(Array.isArray(removeTags) ? removeTags : []);
+          const toAdd = Array.isArray(addTags) ? addTags : [];
+          const tagsById = {};
+          let updated = 0;
+          for (const id of list) {
+            const doc = docs.find(d => d.task_id === id);
+            if (!doc) continue;
+            if (Array.isArray(replaceTags)) {
+              doc.tags = [...new Set(replaceTags.map(t => String(t || '').trim()).filter(Boolean))];
+            } else {
+              const next = (doc.tags || []).filter(t => !removeSet.has(t));
+              for (const t of toAdd) {
+                const clean = String(t || '').trim();
+                if (clean && !next.includes(clean)) next.push(clean);
+              }
+              doc.tags = next;
+            }
+            tagsById[id] = [...doc.tags];
+            updated += 1;
+          }
+          return {ok:true, updated, skipped:list.length - updated, tags_by_id:tagsById};
+        },
+        batch_clear_doubts:(ids)=>{
+          const list = Array.isArray(ids) ? ids : [];
+          const updatedIds = [];
+          for (const id of list) {
+            const doc = docs.find(d => d.task_id === id);
+            if (!doc) continue;
+            doc.verify_verdict = 'pass';
+            doc.verify_issue_count = 0;
+            updatedIds.push(id);
+          }
+          return {ok:true, updated:updatedIds.length, stripped:0, skipped:0, updated_ids:updatedIds};
+        },
         get_reader:()=>({ok:true,tab:'final',path:'C:\\fixture\\docs\\final.md',text:'# 从声音到文字\n\n## 先留下原话\n\n每一个例子都值得留下。**不改变原意**，也是整理的起点。\n\n## 给文字呼吸的空间\n\n分段、小标题与适当的重点，让长文更容易阅读。'}),
         play_media:()=>({ok:true}),
         save_settings:changes=>{Object.assign(settings,changes);return {...settings};},
@@ -319,6 +359,19 @@ module.exports = function installMock(options = {}) {
     get_distill_status: () => ({running: false, status: '', has_distill: false}),
     verify_transcript_text: async (id) => ({ok: true, started: true, run_id: 'b'.repeat(24), task_id: id}),
     get_verify_status: () => ({running: false, status: '', verdict: '', score: 0, summary: '', issues: []}),
+    resolve_verify_issue: async (id, _idx = -1, action = 'dismiss') => ({
+      ok: true, task_id: id, verify_status: 'done', verify_verdict: 'pass', verify_score: 95,
+      verify_summary: '所有核验存疑项均已确认处理完毕。', verify_issues: [], issue_count: 0,
+      ...(action === 'apply' ? {replaced_count: 1} : {}),
+    }),
+    strip_doubt_section: async (id) => ({
+      ok: true, task_id: id, removed: false, text: '', revision: 'rev-strip', has_doubt_section: false,
+    }),
+    record_document_open: async (id) => {
+      const counts = (window.__fixtureOpenCounts ||= {});
+      counts[id] = (counts[id] || 0) + 1;
+      return {ok: true, task_id: id, open_count: counts[id]};
+    },
     batch_transcribe_videos: (ids = []) => ({ok: ids.length > 0, created: ids.map(id => 'job:' + id), skipped: 0, failed: 0, tasks: [], message: `已加入转写队列 ${ids.length} 条`}),
     batch_delete_videos: (ids = []) => {
       const set = new Set(ids);

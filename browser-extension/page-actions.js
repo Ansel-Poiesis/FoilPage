@@ -104,5 +104,133 @@
       && picture.left >= clusterWidth + 28));
   }
 
-  global.FoilPageActions = Object.freeze({ drawIcon, setProgress, confirmDownload, closeConfirmDialogs, dockInGutter });
+  // One indicator per document. A new route tears down the previous result
+  // immediately, including delayed replies from a rapidly swiped feed.
+  let library = null;
+  function clearLibrary() {
+    if (!library) return;
+    clearTimeout(library.timer);
+    library.node?.remove();
+    window.removeEventListener("scroll", positionLibrary, true);
+    window.removeEventListener("resize", positionLibrary);
+    document.removeEventListener("visibilitychange", visibilityChanged);
+    library = null;
+  }
+
+  function positionLibrary() {
+    if (!library?.node || library.inline || library.positionPending) return;
+    library.positionPending = true;
+    requestAnimationFrame(() => {
+      if (!library) return;
+      library.positionPending = false;
+      const {node, anchor} = library;
+      if (!node || !anchor?.isConnected) { if (node) node.hidden = true; return; }
+      const first = anchor.querySelector("[data-foilpage='download']");
+      const last = anchor.querySelector("[data-foilpage='transcribe']");
+      const rect = anchor.getBoundingClientRect();
+      node.hidden = !rect.width || !rect.height || rect.bottom < 0 || rect.top > innerHeight
+        || rect.right < 0 || rect.left > innerWidth || anchor.checkVisibility?.({checkOpacity:true, checkVisibilityCSS:true}) === false;
+      if (node.hidden) return;
+      // In a regular toolbar the free space to the left is preferable to
+      // covering the picture or its subtitles. Leave player controls alone.
+      if (first && last && !anchor.matches(".in-controls, .fallback-floating")) {
+        const start = first.getBoundingClientRect();
+        const end = last.getBoundingClientRect();
+        const left = Math.min(start.left, end.left) - node.offsetWidth - 8;
+        if (left >= 6 && !anchor.querySelector(":scope > [class*='-pill']:not(.is-hidden):not([hidden])")) {
+          node.style.left = left + "px";
+          node.style.top = Math.max(4, start.top + (start.height - node.offsetHeight) / 2) + "px";
+          return;
+        }
+      }
+      node.style.left = Math.max(6, Math.min(rect.right - node.offsetWidth, innerWidth - node.offsetWidth - 6)) + "px";
+      node.style.top = (rect.top >= 40 ? rect.top - node.offsetHeight - 6 : rect.bottom + 6) + "px";
+    });
+  }
+
+  function visibilityChanged() {
+    if (!document.hidden && library) refreshLibrary(library.url, false);
+  }
+
+  function renderLibrary(state, result) {
+    if (library !== state || !state.current()) return;
+    const actions = [];
+    if (result?.saved || result?.audio || result?.active) {
+      actions.push(["download", result.saved ? "已保存" : result.audio ? "已有音频" : "处理中", "查看任务"]);
+    }
+    if (result?.document) actions.push(["document", "打开文稿", "打开文稿"]);
+    const key = JSON.stringify(actions);
+    if (state.key === key && state.node?.isConnected) return;
+    state.key = key;
+    state.node?.remove();
+    state.node = null;
+    if (!actions.length) return;
+    const group = document.createElement("div");
+    group.className = "foilpage-library" + (state.inline ? " is-inline" : "");
+    for (const [destination, label, hint] of actions) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label + " ↗";
+      button.title = "在 FoilPage " + hint;
+      button.setAttribute("aria-label", destination === "document" ? button.title : label + "，" + button.title);
+      button.addEventListener("click", async event => {
+        event.stopPropagation();
+        event.preventDefault();
+        if (!event.isTrusted || button.disabled || state !== library || !state.current()) return;
+        button.disabled = true;
+        try {
+          if (state.verify && !await state.verify()) {
+            if (state === library) clearLibrary();
+            return;
+          }
+          if (library !== state || !state.current()) return;
+          const reply = await chrome.runtime.sendMessage({type:"shengjian-open-existing", url:state.url, destination});
+          if (reply?.ok) return;
+          if (reply?.missing) { refreshLibrary(state.url); button.textContent = "记录已变更"; return; }
+          state.key = "";
+          button.textContent = "请打开 FoilPage";
+        } catch { state.key = ""; button.textContent = "请重新连接"; }
+        finally { button.disabled = false; }
+      });
+      group.append(button);
+    }
+    state.node = group;
+    (state.inline || document.body).append(group);
+    positionLibrary();
+  }
+
+  function refreshLibrary(url, refresh = true) {
+    const state = library;
+    if (!state || state.url !== url) return;
+    clearTimeout(state.timer);
+    const generation = ++state.generation;
+    state.timer = setTimeout(async () => {
+      if (document.hidden || state !== library || !state.current()) return;
+      let result;
+      try {
+        result = await chrome.runtime.sendMessage({type:"shengjian-library-status", url, refresh});
+      } catch { /* An unavailable desktop cannot confirm local assets. */ }
+      if (state !== library || state.generation !== generation || !state.current()) return;
+      renderLibrary(state, result);
+      // Transcription completion may be silent. Only follow an active task.
+      if (result?.active) state.timer = setTimeout(() => refreshLibrary(url), 15000);
+    }, state.inline ? 0 : (refresh ? 300 : 800));
+  }
+
+  function watchLibrary(anchor, url, current, inline = null, verify = null) {
+    if (!anchor || !url) { clearLibrary(); return; }
+    if (library?.url === url && library.anchor === anchor) { positionLibrary(); return; }
+    clearLibrary();
+    library = {url, anchor, current, inline, verify, generation: 0};
+    document.addEventListener("visibilitychange", visibilityChanged);
+    if (!inline) {
+      window.addEventListener("scroll", positionLibrary, {passive:true, capture:true});
+      window.addEventListener("resize", positionLibrary, {passive:true});
+    }
+    refreshLibrary(url, false);
+  }
+
+  global.FoilPageActions?.clearLibrary?.();
+  global.FoilPageActions = Object.freeze({ drawIcon, setProgress, confirmDownload, closeConfirmDialogs, dockInGutter,
+    watchLibrary, clearLibrary, refreshLibrary });
 })(globalThis);

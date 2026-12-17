@@ -216,7 +216,7 @@ class MediaPreviewServer:
         with self._lock:
             return self._server is not None
 
-    def _source(self, media_id: str):
+    def _source(self, media_id: str, *, allow_audio: bool = False):
         if not re.fullmatch(r"[a-f0-9]{12,64}", media_id):
             raise FileNotFoundError
         try:
@@ -224,9 +224,61 @@ class MediaPreviewServer:
         except (KeyError, ValueError, LookupError, MediaStoreError):
             raise FileNotFoundError from None
         path = Path(item["source_path"])
-        if item["media_type"] != "video" or not path.is_file():
+        if item["media_type"] != "video" and not (allow_audio and item["media_type"] == "audio"):
+            raise FileNotFoundError
+        if not path.is_file():
             raise FileNotFoundError
         return item, path
+
+    def transcript_clip(self, media_id: str, expected_hash: str, start: float, end: float,
+                        *, registered_source: Path | None = None) -> dict:
+        """Decode only the requested audio, never publish the source or a permanent clip."""
+        import base64
+        import io
+        import wave
+        from app.transcript_replay import valid_interval
+        from engine.media_store import MEDIA_EXTS, media_file_matches_record
+
+        if not valid_interval(start, end):
+            return {"ok": False, "code": "invalid_interval"}
+        if not self._decode_slots.acquire(timeout=1):
+            return {"ok": False, "code": "busy"}
+        try:
+            if media_id:
+                item, path = self._source(media_id, allow_audio=True)
+            else:
+                # Some old jobs outlive their media-library row. Authorize only
+                # the original job path with a complete manifest SHA-256 check.
+                path = registered_source
+                if (not path or not path.is_file() or path.is_symlink()
+                        or not re.fullmatch(r"[a-f0-9]{64}", expected_hash or "")):
+                    return {"ok": False, "code": "missing_source"}
+                item = {"content_sha256": expected_hash}
+            if (not path.is_absolute() or path.suffix.lower() not in MEDIA_EXTS
+                    or (expected_hash and item.get("content_sha256") != expected_hash)
+                    or not media_file_matches_record(path, item)):
+                return {"ok": False, "code": "source_changed"}
+            # WebView2 cannot decode every input container. A small mono WAV
+            # also stops exactly at the clip boundary, even in a background tab.
+            rate = 24000
+            result = subprocess.run([
+                get_ffmpeg(self.ffmpeg_path), "-nostdin", "-v", "error", "-threads", "1",
+                "-protocol_whitelist", "file,pipe", "-format_whitelist",
+                "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mp3,wav,ogg,aac,flac,avi,asf,flv,mpeg,mpegts",
+                "-ss", f"{start:.6f}", "-i", str(path), "-t", f"{end - start:.6f}",
+                "-map", "0:a:0", "-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "pipe:1",
+            ], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if result.returncode or not result.stdout:
+                return {"ok": False, "code": "unplayable"}
+            output = io.BytesIO()
+            with wave.open(output, "wb") as wav:
+                wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+                wav.writeframes(result.stdout)
+            return {"ok": True, "audio": base64.b64encode(output.getvalue()).decode("ascii"),
+                    "duration": len(result.stdout) / (2 * rate)}
+        finally:
+            self._decode_slots.release()
 
     def start(self) -> None:
         with self._lock:

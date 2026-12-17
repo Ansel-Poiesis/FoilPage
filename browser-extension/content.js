@@ -22,7 +22,7 @@
   } catch { /* ignore */ }
 
   const CONTROL_CLASS = "shengjian-player-control";
-  const EXTENSION_VERSION = "0.1.10";
+  const EXTENSION_VERSION = "0.1.12";
   const CAPTURE_RETRY_GUIDE = "若这次未完成：留在当前抖音视频页，按 F5 刷新；等待视频画面加载后，再点「下载」。";
   const captureRetryGuides = new Map();
   let syncQueued = false;
@@ -951,12 +951,7 @@
     sendRuntimeMessage({ type: "shengjian-capture-diagnostic", diagnostic: event }, () => {});
   }
 
-  // —— 点击反馈信息窗（先生裁决：点击后弹窗告知，而非仅按钮文字变化）——
-  // 贴近播放器进度条，使用 Shadow DOM 隔离站点样式；同一窗口就地更新回执，
-  // 完成后自动收起。错误标记
-  // 常驻更久并给可执行指引；点击 × 或卡片任意处可立即关闭。按钮短标签
-  // 保留为辅位提示。受限页面环境（无 body / 无 Shadow DOM）静默退回
-  // 纯按钮文字，不影响提交链路。
+  // 提交和自动重试只更新按钮。下载结果与需要用户处理的操作共用提示窗。
   let feedbackHideTimer = null;
   function ensureFeedbackWindow() {
     const mount = document.body || document.documentElement;
@@ -976,11 +971,13 @@
           box-shadow:0 6px 20px rgba(0,0,0,.2);
           visibility:hidden;opacity:0;transform:translateY(4px);transition:opacity .16s ease,transform .16s ease;
           cursor:pointer;pointer-events:none}
-        .card.done{background:#d4f4e1;border-color:#8accac}
+        .card.done{min-width:0;padding:6px 12px;background:#d4f4e1;border-color:#8accac}
+        .card.done .x{display:none}
         .card.done :is(.main,.text,.x,.hint){color:#154933}
         .card.done .dot{width:10px;height:5px;border:solid currentColor;border-width:0 0 2px 2px;
           transform:rotate(-45deg);background:none;box-shadow:none;border-radius:0;margin-top:5px}
         .card.show{visibility:visible;opacity:1;transform:none;pointer-events:auto}
+        .card.show.done{pointer-events:none}
         .main{display:flex;align-items:flex-start;gap:9px;font-weight:600;color:var(--fp-content-text)}
         .dot{width:9px;height:9px;border-radius:50%;background:var(--fp-content-dot);flex:none;margin-top:6px;
           box-shadow:0 0 6px var(--fp-content-dot-glow)}
@@ -1057,12 +1054,45 @@
     } catch { /* 受限环境退回按钮文字 */ }
   }
 
-  function showToast(message, error = false) {
-    // 页面有「下载/转写」两个按钮，旧实现用 querySelector 永远改第一个
-    // 的文字——点下载会把红色报错落到「转写」按钮上，语义错位。按钮
-    // 标签现在保持不变（交互禁用态 is-busy 除外），状态全部进窗口。
-    document.querySelectorAll('.shengjian-player-button').forEach((button) => { button.title = String(message); });
-    showFeedbackWindow(message, error, holdForMessage(message, error));
+  let feedbackAction = "download";
+  let feedbackButton = null;
+  let buttonResetTimer = null;
+  function resetButtonFeedback() {
+    clearTimeout(buttonResetTimer);
+    buttonResetTimer = null;
+    if (!feedbackButton) return;
+    feedbackButton.firstElementChild.style.removeProperty("display");
+    feedbackButton.lastElementChild.textContent = feedbackButton.dataset.foilpage === "transcribe" ? "转写" : "下载";
+    feedbackButton.title = feedbackButton.getAttribute("aria-label");
+    feedbackButton = null;
+  }
+
+  function showToast(message, error = false, stage = "") {
+    resetButtonFeedback();
+    const buttons = document.querySelectorAll(".shengjian-player-button");
+    if (error || stage === "failure" || stage === "download" || stage === "launch") {
+      // 最终结果属于当前视频，两个入口都保留详情供悬停查看。
+      for (const button of buttons) button.title = String(message);
+      showFeedbackWindow(message, error, stage === "download" && !error ? 1500 : holdForMessage(message, error));
+      return;
+    }
+    if (stage === "submitting" || stage === "submitted") {
+      // 新点击不沿用上次的错误；桌面接收任务后收起离线引导。
+      pendingConfirmResolver?.cancel();
+      clearTimeout(feedbackHideTimer);
+      document.querySelector(".shengjian-feedback-host")?.remove();
+    }
+    const button = Array.from(buttons).find(item => !item.dataset?.foilpage || item.dataset.foilpage === feedbackAction);
+    if (!button) return;
+    button.title = String(message);
+    if (!button.lastElementChild) return;
+    feedbackButton = button;
+    // 按钮宽度固定，短状态临时占用图标位置，避免挤动原生播放器控件。
+    button.firstElementChild.style.setProperty("display", "none", "important");
+    button.lastElementChild.textContent = {
+      submitting: "提交中", submitted: "已提交", active: "处理中", fallback: "重试中", waiting: "已暂存",
+    }[stage] || "处理中";
+    if (stage !== "submitting") buttonResetTimer = setTimeout(resetButtonFeedback, 1800);
   }
 
   // 进度条上方居中定位（先生 2026-10-08 裁决）：showFeedbackWindow 与
@@ -1131,6 +1161,7 @@
   // 两个动作按钮；确认回调由调用方给出，取消/15 秒超时不提交。
   let pendingConfirmResolver = null;
   function showConfirmWindow(mainText, hintText, confirmLabel, onConfirm, trigger = null, timeoutMs = 15000) {
+    resetButtonFeedback();
     pendingConfirmResolver?.cancel();
     // 待决动作先登记（测试/诊断钩子可见），渲染失败时它就是「未决＝不提交」。
     let confirmTimer = null;
@@ -1200,23 +1231,8 @@
     return clamp(1200 + 220 * len, 2000, 4000);
   }
 
-  // 页面长停留提醒（先生 2026-10-14：两小时采集窗口的边界要在明显位置
-  // 主动告知，不能只靠失败提示兜底）。页面年龄超 100 分钟时，在用户的
-  // 下一次点击前提示一次：早前视频的下载地址可能已过期，可刷新后重试。
-  // 每页只提示一次；点击时检查（而非定时器）以避开标签冻结的时钟漂移。
-  let pageStaleHintShown = false;
-  function maybeShowPageStaleHint() {
-    if (pageStaleHintShown) return;
-    try {
-      const pageAgeMs = Date.now() - performance.timeOrigin;
-      if (pageAgeMs < 100 * 60 * 1000) return;
-      pageStaleHintShown = true;
-      showToast("本页已停留较久：早前视频的下载地址可能已过期；按 F5 刷新，等待视频画面加载后重试。仍失败时请在 FoilPage 任务页查看原因。", false);
-    } catch { /* performance 不可用时静默跳过 */ }
-  }
-
   function submit(button, action) {
-    maybeShowPageStaleHint();
+    feedbackAction = action;
     const video = activeVideo();
     if (!video.videoId) {
       reportCaptureDiagnostic(captureDiagnostic("url_missing", "video_id_unrecognized", 0, video));
@@ -1224,7 +1240,12 @@
       return;
     }
     const initialStatus = mainWorldStatus();
-    const restore = () => { button.disabled = false; button.classList.remove("is-busy"); };
+    const restore = () => {
+      button.disabled = false;
+      button.classList.remove("is-busy");
+      // 复用任务可能不再发送已读回执。释放“提交中”，保留先到的短时状态。
+      if (button === feedbackButton && buttonResetTimer === null) resetButtonFeedback();
+    };
     const busy = () => { button.disabled = true; button.classList.add("is-busy"); };
     const detailUrl = `https://www.douyin.com/video/${video.videoId}`;
     // 预检已知「进行中未带转写」时，提交会被服务端就地并入既有任务——
@@ -1236,9 +1257,7 @@
       busy();
       const readStartedAt = Date.now();
       // 提交前刷新（先生 2026-11-18）：候选过龄且播放器没有在播本视频时，
-      // 先请 MAIN 世界用页面自己的 detail 请求取一次新签名——旧签名提交
-      // 上去三通道全 403，是风控波期间失败率飙升的主因。刷新结果进诊断
-      // （重放常被平台拒：a_bogus 一次性/短时效，靠自动重试的整页刷新兜底）。
+      // 用当前页面已发出的详情请求更新签名。下载被拒时后台仍可在原任务中重取。
       let captureRefreshOutcome = "skip:player_active";
       try {
         if (!activeMediaUrl(video)) {
@@ -1246,11 +1265,15 @@
           captureRefreshOutcome = `${outcome.attempted ? (outcome.ok ? "ok" : "fail") : "skip"}:${outcome.reason}`;
         }
       } catch { captureRefreshOutcome = "fail:exception"; }
-      const immediateMedia = resolveMediaUrl(video);
-      const initialCandidates = mediaCandidatesFor(video.videoId, activeMediaUrl(video), immediateMedia);
-      const initialPlayUrl = playEndpointFor(video.videoId, activeMediaUrl(video), immediateMedia);
-      const canWaitForPlayer = Boolean(initialStatus.present && !initialStatus.stale && !immediateMedia);
-      // Collect candidates bound to this video for the browser-first handoff.
+      // A swipe during refresh may have reassigned the same player element.
+      const current = activeVideo();
+      const sameVideo = current.videoId === video.videoId;
+      const initialPlayerUrl = sameVideo ? activeMediaUrl(current) : "";
+      const immediateMedia = initialPlayerUrl || capturedMediaUrl(video.videoId, sameVideo);
+      const initialCandidates = mediaCandidatesFor(video.videoId, initialPlayerUrl, immediateMedia);
+      const initialPlayUrl = playEndpointFor(video.videoId, initialPlayerUrl, immediateMedia);
+      const canWaitForPlayer = Boolean(sameVideo && initialStatus.present && !initialStatus.stale && !immediateMedia);
+      // Keep the captured candidates bound to the original video.
       const mediaPromise = immediateMedia
         ? Promise.resolve(immediateMedia)
         : canWaitForPlayer ? waitForMediaUrl(video) : Promise.resolve("");
@@ -1363,7 +1386,7 @@
           }
           if (mergedSubmitNotice) {
             mergedSubmitNotice = false;
-            showToast("已并入进行中的任务：下载完成后自动转写（进度见 FoilPage 任务页）");
+            showToast("已并入进行中的任务：下载完成后自动转写（进度见 FoilPage 任务页）", false, "active");
             return;
           }
           const reusedForTranscribe = Boolean(acceptedJob.download_complete)
@@ -1387,14 +1410,14 @@
     busy();
     feedbackVideoId = video.videoId;
     feedbackRevision++;
-    showToast("正在提交…");
+    showToast("正在提交…", false, "submitting");
     if (action === "download") {
-      sendRuntimeMessage({ type: "shengjian-check-existing", url: detailUrl }, (check) => {
+      sendRuntimeMessage({ type: "shengjian-check-existing", url: detailUrl, action }, (check) => {
         if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
         if (activeVideo().videoId !== video.videoId) { restore(); return; }
         if (check.active) {
           restore();
-          showToast("该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）");
+          showToast("该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）", false, "active");
           return;
         }
         if (check.done) {
@@ -1412,12 +1435,18 @@
       });
       return;
     }
-    sendRuntimeMessage({ type: "shengjian-check-existing", url: detailUrl }, (check) => {
+    sendRuntimeMessage({ type: "shengjian-check-existing", url: detailUrl, action }, (check) => {
       if (activeVideo().videoId !== video.videoId) { restore(); return; }
       if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
+      if (check.document) {
+        restore();
+        globalThis.FoilPageActions?.refreshLibrary?.(detailUrl);
+        showToast("已有文稿，点「打开文稿」查看", false, "active");
+        return;
+      }
       if (check.active && check.activeTranscribing) {
         restore();
-        showToast("该视频已在处理中，转写会自动接续（进度见 FoilPage 任务页）");
+        showToast("该视频已在处理中，转写会自动接续（进度见 FoilPage 任务页）", false, "active");
         return;
       }
       if (check.active) mergedSubmitNotice = true;
@@ -1440,6 +1469,7 @@
     button.setAttribute("data-foilpage", action);
     globalThis.FoilPageActions?.drawIcon(icon, action);
     const text = document.createElement("span");
+    text.setAttribute("aria-live", "polite");
     text.textContent = label;
     button.append(icon, text);
     button.addEventListener("click", (event) => {
@@ -1724,6 +1754,11 @@
   }
 
   function showOfflineLaunchCard(videoId, queued = true, trigger = null) {
+    // 离线点击后立即展示「打开 FoilPage」入口，避免 3.5 秒空等或滑走错过唤起。
+    offerDesktopLaunch(videoId, Boolean(queued), trigger);
+  }
+
+  function offerDesktopLaunch(videoId, queued, trigger) {
     feedbackVideoId = videoId;
     feedbackRevision++;
     showConfirmWindow(
@@ -1739,7 +1774,7 @@
           document.body.appendChild(launcher);
           launcher.click();
           setTimeout(() => launcher.remove(), 1000);
-          showToast("正在打开 FoilPage…若浏览器询问，请选择「打开」。");
+          showToast("正在打开 FoilPage…若浏览器询问，请选择「打开」。", false, "launch");
           sendRuntimeMessage({ type: "shengjian-launch-attempt", videoId }, () => {});
         } catch {
           showToast("无法自动启动，请从开始菜单打开 FoilPage。", true);
@@ -1831,12 +1866,14 @@
     }
     feedbackVideoId = videoId;
     feedbackRevision++;
-    showToast(decorateCaptureRetryNotice(message, videoId, stage), error);
+    showToast(decorateCaptureRetryNotice(message, videoId, stage), error, stage);
     return true;
   }
   function restoreTaskFeedback(videoId) {
     if (!videoId || videoId === feedbackVideoId) return;
     pendingConfirmResolver?.cancel();
+    resetButtonFeedback();
+    feedbackAction = "download";
     feedbackVideoId = videoId;
     const revision = ++feedbackRevision;
     document.querySelector('.shengjian-feedback-host')?.remove();
@@ -1846,9 +1883,9 @@
     sendRuntimeMessage({type:"shengjian-task-state",url:`https://www.douyin.com/video/${videoId}`}, response => {
       if (activeVideo().videoId !== videoId || revision !== feedbackRevision || !response?.job) return;
       const job=response.job;
-      if (job.download_complete) showTaskFeedbackOnce(job.id, "download", "下载成功", false, videoId);
-      else if (!["done", "failed", "cancelled"].includes(job.status)) {
-        if (job.queued || job.waiting_connection) showOfflineLaunchCard(videoId);
+      // 切回历史视频时不重放旧任务的成功弹窗。
+      if (!job.download_complete && !["done", "failed", "cancelled"].includes(job.status)) {
+        if (job.queued || job.waiting_connection) showToast("任务已暂存，正在重新连接 FoilPage", false, "waiting");
         else showTaskFeedbackOnce(job.id, "submitted", "已提交下载", false, videoId);
       }
     });
@@ -1871,6 +1908,7 @@
     scanCapturedSources();
     syncFeedbackCardPosition();
     if (shouldHideControls()) {
+      globalThis.FoilPageActions?.clearLibrary?.();
       document.querySelectorAll(`.${CONTROL_CLASS}`).forEach((node) => node.remove());
       reportControlsHiddenOnce("live_or_ad");
       return;
@@ -1878,6 +1916,7 @@
     const target = playerControlTarget();
     if (!target) {
       document.querySelectorAll(`.${CONTROL_CLASS}`).forEach((node) => node.remove());
+      globalThis.FoilPageActions?.clearLibrary?.();
       reportControlsHiddenOnce("no_player_target");
       return;
     }
@@ -1889,6 +1928,9 @@
     let transcribe = container.querySelector(`.${CONTROL_CLASS}.shengjian-transcribe`);
     if (!download) download = createControl("download", "下载");
     if (!transcribe) transcribe = createControl("transcribe", "转写");
+    const id = activeVideo().videoId;
+    globalThis.FoilPageActions?.watchLibrary?.(transcribe, id ? `https://www.douyin.com/video/${id}` : "",
+      () => activeVideo().videoId === id);
     const placeControls = (targetContainer, pageLevel) => {
       download.classList.toggle("shengjian-page-floating", pageLevel);
       transcribe.classList.toggle("shengjian-page-floating", pageLevel);
@@ -2021,7 +2063,9 @@
   let domObserver = null;
   const teardown = () => {
     if (disposed) return;
+    globalThis.FoilPageActions?.clearLibrary?.();
     disposed = true;
+    resetButtonFeedback();
     if (syncTimer != null) clearInterval(syncTimer);
     domObserver?.disconnect?.();
     window.removeEventListener?.("resize", onResize);
@@ -2079,8 +2123,14 @@
   syncTimer = setInterval(queueSync, 1200);
   const onRuntimeMessage = (message, _sender, sendResponse) => {
     if (disposed || isContextInvalidated()) { teardown(); return undefined; }
+    if (message?.type === "shengjian-current-douyin-video") {
+      const video = activeVideo();
+      sendResponse?.({videoId: shouldHideControls(video) ? "" : video.videoId || ""});
+      return undefined;
+    }
     if (message?.type === "shengjian-toast") {
       if (message.taskUrl && message.taskUrl !== `https://www.douyin.com/video/${activeVideo().videoId}`) return undefined;
+      if (["submitted", "download", "failure"].includes(message.stage)) globalThis.FoilPageActions?.refreshLibrary?.(message.taskUrl);
       const submissionRejected = message.stage === "failure" && !/^[a-f0-9]{12}$/.test(String(message.taskId || ""));
       const terminalTaskFailure = message.stage === "failure" && /^[a-f0-9]{12}$/.test(String(message.taskId || ""));
       const legacyReceipt = !message.stage && ["已提交下载", "下载成功"].includes(String(message.message || ""));
@@ -2115,14 +2165,17 @@
       const active = expected && expected !== current.videoId
         ? {videoId:expected, title:"", root:null, playerMatchesTarget:false} : current;
       const respond = () => {
-        const playerUrl = activeMediaUrl(active);
+        // The user may have swiped to another video during the asynchronous refresh.
+        const visible = activeVideo();
+        const activeTarget = active.videoId === visible.videoId;
+        const playerUrl = activeTarget ? activeMediaUrl(visible) : "";
         const mediaUrl = playerUrl || capturedMediaUrl(active.videoId, !expected);
         const mediaCandidates = mediaCandidatesFor(active.videoId, playerUrl, mediaUrl);
         const playUrl = playEndpointFor(active.videoId, playerUrl, mediaUrl);
         const gallery = (galleryFor(active.videoId) || []).map(image => image.urls.slice(0, 8));
         sendResponse?.({
           ok: Boolean(mediaUrl || playUrl || mediaCandidates.length || gallery.length),
-          activeTarget: active === current,
+          activeTarget,
           videoId: active.videoId,
           title: active.title,
           mediaUrl,
@@ -2142,6 +2195,10 @@
       const staleArchive = archiveAges.length > 0
         && !activeMediaUrl(active)
         && archiveAges[0] > FRESH_HINT_MS;
+      if (message.passive && (expected !== current.videoId || staleArchive)) {
+        sendResponse?.({ok: false});
+        return undefined;
+      }
       if (!staleArchive) {
         respond();
         return undefined;
@@ -2152,113 +2209,10 @@
       })();
       return true;
     }
-    if (message?.type === "shengjian-recapture-retry") {
-      // 先生 2026-11-18：终态双通道失败后的自动重捕获重试（每任务最多一
-      // 次，由后台调度与去重）。只在本页仍显示目标视频时执行。先试重放
-      // detail 拿新签名；重放常被平台拒（a_bogus 一次性/短时效），此时落
-      // 「整页刷新」兜底——把错误指引里的「按 F5」自动化：先留意图再刷
-      // 新，新页面拿到新鲜签名后由 checkRecaptureIntent 自动补交。转写
-      // 意图不自动重试，避免误耗转写额度。
-      void (async () => {
-        const videoId = String(message.videoId || "");
-        const current = activeVideo();
-        if (!videoId || current.videoId !== videoId) { sendResponse?.({ ok: false }); return; }
-        showToast("正在重新获取下载地址，自动重试…");
-        let refreshed = false;
-        try { refreshed = (await requestCaptureRefresh(videoId)).ok; } catch { /* 尽力而为 */ }
-        const playerUrl = activeMediaUrl(current);
-        const freshEnough = Boolean(playerUrl)
-          || newestCandidateAgeMs(videoId) <= FRESH_HINT_MS;
-        if (!refreshed && !freshEnough) {
-          try {
-            sessionStorage.setItem("shengjianRecaptureIntent", JSON.stringify({
-              videoId, taskId: String(message.taskId || ""), at: Date.now(),
-            }));
-          } catch { sendResponse?.({ ok: false, reload: false }); return; }
-          showToast("重放被平台拒绝：正在刷新视频页重新获取地址…");
-          sendResponse?.({ ok: true, reload: true });
-          setTimeout(() => { try { location.reload(); } catch { /* 导航失败即放弃 */ } }, 400);
-          return;
-        }
-        const immediateMedia = playerUrl || capturedMediaUrl(videoId, false);
-        const mediaCandidates = mediaCandidatesFor(videoId, playerUrl, immediateMedia);
-        const playUrl = playEndpointFor(videoId, playerUrl, immediateMedia);
-        if (!mediaCandidates.length && !playUrl) { sendResponse?.({ ok: false }); return; }
-        sendRuntimeMessage({
-          type: "shengjian-page-submit",
-          url: `https://www.douyin.com/video/${videoId}`,
-          title: current.title,
-          mediaUrl: mediaCandidates[0] || playUrl || immediateMedia,
-          mediaCandidates,
-          candidateAgesMs: capturedCandidateAgesMs(videoId),
-          playUrl,
-          coverUrl: coverUrlFor(videoId),
-          transcribe: false,
-          recaptureOf: String(message.taskId || ""),
-        }, () => { /* 回执由既有任务通知链路负责 */ });
-        sendResponse?.({ ok: true });
-      })();
-      return true;
-    }
     return undefined;
   };
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
   globalThis.__shengjianDouyinCleanup = teardown;
-
-  // 重载重取（先生 2026-11-18）：自动重试的重放被拒时留下意图并整页刷新；
-  // 新页面就绪且拿到新鲜签名（≤FRESH_HINT_MS 或播放器在播）后自动补交。
-  // 一次性语义：补交/过期/视频不符即清除，绝不反复打扰。
-  function checkRecaptureIntent() {
-    let intent = null;
-    try {
-      const raw = sessionStorage.getItem("shengjianRecaptureIntent");
-      if (raw) intent = JSON.parse(raw);
-    } catch { return; }
-    if (!intent || typeof intent.videoId !== "string" || !/^\d{10,24}$/.test(intent.videoId)) {
-      try { sessionStorage.removeItem("shengjianRecaptureIntent"); } catch { /* noop */ }
-      return;
-    }
-    if (Date.now() - Number(intent.at || 0) > 90_000) {
-      try { sessionStorage.removeItem("shengjianRecaptureIntent"); } catch { /* noop */ }
-      return;
-    }
-    const deadline = Date.now() + 25_000;
-    const attempt = () => {
-      const current = activeVideo();
-      const playerUrl = current.videoId === intent.videoId ? activeMediaUrl(current) : "";
-      if (current.videoId === intent.videoId
-          && (playerUrl || newestCandidateAgeMs(intent.videoId) <= FRESH_HINT_MS)) {
-        const immediateMedia = playerUrl || capturedMediaUrl(intent.videoId, false);
-        const mediaCandidates = mediaCandidatesFor(intent.videoId, playerUrl, immediateMedia);
-        const playUrl = playEndpointFor(intent.videoId, playerUrl, immediateMedia);
-        if (mediaCandidates.length || playUrl) {
-          try { sessionStorage.removeItem("shengjianRecaptureIntent"); } catch { /* noop */ }
-          sendRuntimeMessage({
-            type: "shengjian-page-submit",
-            url: `https://www.douyin.com/video/${intent.videoId}`,
-            title: current.title,
-            mediaUrl: mediaCandidates[0] || playUrl || immediateMedia,
-            mediaCandidates,
-            candidateAgesMs: capturedCandidateAgesMs(intent.videoId),
-            playUrl,
-            coverUrl: coverUrlFor(intent.videoId),
-            transcribe: false,
-            recaptureOf: String(intent.taskId || ""),
-          }, () => { /* 回执由既有任务通知链路负责 */ });
-          showToast("已重新获取下载地址，自动重试下载");
-          return;
-        }
-      }
-      if (Date.now() >= deadline) {
-        try { sessionStorage.removeItem("shengjianRecaptureIntent"); } catch { /* noop */ }
-        showToast("自动重试未能取得新地址：请确认视频可播放后再点一次下载", true);
-        return;
-      }
-      setTimeout(attempt, 1200);
-    };
-    attempt();
-  }
-  checkRecaptureIntent();
 
   // Test/diagnostics hook. MV3 content scripts run in an isolated world, so page
   // scripts cannot reach these internals; only the extension and Node harness can.
@@ -2283,11 +2237,9 @@
     requestCaptureReplay,
     requestCaptureRefresh,
     maybeRefreshCapture,
-    checkRecaptureIntent,
     capturedMediaEntries,
     capturedCandidateAgesMs,
     newestCandidateAgeMs,
-    maybeShowPageStaleHint,
     mainWorldStatus,
     gateMessage,
     rememberCaptureRetryGuide,

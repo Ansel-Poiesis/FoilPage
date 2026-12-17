@@ -215,13 +215,18 @@ def recover_interrupted_import(settings_store) -> bool:
     directory = _recovery_directory(settings_store)
     if not directory.exists():
         return False
-    if (directory / "journal.json").exists():
-        journal = _load_journal(directory, settings_store)
-        if journal["phase"] == "prepared":
-            _rollback_and_mark(directory, journal)
-    # No journal means preparation never reached the first publication.
-    shutil.rmtree(directory, ignore_errors=True)
-    return True
+    # An import in another process may still be preparing or committing.
+    with settings_store.write_transaction():
+        directory = _recovery_directory(settings_store)
+        if not directory.exists():
+            return False
+        if (directory / "journal.json").exists():
+            journal = _load_journal(directory, settings_store)
+            if journal["phase"] == "prepared":
+                _rollback_and_mark(directory, journal)
+        # No journal means preparation never reached the first publication.
+        shutil.rmtree(directory, ignore_errors=True)
+        return True
 
 
 def apply_backup_import(settings_store, database: Path, output: Path,

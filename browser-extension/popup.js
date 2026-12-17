@@ -174,11 +174,19 @@ async function detectCurrentPage() {
     const pageKey = `${tab?.id ?? ""}:${url}`;
     if (pageKey === currentPageKey) {
       panel.hidden = false;
+      globalThis.FoilPageActions?.refreshLibrary?.(panel.dataset.currentVideo);
       return;
     }
     currentPageKey = pageKey;
+    globalThis.FoilPageActions?.clearLibrary?.();
     const isBili = /^https:\/\/(www\.)?bilibili\.com\/(video|bangumi\/play|list|medialist\/play)\//i.test(url);
-    const isDouyin = /^https:\/\/(www\.)?douyin\.com\/(video|share\/video)\//i.test(url);
+    const douyinPage = /^https:\/\/(www\.)?douyin\.com\//i.test(url);
+    const currentDouyin = async () => {
+      const result = await chrome.tabs.sendMessage?.(tab.id, { type: "shengjian-current-douyin-video" })?.catch?.(() => null);
+      return result?.videoId ?? new URL(url).searchParams.get("modal_id") ?? url.match(/\/video\/(\d{10,24})/)?.[1] ?? "";
+    };
+    const douyinId = douyinPage ? await currentDouyin() : "";
+    const isDouyin = /^\d{10,24}$/.test(douyinId);
     // YouTube 与 content-youtube.js 的 videoIdFromLocation 保持同一页面集合。
     const youtubeUrl = /^https:\/\/(?:(?:www|m)\.)?(?:youtube\.com|youtu\.be)\//i.test(url) ? new URL(url) : null;
     const youtubeId = youtubeUrl?.hostname === "youtu.be" ? youtubeUrl.pathname.split("/")[1]
@@ -214,6 +222,8 @@ async function detectCurrentPage() {
           submitUrl += part;
         }
       } catch { /* keep original url */ }
+    } else if (isDouyin) {
+      submitUrl = `https://www.douyin.com/video/${douyinId}`;
     } else if (isYoutube) {
       submitUrl = `https://www.youtube.com/watch?v=${youtubeId}`;
     } else if (isX && xMatch) {
@@ -235,6 +245,18 @@ async function detectCurrentPage() {
     $("#pageDesc").title = platform ? title : "";
     panel.hidden = false;
     if (!platform) return;
+    panel.dataset.currentVideo = submitUrl;
+    const stillCurrent = async () => {
+      const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const same = active?.id === tab.id && active.url === url && (!isDouyin || await currentDouyin() === douyinId);
+      if (!same) {
+        currentPageKey = "";
+        await detectCurrentPage();
+        onPageState("当前页面已切换，请核对视频后再提交。", true);
+      }
+      return same;
+    };
+    globalThis.FoilPageActions?.watchLibrary?.(panel, submitUrl, () => currentPageKey === pageKey, $("#pageLibrary"), stillCurrent);
     const onPageState = (message, error = false) => {
       const state = $("#pageState");
       state.textContent = message;
@@ -255,11 +277,12 @@ async function detectCurrentPage() {
       const restore = () => setSubmitting(false);
       // 抖音必须带页面捕获的直链：无直链的提交会撞平台签名墙必败。
       // B 站走本地 yt-dlp 轨，不需要这一步。
-      const begin = (mediaUrl, playUrl = "", mediaCandidates = []) => chrome.runtime.sendMessage({
+      const begin = (mediaUrl, playUrl = "", mediaCandidates = [], fresh = {}) => chrome.runtime.sendMessage({
         type: "shengjian-page-submit",
         url: submitUrl,
         mediaUrl,
         playUrl, mediaCandidates, title,
+        candidateAgesMs: fresh.candidateAgesMs, coverUrl: fresh.coverUrl,
         transcribe,
       }, (response) => {
         restore();
@@ -273,14 +296,15 @@ async function detectCurrentPage() {
           onPageState(response.job.queued ? "任务已暂存，打开 FoilPage 后自动提交"
             : "任务已保留，打开 FoilPage 后继续处理");
         } else onPageState("已提交下载");
+        globalThis.FoilPageActions?.refreshLibrary?.(submitUrl);
         void loadJobs();
       });
       const startBegin = () => {
         if (!isDouyin) { begin(""); return; }
-        const videoId = url.match(/\/video\/(\d{10,24})/)?.[1] || "";
+        const videoId = douyinId;
         chrome.tabs.sendMessage(tab.id, { type: "shengjian-fresh-media", videoId }, (fresh) => {
           if (chrome.runtime.lastError || !fresh?.ok || String(fresh.videoId || "") !== videoId) { begin(""); return; }
-          begin(fresh.mediaUrl || "", fresh.playUrl || "", fresh.mediaCandidates || []);
+          begin(fresh.mediaUrl || "", fresh.playUrl || "", fresh.mediaCandidates || [], fresh);
         });
       };
       // 已下载的文件需要确认重下，进行中的下载仍可追加转写。
@@ -289,7 +313,15 @@ async function detectCurrentPage() {
         url: submitUrl,
         action: transcribe ? "transcribe" : "download",
       }, async (check) => {
-        if (chrome.runtime.lastError || !check?.ok) { startBegin(); return; }
+        const unavailable = chrome.runtime.lastError || !check?.ok;
+        if (!await stillCurrent()) { restore(); return; }
+        if (unavailable) { startBegin(); return; }
+        if (transcribe && check.document) {
+          restore();
+          globalThis.FoilPageActions?.refreshLibrary?.(submitUrl);
+          onPageState("已有文稿，点「打开文稿」查看");
+          return;
+        }
         if (check.active && (!transcribe || check.activeTranscribing)) {
           restore();
           onPageState("该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）");
@@ -301,13 +333,7 @@ async function detectCurrentPage() {
             onPageState("已取消提交");
             return;
           }
-          const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
-          if (active?.id !== tab.id || active.url !== url) {
-            restore();
-            await detectCurrentPage();
-            onPageState("当前页面已切换，请核对视频后再提交。", true);
-            return;
-          }
+          if (!await stillCurrent()) { restore(); return; }
         }
         startBegin();
       });
@@ -352,8 +378,10 @@ function paintJob(row, job) {
     : job.status === "done" ? "success" : waiting ? "waiting" : terminal.has(job.status) ? "neutral" : "active";
   setText(title, name);
   title.title = name;
-  setText(row.querySelector(".job-status"), progressLabelFor(job));
-  row.querySelector(".job-track").hidden = !measurable.has(job.status) || job.progress == null;
+  const recovery = job.status === "awaiting_browser" && job.error?.diagnostic?.recovery_stage;
+  const label = recovery === "verify" ? "等待原视频播放后自动续下" : "正在获取视频地址";
+  setText(row.querySelector(".job-status"), recovery && !waiting ? label : progressLabelFor(job));
+  row.querySelector(".job-track").hidden = Boolean(recovery) || !measurable.has(job.status) || job.progress == null;
   row.querySelector(".job-fill").style.width = `${Math.round(progressFor(job) * 100)}%`;
   const cancel = row.querySelector(".job-cancel");
   cancel.hidden = terminal.has(job.status);
@@ -494,6 +522,22 @@ $("#connect").addEventListener("click", async () => {
   }
 });
 
+function triggerProtocolLaunch() {
+  try {
+    const launcher = document.createElement("a");
+    launcher.href = "foilpage://launch";
+    launcher.style.display = "none";
+    document.body.appendChild(launcher);
+    launcher.click();
+    setTimeout(() => launcher.remove(), 1000);
+  } catch { /* ignore */ }
+  try {
+    const sent = chrome.runtime.sendMessage({ type: "shengjian-launch-attempt", source: "popup" });
+    if (sent && typeof sent.catch === "function") sent.catch(() => {});
+  } catch { /* ignore */ }
+  startLaunchReconnect();
+}
+
 $("#openApp").addEventListener("click", async () => {
   const button = $("#openApp");
   if (button.getAttribute("aria-disabled") === "true") return;
@@ -508,7 +552,8 @@ $("#openApp").addEventListener("click", async () => {
     const desktop = await health();
     $("#message").textContent = `已在 FoilPage 中打开连接页。点击「${pairingAction(desktop.configured)}」后回到这里。`;
   } catch {
-    $("#message").textContent = "未能打开连接页，请打开 FoilPage。";
+    triggerProtocolLaunch();
+    $("#message").textContent = "正在打开 FoilPage…若浏览器询问，请选择「打开」。";
     const restoreFocus = document.activeElement === button;
     showOpenAction(false);
     if (restoreFocus) $("#launchApp").focus({ preventScroll: true });
@@ -528,6 +573,7 @@ async function openDesktopWorkbench(button) {
     });
     if (!res.ok || !(await res.json()).shown) throw new Error("未能打开桌面端");
   } catch {
+    triggerProtocolLaunch();
     void checkConnection();
   } finally {
     button.removeAttribute("aria-disabled");
@@ -543,6 +589,19 @@ $("#jobsOverflow").addEventListener("click", ({ currentTarget }) => {
   void openDesktopWorkbench(currentTarget);
 });
 
+function resetReloadButton(message) {
+  $("#versionNoteText").textContent = message;
+  $("#reloadExtension").textContent = "立即重载";
+  $("#reloadExtension").removeAttribute("aria-disabled");
+}
+
+chrome.runtime.onMessage?.addListener(message => {
+  if (message?.type === "shengjian-reload-deferred" && pendingReloadMeta
+      && $("#reloadExtension").getAttribute("aria-disabled") === "true") {
+    resetReloadButton("重载已暂缓。关闭弹窗后，扩展会在空闲时重试。");
+  }
+});
+
 $("#reloadExtension").addEventListener("click", async () => {
   const button = $("#reloadExtension");
   const textEl = $("#versionNoteText");
@@ -556,16 +615,12 @@ $("#reloadExtension").addEventListener("click", async () => {
       revision: pendingReloadMeta.revision,
     });
     if (!response?.ok) {
-      textEl.textContent = response?.message || "当前有进行中的任务，完成后将自动重载。";
-      button.textContent = "立即重载";
-      button.removeAttribute("aria-disabled");
+      resetReloadButton(response?.message || "当前有进行中的任务，完成后将自动重载。");
       return;
     }
-    textEl.textContent = "正在重载扩展…";
+    if (button.getAttribute("aria-disabled") === "true") textEl.textContent = "正在重载扩展…";
   } catch {
-    textEl.textContent = "未能触发重载，请关闭弹窗等待空闲重载，或从 FoilPage 重新加载固定扩展目录。";
-    button.textContent = "立即重载";
-    button.removeAttribute("aria-disabled");
+    resetReloadButton("未能触发重载，请关闭弹窗等待空闲重载，或从 FoilPage 重新加载固定扩展目录。");
   }
 });
 

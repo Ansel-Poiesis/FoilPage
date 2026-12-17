@@ -603,6 +603,237 @@ class PostprocessBridgeMixin:
                 state["status"] = "done"
         return state
 
+    def resolve_verify_issue(
+        self,
+        task_id: str,
+        issue_index: int = -1,
+        action: str = "dismiss",
+        replacement: str = "",
+    ) -> dict:
+        """Apply a suggested fix to final.md or dismiss verified doubt items."""
+        from engine.agent_client import _DOUBT_SECTION_RE, has_doubt_section, prune_doubt_item
+
+        mode = str(action or "dismiss").strip().lower()
+        if mode not in ("apply", "dismiss", "dismiss_all"):
+            return {"ok": False, "error": "不支持的存疑处理方式"}
+        bare = task_id[4:] if isinstance(task_id, str) and task_id.startswith("job:") else str(task_id or "").strip()
+        if not bare:
+            return {"ok": False, "error": "任务不存在"}
+        with _DualLock(self._lock, getattr(self.controller, "media_action_lock", None)):
+            if error := self._restore_entry_error():
+                return error
+            if self._postprocess_stop.is_set():
+                return {"ok": False, "error": "应用正在退出，请重新打开后再操作"}
+            if self._verify.get("running") and self._verify.get("task_id") == bare:
+                return {"ok": False, "error": "该文稿正在核验，请完成后再处理"}
+            if self._batch_agent.get("running") and f"job:{bare}" in self._batch_agent.get("task_ids", []):
+                return {"ok": False, "error": "该文稿正在批量整理，请结束后再处理"}
+            manifest = self.controller.queue.get_manifest(bare)
+            if not manifest or manifest.get("verify_status") != "done":
+                return {"ok": False, "error": "当前文稿没有可处理的核验记录"}
+            issues = [dict(item) for item in (manifest.get("verify_issues") or []) if isinstance(item, dict)]
+            updated_text: str | None = None
+            new_revision: str | None = None
+            replaced_count = 0
+
+            if mode == "dismiss_all":
+                remaining: list[dict] = []
+            else:
+                if not isinstance(issue_index, int) or isinstance(issue_index, bool) or not (0 <= issue_index < len(issues)):
+                    return {"ok": False, "error": "该存疑条目不存在或已处理"}
+                if mode == "apply":
+                    target = issues[issue_index]
+                    quote = str(target.get("quote") or "").strip()
+                    new_val = str(replacement or target.get("replacement") or "").strip()
+                    if not quote or not new_val or quote == new_val:
+                        return {"ok": False, "error": "该条目缺少可直接替换的建议文本"}
+                    try:
+                        current = self.controller.read_document_text(bare, "final")
+                    except Exception as exc:  # noqa: BLE001 - bridge returns user-safe errors
+                        return {"ok": False, "error": str(exc)}
+                    current_text = str(current["text"])
+                    doubt_match = _DOUBT_SECTION_RE.search(current_text)
+                    body_part = current_text[:doubt_match.start()] if doubt_match else current_text
+                    doubt_part = current_text[doubt_match.start():] if doubt_match else ""
+                    if quote not in body_part:
+                        return {
+                            "ok": False,
+                            "code": "quote_not_found",
+                            "error": "整理稿正文中未找到对应片段，可能已手动修改",
+                        }
+                    replaced_count = body_part.count(quote)
+                    recombined = body_part.replace(quote, new_val) + doubt_part
+                    new_text = prune_doubt_item(recombined, quote)
+                    try:
+                        write_res = self.controller.update_document_text(
+                            bare, "final", new_text, expected_revision=current["revision"],
+                        )
+                    except Exception as exc:  # noqa: BLE001 - bridge returns user-safe errors
+                        return {"ok": False, "error": str(exc)}
+                    self._invalidate_preview_cache(write_res.get("path"))
+                    updated_text = new_text
+                    new_revision = str(write_res.get("revision") or "")
+                remaining = [item for idx, item in enumerate(issues) if idx != issue_index]
+
+            manifest["verify_issues"] = remaining
+            if not remaining:
+                manifest["verify_verdict"] = "pass"
+                manifest["verify_score"] = max(int(manifest.get("verify_score") or 0), 95)
+                manifest["verify_summary"] = "所有核验存疑项均已确认处理完毕。"
+            else:
+                manifest["verify_summary"] = f"剩余 {len(remaining)} 处待确认问题，建议重点抽查。"
+            try:
+                self.controller.queue.replace_manifest(manifest)
+            except Exception as exc:  # noqa: BLE001 - bridge returns user-safe errors
+                return {"ok": False, "error": str(exc)}
+            if self._verify.get("task_id") == bare and not self._verify.get("running"):
+                self._verify = {
+                    **self._verify,
+                    "verdict": str(manifest.get("verify_verdict") or "pass"),
+                    "score": int(manifest.get("verify_score") or 95),
+                    "issue_count": len(remaining),
+                    "summary": str(manifest.get("verify_summary") or ""),
+                }
+            result: dict = {
+                "ok": True,
+                "task_id": f"job:{bare}",
+                "verify_status": str(manifest.get("verify_status") or "done"),
+                "verify_verdict": str(manifest.get("verify_verdict") or "pass"),
+                "verify_score": int(manifest.get("verify_score") or 95),
+                "verify_summary": str(manifest.get("verify_summary") or ""),
+                "verify_issues": remaining,
+                "issue_count": len(remaining),
+            }
+            if updated_text is not None:
+                result["text"] = updated_text
+                result["revision"] = new_revision
+                result["replaced_count"] = replaced_count
+                result["has_doubt_section"] = has_doubt_section(updated_text)
+            return result
+
+    def strip_doubt_section(self, task_id: str) -> dict:
+        """Remove a resolved trailing ## 存疑 checklist from final.md."""
+        from engine.agent_client import strip_doubt_section_text
+
+        bare = task_id[4:] if isinstance(task_id, str) and task_id.startswith("job:") else str(task_id or "").strip()
+        if not bare:
+            return {"ok": False, "error": "任务不存在"}
+        with _DualLock(self._lock, getattr(self.controller, "media_action_lock", None)):
+            if error := self._restore_entry_error():
+                return error
+            if self._postprocess_stop.is_set():
+                return {"ok": False, "error": "应用正在退出，请重新打开后再操作"}
+            if self._batch_agent.get("running") and f"job:{bare}" in self._batch_agent.get("task_ids", []):
+                return {"ok": False, "error": "该文稿正在批量整理，请结束后再操作"}
+            try:
+                current = self.controller.read_document_text(bare, "final")
+            except Exception as exc:  # noqa: BLE001 - bridge returns user-safe errors
+                return {"ok": False, "error": str(exc)}
+            cleaned, removed = strip_doubt_section_text(str(current["text"]))
+            revision = str(current["revision"])
+            if removed:
+                try:
+                    write_res = self.controller.update_document_text(
+                        bare, "final", cleaned, expected_revision=revision,
+                    )
+                except Exception as exc:  # noqa: BLE001 - bridge returns user-safe errors
+                    return {"ok": False, "error": str(exc)}
+                self._invalidate_preview_cache(write_res.get("path"))
+                revision = str(write_res.get("revision") or revision)
+            return {
+                "ok": True,
+                "task_id": f"job:{bare}",
+                "removed": removed,
+                "text": cleaned,
+                "revision": revision,
+                "has_doubt_section": False,
+            }
+
+    def batch_clear_doubts(self, task_ids: list[str]) -> dict:
+        """Batch-dismiss verification warnings and strip trailing ## 存疑 sections."""
+        from engine.agent_client import strip_doubt_section_text
+
+        if not isinstance(task_ids, list) or not task_ids or len(task_ids) > 500:
+            return {"ok": False, "error": "请选择要处理的文稿（单次最多 500 篇）"}
+        bare_ids: list[str] = []
+        for raw in task_ids:
+            if not isinstance(raw, str):
+                continue
+            cleaned = raw[4:] if raw.startswith("job:") else ("" if raw.startswith("dl:") else raw.strip())
+            if cleaned:
+                bare_ids.append(cleaned)
+        bare_ids = list(dict.fromkeys(bare_ids))
+        if not bare_ids:
+            return {"ok": False, "error": "请选择要处理的文稿"}
+        with _DualLock(self._lock, getattr(self.controller, "media_action_lock", None)):
+            if error := self._restore_entry_error():
+                return error
+            if self._postprocess_stop.is_set():
+                return {"ok": False, "error": "应用正在退出，请重新打开后再操作"}
+            updated_ids: list[str] = []
+            stripped = 0
+            skipped = 0
+            active_batch = (
+                set(self._batch_agent.get("task_ids", []))
+                if self._batch_agent.get("running")
+                else set()
+            )
+            active_verify = self._verify.get("task_id") if self._verify.get("running") else ""
+            for bare in bare_ids:
+                if bare == active_verify or f"job:{bare}" in active_batch:
+                    skipped += 1
+                    continue
+                did_change = False
+                manifest = self.controller.queue.get_manifest(bare)
+                if manifest and manifest.get("verify_status") == "done" and (
+                    manifest.get("verify_issues") or manifest.get("verify_verdict") in ("warning", "fail")
+                ):
+                    manifest = dict(manifest)
+                    manifest["verify_issues"] = []
+                    manifest["verify_verdict"] = "pass"
+                    manifest["verify_score"] = max(int(manifest.get("verify_score") or 0), 95)
+                    manifest["verify_summary"] = "所有核验存疑项均已确认处理完毕。"
+                    try:
+                        self.controller.queue.replace_manifest(manifest)
+                        did_change = True
+                        if self._verify.get("task_id") == bare and not self._verify.get("running"):
+                            self._verify = {
+                                **self._verify,
+                                "verdict": "pass",
+                                "score": int(manifest["verify_score"]),
+                                "issue_count": 0,
+                                "summary": manifest["verify_summary"],
+                            }
+                    except Exception:  # noqa: BLE001
+                        skipped += 1
+                        continue
+                try:
+                    current = self.controller.read_document_text(bare, "final")
+                except Exception:  # noqa: BLE001
+                    current = None
+                if current and isinstance(current.get("text"), str):
+                    cleaned_text, removed = strip_doubt_section_text(current["text"])
+                    if removed:
+                        try:
+                            write_res = self.controller.update_document_text(
+                                bare, "final", cleaned_text, expected_revision=str(current["revision"]),
+                            )
+                            self._invalidate_preview_cache(write_res.get("path"))
+                            stripped += 1
+                            did_change = True
+                        except Exception:  # noqa: BLE001
+                            skipped += 1
+                            continue
+                if did_change:
+                    updated_ids.append(f"job:{bare}")
+            return {
+                "ok": True,
+                "updated": len(updated_ids),
+                "stripped": stripped,
+                "skipped": skipped,
+                "updated_ids": updated_ids,
+            }
+
     def _verify_worker(self, job_id: str, run_id: str = "") -> None:
         from app.agent_service import apply_agent_verification
         from engine.agent_client import settle_agent_stages
@@ -684,6 +915,16 @@ class PostprocessBridgeMixin:
                 )
 
     def batch_agent_translate(self, task_ids: list[str], editing_level: str = "", profile: str = "") -> dict:
+        return self._start_article_batch(task_ids, editing_level, profile)
+
+    def retry_refinement_stage(self, task_id: str, stage: str) -> dict:
+        """Single desktop action. The worker rechecks eligibility before billing."""
+        if not isinstance(task_id, str) or not task_id.startswith("job:") or stage not in ("body", "title"):
+            return {"ok": False, "error": "无效的任务操作"}
+        return self._start_article_batch([task_id], "", "", retry_stage=stage)
+
+    def _start_article_batch(self, task_ids: list[str], editing_level: str, profile: str,
+                             *, retry_stage: str = "") -> dict:
         """对选中的已完成任务批量生成文章；可指定整理力度/画像重跑（先生
         2026-11-02：文本库中可重新选择模式再转写）。空串表示沿用当前设置。"""
         if editing_level and editing_level not in ("auto", "light", "balanced", "structured", "rewrite"):
@@ -706,11 +947,20 @@ class PostprocessBridgeMixin:
             if self._verify.get("running") and self._verify.get("task_id") in jobs:
                 return {"ok": False, "error": "该文稿正在核验，请结束后再整理"}
             settings = dict(self.controller.settings)
+            if retry_stage:
+                job = self.controller.queue.get_job(jobs[0]) if len(jobs) == 1 else None
+                if (not job or job.get("status") != "done"
+                        or job.get(f"{retry_stage}_status") not in ("skipped", "failed")
+                        or not job.get(f"{retry_stage}_enabled_snapshot")):
+                    return {"ok": False, "error": "任务状态已改变，请刷新后重试"}
+                if retry_stage == "title" and not settings.get("title_optimization_enabled"):
+                    return {"ok": False, "error": "请先在设置中启用标题优化"}
+                settings["_retry_refinement_stage"] = retry_stage
             if editing_level:
                 settings["agent_editing_level"] = editing_level
             if profile:
                 settings["agent_profile"] = profile
-            if not settings.get("agent_enabled"):
+            if not settings.get("agent_enabled") and retry_stage != "title":
                 return {"ok": False, "error": "请先在设置 - 整理与转译中启用 Agent 转译"}
             if settings.get("agent_billing_mode") == "hosted":
                 if self._work_entry_error() is not None:

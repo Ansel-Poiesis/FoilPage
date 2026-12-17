@@ -414,3 +414,55 @@ test('Settings Data renders Storage Slimmer and Scheduled Old-File Cleanup with 
     await page.close();
   }
 });
+
+test('Library cleaner supports keyword search, Shift range selection, invert, integer age formatting, and preserves selection on sort', async () => {
+  const page = await openApp();
+  try {
+    await page.evaluate(() => {
+      const baseDocs = [
+        { task_id: 'job:d1', title: '闲鱼选品策略', size_bytes: 12 * 1024, age_days: 38.9, updated_at: '2026-11-01 10:00', tags: ['闲鱼'], has_final: true, has_raw: true, has_video: false, video_size_bytes: 0 },
+        { task_id: 'job:d2', title: '闲鱼定价逻辑', size_bytes: 24 * 1024, age_days: 0.4, updated_at: '2026-12-16 09:00', tags: ['闲鱼'], has_final: true, has_raw: true, has_video: false, video_size_bytes: 0 },
+        { task_id: 'job:d3', title: 'AI 算力笔记', size_bytes: 36 * 1024, age_days: 10.2, updated_at: '2026-12-06 09:00', tags: ['AI'], has_final: true, has_raw: true, has_video: false, video_size_bytes: 0 },
+      ];
+      __MOCK__.list_cleanup_candidates = (kind, _filter, sortBy) => {
+        const list = baseDocs.slice();
+        if (sortBy === 'size_desc') list.sort((a, b) => b.size_bytes - a.size_bytes);
+        return {
+          ok: true, kind, items: list, total: list.length, all_count: list.length,
+          total_bytes: 72 * 1024, matched_bytes: 72 * 1024, empty_shell_count: 0, delete_to_recycle_bin: true,
+        };
+      };
+    });
+    await page.locator('[data-page=library]').click();
+    await page.locator('#openLibraryCleaner').click();
+    await page.waitForFunction(() => document.querySelectorAll('#lcList .cleaner-row').length === 3);
+
+    // Integer age formatting: no 38.9 天前, shows 39 天前 and 今天
+    const metaTexts = await page.locator('#lcList .cleaner-row-meta').allTextContents();
+    assert.ok(metaTexts[0].includes('39 天前') && !metaTexts[0].includes('38.9'), `expected rounded age, got ${metaTexts[0]}`);
+    assert.ok(metaTexts[1].includes('今天'), `expected 今天, got ${metaTexts[1]}`);
+
+    // Shift+Click selects contiguous range 0..2
+    const boxes = page.locator('#lcList input[type="checkbox"]');
+    await boxes.nth(0).click();
+    await boxes.nth(2).click({ modifiers: ['Shift'] });
+    assert.equal(await page.locator('#lcList input[type="checkbox"]:checked').count(), 3);
+
+    // Invert clears all 3, invert again selects all 3
+    await page.locator('#lcInvert').click();
+    assert.equal(await page.locator('#lcList input[type="checkbox"]:checked').count(), 0);
+    await boxes.nth(0).click();
+
+    // Changing sort preserves selection
+    await page.locator('#lcSort').selectOption('size_desc');
+    await page.waitForFunction(() => document.querySelector('#lcList .cleaner-row-title')?.textContent === 'AI 算力笔记');
+    assert.equal(await page.locator('#lcList input[type="checkbox"]:checked').count(), 1);
+
+    // Inline keyword search filters instantly
+    await page.locator('#lcSearch').fill('闲鱼');
+    await page.waitForFunction(() => document.querySelectorAll('#lcList .cleaner-row').length === 2);
+    assert.deepEqual(page.errors, []);
+  } finally {
+    await page.close();
+  }
+});

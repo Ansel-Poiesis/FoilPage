@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MPL-2.0
 """悬挂任务判失败（先生 2026-10-25：默认两小时交给用户设置）。
 
-awaiting_browser 是等待浏览器授权/接续的悬挂态；页面采集窗口约两小时，
-超龄地址注定失效。sweep_stale_pending 按设置限期判失败并给出
+awaiting_browser 是等待浏览器授权或接续的状态。视频地址有效期由平台决定。
+sweep_stale_pending 按设置限期判失败并给出
 收藏 → 刷新 → 重新下载 的指引（可重试）。
 """
 from __future__ import annotations
@@ -73,6 +73,7 @@ def test_sweep_fails_stale_awaiting_browser_with_guidance(tmp_path):
     assert "收藏" in item["error"]["message"]
     assert "刷新" in item["error"]["message"]
     assert "重新下载" in item["error"]["message"]
+    assert "设置 → 数据 → 下载" in item["error"]["message"]
 
 
 def test_sweep_keeps_fresh_and_respects_user_limit(tmp_path):

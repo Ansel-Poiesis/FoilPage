@@ -46,7 +46,7 @@ _SCHEMAS = {
     "tasks.list": ({"query": str, "status": str, "limit": int, "cursor": str}, set()),
     "tasks.get": ({"task_id": str}, {"task_id"}),
     "documents.list": ({"query": str, "limit": int, "cursor": str}, set()),
-    "documents.read": ({"task_id": str, "tab": str}, {"task_id"}),
+    "documents.read": ({"task_id": str, "tab": str, "version_id": str}, {"task_id"}),
     "documents.update": (
         {"task_id": str, "tab": str, "text": str, "expected_revision": str},
         {"task_id", "tab", "text", "expected_revision"},
@@ -189,7 +189,11 @@ class AgentControl:
             raise _invalid()
         if "status" in params and params["status"] not in _STATUSES | {""}:
             raise _invalid()
-        if "tab" in params and params["tab"] not in {"raw", "final"}:
+        allowed_tabs = ("raw", "final", "distill", "timeline") if method == "documents.read" else ("raw", "final")
+        if "tab" in params and params["tab"] not in allowed_tabs:
+            raise _invalid()
+        if "version_id" in params and (params.get("tab") != "distill"
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", params["version_id"])):
             raise _invalid()
         if "expected_revision" in params and not _REVISION.fullmatch(params["expected_revision"]):
             raise _invalid()
@@ -274,9 +278,31 @@ class AgentControl:
             with self.controller.media_action_lock:
                 job = self._job(task_id, done=True)
                 if method == "documents.read":
-                    value = self.controller.read_document_text(task_id[4:], params.get("tab", "final"))
+                    if params.get("tab") == "timeline":
+                        from app.transcript_replay import load_transcript_timeline, timeline_path
+                        manifest = self.controller.queue.get_manifest(task_id[4:]) or {}
+                        root = self.controller.settings.get("output_dir", "")
+                        path = timeline_path(job, manifest, root)
+                        if not path or not any(
+                            job.get(key) and AppController.is_available_job_output(job, Path(job[key]), root)
+                            for key in ("final_path", "raw_path")
+                        ):
+                            raise DocumentUnavailableError()
+                        try:
+                            text, _ = load_transcript_timeline(path, manifest.get("duration_sec"))
+                        except (OSError, ValueError, TypeError, RecursionError) as exc:
+                            raise DocumentUnavailableError() from exc
+                        size = len(text.encode("utf-8"))
+                        if size > AGENT_MAX_TEXT_BYTES:
+                            raise DocumentTooLargeError()
+                        return {"task_id": task_id, "title": document_metadata(job)["title"], "text": text,
+                                "tab": "timeline", "size": size, "revision": None, "readonly": True}
+                    version = {"version_id": params["version_id"]} if "version_id" in params else {}
+                    value = self.controller.read_document_text(task_id[4:], params.get("tab", "final"), **version)
+                    if value["tab"] == "distill":
+                        version["readonly"] = True
                     return {"task_id": task_id, "title": self.controller.read_document_metadata(task_id[4:])["title"],
-                            **{key: value[key] for key in ("text", "size", "tab", "revision")}}
+                            **version, **{key: value[key] for key in ("text", "size", "tab", "revision")}}
                 if method == "documents.update":
                     value = self.controller.update_document_text(
                         task_id[4:], params["tab"], params["text"], expected_revision=params["expected_revision"],
@@ -306,6 +332,10 @@ class AgentControl:
         limit = params.get("limit", 50)
         scope = _list_digest([method, query, params.get("status", "")])
         cursor = _read_list_cursor(params.get("cursor", ""), scope)
+        if query and method == "documents.list" and isinstance(self.controller, AppController):
+            from app.document_search import search_documents
+            items = search_documents(self.controller, query, continuation=cursor is not None)
+            return self._page(items, scope, cursor, limit)
         items = []
         with self.controller.media_action_lock:
             rows = self.controller.task_rows(include_archived=True)
@@ -374,9 +404,13 @@ class AgentControl:
                 if query and query not in search.casefold():
                     continue
                 items.append(public)
+        return self._page(items, scope, cursor, limit)
+
+    @staticmethod
+    def _page(items, scope, cursor, limit):
         def order_key(value):
             return value["updated_at"], value["task_id"]
-        items.sort(key=order_key, reverse=True)
+        items = sorted(items, key=order_key, reverse=True)
         total = len(items)
         snapshot = _list_digest([order_key(item) for item in items])
         if cursor:

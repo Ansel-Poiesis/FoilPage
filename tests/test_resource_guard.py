@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 from pathlib import Path
@@ -16,7 +17,7 @@ from app.controller import AppController
 from app.desktop_web import WebDesktopApp, _instance_event_names
 from app.download_coordinator import DownloadCoordinator
 from app.media_preview import MediaPreviewServer
-from app.resource_guard import ResourceGuard
+from app.resource_guard import LOCAL_API_RETRY_SECONDS, ResourceGuard
 from app.run_engine import _load_model_cached, clear_model_cache
 from app.tray import TrayController
 from engine.settings import CURRENT_SETTINGS_VERSION, SettingsStore, SettingsValidationError
@@ -109,6 +110,7 @@ def make_guard_harness(
         local_api_running_probe=lambda: state["local_api_running"],
         stop_local_api=stop_local_api,
         start_local_api=start_local_api,
+        recover_local_api=start_local_api,
         set_download_standby=set_standby,
         media_preview_running_probe=lambda: state["media_preview_running"],
         close_media_preview=close_preview,
@@ -187,6 +189,130 @@ def test_idle_auto_curb_disabled_when_minutes_zero():
     assert guard.tick() == "noop"
     assert guard.is_curbed is False
     assert state["worker_running"] is True
+
+
+def test_standard_download_does_not_extend_worker_idle_or_throttle_other_services():
+    guard, state, clock, _ = make_guard_harness(idle_curb_minutes=15, busy=True)
+    state["busy_reasons"] = ["transcription", "download"]
+    clock.advance(1800)
+    assert guard.tick() == "noop"
+    state["busy_reasons"] = ["download"]
+    clock.advance(899)
+    guard.on_work_enqueued(kind="download")
+    guard.on_window_shown()
+    assert guard.tick() == "noop"
+    state["calls"].clear()
+    clock.advance(1)
+    assert guard.tick() == "worker_idle_curbed"
+    assert state["calls"] == ["stop_worker"]
+    snapshot = state["events"][-1]
+    assert snapshot["worker_idle_suspended"] and not snapshot["curbed"]
+    assert snapshot["label"] == "转写已休眠"
+    assert snapshot["local_api_running"] and snapshot["media_preview_running"]
+    assert not state["download_standby"]
+    clock.advance(600)
+    assert guard.tick() == "noop"
+    assert state["calls"] == ["stop_worker"]
+
+    # The remaining resources are still curbed after the last download.
+    state.update(busy=False, busy_reasons=[])
+    clock.advance(900)
+    assert guard.tick() == "idle_curbed:standard"
+    assert state["calls"].count("stop_worker") == 1
+    assert state["download_standby"] and not state["media_preview_running"]
+    assert state["local_api_running"]
+
+
+def test_worker_timeout_respects_new_setting_wake_and_manual_stop():
+    guard, state, clock, _ = make_guard_harness(busy=True)
+    state["busy_reasons"] = ["download"]
+    clock.advance(900)
+    state["settings"]["idle_curb_minutes"] = 120
+    guard.on_settings_changed()
+    clock.advance(7199)
+    assert guard.tick() == "noop"
+    clock.advance(1)
+    assert guard.tick() == "worker_idle_curbed"
+    assert not guard.on_work_enqueued(kind="download")
+    assert not state["worker_running"]
+    guard.note_activity(wake_worker=True)
+    assert state["worker_running"]
+    assert guard.tick() == "noop"
+    state["worker_running"] = False
+    guard.on_user_worker_toggle(False)
+    clock.advance(7200)
+    assert guard.tick() == "noop"
+    assert not guard.on_work_enqueued(kind="transcription")
+    assert not state["worker_running"]
+
+
+@pytest.mark.parametrize("case", [
+    "deep", "disabled", "timed", "pending", "restore", "uncertain", "new_transcription",
+])
+def test_independent_sleep_respects_active_windows_work_and_restore(case):
+    guard, state, clock, _ = make_guard_harness(idle_curb_minutes=5, busy=True)
+    state["busy_reasons"] = ["download"]
+    if case == "deep":
+        state["settings"]["idle_curb_mode"] = "deep"
+    elif case == "disabled":
+        state["settings"]["idle_curb_minutes"] = 0
+    elif case == "timed":
+        guard.arm_service_window(15)
+    elif case == "pending":
+        assert guard.curb_now("deep")["deferred"]
+    elif case == "restore":
+        guard._restore_blocked_probe = lambda: True
+    elif case == "uncertain":
+        def unreadable():
+            raise OSError("queue unavailable")
+        guard._pending_transcription_probe = unreadable
+    elif case == "new_transcription":
+        state["pending_transcription"] = True
+    clock.advance(600)
+    assert guard.tick() == "noop"
+    assert state["worker_running"] and state["local_api_running"]
+    assert "stop_worker" not in state["calls"]
+
+
+def test_browser_wait_allows_worker_sleep_until_transcription_is_actually_enqueued(tmp_path, monkeypatch):
+    store = SettingsStore(base_dir=tmp_path)
+    ctrl = AppController(store)
+    guard, state, clock, _ = make_guard_harness()
+    ctrl.set_work_enqueued_callback(guard.on_work_enqueued)
+    try:
+        def submit(url, **kwargs):
+            return ctrl.downloads.create(url, "", "bilibili", kwargs["options"])
+
+        api = SimpleNamespace(running=True, coordinator=SimpleNamespace(submit=submit))
+        bridge = Bridge(ctrl, SimpleNamespace(), store, lambda: None, lambda: None,
+                        local_api_provider=lambda: api, resource_guard=guard)
+        app = SimpleNamespace(controller=ctrl, bridge=bridge, local_api=api)
+        guard._busy_probe = lambda: WebDesktopApp._resource_busy_probe(app)
+        guard._pending_transcription_probe = ctrl.has_pending_transcription
+        submitted = bridge.download_from_url("https://www.bilibili.com/video/BV1abc", transcribe=True)
+        job_id = submitted["job"]["id"]
+        ctrl.downloads.transition(job_id, "resolving")
+        ctrl.downloads.transition(job_id, "awaiting_browser")
+        # Use the indexed existence check, without loading whole download records.
+        with monkeypatch.context() as context:
+            context.setattr(ctrl.downloads, "list", lambda *a, **kw: pytest.fail("unexpected full query"))
+            assert ctrl.has_active_downloads()
+        clock.advance(900)
+        assert guard.tick() == "worker_idle_curbed"
+        assert ctrl.downloads.get(job_id)["status"] == "awaiting_browser"
+        again = bridge.download_from_url("https://www.bilibili.com/video/BV1xyz", transcribe=True)
+        assert again["job"]["options"]["transcribe_after_download"]
+        assert not state["worker_running"]
+
+        sample = tmp_path / "received.mp4"
+        sample.write_bytes(b"0" * 64)
+        media_id = ctrl.import_files([str(sample)])[0].item["id"]
+        assert ctrl.enqueue_media([media_id]).created
+        assert state["worker_running"] and state["calls"].count("start_worker") == 1
+        clock.advance(1800)
+        assert guard.tick() == "noop" and state["worker_running"]
+    finally:
+        ctrl.close()
 
 
 def test_busy_work_prevents_curb_and_defers_manual_curb_until_idle():
@@ -550,3 +676,115 @@ def test_tray_controller_accepts_curb_and_wake_callbacks(tmp_path: Path):
     )
     assert tray.curb_resources is not None
     assert tray.wake_services is not None
+
+
+def test_api_recovery_preserves_idle_worker_and_respects_intentional_suspension():
+    guard, state, clock, _ = make_guard_harness()
+    guard.curb_now("standard")
+    state["local_api_running"] = False
+    assert guard.tick() == "recovered_local_api"
+    assert state["local_api_running"] and state["download_standby"]
+    assert guard.worker_idle_suspended and not state["worker_running"]
+    assert "start_worker" not in state["calls"]
+
+    # An API outage just before deep curb must not defeat the user's request.
+    state["local_api_running"] = False
+    guard.curb_now("deep")
+    clock.advance(600)
+    assert guard.tick() == "noop"
+    assert not state["local_api_running"]
+    guard.on_window_shown()
+    assert state["local_api_running"] and not state["worker_running"]
+    state["local_api_running"] = False
+    state["settings"]["local_api_enabled"] = False
+    assert guard.tick() == "noop"
+    assert not state["local_api_running"]
+
+
+def test_desktop_recovers_occupied_port_and_dead_listener_without_restarting_downloader(tmp_path, monkeypatch):
+    from test_local_api import call
+
+    monkeypatch.setattr("app.desktop_web.register_identity", lambda *_: False)
+    monkeypatch.setattr(TrayController, "start", lambda self: False)
+    settings = SettingsStore(base_dir=tmp_path / "standby")
+    clock = FakeClock()
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        port = occupied.getsockname()[1]
+        settings.update(local_api_port=port)
+        app = WebDesktopApp(data_dir=str(settings.base_dir), start_worker=False, create_window=False)
+        app._quit_watchdog_armed = True
+        guard = app.resource_guard
+        guard._clock = clock
+        api = app.local_api
+        try:
+            assert api and not api.running
+            assert guard.tick() == "noop"
+            occupied.close()
+            # One retry per interval, even when the GUI generates extra ticks.
+            assert guard.tick() == "noop"
+            clock.advance(LOCAL_API_RETRY_SECONDS)
+            assert guard.tick() == "recovered_local_api"
+            assert api.address == ("127.0.0.1", port)
+            assert call(api, "GET", "/health")[0] == 200
+            downloader = api.coordinator._thread
+            api._server.shutdown()
+            api._thread.join(timeout=2)
+            assert not api.running
+            clock.advance(LOCAL_API_RETRY_SECONDS)
+            app.controller._backup_restore_blocked = True
+            assert guard.tick() == "noop"
+            app.controller._backup_restore_blocked = False
+            assert guard.tick() == "recovered_local_api"
+            assert api.coordinator._thread is downloader and downloader.is_alive()
+            assert call(api, "GET", "/v1/downloads", token=api.token)[0] == 200
+            assert not app.worker.running
+            api.stop()
+            clock.advance(LOCAL_API_RETRY_SECONDS)
+            assert guard.tick() == "noop"
+            assert not api.running
+            app._notification_stop.set()
+            assert not app._start_local_api_for_curb()
+        finally:
+            app._close()
+
+
+def test_desktop_recovers_dead_queue_consumer_without_restarting_listener(tmp_path, monkeypatch):
+    from functools import partial
+
+    from app.local_api import LocalApiServer
+    from test_download_pipeline import FakeAdapter, wait_for
+    from test_local_api import call
+
+    monkeypatch.setattr("app.desktop_web.register_identity", lambda *_: False)
+    monkeypatch.setattr("app.desktop_web.LocalApiServer", partial(LocalApiServer, port=0))
+    monkeypatch.setattr(TrayController, "start", lambda self: False)
+    with monkeypatch.context() as startup:
+        startup.setattr(DownloadCoordinator, "_loop", lambda self: None)
+        app = WebDesktopApp(data_dir=str(tmp_path), start_worker=False, create_window=False)
+        app._quit_watchdog_armed = True
+        api = app.local_api
+        api.coordinator._thread.join(timeout=2)
+    try:
+        guard = app.resource_guard
+        guard._clock = clock = FakeClock()
+        listener = api._thread
+        assert api.running and not api.healthy
+        adapter = api.coordinator.adapter = FakeAdapter()
+        status, data, _ = call(api, "POST", "/v1/downloads", token=api.token, body={
+            "url": "https://www.bilibili.com/video/BV1retry",
+            "options": {"transcribe_after_download": False},
+        })
+        assert status == 202 and data["job"]["status"] == "received"
+        assert guard.tick() == "recovered_local_api"
+        assert api._thread is listener and api.healthy
+        task = wait_for(api.coordinator, data["job"]["id"], {"done", "failed"})
+        assert task["status"] == "done" and len(adapter.rate_limits) == 1
+        api.coordinator.stop()
+        clock.advance(LOCAL_API_RETRY_SECONDS)
+        assert guard.tick() == "noop"
+        assert not api.coordinator._thread.is_alive()
+        assert call(api, "GET", "/health")[0] == 200
+    finally:
+        app._close()

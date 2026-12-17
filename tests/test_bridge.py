@@ -891,6 +891,13 @@ class TestBrowserPairing:
         assert result["ok"] is False
         assert api.pairing_calls == 0
 
+    def test_begin_pairing_stopped_while_opening(self):
+        bridge, api = self.make()
+        api.begin_pairing = lambda: 0
+        result = bridge.begin_browser_pairing()
+        assert result["ok"] is False
+        assert "seconds" not in result
+
     def test_download_from_url_submits_local_ytdlp_rail(self, tmp_path):
         bridge, api = self.make(account_dir=tmp_path / "data")
         result = bridge.download_from_url(
@@ -1029,7 +1036,7 @@ def test_get_models_lists_cache_state_in_temp_dir():
         assert result["ok"] is True
         assert result["cache_root"] == str(Path(temp).resolve())
         assert {m["name"] for m in result["models"]} == {
-            "tiny", "base", "small", "medium", "large-v3",
+            "tiny", "base", "small", "medium", "large-v3-turbo", "large-v3",
         }
         assert all(m["installed"] is False for m in result["models"])
 
@@ -1039,11 +1046,14 @@ def test_download_model_starts_background_download():
         bridge, _, _ = make_bridge(settings={"model_dir": temp})
         fake = mock.Mock()
         fake.list_models.return_value = _fake_states()
+        started = threading.Event()
         with (
             mock.patch("engine.model_manager.ModelManager", return_value=fake),
             mock.patch.object(bridge, "_download_model_worker") as worker,
         ):
+            worker.side_effect = lambda _name: started.set()
             result = bridge.download_model("tiny")
+            assert started.wait(timeout=3)
         assert result == {"ok": True, "started": True, "name": "tiny"}
         worker.assert_called_once_with("tiny")
         with bridge._lock:
@@ -1308,6 +1318,23 @@ def test_retry_downloads_routes_douyin_to_page_guidance_and_others_to_local_retr
     assert res["needs_page"][0]["url"].startswith("https://www.douyin.com/")
     # job: 前缀在 _prefixed_ids 处已被滤除，不进入下载重试统计
     assert res["skipped"] == 0
+
+
+def test_missing_source_opens_only_the_linked_platform_page_without_tracking():
+    controller = FakeController()
+    controller.downloads.list.return_value = [
+        {"job_id": "other", "url": "https://www.douyin.com/video/9988"},
+        {"job_id": "match", "url": "https://www.douyin.com/video/1234?token=test"},
+        {"job_id": "bad", "url": "https://www.douyin.com.evil.invalid/video/2345"},
+        {"job_id": "bad", "url": "https://www.douyin.com/aweme/v1/play/?token=test"},
+    ]
+    bridge = Bridge(controller, worker=mock.Mock(), settings_store=mock.Mock(),
+                    window_provider=lambda: None, on_quit=lambda: None)
+    with mock.patch("webbrowser.open", return_value=True) as opened:
+        assert bridge.open_video_page("job:match")["ok"]
+        assert not bridge.open_video_page("job:bad")["ok"]
+        assert not bridge.open_video_page("job:missing")["ok"]
+        opened.assert_called_once_with("https://www.douyin.com/video/1234")
 
 
 def test_open_video_page_rejects_non_http_urls():

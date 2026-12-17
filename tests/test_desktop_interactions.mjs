@@ -493,13 +493,15 @@ test('task action groups keep download recovery, transcription and cancellation 
     const scenarios = [
       {id: 'dl:ready', kind: 'download', status: 'done', platform: 'bilibili', label: '转写'},
       {id: 'dl:retry', kind: 'download', status: 'failed', platform: 'bilibili', label: '重试下载'},
-      {id: 'dl:expired', kind: 'download', status: 'failed', platform: 'douyin', label: '回视频页重下'},
+      {id: 'dl:expired', kind: 'download', status: 'failed', platform: 'douyin', label: '恢复原任务'},
+      {id: 'dl:expired', kind: 'download', status: 'awaiting_browser', platform: 'douyin', label: '打开原视频验证', stage: 'verify'},
       {id: 'job:running', kind: 'transcription', status: 'running', platform: '', label: '取消'},
     ];
     for (const scenario of scenarios) {
       await page.evaluate(scenario => {
         __designTasks = [{task_id: scenario.id, kind: scenario.kind, status: scenario.status,
-          platform: scenario.platform, source_path: 'demo.mp4', display_title: '合成任务', progress: 0}];
+          platform: scenario.platform, source_path: 'demo.mp4', display_title: '合成任务', progress: 0,
+          error_details: scenario.stage ? {diagnostic: {recovery_stage: scenario.stage}} : null}];
         AppState.tasks = __designTasks;
         AppState.selected = new Set([scenario.id]);
         Workbench.render(true);
@@ -507,7 +509,8 @@ test('task action groups keep download recovery, transcription and cancellation 
       await page.locator('#inspector').getByRole('button', {name: scenario.label, exact: true}).click();
     }
     assert.deepEqual(await page.evaluate(() => __designCalls), [
-      ['transcribe', 'dl:ready'], ['download-retry', ['dl:retry']], ['browser', 'dl:expired'], ['cancel', ['job:running']],
+      ['transcribe', 'dl:ready'], ['download-retry', ['dl:retry']], ['download-retry', ['dl:expired']],
+      ['browser', 'dl:expired'], ['cancel', ['job:running']],
     ]);
     assert.deepEqual(page.errors, []);
   } finally {

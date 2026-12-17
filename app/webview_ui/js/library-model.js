@@ -34,7 +34,8 @@ function textSignature(text) {
 }
 
 function documentView(doc, saved) {
-  const tabs = {final: doc.has_final, raw: doc.has_raw, distill: doc.has_distill};
+  const tabs = {final: doc.has_final, raw: doc.has_raw, distill: doc.has_distill,
+    timeline: doc.has_replay_timeline && !doc.has_raw};
   return {
     tab: tabs[saved?.tab] ? saved.tab : doc.has_final ? 'final' : doc.has_raw ? 'raw' : 'distill',
     translationView: doc.has_translation && ['off', 'replace', 'segments', 'page'].includes(saved?.translationView)

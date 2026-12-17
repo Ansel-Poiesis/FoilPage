@@ -15,7 +15,8 @@ yt_datas, yt_binaries, yt_hiddenimports = collect_all("yt_dlp")
 #   YouTube 格式解密与 yt-dlp 网络层（hiddenimports 补 trace 盲区）
 ejs_datas = collect_data_files("yt_dlp_ejs")
 
-datas = yt_datas + ejs_datas + [
+# Manual document cleanup also runs in the Desktop process, outside Worker.
+datas = yt_datas + ejs_datas + collect_data_files("opencc") + [
     (os.path.join(ROOT, "docs", "agent-setup.md"), "docs"),
     (os.path.join(ROOT, "docs", "agent-control.md"), "docs"),
     (os.path.join(ROOT, "docs", "local-data-continuity.md"), "docs"),
@@ -45,7 +46,7 @@ a = Analysis(
     runtime_hooks=[],
     excludes=[
         "torch", "tensorflow", "faster_whisper", "ctranslate2",
-        "onnxruntime", "av", "flet", "numpy", "imageio_ffmpeg", "opencc",
+        "onnxruntime", "av", "flet", "numpy", "imageio_ffmpeg",
         "hf_xet",
         "PyInstaller", "pytest", "_pytest", "setuptools", "fontTools",
         "tkinter", "_tkinter", "pydoc_data", "lib2to3", "test",

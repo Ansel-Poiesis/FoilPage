@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
+import logging
 import re
 import select
 import secrets
@@ -20,14 +22,22 @@ from urllib.parse import parse_qs, urlsplit
 from app.controller import AppController
 from app.agent_control import AgentControl, AgentControlError
 from app.client_config import ClientConfigStore
-from app.download_coordinator import DownloadCoordinator, matching_submission_receipt
-from engine.download_store import DownloadNotFoundError, DownloadStateError
+from app.download_coordinator import DownloadCoordinator, douyin_recovery_video, matching_submission_receipt
+from engine.download_store import DownloadNotFoundError, DownloadStateError, download_variant
 from engine.downloader import DownloadAdapterError
-from engine.media_store import MediaTypeError
+from engine.media_store import AUDIO_EXTS, VIDEO_EXTS, MediaTypeError
 from engine.account_access import AccountLoginRequired
 from engine.agent_protocol import AGENT_MAX_BODY_BYTES, AGENT_PROTOCOL_VERSION, derive_agent_token
+from engine.contracts import DOWNLOAD_QUALITIES
 
 API_VERSION = "1"
+log = logging.getLogger("shengjian.desktop")
+
+_PROBE_INTERVAL = 15.0
+_PROBE_RETRY = 2.0
+_PROBE_TIMEOUT = 2.0
+_PROBE_FAILURES = 3
+_RECOVERY_COOLDOWN = 60.0
 
 # 抖音分享短链（先生 2026-11-19「粘贴链接必败」）：短链没有页面捕获，
 # 原样提交只会落详情解析墙。桌面先跟随重定向拿规范详情页 URL，扩展才有
@@ -388,7 +398,35 @@ def public_download_job(item: dict) -> dict:
     data = dict(item)
     data["download_complete"] = bool(data.pop("downloaded_path", None))
     data.pop("cancel_requested", None)
-    data["options"] = {key: value for key, value in (data.get("options") or {}).items() if key not in {"managed_download_root", "download_content_sha256"}}
+    data["options"] = {key: value for key, value in (data.get("options") or {}).items() if key not in {"managed_download_root", "download_content_sha256", "desktop_page"}}
+    return data
+
+
+def _preflight_job(controller: AppController, item: dict) -> dict:
+    """Report only presence, never paths or document contents."""
+    data = public_download_job(item)
+    linked = controller.queue.get_job(item["job_id"]) if item.get("job_id") else None
+    # A media-library relocation may leave only the linked row's source.
+    # Keep audio receipts distinct even if the URL also has a video variant.
+    audio = download_variant(item.get("options") or {}) == "audio-only"
+    allowed = AUDIO_EXTS if audio else VIDEO_EXTS | {".webm"}
+    data["saved_available"] = False
+    for value in (item.get("downloaded_path"), (linked or {}).get("source_path")):
+        if not value:
+            continue
+        try:
+            path = Path(value)
+            if path.suffix.lower() in allowed and path.is_file():
+                data["saved_available"] = True
+                break
+        except (OSError, ValueError):
+            continue
+    root = controller.settings.get("output_dir")
+    data["document_available"] = bool(linked and linked.get("status") == "done" and root and any(
+        path.suffix.lower() in {".md", ".txt"} and controller.is_available_job_output(linked, path, root)
+        for key in ("final_path", "raw_path") if linked.get(key)
+        for path in (Path(linked[key]),)
+    ))
     return data
 
 
@@ -444,12 +482,13 @@ class OriginPolicy:
     def __init__(self, origin: str = "", *, pin: Callable[[str], None] | None = None) -> None:
         self._origin = origin.strip()
         self._pin = pin or (lambda _origin: None)
-        self._lock = threading.Lock()
+        self.write_lock = threading.RLock()
 
     @property
     def origin(self) -> str:
-        with self._lock:
-            return self._origin
+        # Writers serialize and publish the immutable origin only after a
+        # successful save. Health checks must not wait on media or disk I/O.
+        return self._origin
 
     def allows_preflight(self, origin: str) -> bool:
         if not EXTENSION_ORIGIN.fullmatch(origin or ""):
@@ -462,17 +501,17 @@ class OriginPolicy:
             return True
         if not EXTENSION_ORIGIN.fullmatch(origin):
             return False
-        with self._lock:
+        with self.write_lock:
             if self._origin:
                 return secrets.compare_digest(origin, self._origin)
-            self._origin = origin
             self._pin(origin)
+            self._origin = origin
             return True
 
     def replace(self, origin: str) -> None:
         if not EXTENSION_ORIGIN.fullmatch(origin):
             raise ValueError("扩展来源无效")
-        with self._lock:
+        with self.write_lock:
             self._pin(origin)
             self._origin = origin
 
@@ -481,6 +520,44 @@ class _LoopbackHttpServer(ThreadingHTTPServer):
     # The default backlog of five drops short concurrent extension/API bursts
     # on Windows before the authenticated handler gets to answer them.
     request_queue_size = 64
+    # On Windows, SO_REUSEADDR lets two unrelated processes silently bind the
+    # same 127.0.0.1:18765 port while traffic keeps routing to the first socket.
+    # Enforce exclusive binding so port conflicts fail loudly and auto-recover.
+    allow_reuse_address = False
+
+    def __init__(self, *args, **kwargs):
+        self.retired = threading.Event()
+        self.probe_status = "checking"
+        super().__init__(*args, **kwargs)
+
+    def serve_forever(self, poll_interval: float = 0.25) -> None:
+        # BaseServer.shutdown() waits for the accept loop. An unresponsive
+        # loop must never block desktop exit or its own replacement.
+        self.timeout = poll_interval
+        while not self.retired.is_set():
+            try:
+                self.handle_request()
+            except (OSError, ValueError):
+                if not self.retired.is_set():
+                    raise
+
+    def shutdown(self) -> None:
+        self.retired.set()
+
+    def successor(self, handler):
+        # Keep the exclusive listening socket and existing WebSocket sessions.
+        # No bind gap, even on Windows with SO_EXCLUSIVEADDRUSE.
+        replacement = type(self)(self.server_address, handler, bind_and_activate=False)
+        replacement.socket.close()
+        replacement.socket = self.socket.dup()
+        replacement.server_name = self.server_name
+        replacement.server_port = self.server_port
+        return replacement
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 class LocalApiServer:
@@ -501,6 +578,7 @@ class LocalApiServer:
         desktop_login_callback: Callable[[str], dict] | None = None,
         agent_operations=None,
         app_version: str = "",
+        watchdog_allowed: Callable[[], bool] | None = None,
     ) -> None:
         if host != "127.0.0.1":
             raise ValueError("本地 API 只能监听 127.0.0.1")
@@ -526,33 +604,146 @@ class LocalApiServer:
         # TASK-8.17：热切换配置注入协调器——covers_enabled 云开关在下载侧
         # 复核（提交侧的剥离在 /v1/downloads 处理器内）。
         self.coordinator.client_config = self.client_config
-        self._server: ThreadingHTTPServer | None = None
+        self._lifecycle_lock = threading.Lock()
+        self._start_requested = False
+        self._server: _LoopbackHttpServer | None = None
         self._thread: threading.Thread | None = None
+        self._watchdog_allowed = watchdog_allowed
+        self._probe_in_progress = threading.Lock()
+        self._retiring_listener: threading.Thread | None = None
+        self._next_recovery = 0.0
         self._pairing_lock = threading.Lock()
         self._pairing_until = 0.0
         self._extension_lock = threading.Lock()
         self._extension_clients: dict[socket.socket, threading.Lock] = {}
         self._desktop_request_lock = threading.Lock()
         self._desktop_download_requests: dict[str, dict[str, Any]] = {}
+        self.coordinator.dispatch_desktop_link = self._dispatch_desktop_link
 
     @property
     def address(self) -> tuple[str, int]:
-        if self._server:
-            return self._server.server_address[:2]
+        server = self._server
+        if server:
+            return server.server_address[:2]
         return self.host, self.port
 
     @property
     def running(self) -> bool:
-        return self._server is not None
+        thread = self._thread
+        return self._server is not None and thread is not None and thread.is_alive()
+
+    @property
+    def healthy(self) -> bool:
+        """Include the queue consumer without disconnecting healthy HTTP/WS clients."""
+        return self.running and self.watchdog_status in ("checking", "online")
+
+    @property
+    def watchdog_status(self) -> str:
+        server = self._server
+        if server is None or not self.running:
+            return "recovering" if self._start_requested else "stopped"
+        if getattr(self.coordinator, "worker_exited_unexpectedly", False):
+            return "recovering"
+        return server.probe_status if self._watchdog_allowed else "online"
+
+    @staticmethod
+    def _probe_listener(server: _LoopbackHttpServer) -> bool:
+        # Use the extension's real endpoint, directly over loopback, without
+        # credentials, redirects, proxy settings or access to the task queue.
+        conn = http.client.HTTPConnection(*server.server_address[:2], timeout=_PROBE_TIMEOUT)
+        try:
+            conn.request("GET", "/health", headers={"X-FoilPage-Probe": "1"})
+            with conn.getresponse() as response:
+                if response.status != 200:
+                    return False
+                body = json.loads(response.read(128 * 1024))
+                return (isinstance(body, dict) and body.get("ok") is True
+                        and body.get("service") == "VideoToArticle" and body.get("api_version") == API_VERSION)
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+            return False
+        finally:
+            conn.close()
+
+    def _watch_listener(self, server: _LoopbackHttpServer) -> None:
+        # Independent of the UI/SQLite polling loop. Network I/O is never
+        # performed under a lifecycle lock. A late result belongs only to
+        # the listener it was launched against.
+        failures = 0
+        delay = 0.0
+        while not server.retired.wait(delay):
+            delay = _PROBE_INTERVAL
+            if not self._watchdog_allowed() or not self.running:
+                failures = 0
+                continue
+            if self._probe_listener(server):
+                if failures or server.probe_status == "recovering":
+                    log.info("本地连接服务已恢复响应")
+                failures = 0
+                server.probe_status = "online"
+                continue
+            failures += 1
+            server.probe_status = "unresponsive"
+            if failures < _PROBE_FAILURES:
+                delay = _PROBE_RETRY
+                continue
+            with self._lifecycle_lock:
+                if self._server is not server or server.retired.is_set() or not self._start_requested:
+                    return
+                if not self._watchdog_allowed() or not self.running:
+                    failures = 0
+                    continue
+                # Never accumulate stuck accept loops or repeatedly restart
+                # on a process-wide fault that a new listener cannot resolve.
+                if time.monotonic() < self._next_recovery or (
+                        self._retiring_listener is not None and self._retiring_listener.is_alive()):
+                    continue
+                self._next_recovery = time.monotonic() + _RECOVERY_COOLDOWN
+                try:
+                    replacement = server.successor(self._handler_type())
+                    replacement.probe_status = "recovering"
+                    self._install_listener_locked(replacement)
+                except (OSError, RuntimeError):
+                    log.exception("本地连接服务更换监听线程失败，稍后重试")
+                    continue
+                log.warning("本地连接服务连续 %d 次无响应，已更换监听线程", failures)
+                return
+
+    def _install_listener_locked(self, server: _LoopbackHttpServer) -> None:
+        previous, listener = self._server, self._thread
+        thread = threading.Thread(target=server.serve_forever, name="local-browser-api", daemon=True)
+        self._server, self._thread = server, thread
+        try:
+            thread.start()
+            if self._watchdog_allowed is not None:
+                threading.Thread(target=self._watch_listener, args=(server,),
+                                 name="local-api-watchdog", daemon=True).start()
+        except Exception:
+            self._server, self._thread = previous, listener
+            server.shutdown()
+            server.server_close()
+            raise
+        if previous is not None:
+            previous.shutdown()
+            previous.server_close()
+            self._retiring_listener = listener
 
     @property
     def pairing_active(self) -> bool:
-        with self._pairing_lock:
+        # The guard calls this with its own lock held. A pairing transaction
+        # may be waiting for a media import whose enqueue callback needs that
+        # same guard, so consider an in-progress transaction busy immediately.
+        if not self._pairing_lock.acquire(blocking=False):
+            return True
+        try:
             return time.monotonic() < self._pairing_until
+        finally:
+            self._pairing_lock.release()
 
     def begin_pairing(self, seconds: int = PAIRING_WINDOW_SECONDS) -> int:
         duration = max(1, min(int(seconds), PAIRING_WINDOW_SECONDS))
-        with self._pairing_lock:
+        with self._pairing_lock, self._extension_lock:
+            if not self._start_requested:
+                return 0
             self._pairing_until = time.monotonic() + duration
         return duration
 
@@ -563,19 +754,42 @@ class LocalApiServer:
             if time.monotonic() >= self._pairing_until:
                 return False
             stale_clients = []
-            with self._extension_lock:
+            # Match authorize()'s writer -> media order. Never hold the
+            # client registry lock while waiting for an import: stop() needs
+            # that lock to cancel the window and disconnect clients.
+            with self.origin_policy.write_lock, self.controller.media_action_lock, self._extension_lock:
+                if time.monotonic() >= self._pairing_until:
+                    return False
                 changed = self.origin_policy.origin != origin
                 self.origin_policy.replace(origin)
                 if changed:
                     stale_clients = list(self._extension_clients)
                     self._extension_clients.clear()
-            self._pairing_until = 0.0
+                self._pairing_until = 0.0
             self._close_extension_clients(stale_clients)
         return True
 
-    def start(self) -> None:
-        if self._server:
-            return
+    def start(self, *, recover: bool = False) -> None:
+        with self._lifecycle_lock:
+            # A deliberate stop (including backup import) cancels automatic
+            # recovery. A failed bind keeps the request so we can try again.
+            if recover and not self._start_requested:
+                return
+            if self.running:
+                if recover and self.coordinator.worker_exited_unexpectedly:
+                    self.coordinator.start()
+                return
+            self._start_requested = True
+            self._start_locked()
+
+    def _start_locked(self) -> None:
+        if self._server is not None:
+            # serve_forever exited without releasing the listening socket.
+            # Leave the downloader and any ongoing transfers intact.
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+            self._thread = None
         handler = self._handler_type()
         # Bind before starting background work: a second instance/occupied port
         # must not leave an unowned downloader running after startup fails.
@@ -583,18 +797,21 @@ class LocalApiServer:
         server.daemon_threads = True
         try:
             self.coordinator.start()
+            self._install_listener_locked(server)
         except Exception:
+            self._server = None
+            self._thread = None
             server.server_close()
             self.coordinator.stop()
             raise
-        self._server = server
-        self._thread = threading.Thread(
-            target=self._server.serve_forever, name="local-browser-api", daemon=True,
-        )
-        self._thread.start()
         self.client_config.start()
 
     def stop(self, timeout: float = 3.0) -> None:
+        with self._lifecycle_lock:
+            self._start_requested = False
+            self._stop_locked(timeout)
+
+    def _stop_locked(self, timeout: float) -> None:
         server = self._server
         self._server = None
         self.client_config.stop()
@@ -605,11 +822,17 @@ class LocalApiServer:
             request["result"] = {"ok": False, "code": "service_stopped", "error": "FoilPage 本地服务已停止"}
             request["event"].set()
         with self._extension_lock:
+            # A deliberate stop (e.g. backup restore) revokes unused pairing
+            # permission. Listener-only recovery never enters this path.
+            self._pairing_until = 0.0
             clients = list(self._extension_clients)
             self._extension_clients.clear()
         self._close_extension_clients(clients)
         if server:
-            server.shutdown()
+            if self._thread and self._thread.is_alive():
+                server.shutdown()
+            else:
+                server.retired.set()
             server.server_close()
         if self._thread:
             self._thread.join(timeout=timeout)
@@ -627,6 +850,96 @@ class LocalApiServer:
                 client.close()
             except OSError:
                 pass
+
+    def queue_douyin_link_from_desktop(
+        self, url: str, *, title: str = "", transcribe: bool = True, quality: str = "",
+    ) -> dict[str, Any]:
+        """Acknowledge only after the desktop owns a durable, cancellable task."""
+        self._require_work_account()
+        options = {"transcribe_after_download": bool(transcribe), "browser_fallback": True,
+                   "client_request_id": secrets.token_hex(16)}
+        if quality:
+            options["quality"] = quality
+        return self.coordinator.submit(url, title=title, options=options, desktop_pending=True)
+
+    def _desktop_pending(self, task_id: str, attempt: int | None = None) -> bool:
+        item = self.controller.downloads.get(task_id)
+        return bool(item and item["status"] == "awaiting_browser" and not item.get("cancel_requested")
+                    and (item.get("error") or {}).get("code") == "desktop_pending"
+                    and (attempt is None or item["error"]["diagnostic"]["dispatch_attempts"] == attempt))
+
+    def _fail_desktop_link(self, task_id: str, code: str, message: str, attempt: int | None = None) -> dict | None:
+        with self.controller.media_action_lock:
+            if not self._desktop_pending(task_id, attempt):
+                return self.controller.downloads.get(task_id)
+            return self.controller.downloads.transition(
+                task_id, "failed", expected_status="awaiting_browser",
+                error={"code": code, "message": message, "retryable": False,
+                       "diagnostic": {"phase": "desktop_authorization"}},
+            )
+
+    def _dispatch_desktop_link(self) -> None:
+        """Runs on the existing local worker, never blocks for a browser response."""
+        if (not self.running or not self.controller.settings.get("local_api_enabled", True)
+                or (self._watchdog_allowed and not self._watchdog_allowed())):
+            return
+        with self._extension_lock:
+            if not self._extension_clients:
+                return
+        store = self.controller.downloads
+        with self._desktop_request_lock:
+            for key, request in tuple(self._desktop_download_requests.items()):
+                if not request.get("task_id"):
+                    continue
+                if request["status"] != "done" and self._desktop_pending(request["task_id"]):
+                    # The extension's own page lookup is bounded. A lost reply
+                    # cannot resurrect a cancelled request or block the next one.
+                    if time.monotonic() - request["created_at"] < 75:
+                        return
+                self._desktop_download_requests.pop(key, None)
+        item = store.next_desktop_link()
+        if not item:
+            return
+        task_id = item["id"]
+        if item["error"]["diagnostic"]["dispatch_attempts"] >= 3:
+            self._fail_desktop_link(task_id, "browser_extension_timeout", "未收到浏览器授权，请检查扩展连接后恢复原任务。")
+            return
+        try:
+            page = canonicalize_douyin_share_url(item["url"])
+        except DownloadAdapterError as exc:
+            self._fail_desktop_link(task_id, exc.code, str(exc))
+            return
+        if (not self.running or not self.controller.settings.get("local_api_enabled", True)
+                or (self._watchdog_allowed and not self._watchdog_allowed())):
+            return
+        with self._extension_lock:
+            if not self._extension_clients:
+                return
+        try:
+            with self.controller.media_action_lock:
+                item = store.dispatch_desktop_link(task_id, page)
+        except (DownloadStateError, DownloadNotFoundError):
+            return
+        # The durable request id never changes. A separate, short-lived claim
+        # id fences late responses from earlier connections.
+        request_id = secrets.token_hex(16)
+        pending = {
+            "id": request_id, "task_id": task_id, "url": page, "title": item["title"],
+            "attempt": item["error"]["diagnostic"]["dispatch_attempts"],
+            "transcribe": item["options"]["transcribe_after_download"],
+            "quality": item["options"]["quality"], "event": threading.Event(),
+            "status": "waiting", "created_at": time.monotonic(),
+        }
+        with self._desktop_request_lock:
+            if not self.running:
+                return
+            self._desktop_download_requests[request_id] = pending
+        if not self._notify_extension_clients({
+            "type": "desktop-douyin-download", "request_id": request_id,
+            "url": page, "title": item["title"], "transcribe": pending["transcribe"],
+        }, first_only=True):
+            with self._desktop_request_lock:
+                self._desktop_download_requests.pop(request_id, None)
 
     def submit_douyin_link_from_desktop(
         self, url: str, *, title: str = "", transcribe: bool = True,
@@ -668,9 +981,16 @@ class LocalApiServer:
             "title": pending["title"],
             "transcribe": pending["transcribe"],
         })
-        if not sent:
-            with self._desktop_request_lock:
+        deadline = pending["created_at"] + max(1.0, min(float(timeout), 90.0))
+        if not sent and self.origin_policy.origin:
+            # A paired extension may still be reconnecting after sleep. Its
+            # registration already replays waiting requests using the same ID.
+            pending["event"].wait(min(8.0, max(0.0, deadline - time.monotonic())))
+        with self._desktop_request_lock:
+            unavailable = not sent and pending["status"] == "waiting" and not pending["event"].is_set()
+            if unavailable:
                 self._desktop_download_requests.pop(request_id, None)
+        if unavailable:
             failure = self._persist_desktop_download_failure(
                 request_id, pending, "browser_extension_unavailable",
                 "未发现已连接的 FoilPage 浏览器扩展。请打开已配对的 Chrome/Edge 后重试。",
@@ -683,7 +1003,7 @@ class LocalApiServer:
             if failure:
                 error.download_id = failure.get("id", "")
             raise error
-        if not pending["event"].wait(max(1.0, min(float(timeout), 90.0))):
+        if not pending["event"].wait(max(0.0, deadline - time.monotonic())):
             with self._desktop_request_lock:
                 self._desktop_download_requests.pop(request_id, None)
             failure = self._persist_desktop_download_failure(
@@ -738,7 +1058,17 @@ class LocalApiServer:
             )
             return None
 
-    def _notify_extension_clients(self, message: dict[str, Any]) -> int:
+    def request_douyin_recovery(self, download_id: str) -> dict:
+        job = self.coordinator.request_douyin_recovery(download_id)
+        self._notify_extension_clients({"type": "douyin-recovery", "task_id": job["id"]})
+        return job
+
+    def open_douyin_recovery_page(self, download_id: str) -> bool:
+        return bool(self._notify_extension_clients(
+            {"type": "open-douyin-recovery", "task_id": download_id}, first_only=True,
+        ))
+
+    def _notify_extension_clients(self, message: dict[str, Any], *, first_only: bool = False) -> int:
         payload = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         frame = _websocket_frame(payload)
         with self._extension_lock:
@@ -749,6 +1079,8 @@ class LocalApiServer:
                 with write_lock:
                     client.sendall(frame)
                 sent += 1
+                if first_only:
+                    break
             except OSError:
                 self._remove_extension_client(client)
         return sent
@@ -761,15 +1093,26 @@ class LocalApiServer:
             self._extension_clients[client] = write_lock
         with self._desktop_request_lock:
             pending = [item.copy() for item in self._desktop_download_requests.values()
-                       if item["status"] == "waiting"]
-        for item in pending:
-            message = {
+                       if item["status"] == "waiting" and not item.get("task_id")]
+        if self.controller.downloads.next_desktop_link():
+            self.coordinator.wake()
+        messages = [
+            {
                 "type": "desktop-douyin-download",
                 "request_id": item["id"],
                 "url": item["url"],
                 "title": item["title"],
                 "transcribe": item["transcribe"],
-            }
+            } for item in pending
+        ]
+        # Only explicit, still-live requests are replayed. The paired browser
+        # fetches authoritative state before accessing the matching page.
+        messages.extend(
+            {"type": "douyin-recovery", "task_id": job["id"]}
+            for job in self.controller.downloads.list(("awaiting_browser",), limit=None)
+            if (job.get("error") or {}).get("code") == "douyin_recovery"
+        )
+        for message in messages:
             try:
                 frame = _websocket_frame(json.dumps(
                     message, ensure_ascii=False, separators=(",", ":"),
@@ -784,6 +1127,13 @@ class LocalApiServer:
     def _remove_extension_client(self, client: socket.socket) -> None:
         with self._extension_lock:
             self._extension_clients.pop(client, None)
+            if not self._extension_clients:
+                # Reconnect should create a fresh claim immediately. Keep any
+                # response already being processed and the durable task itself.
+                with self._desktop_request_lock:
+                    for key, request in tuple(self._desktop_download_requests.items()):
+                        if request.get("task_id") and request["status"] in {"waiting", "claimed"}:
+                            self._desktop_download_requests.pop(key, None)
 
     def _complete_desktop_download(
         self, request_id: str, body: dict[str, Any], *, failed: bool = False,
@@ -826,7 +1176,9 @@ class LocalApiServer:
             })
             job = None
             recorder = getattr(self.coordinator, "record_extension_failure", None)
-            if callable(recorder):
+            if pending.get("task_id"):
+                job = self._fail_desktop_link(pending["task_id"], safe_code, failure_message, pending["attempt"])
+            elif callable(recorder):
                 try:
                     job = recorder(**report)
                 except Exception:
@@ -866,10 +1218,16 @@ class LocalApiServer:
             }
             if pending.get("quality"):
                 options["quality"] = pending["quality"]
+            session = body.get("browser_session")
+            if session == [] and (media_url or media_candidates):
+                # Older extensions sent an empty array for direct media.
+                session = None
             job = self.coordinator.submit(
                 pending["url"], title=pending["title"], options=options,
-                session_cookies=body.get("browser_session"), mode="local",
+                session_cookies=session, mode="local",
                 media_url=media_url[:4096], media_candidates=media_candidates,
+                **({"desktop_task_id": pending["task_id"], "desktop_attempt": pending["attempt"]}
+                   if pending.get("task_id") else {}),
             )
             result = {"ok": True, "job": public_download_job(job)}
         except (DownloadAdapterError, DownloadStateError, ValueError) as exc:
@@ -896,6 +1254,8 @@ class LocalApiServer:
         with self._desktop_request_lock:
             pending = self._desktop_download_requests.get(request_id)
             if pending is None or pending["status"] != "waiting":
+                return False
+            if pending.get("task_id") and not self._desktop_pending(pending["task_id"]):
                 return False
             pending["status"] = "claimed"
             pending["claimed_at"] = time.monotonic()
@@ -964,9 +1324,14 @@ class LocalApiServer:
                 self.send_header("Access-Control-Max-Age", "600")
                 self.end_headers()
 
-            def do_GET(self) -> None:
-                path = urlsplit(self.path)
-                if path.path == "/health":
+            def _health(self) -> None:
+                # A blocked dependency must not accumulate a request thread
+                # on each check. Ordinary extension traffic never waits here.
+                probe = self.headers.get("X-FoilPage-Probe") == "1"
+                if probe and not owner._probe_in_progress.acquire(blocking=False):
+                    self._json(503, {"ok": False})
+                    return
+                try:
                     self._json(200, {
                         "ok": True, "service": "VideoToArticle",
                         "api_version": API_VERSION, "auth_required": True,
@@ -977,6 +1342,14 @@ class LocalApiServer:
                         "agent_control": {"protocol_version": AGENT_PROTOCOL_VERSION,
                                           "endpoint": "/v1/agent/call"},
                     })
+                finally:
+                    if probe:
+                        owner._probe_in_progress.release()
+
+            def do_GET(self) -> None:
+                path = urlsplit(self.path)
+                if path.path == "/health":
+                    self._health()
                     return
                 if path.path == "/v1/extension-events":
                     self._extension_events()
@@ -1023,9 +1396,14 @@ class LocalApiServer:
                     except DownloadStateError as exc:
                         self._error(400, "invalid_status", str(exc))
                         return
-                    self._json(200, {"jobs": [
-                        public_download_job(item) for item in jobs
-                    ]})
+                    if url_filter:
+                        quality = owner.controller.settings.get("download_quality")
+                        self._json(200, {
+                            "jobs": [_preflight_job(owner.controller, item) for item in jobs],
+                            "download_quality": quality if quality in DOWNLOAD_QUALITIES else "best-available",
+                        })
+                    else:
+                        self._json(200, {"jobs": [public_download_job(item) for item in jobs]})
                     return
                 match = re.fullmatch(r"/v1/downloads/([a-f0-9]{12})(?:/(result))?", path.path)
                 if match:
@@ -1070,11 +1448,22 @@ class LocalApiServer:
                     # 带页面参数必须来自钉扎的浏览器扩展 Origin。
                     page = ""
                     origin = self.headers.get("Origin", "")
-                    if origin and EXTENSION_ORIGIN.fullmatch(origin):
-                        try:
-                            page = str(self._body().get("page") or "")[:32]
-                        except Exception:
-                            page = ""
+                    try:
+                        target = str(self._body().get("page") or "")
+                    except Exception:
+                        target = ""
+                    if target.startswith(("document:", "download:")):
+                        if not re.fullmatch(r"(?:document|download):[a-f0-9]{12}", target):
+                            self._error(400, "invalid_request", "任务编号无效")
+                            return
+                        if not origin or origin != owner.origin_policy.origin:
+                            self._error(403, "origin_denied", "请使用已配对的扩展")
+                            return
+                        if not self._authorized():
+                            return
+                        page = target
+                    elif origin and EXTENSION_ORIGIN.fullmatch(origin):
+                        page = target[:32]
                     if owner.show_callback is not None:
                         owner.show_callback(page)
                     self._json(200, {"shown": owner.show_callback is not None})
@@ -1182,6 +1571,7 @@ class LocalApiServer:
                             matching_submission_receipt(receipt, body.get("url", ""),
                                 (download_options or {}).get("transcribe_after_download", bool(owner.controller.settings.get("transcribe_after_download", False))),
                                 accepted_transcribe=owner.controller.downloads.accepted_transcription_intent(request_id, receipt),
+                                accepted_variant=owner.controller.downloads.accepted_variant(request_id, receipt),
                                 request_options=download_options,
                                 allow_any_url=bool(owner.controller.settings.get("allow_any_url", False)))
                             item = owner.coordinator.get(receipt["id"]) or receipt
@@ -1316,7 +1706,7 @@ class LocalApiServer:
                         self._json(202, {"accepted": accepted, "rejected": rejected})
                         return
                     match = re.fullmatch(
-                        r"/v1/downloads/([a-f0-9]{12})/(cancel|retry|browser-failure|fallback|finish-fallback)",
+                        r"/v1/downloads/([a-f0-9]{12})/(cancel|retry|recover|browser-failure|fallback|finish-fallback)",
                         path,
                     )
                     if match:
@@ -1325,7 +1715,22 @@ class LocalApiServer:
                             item = owner.coordinator.cancel(match.group(1))
                         elif action == "retry":
                             owner._require_work_account()
-                            item = owner.coordinator.retry(match.group(1))
+                            current = owner.controller.downloads.get(match.group(1))
+                            if current and douyin_recovery_video(current):
+                                item = owner.request_douyin_recovery(match.group(1))
+                            else:
+                                item = owner.coordinator.retry(match.group(1))
+                        elif action == "recover":
+                            owner._require_work_account()
+                            if set(body) - {"action", "recovery_id", "video_id", "media_candidates"}:
+                                raise ValueError("恢复请求包含不受支持的字段")
+                            item, accepted = owner.coordinator.continue_douyin_recovery(
+                                match.group(1), recovery_id=body.get("recovery_id", ""),
+                                video_id=body.get("video_id", ""), action=body.get("action", ""),
+                                media_candidates=body.get("media_candidates"),
+                            )
+                            self._json(200, {"job": public_download_job(item), "accepted": accepted})
+                            return
                         elif action == "fallback":
                             try:
                                 item = owner.coordinator.continue_fallback(
@@ -1596,9 +2001,15 @@ class LocalApiServer:
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(raw)
-                self.wfile.flush()
+                try:
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    self.wfile.flush()
+                except ConnectionError:
+                    # A probe or submitter may have timed out while queued.
+                    # A lost acknowledgement cannot undo a committed job.
+                    self.close_connection = True
+                    return
                 self._discard_unread_body()
 
             def _cors(self, origin: str) -> None:

@@ -176,6 +176,25 @@ def upgrade_extension_events(server, client, reader, origin, token):
         response_headers.append(line)
 
 
+def test_stop_after_listener_exits_before_serving_never_waits_for_shutdown(tmp_path, monkeypatch):
+    controller = AppController(SettingsStore(base_dir=tmp_path))
+    api = LocalApiServer(controller, StubCoordinator(), port=0)
+    # BaseServer.shutdown has no completion signal if the original serve_forever
+    # never entered its loop. Fail the test immediately instead of hanging it.
+    monkeypatch.setattr(local_api._LoopbackHttpServer, "serve_forever", lambda self: None)
+    shutdown = mock.Mock(side_effect=AssertionError("dead listener cannot service shutdown"))
+    monkeypatch.setattr(local_api._LoopbackHttpServer, "shutdown", shutdown)
+    try:
+        api.start()
+        api._thread.join(timeout=2)
+        assert not api.running
+    finally:
+        api.stop()
+        controller.close()
+    shutdown.assert_not_called()
+    assert not api.coordinator.started
+
+
 def test_downloads_list_filters_by_url_for_extension_precheck() -> None:
     """扩展提交前预检（先生 2026-10-08）：按规范 URL 过滤任务列表。"""
     with tempfile.TemporaryDirectory(prefix="local_api_urlfilter_") as temp:
@@ -367,7 +386,8 @@ def test_authorized_douyin_session_is_forwarded_without_echoing_secret() -> None
             controller.close()
 
 
-def test_desktop_douyin_link_is_pushed_to_paired_extension_for_one_shot_auth(monkeypatch) -> None:
+@pytest.mark.parametrize("reconnecting", [False, True])
+def test_desktop_douyin_link_is_pushed_to_paired_extension_for_one_shot_auth(monkeypatch, reconnecting) -> None:
     # 先生 2026-11-19：桌面粘贴的分享短链先在桌面侧规范化为详情页 URL，
     # 扩展才可能按 videoId 开标签页捕获；扩展回执可携带媒体候选走直下。
     monkeypatch.setattr(
@@ -385,10 +405,19 @@ def test_desktop_douyin_link_is_pushed_to_paired_extension_for_one_shot_auth(mon
         client_file = client.makefile("rb")
         outcome = {}
         try:
-            response_headers = upgrade_extension_events(server, client, client_file, ORIGIN, token)
-            assert response_headers[0].startswith(b"HTTP/1.0 101")
-            assert any(line.lower().startswith(b"sec-websocket-protocol: shengjian-v1")
-                       for line in response_headers)
+            def connect():
+                headers = upgrade_extension_events(server, client, client_file, ORIGIN, token)
+                assert headers[0].startswith(b"HTTP/1.0 101")
+                assert any(line.lower().startswith(b"sec-websocket-protocol: shengjian-v1") for line in headers)
+
+            if not reconnecting:
+                connect()
+            else:
+                dispatched = threading.Event()
+                def offline(_message):
+                    dispatched.set()
+                    return 0
+                monkeypatch.setattr(server, "_notify_extension_clients", offline)
 
             thread = threading.Thread(target=lambda: outcome.setdefault("job", server.submit_douyin_link_from_desktop(
                 "https://v.douyin.com/short-id", title="桌面粘贴", transcribe=False, timeout=5,
@@ -403,6 +432,9 @@ def test_desktop_douyin_link_is_pushed_to_paired_extension_for_one_shot_auth(mon
                         break
                 time.sleep(0.01)
             assert request_id
+            if reconnecting:
+                assert dispatched.wait(1)
+                connect()
             frame_header = client_file.read(2)
             assert frame_header[0] == 0x81
             frame_length = frame_header[1] & 0x7F
@@ -424,7 +456,7 @@ def test_desktop_douyin_link_is_pushed_to_paired_extension_for_one_shot_auth(mon
                 server, "POST", f"/v1/desktop-downloads/{request_id}",
                 token=token, origin=ORIGIN,
                 body={
-                    "browser_session": [{
+                    "browser_session": [] if reconnecting else [{
                         "name": "sessionid", "value": "secret", "domain": ".douyin.com",
                         "path": "/", "secure": True,
                     }],
@@ -441,7 +473,10 @@ def test_desktop_douyin_link_is_pushed_to_paired_extension_for_one_shot_auth(mon
             assert coordinator.media_candidates[0]
             assert coordinator.jobs[0]["title"] == "桌面粘贴"
             assert coordinator.jobs[0]["options"]["transcribe_after_download"] is False
-            assert coordinator.sessions[0][0]["value"] == "secret"
+            if reconnecting:
+                assert coordinator.sessions == [None]
+            else:
+                assert coordinator.sessions[0][0]["value"] == "secret"
             assert "secret" not in json.dumps(submitted, ensure_ascii=False)
 
             status, duplicate, _ = call(
@@ -1072,3 +1107,31 @@ def test_extension_events_pushes_update_when_bundled_revision_changes(tmp_path) 
     finally:
         server.stop()
         controller.close()
+
+
+def test_loopback_http_server_rejects_port_hijack_and_recovers_after_release(tmp_path):
+    """Windows SO_REUSEADDR must not let LocalApiServer silently shadow an occupied port."""
+    from http.server import BaseHTTPRequestHandler
+    from app.local_api import _LoopbackHttpServer
+
+    class _NoopHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    occupier = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupier.bind(("127.0.0.1", 0))
+    occupier.listen(1)
+    occupied_port = occupier.getsockname()[1]
+    try:
+        with pytest.raises(OSError):
+            _LoopbackHttpServer(("127.0.0.1", occupied_port), _NoopHandler)
+    finally:
+        occupier.close()
+
+    # Once released, binding exclusively succeeds and blocks a second concurrent binder.
+    srv = _LoopbackHttpServer(("127.0.0.1", occupied_port), _NoopHandler)
+    try:
+        with pytest.raises(OSError):
+            _LoopbackHttpServer(("127.0.0.1", occupied_port), _NoopHandler)
+    finally:
+        srv.server_close()

@@ -47,13 +47,23 @@ def _raw_transcript_text(manifest: Manifest, segments: list | None) -> str:
     """读取原始转写；过程文件已按设置清理时，用字幕分段逐字重建。
 
     拼接规则与 engine.asr 一致（中日韩直接相连，其余语言按空格相连并折叠空白），
-    所以开启"转写后删除过程文件"的任务仍可重新整理。两者都没有时保持原错误。
+    两者都没有时仅允许使用引擎以原始转写模式生成的同名副本。
     """
     raw_path = Path(str(manifest.get("raw_path") or ""))
-    if str(raw_path) and raw_path.is_file():
-        return raw_path.read_text(encoding="utf-8")
-    texts = [str(item.get("text") or "").strip() for item in segments or [] if str(item.get("text") or "").strip()]
+    if raw_path.is_file():
+        raw_text = raw_path.read_text(encoding="utf-8-sig")
+        if raw_text.strip():
+            return raw_text
+    texts = [item["text"].strip() for item in segments or [] if isinstance(item, dict)
+             and isinstance(item.get("text"), str) and item["text"].strip()]
     if not texts:
+        final_path = Path(str(manifest.get("final_path") or ""))
+        if (manifest.get("content_mode") == "raw" and raw_path.name.endswith("_raw.md")
+                and final_path == raw_path.with_name(raw_path.name.removesuffix("_raw.md") + ".md")
+                and not final_path.is_symlink() and final_path.is_file()):
+            raw_text = final_path.read_text(encoding="utf-8-sig")
+            if raw_text.strip():
+                return raw_text
         raise FileNotFoundError(str(raw_path))
     if str(manifest.get("language") or "") in ("zh", "ja", "ko"):
         return "".join(texts)
@@ -138,14 +148,18 @@ def apply_title_optimization(manifest: Manifest, settings: Mapping[str, object],
     try:
         raw_path = Path(manifest["raw_path"])
         text = _raw_transcript_text(manifest, _load_segments(manifest))
+        final_path = Path(manifest["final_path"])
+        content = final_path.read_text(encoding="utf-8-sig")
+        if not content.strip():
+            raise ValueError("无法读取待拟标题的正文")
         stage = AgentStage(settings, "title", text,
                            str(settings.get("_agent_operation_id") or uuid.uuid4().hex), cancel_check)
         with stage:
             title = optimize_title(text, stage.settings, original_title=original_title, cancel_check=cancel_check)
             if cancel_check and cancel_check():
                 raise EngineError("cancelled", "作业已取消")
-            final_path = Path(manifest["final_path"])
-            content = final_path.read_text(encoding="utf-8")
+            if final_path.read_text(encoding="utf-8-sig") != content:
+                raise ValueError("正文已改变，请重新拟标题")
             if final_path.resolve() == raw_path.resolve():
                 final_path = raw_path.with_name(raw_path.stem + "_标题.md")
             final_path = _run_output_path(final_path, output_run_id)
@@ -322,38 +336,51 @@ def batch_apply_agent_translation(
                     record_progress(job_id)
                 continue
             effective = dict(settings)
+            retry_stage = effective.pop("_retry_refinement_stage", "")
+            if retry_stage and (retry_stage not in ("body", "title") or len(job_ids) != 1
+                                or manifest.get(f"{retry_stage}_status") not in ("failed", "skipped")
+                                or not manifest.get(f"{retry_stage}_enabled_snapshot")):
+                skipped += 1
+                counted = True
+                record_progress(job_id)
+                continue
+            run_body = retry_stage != "title"
+            run_title = bool(settings.get("title_optimization_enabled")) and retry_stage != "body"
             run_id = uuid.uuid4().hex
             effective["_agent_operation_id"] = run_id
             effective["_agent_stage_settlements"] = settlements
             stage_manifest = dict(manifest)
-            stage_manifest.update({"body_enabled_snapshot": True,
-                "title_enabled_snapshot": bool(settings.get("title_optimization_enabled")),
-                "body_status": "pending", "title_status": "pending" if settings.get("title_optimization_enabled") else "disabled",
-                "body_quota_exceeded": False, "title_quota_exceeded": False,
-                "body_error_code": "", "body_error": "", "title_error_code": "", "title_error": "",
-                "body_usage_units": 0, "title_usage_units": 0, "body_request_count": 0, "title_request_count": 0,
-                "body_billing_mode": str(settings.get("agent_billing_mode") or "byok"),
-                "title_billing_mode": str(settings.get("agent_billing_mode") or "byok") if settings.get("title_optimization_enabled") else "none"})
+            for stage, enabled in (("body", run_body), ("title", run_title)):
+                if retry_stage and stage != retry_stage:
+                    continue
+                stage_manifest.update({
+                    f"{stage}_enabled_snapshot": enabled, f"{stage}_status": "pending" if enabled else "disabled",
+                    f"{stage}_quota_exceeded": False, f"{stage}_error_code": "", f"{stage}_error": "",
+                    f"{stage}_usage_units": 0, f"{stage}_request_count": 0,
+                    f"{stage}_billing_mode": str(settings.get("agent_billing_mode") or "byok") if enabled else "none",
+                })
             body_failed = None
-            try:
-                updated = apply_agent_translation(
-                    stage_manifest, effective, source_title=job.get("source_title", ""),
-                    cancel_check=cancel_check, output_run_id=run_id, write_manifest_file=False,
-                )
-                if Path(updated["final_path"]).stem.endswith(".foilpage-" + run_id):
-                    outputs.add(Path(updated["final_path"]))
-                updated["body_status"] = "done"
-            except Exception as exc:
-                body_failed = type(exc).__name__
-                updated = {**stage_manifest, "body_status": "skipped",
-                    "body_quota_exceeded": getattr(exc, "code", "") == "quota_exceeded",
-                    **getattr(exc, "stage_metadata", {}), **agent_failure_metadata(exc, "body")}
-            if settings.get("title_optimization_enabled"):
+            updated = stage_manifest
+            if run_body:
+                try:
+                    updated = apply_agent_translation(
+                        stage_manifest, effective, source_title=job.get("source_title", ""),
+                        cancel_check=cancel_check, output_run_id=run_id, write_manifest_file=False,
+                    )
+                    if Path(updated["final_path"]).stem.endswith(".foilpage-" + run_id):
+                        outputs.add(Path(updated["final_path"]))
+                    updated["body_status"] = "done"
+                except Exception as exc:
+                    body_failed = type(exc).__name__
+                    updated = {**stage_manifest, "body_status": "skipped",
+                        "body_quota_exceeded": getattr(exc, "code", "") == "quota_exceeded",
+                        **getattr(exc, "stage_metadata", {}), **agent_failure_metadata(exc, "body")}
+            if run_title:
                 updated = apply_title_optimization(updated, effective, cancel_check=cancel_check,
                                                    output_run_id=run_id, write_manifest_file=False)
                 if Path(updated["final_path"]).stem.endswith(".foilpage-" + run_id):
                     outputs.add(Path(updated["final_path"]))
-            if settings.get("agent_verify_enabled") and not body_failed and not updated.get("body_quota_exceeded"):
+            if not retry_stage and settings.get("agent_verify_enabled") and not body_failed and not updated.get("body_quota_exceeded"):
                 updated = apply_agent_verification(
                     updated, effective, cancel_check=cancel_check, write_manifest_file=False,
                 )
@@ -362,17 +389,16 @@ def batch_apply_agent_translation(
                 queue.replace_manifest(updated)
                 published = True
                 agent_tags = list(updated.get("agent_tags") or [])
-                if agent_tags and not body_failed:
+                if run_body and agent_tags and not body_failed:
                     queue.set_tags(job_id, agent_tags)
                 title = str(updated.get("source_title") or "").strip()
-                if (title and updated.get("title_status") == "done" and update_title
+                if (run_title and title and updated.get("title_status") == "done" and update_title
                         and settings.get("update_title_after_transcribe", True)):
                     queue.set_source_title(job_id, title)
-                if (delete_source and settings.get("delete_source_after_translation")
-                        and (not body_failed or updated.get("title_status") == "done")):
+                if delete_source and settings.get("delete_source_after_translation") and run_body and not body_failed:
                     from app.worker import Worker
                     Worker._delete_downloaded_source(job.get("source_path", ""), settings)
-                if body_failed or updated.get("title_status") == "skipped":
+                if body_failed or (run_title and updated.get("title_status") in ("skipped", "failed")):
                     failed += 1
                     failed_ids.append(job_id)
                     if len(errors) < 10:

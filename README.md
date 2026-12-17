@@ -29,7 +29,7 @@
 
 **FoilPage（声笺）** 是一款本地优先的 Windows 视频转写与文稿工作台：下载视频、本机 Whisper 转写、保留原话与整理稿、按需用 AI 提炼精华或控字改写，并通过浏览器扩展与 Agent CLI / MCP 融入你的个人工作流。
 
-源码版本 **0.1.10**，自有源码采用 **MPL-2.0** 开源许可。
+源码版本 **0.1.12**，自有源码采用 **MPL-2.0** 开源许可。
 
 ## 核心能力
 
@@ -74,7 +74,7 @@
 开源发行包暂未购买商业代码签名证书，Windows 首次运行时可能提示「Windows 已保护你的电脑」。建议先核对发布页同版本的 `SHA256SUMS.txt`：
 
 ```powershell
-Get-FileHash .\FoilPage-Setup-0.1.10.exe -Algorithm SHA256
+Get-FileHash .\FoilPage-Setup-0.1.12.exe -Algorithm SHA256
 ```
 
 确认哈希与官方发行页一致后，在 SmartScreen 窗口点击 **「更多信息」→「仍要运行」** 即可完成安装。也可以直接在下方按步骤从公开源码自行构建。
@@ -99,7 +99,7 @@ Get-FileHash .\FoilPage-Setup-0.1.10.exe -Algorithm SHA256
 ```powershell
 git clone https://github.com/Ansel-Poiesis/FoilPage.git
 cd FoilPage
-git checkout v0.1.10
+git checkout v0.1.12
 
 py -3.11 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-base.lock.txt

@@ -19,7 +19,7 @@ DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
 # 磁盘告警线：低于该值时即使最小档也提示空间紧张。
 MIN_FREE_BYTES = 2 * 1024**3
 
-TIER_LABELS = {1: "极速", 2: "轻量", 3: "均衡", 4: "进阶", 5: "旗舰"}
+TIER_LABELS = {1: "极速", 2: "轻量", 3: "均衡", 4: "进阶", 5: "高速旗舰", 6: "旗舰"}
 
 
 @dataclass(frozen=True)
@@ -39,7 +39,8 @@ MODEL_TIERS: tuple[ModelTier, ...] = (
     ModelTier("base", 2, 1.0, 0.6, 0.3, True, "CPU 可用，速度一般"),
     ModelTier("small", 3, 2.0, 1.2, 0.7, True, "CPU 可用，长音频较慢"),
     ModelTier("medium", 4, 5.0, 3.0, 2.0, False, "无 GPU 时很慢，不建议"),
-    ModelTier("large-v3", 5, 10.0, 5.5, 4.0, False, "无 GPU 时极慢，不建议"),
+    ModelTier("large-v3-turbo", 5, 6.0, 3.2, 2.2, False, "无 GPU 时较慢，不建议"),
+    ModelTier("large-v3", 6, 10.0, 5.5, 4.0, False, "无 GPU 时极慢，不建议"),
 )
 
 VERDICT_READY = "ready"        # 本机配置满足

@@ -86,7 +86,8 @@ def test_desktop_worker_environment_freezes_selected_network_route() -> None:
         "download_proxy_policy": "custom",
         "download_proxy_url": "http://127.0.0.1:7890",
     }
-    with mock.patch.dict(desktop_web.os.environ, {"HTTP_PROXY": "http://127.0.0.1:1"}, clear=True):
+    # Clearing os.environ loses empty inherited variables on Windows.
+    with mock.patch.object(desktop_web.os, "environ", {"HTTP_PROXY": "http://127.0.0.1:1"}):
         environment = app._worker_environment()
     assert environment["FOILPAGE_WORKER_NETWORK_POLICY"] == "custom"
     assert environment["HTTP_PROXY"] == environment["ALL_PROXY"] == "http://127.0.0.1:7890"
@@ -373,3 +374,23 @@ def test_extension_deep_link_keeps_requested_page_and_does_not_fake_manual_launc
     assert navigated.wait(2)
     assert "switchView('browser')" in app._window.evaluate_js.call_args.args[0]
     assert app._launch_context["mode"] == "background"
+
+
+def test_native_target_preserves_linked_row_and_validates_ids() -> None:
+    app = _lifecycle_app()
+    app._window = mock.Mock()
+    app.controller.downloads.get.return_value = {"job_id": "ccaa11223344"}
+    navigated = threading.Event()
+    app._window.evaluate_js.side_effect = lambda js: navigated.set()
+    app._show_from_api("download:456789abcd01")
+    assert navigated.wait(2)
+    js = app._window.evaluate_js.call_args.args[0]
+    assert '"view": "workbench"' in js and '["dl:456789abcd01", "job:ccaa11223344"]' in js
+    assert "__pendingNativeView" in js and "window.openNativeTarget(" in js
+    navigated.clear()
+    app._show_from_api("document:ccaa11223344")
+    assert navigated.wait(2)
+    js = app._window.evaluate_js.call_args.args[0]
+    assert '"view": "library"' in js and '["job:ccaa11223344"]' in js
+    app._show_from_api("download:456789abcd01');alert(1)")
+    assert app._window.evaluate_js.call_count == 2

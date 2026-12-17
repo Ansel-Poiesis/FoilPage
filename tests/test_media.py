@@ -42,13 +42,12 @@ def test_probe_video_codecs_returns_empty_on_failure() -> None:
         assert media.probe_video_codecs("missing.mp4") == ()
 
 
-def test_find_external_media_player_picks_installed_candidate() -> None:
+def test_find_external_media_player_picks_installed_candidate(monkeypatch) -> None:
     with tempfile.TemporaryDirectory(prefix="media_player_") as temp:
         player = Path(temp) / "PotPlayerMini64.exe"
         player.write_bytes(b"player")
-        with mock.patch.object(media, "_PLAYER_CANDIDATES", (player,)), mock.patch.dict(
-            "os.environ", {"LOCALAPPDATA": str(Path(temp) / "missing")}
-        ):
+        monkeypatch.setenv("LOCALAPPDATA", str(Path(temp) / "missing"))
+        with mock.patch.object(media, "_PLAYER_CANDIDATES", (player,)):
             assert Path(media.find_external_media_player()).resolve() == player.resolve()
 
 

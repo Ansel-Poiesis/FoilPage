@@ -3,7 +3,7 @@
 /* FoilPage 应用壳：导航、路由、状态流、Toast、Modal、删除确认、顶栏操作 */
 'use strict';
 
-window.APP_VERSION = "0.1.10";
+window.APP_VERSION = "0.1.12";
 window.BASE_FONT_SIZE = 15;
 
 window.AppState = {
@@ -564,6 +564,7 @@ function buildNav() {
 }
 
 function switchView(key, navigation = null) {
+  ++nativeRequest;
   document.body.dataset.keyboardNavigation = 'false';
   if (key === 'guide') { if (window.Onboarding) window.Onboarding.show(); return; }
   const page = PAGES.concat(BOTTOM_PAGES).find((p) => p.key === key);
@@ -594,6 +595,20 @@ function switchView(key, navigation = null) {
   else window.Tools.render(key);
   window.AccountAccess.sync();
 }
+
+let nativeRequest = 0;
+window.openNativeTarget = async function({view, taskIds} = {}) {
+  if (!['library', 'workbench'].includes(view) || !Array.isArray(taskIds) || !taskIds.length ||
+      !taskIds.every(id => typeof id === 'string' && /^(?:job|dl):[0-9a-f]{12}$/.test(id))) return;
+  // A browser click may beat the desktop's next task push. Never redirect
+  // after a subsequent navigation while the list was being refreshed.
+  const request = ++nativeRequest;
+  if (view === 'workbench' && !AppState.tasks.some(task => taskIds.includes(task.task_id))) {
+    await window.Workbench.refreshAll();
+    if (request !== nativeRequest) return;
+  }
+  window.MaterialNavigation.go(view, {taskIds});
+};
 
 function renderTopActions(viewKey) {
   const host = document.getElementById("viewActions");
@@ -825,7 +840,8 @@ async function init() {
   window.__appReady = true;
   const pendingView = window.__pendingNativeView;
   delete window.__pendingNativeView;
-  if (pendingView !== 'guide' && PAGES.concat(BOTTOM_PAGES).some(page => page.key === pendingView)) switchView(pendingView);
+  if (pendingView && typeof pendingView === 'object') window.openNativeTarget(pendingView);
+  else if (pendingView !== 'guide' && PAGES.concat(BOTTOM_PAGES).some(page => page.key === pendingView)) switchView(pendingView);
 }
 
 function initialView() {
@@ -836,6 +852,7 @@ window.showShortcutsModal = function showShortcutsModal() {
   if (document.getElementById('modalRoot')?.firstElementChild) return;
   const rows = [
     ['Ctrl + K', '跳转到文本库并聚焦筛选'],
+    ['Ctrl + F', '在任务页搜索任务'],
     ['Alt + 1 / 2 / 3', '快速切换 任务 / 视频 / 文本库'],
     ['Alt + 4 / 5', '快速切换 浏览器连接 / 链接下载'],
     ['Shift + F10', '打开当前卡片或文稿的右键菜单'],
@@ -857,11 +874,23 @@ document.addEventListener('keydown', (event) => {
     || target.isContentEditable
   );
   const modalOpen = Boolean(document.getElementById('modalRoot')?.firstElementChild || document.querySelector('[aria-modal="true"]'));
+  if (AppState.currentView === 'workbench' && !modalOpen && (event.ctrlKey || event.metaKey) &&
+      !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+    event.preventDefault();
+    const field = document.getElementById('taskQuery');
+    field?.focus(); field?.select();
+    return;
+  }
   if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
     if (modalOpen) return;
     event.preventDefault();
     switchView('library');
-    requestAnimationFrame(() => (document.getElementById('libSearch') || document.getElementById('libTagFilter'))?.focus());
+    requestAnimationFrame(() => {
+      const field = document.getElementById('libSearch');
+      if (!field || AppState.currentView !== 'library') return;
+      if (!field.getClientRects().length) document.getElementById('readerBack')?.click();
+      field.focus(); field.select();
+    });
     return;
   }
   if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !modalOpen && !inEditable) {

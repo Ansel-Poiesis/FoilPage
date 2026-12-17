@@ -48,7 +48,7 @@ class AppController:
         self.settings = self.settings_store.load()
         self._check_database_versions(self.settings["database_path"])
         from engine.library_location import (
-            bind_library_identity, mark_library_initialized, preflight_library,
+            LibraryLocationError, bind_library_identity, mark_library_initialized, preflight_library,
         )
         preflight_library(self.settings_store, self.settings)
         if not self.settings.get("local_api_token"):
@@ -65,10 +65,17 @@ class AppController:
             library_id = bind_library_identity(
                 self.settings["database_path"], self.settings.get("library_id", ""),
             )
-            if self.settings.get("library_id") != library_id:
-                self.settings["library_id"] = library_id
-                self.settings = self.settings_store.save(self.settings)
-            mark_library_initialized(self.settings_store)
+            with self.settings_store.write_transaction():
+                latest = self.settings_store.load()
+                if (latest["database_path"] != self.settings["database_path"]
+                        or latest.get("library_id") not in ("", library_id)):
+                    raise LibraryLocationError("启动期间资料库已切换，请重新打开 FoilPage")
+                if not latest.get("library_id"):
+                    latest = self.settings_store.save({**latest, "library_id": library_id})
+                self.settings = latest
+                mark_library_initialized(self.settings_store)
+                # Keep the baseline ordered with concurrent settings edits.
+                self.settings_store.resource_history.observe(self.settings)
         except Exception:
             self.downloads.close()
             self.queue.close()
@@ -85,6 +92,7 @@ class AppController:
         self.failed_task_retention = FailedTaskRetention(self.settings["database_path"])
         self.storage_retention = StorageRetentionScheduler(self.settings_store.base_dir)
         self._work_enqueued_callback = None
+        self._repair_legacy_root_paths()
         self._backfill_download_titles()
         self._recover_browser_downloads()
 
@@ -139,6 +147,204 @@ class AppController:
                     )
         finally:
             connection.close()
+
+    def _repair_legacy_root_paths(self) -> int:
+        """Rewrite stale VideoToArticle -> FoilPage DB paths after in-place data-root rename.
+
+        Only runs when ``base_dir`` is named ``FoilPage`` and the legacy sibling
+        ``VideoToArticle`` either no longer exists or resolves to ``base_dir``.
+        Never merges two independent libraries and never bumps ``updated_at``.
+        """
+        import json as _json
+        from engine.settings import APP_DIRECTORY_NAME, LEGACY_APP_DIRECTORY_NAME
+
+        base_dir = self.settings_store.base_dir.resolve()
+        if base_dir.name != APP_DIRECTORY_NAME:
+            return 0
+        legacy_root = base_dir.parent / LEGACY_APP_DIRECTORY_NAME
+        try:
+            if legacy_root.exists() and legacy_root.resolve() != base_dir:
+                return 0
+        except OSError:
+            return 0
+
+        legacy_str = str(legacy_root)
+        legacy_norm = os.path.normcase(legacy_str)
+        legacy_prefix = legacy_norm + os.sep
+        like_pattern = f"%{LEGACY_APP_DIRECTORY_NAME}%"
+
+        def remap(value: object) -> str | None:
+            if not isinstance(value, str) or not value:
+                return None
+            norm = os.path.normcase(value)
+            if norm == legacy_norm:
+                return str(base_dir)
+            if not norm.startswith(legacy_prefix):
+                return None
+            suffix = value[len(legacy_str):].lstrip("\\/")
+            return str(base_dir / suffix) if suffix else str(base_dir)
+
+        repaired = 0
+        # 1. jobs & manifests (queue connection)
+        with self.queue._lock:
+            qconn = self.queue._conn
+            has_legacy_jobs = qconn.execute(
+                "SELECT 1 FROM jobs WHERE output_dir LIKE ? OR raw_path LIKE ? OR final_path LIKE ? OR source_path LIKE ? LIMIT 1",
+                (like_pattern, like_pattern, like_pattern, like_pattern),
+            ).fetchone() is not None
+            has_legacy_manifests = qconn.execute(
+                "SELECT 1 FROM manifests WHERE raw_path LIKE ? OR final_path LIKE ? OR source_path LIKE ? OR metadata_json LIKE ? LIMIT 1",
+                (like_pattern, like_pattern, like_pattern, like_pattern),
+            ).fetchone() is not None
+            if has_legacy_jobs or has_legacy_manifests:
+                with qconn:
+                    if has_legacy_jobs:
+                        for row in qconn.execute(
+                            "SELECT id, output_dir, raw_path, final_path, source_path FROM jobs "
+                            "WHERE output_dir LIKE ? OR raw_path LIKE ? OR final_path LIKE ? OR source_path LIKE ?",
+                            (like_pattern, like_pattern, like_pattern, like_pattern),
+                        ).fetchall():
+                            new_out = remap(row["output_dir"])
+                            new_raw = remap(row["raw_path"])
+                            new_final = remap(row["final_path"])
+                            new_src = remap(row["source_path"])
+                            if any(v is not None for v in (new_out, new_raw, new_final, new_src)):
+                                qconn.execute(
+                                    "UPDATE jobs SET output_dir=?, raw_path=?, final_path=?, source_path=? WHERE id=?",
+                                    (
+                                        new_out if new_out is not None else row["output_dir"],
+                                        new_raw if new_raw is not None else row["raw_path"],
+                                        new_final if new_final is not None else row["final_path"],
+                                        new_src if new_src is not None else row["source_path"],
+                                        row["id"],
+                                    ),
+                                )
+                                repaired += 1
+                    if has_legacy_manifests:
+                        for row in qconn.execute(
+                            "SELECT job_id, raw_path, final_path, source_path, metadata_json FROM manifests "
+                            "WHERE raw_path LIKE ? OR final_path LIKE ? OR source_path LIKE ? OR metadata_json LIKE ?",
+                            (like_pattern, like_pattern, like_pattern, like_pattern),
+                        ).fetchall():
+                            new_raw = remap(row["raw_path"])
+                            new_final = remap(row["final_path"])
+                            new_src = remap(row["source_path"])
+                            raw_meta = row["metadata_json"]
+                            meta_changed = False
+                            new_meta_str = raw_meta
+                            if isinstance(raw_meta, str) and LEGACY_APP_DIRECTORY_NAME in raw_meta:
+                                try:
+                                    meta = _json.loads(raw_meta)
+                                except (ValueError, TypeError):
+                                    meta = None
+                                if isinstance(meta, dict):
+                                    for key in ("segments_path", "translation_path", "translation_segments_path", "distill_path"):
+                                        mapped = remap(meta.get(key))
+                                        if mapped is not None:
+                                            meta[key] = mapped
+                                            meta_changed = True
+                                    versions = meta.get("distill_versions")
+                                    if isinstance(versions, list):
+                                        for entry in versions:
+                                            if isinstance(entry, dict):
+                                                mapped = remap(entry.get("path"))
+                                                if mapped is not None:
+                                                    entry["path"] = mapped
+                                                    meta_changed = True
+                                    if meta_changed:
+                                        new_meta_str = _json.dumps(meta, ensure_ascii=False)
+                            if any(v is not None for v in (new_raw, new_final, new_src)) or meta_changed:
+                                qconn.execute(
+                                    "UPDATE manifests SET raw_path=?, final_path=?, source_path=?, metadata_json=? WHERE job_id=?",
+                                    (
+                                        new_raw if new_raw is not None else row["raw_path"],
+                                        new_final if new_final is not None else row["final_path"],
+                                        new_src if new_src is not None else row["source_path"],
+                                        new_meta_str,
+                                        row["job_id"],
+                                    ),
+                                )
+                                repaired += 1
+
+        # 2. download_jobs (downloads connection)
+        with self.downloads._lock:
+            dconn = self.downloads._conn
+            has_legacy_dl = dconn.execute(
+                "SELECT 1 FROM download_jobs WHERE downloaded_path LIKE ? OR cover_path LIKE ? OR options LIKE ? LIMIT 1",
+                (like_pattern, like_pattern, like_pattern),
+            ).fetchone() is not None
+            if has_legacy_dl:
+                with dconn:
+                    for row in dconn.execute(
+                        "SELECT id, downloaded_path, cover_path, options FROM download_jobs "
+                        "WHERE downloaded_path LIKE ? OR cover_path LIKE ? OR options LIKE ?",
+                        (like_pattern, like_pattern, like_pattern),
+                    ).fetchall():
+                        new_dl = remap(row["downloaded_path"])
+                        new_cov = remap(row["cover_path"])
+                        raw_opts = row["options"]
+                        opts_changed = False
+                        new_opts_str = raw_opts
+                        if isinstance(raw_opts, str) and LEGACY_APP_DIRECTORY_NAME in raw_opts:
+                            try:
+                                opts = _json.loads(raw_opts)
+                            except (ValueError, TypeError):
+                                opts = None
+                            if isinstance(opts, dict):
+                                mapped = remap(opts.get("managed_download_root"))
+                                if mapped is not None:
+                                    opts["managed_download_root"] = mapped
+                                    opts_changed = True
+                                    new_opts_str = _json.dumps(opts, ensure_ascii=False)
+                        if new_dl is not None or new_cov is not None or opts_changed:
+                            dconn.execute(
+                                "UPDATE download_jobs SET downloaded_path=?, cover_path=?, options=? WHERE id=?",
+                                (
+                                    new_dl if new_dl is not None else row["downloaded_path"],
+                                    new_cov if new_cov is not None else row["cover_path"],
+                                    new_opts_str,
+                                    row["id"],
+                                ),
+                            )
+                            repaired += 1
+
+        # 3. media (media connection — respect UNIQUE canonical_path COLLATE NOCASE)
+        with self.media._lock:
+            mconn = self.media._conn
+            has_legacy_media = mconn.execute(
+                "SELECT 1 FROM media WHERE source_path LIKE ? OR canonical_path LIKE ? LIMIT 1",
+                (like_pattern, like_pattern),
+            ).fetchone() is not None
+            if has_legacy_media:
+                with mconn:
+                    for row in mconn.execute(
+                        "SELECT id, source_path, canonical_path FROM media WHERE source_path LIKE ? OR canonical_path LIKE ?",
+                        (like_pattern, like_pattern),
+                    ).fetchall():
+                        new_src = remap(row["source_path"])
+                        new_can = remap(row["canonical_path"])
+                        if new_src is None and new_can is None:
+                            continue
+                        target_can = new_can if new_can is not None else row["canonical_path"]
+                        conflict = mconn.execute(
+                            "SELECT id FROM media WHERE canonical_path = ? AND id <> ? LIMIT 1",
+                            (target_can, row["id"]),
+                        ).fetchone()
+                        if conflict is not None:
+                            continue
+                        mconn.execute(
+                            "UPDATE media SET source_path=?, canonical_path=? WHERE id=?",
+                            (
+                                new_src if new_src is not None else row["source_path"],
+                                target_can,
+                                row["id"],
+                            ),
+                        )
+                        repaired += 1
+
+        if repaired:
+            _LOG.info("已自动修复旧资料目录路径引用 (%s -> %s): %d 条记录", legacy_root, base_dir, repaired)
+        return repaired
 
     def _backfill_download_titles(self) -> None:
         for item in self.downloads.list(limit=None):
@@ -328,6 +534,8 @@ class AppController:
         # 仍要在同一张任务卡上展示）。
         download_rows = self.downloads.list(limit=None)
         media_items = self.media.list_media()
+        linked_downloads = {item["job_id"]: item for item in download_rows if item.get("job_id")}
+        media_paths = {item["id"]: item["source_path"] for item in media_items}
         linked_covers = {
             item["job_id"]: item.get("cover_path")
             for item in download_rows
@@ -337,6 +545,20 @@ class AppController:
             all_jobs, media_items, download_rows, include_archived=include_archived
         ):
             row = dict(job)
+            linked = linked_downloads.get(job["id"])
+            if linked:
+                row["platform_hint"] = linked.get("platform_hint", "")
+                matched = linked.get("downloaded_path") == job["source_path"]
+                if matched:
+                    row["downloaded_path"] = linked["downloaded_path"]
+                if job.get("status") == "failed" and not (job.get("raw_path") or job.get("final_path")):
+                    present = Path(job["source_path"]).is_file()
+                    if matched or not present:
+                        row["download_saved"] = present
+                    row["can_keep_download"] = bool(
+                        matched and present and media_paths.get(linked.get("media_id")) == job["source_path"]
+                    )
+                    row["local_asr_only"] = present and not row["can_keep_download"]
             row.update({
                 "kind": "transcription",
                 "task_id": job["id"],
@@ -369,7 +591,7 @@ class AppController:
             rows.append(row)
         return rows
 
-    def clear_completed(self) -> int:
+    def clear_completed(self, job_ids: set[str] | None = None) -> int:
         """Archive finished (done) jobs: hidden from the workbench, library keeps results.
 
         Only the queue record is flagged; text artifacts and source videos are
@@ -378,7 +600,8 @@ class AppController:
         with self._writable_action():
             cleared = 0
             for job in self.queue.list_jobs():
-                if job.get("status") == "done" and not job.get("archived"):
+                if ((job_ids is None or job["id"] in job_ids)
+                        and job.get("status") == "done" and not job.get("archived")):
                     self.queue.set_archived(job["id"], True)
                     cleared += 1
             return cleared
@@ -398,6 +621,23 @@ class AppController:
         """Set the tag list for a single completed job; returns normalized tags."""
         with self._writable_action():
             return self.queue.set_tags(job_id, tags)
+
+    def batch_update_tags(
+        self,
+        job_ids: list[str],
+        *,
+        add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
+        replace_tags: list[str] | None = None,
+    ) -> tuple[dict[str, list[str]], list[str]]:
+        """Atomically update tags across multiple completed jobs."""
+        with self._writable_action():
+            return self.queue.batch_update_tags(
+                job_ids,
+                add_tags=add_tags,
+                remove_tags=remove_tags,
+                replace_tags=replace_tags,
+            )
 
     def _document_path(self, job_id: str, tab: str, version_id: str = "") -> Path:
         if tab not in ("final", "raw", "distill"):
@@ -773,7 +1013,8 @@ class AppController:
                 try:
                     if self.queue.clear_text_outputs(job_id, remove_files=remove_files):
                         deleted.append(job_id)
-                except (QueueStoreError, OSError, ValueError):
+                except (QueueStoreError, OSError, ValueError) as exc:
+                    _LOG.warning("delete_texts skipped %s: %s", job_id, exc)
                     continue
         return deleted
 
@@ -998,7 +1239,8 @@ class AppController:
                 try:
                     if self.queue.remove_library_outputs(job_id, remove_record=remove_records, stage=stage):
                         removed.append(job_id)
-                except (QueueStoreError, OSError, ValueError):
+                except (QueueStoreError, OSError, ValueError) as exc:
+                    _LOG.warning("delete_library_items skipped %s: %s", job_id, exc)
                     continue
         return removed
 
@@ -1385,11 +1627,18 @@ class AppController:
             "freed_bytes": freed_bytes,
         }
 
-    def clean_failed_and_cancelled_tasks(self) -> dict:
-        """Remove all terminal failed/cancelled transcription jobs and standalone downloads."""
+    def clean_failed_and_cancelled_tasks(self, task_ids: set[str] | None = None) -> dict:
+        """Remove terminal records in the confirmed scope, never their files.
+
+        None is the legacy whole-library operation. An explicit empty selection
+        must never fall back to it, even when every confirmed row has changed.
+        """
         with self._writable_action():
             all_jobs = self.queue.list_jobs()
-            failed_job_ids = [j["id"] for j in all_jobs if j.get("status") in ("failed", "cancelled")]
+            failed_job_ids = [
+                j["id"] for j in all_jobs if j.get("status") in ("failed", "cancelled")
+                and (task_ids is None or (not j.get("archived") and f"job:{j['id']}" in task_ids))
+            ]
             # Settings promises a records-only cleanup. Never invoke the task
             # purge path, even if the source happens to be in the downloads folder.
             removed_jobs: list[str] = []
@@ -1403,10 +1652,13 @@ class AppController:
             # only to just-deleted failed jobs are cleaned in the same pass instead of resurrecting.
             surviving_jobs = {j["id"] for j in all_jobs} - set(removed_jobs)
             all_dls = self.downloads.list(limit=None)
+            removed_links = set(removed_jobs)
             failed_dl_ids = [
                 d["id"] for d in all_dls
                 if d.get("job_id") not in surviving_jobs and d.get("status") in ("failed", "cancelled")
+                and (task_ids is None or f"dl:{d['id']}" in task_ids or d.get("job_id") in removed_links)
             ]
+            linked_ids = {d["id"] for d in all_dls if d.get("job_id") in removed_links}
             removed_dls: list[str] = []
             for did in failed_dl_ids:
                 try:
@@ -1417,6 +1669,7 @@ class AppController:
             return {
                 "ok": True,
                 "removed": len(removed_jobs) + len(removed_dls),
+                "removed_visible": len(removed_jobs) + len(set(removed_dls) - linked_ids),
                 "removed_jobs": len(removed_jobs),
                 "removed_downloads": len(removed_dls),
             }
@@ -1461,6 +1714,33 @@ class AppController:
                 except QueueStoreError:
                     continue
             return removed
+
+    def resolve_failed_transcription(self, job_id: str, *, retry: bool) -> str:
+        """Acknowledge the saved media or retry local ASR without any AI stages."""
+        from engine.media_store import media_file_matches_record
+
+        with self._writable_action():
+            previous = self.queue.get_job(job_id)
+            if not previous or previous.get("status") != "failed" or previous.get("archived"):
+                raise ValueError("任务状态已改变，请刷新后重试")
+            source = previous["source_path"]
+            item = next((row for row in self.downloads.list(limit=None)
+                         if row.get("job_id") == job_id and row.get("downloaded_path") == source), None)
+            if not item or not item.get("media_id"):
+                raise ValueError("未找到已完成的下载记录")
+            media = self.media.get_media(item["media_id"])
+            path = Path(source)
+            expected = item["options"].get("download_content_sha256") or media.get("original_content_sha256")
+            if (media["source_path"] != source or not path.is_file() or path.is_symlink()
+                    or not expected or media["content_sha256"] != expected
+                    or not media_file_matches_record(path, {"size_bytes": media["size_bytes"], "content_sha256": expected})):
+                raise ValueError("下载文件已移走或替换，请先核对原文件")
+            replacement = self._new_transcription_job(previous, "raw", "") if retry else None
+            self.downloads.resolve_failed_transcription(item["id"], job_id, source, media["id"], replacement, expected_hash=expected)
+            if replacement:
+                self._emit_work_enqueued("transcription")
+                return "job:" + replacement["id"]
+            return "dl:" + item["id"]
 
     def queue_download_for_transcription(self, download_id: str) -> QueueResult:
         with self._writable_action():
@@ -1623,31 +1903,34 @@ class AppController:
             if source in active_sources or not Path(source).is_file():
                 result.skipped.append(previous_id)
                 continue
-            now = datetime.now().isoformat(timespec="seconds")
-            new_id = uuid.uuid4().hex[:12]
-            self.queue.enqueue({
-                "id": new_id,
-                "source_path": source,
-                "output_dir": self.settings["output_dir"],
-                "status": "queued",
-                "whisper_model": self.settings["whisper_model"],
-                "device": self.settings["device"],
-                "language": self.settings["language"],
-                "content_mode": "article" if mode == "article" else "raw",
-                "source_title": previous.get("source_title", "") or Path(source).stem,
-                "created_at": now,
-                "updated_at": now,
-                "max_attempts": self.settings["max_attempts"],
-                **({"body_enabled_override": mode != "raw"} if mode != "default" else {}),
-                **({"agent_level_override": editing_level} if editing_level else {}),
-            })
+            replacement = self._new_transcription_job(previous, mode, editing_level)
+            self.queue.enqueue(replacement)
             active_sources.add(source)
-            result.created.append(new_id)
+            result.created.append(replacement["id"])
         if result.created:
             self._emit_work_enqueued("transcription")
         return result
 
-    def save_settings(self, changes: dict) -> dict:
+    def _new_transcription_job(self, previous: dict, mode: str, editing_level: str) -> dict:
+        now = datetime.now().isoformat(timespec="seconds")
+        return {
+            "id": uuid.uuid4().hex[:12],
+            "source_path": previous["source_path"],
+            "output_dir": self.settings["output_dir"],
+            "status": "queued",
+            "whisper_model": self.settings["whisper_model"],
+            "device": self.settings["device"],
+            "language": self.settings["language"],
+            "content_mode": "article" if mode == "article" else "raw",
+            "source_title": previous.get("source_title", "") or Path(previous["source_path"]).stem,
+            "created_at": now,
+            "updated_at": now,
+            "max_attempts": self.settings["max_attempts"],
+            **({"body_enabled_override": mode != "raw"} if mode != "default" else {}),
+            **({"agent_level_override": editing_level} if editing_level else {}),
+        }
+
+    def save_settings(self, changes: dict, *, source: str = "local") -> dict:
         with self._writable_action():
             with self._settings_lock:
                 # R11：字段白名单——未知键不落盘，避免配置被污染（旧配置读取不受影响）
@@ -1656,7 +1939,7 @@ class AppController:
                 if any(key in changes and changes[key] != self.settings.get(key)
                        for key in ("library_id", "database_path")):
                     raise SettingsValidationError("资料库身份和数据库位置不能通过普通设置更改，请使用资料恢复入口")
-                self.settings = self.settings_store.update(**changes)
+                self.settings = self.settings_store.update(_source=source, **changes)
                 return self.settings
 
     def has_pending_transcription(self) -> bool:
@@ -1685,7 +1968,7 @@ class AppController:
             lock = getattr(self.downloads, "_lock", None)
             if isinstance(conn, sqlite3.Connection):
                 sql = (
-                    "SELECT 1 FROM downloads "
+                    "SELECT 1 FROM download_jobs "
                     "WHERE status IN ('received', 'resolving', 'downloading', 'awaiting_browser', 'imported') "
                     "LIMIT 1"
                 )

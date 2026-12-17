@@ -109,6 +109,7 @@ window.Settings = (() => {
     { value: "base", label: "base（约 145 MB，日常轻量）" },
     { value: "small", label: "small（约 488 MB，质量速度平衡）" },
     { value: "medium", label: "medium（约 1.5 GB，更高中文质量）" },
+    { value: "large-v3-turbo", label: "large-v3-turbo（约 1.6 GB，高速高准确）" },
     { value: "large-v3", label: "large-v3（约 3 GB，最高质量）" },
   ];
 
@@ -267,6 +268,7 @@ window.Settings = (() => {
     el.type = (opts && opts.password) ? "password" : (opts && opts.number ? "number" : "text");
     el.value = value;
     el.dataset.initialValue = value;
+    if (opts && opts.placeholder) el.placeholder = opts.placeholder;
     el.spellcheck = false;
     el.onchange = () => {
       if (rebuilding || !el.isConnected) return;
@@ -776,8 +778,8 @@ window.Settings = (() => {
     // 2026-11-19 托管视觉：deepseek-flash 原生多模态可开；默认档（qwen-plus）
     // 仍为纯文本，开关保持可切但运行时不生效（engine 侧按生效模型门控）。
     g.appendChild(row("启用字幕视觉校对", hostedMode ? "deepseek-flash 托管档支持画面核对；默认档为纯文本，此开关不生效" : "发现视频帧字幕时，优先用画面核对含糊词；无法确认时保留原词并记入文末存疑清单", visionToggle));
-    const visionModel = inputEl(s().agent_vision_model || PROVIDER_PRESETS.mimo.model, (v) => save({ agent_vision_model: v }));
-    g.appendChild(row("视觉模型", `留空跟随主模型；建议与主模型同厂商（当前预设建议 ${PROVIDER_PRESETS.mimo.model}）`, visionModel));
+    const visionModel = inputEl(s().agent_vision_model || "", (v) => save({ agent_vision_model: v }), { placeholder: "留空跟随主模型" });
+    g.appendChild(row("视觉模型", "留空跟随主模型；多模态主模型（如 deepseek-flash、mimo-v2.6-flash）自动启用，纯文本模型可另填同厂商视觉模型", visionModel));
     const visionFrames = inputEl(String(s().agent_vision_frame_count || 6), (v) => {
       const n = Number(v);
       if (!Number.isInteger(n) || n < 1 || n > 12) { toast("视觉帧数需为 1-12", "error"); return false; }
@@ -1155,7 +1157,7 @@ window.Settings = (() => {
         pill.className = "state-pill state-pill--labeled";
         pill.dataset.state = "idle";
         pill.innerHTML = `<span class="thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v12"/><path d="m6 12 6 6 6-6"/><path d="M5 20h14"/></svg></span><span class="label">${m.installed === true ? "重新下载" : "下载"}</span>`;
-        const isBig = m.name === "medium" || m.name === "large-v3";
+        const isBig = m.name === "medium" || m.name === "large-v3-turbo" || m.name === "large-v3";
         pill.onclick = isBig
           ? () => confirmBigDownload(m, box)
           : () => downloadModelByName(m.name, box);
@@ -1822,8 +1824,12 @@ window.Settings = (() => {
     const pane=document.createElement("div");
     const g = group("连接 Agent");
     const apiToggle = toggleEl(!!s().local_api_enabled, () => {
-      return save({ local_api_enabled: !s().local_api_enabled }, false).then(settings => {
-        if (settings && inSection("control")) toast("本地 API 设置已保存，重启后生效");
+      return save({ local_api_enabled: !s().local_api_enabled }, false).then(async settings => {
+        if (settings && inSection("control")) {
+          let status;
+          try { status = (await AppApi.resourceStatus(false))?.local_api_status; } catch {}
+          if (inSection("control")) toast(localApiHints[status] || "本地 API 设置已保存");
+        }
         return settings;
       });
     }, "local_api_enabled");
@@ -2208,7 +2214,7 @@ window.Settings = (() => {
       return save({ download_pending_timeout_minutes: n });
     }, { number: true });
     pendingTimeout.min = "5"; pendingTimeout.max = "1440"; pendingTimeout.step = "1";
-    g.appendChild(row("悬挂任务判失败（分钟）", "等待浏览器授权等悬挂状态超过此时限自动判失败并提示收藏→刷新→重新下载；默认 120 分钟，与视频页下载地址的有效期相当", pendingTimeout));
+    g.appendChild(row("等待浏览器超时（分钟）", "默认等待 120 分钟，超时后任务标记为失败，可重试。视频地址可能更早失效。", pendingTimeout));
     const free = inputEl(String(s().download_min_free_gib ?? 5), (v) => {
       const n = parseFloat(v);
       if (isNaN(n) || n < 0) { toast("数值无效", "error"); return false; }
@@ -2389,6 +2395,28 @@ window.Settings = (() => {
       }).catch((e) => {if (inSection("startup") && pane.isConnected) toast("操作失败：" + (e && e.message || e), "error");});
     }, "launch_at_startup");
     g.appendChild(row("开机静默启动", "", launchToggle));
+    const repair = document.createElement('button');
+    repair.type = 'button';
+    repair.id = 'repairStartup';
+    repair.className = 'btn ghost small';
+    repair.textContent = '重新注册';
+    const mismatch = row('开机启动项未匹配', '启动项缺失或仍指向其他路径，登录 Windows 后可能无法自动接收任务。', repair);
+    mismatch.hidden = true;
+    g.append(mismatch);
+    repair.onclick = async () => {
+      if (repair.disabled || launchToggle.disabled || !s().launch_at_startup || !active()) return;
+      launchToggle.disabled = repair.disabled = true;
+      try {
+        const result = await AppApi.setLaunchAtStartup(true);
+        if (result?.ok === false || result?.launch_at_startup !== true) throw new Error(result?.error || '未收到保存确认');
+        await refreshLiveResourceStatus(false);
+        if (active() && mismatch.hidden && mismatch.dataset.confirmed === 'true') toast('已注册开机自启');
+      } catch (e) {
+        if (active()) toast('操作失败：' + (e?.message || e), 'error');
+      } finally {
+        launchToggle.disabled = repair.disabled = false;
+      }
+    };
     const trayToggle = toggleEl(!!s().close_to_tray, () => save({ close_to_tray: !s().close_to_tray }), "close_to_tray");
     g.appendChild(row("关闭窗口后驻留托盘", "", trayToggle));
     const notifySubRows = [];
@@ -2540,10 +2568,16 @@ window.Settings = (() => {
     wakeBtn.textContent = "恢复服务";
     statusControls.append(statusLabel, curbNowBtn, wakeBtn);
 
-    const statusRow = row("当前状态", "空闲 15 分钟后自动收束", statusControls);
+    const statusRow = row("资源状态", "正在读取…", statusControls);
     const statusSummary = statusRow.querySelector(".set-hint");
     statusSummary.id = "resourceCurbSummary";
     rg.appendChild(statusRow);
+
+    const apiStatus = valueEl("正在检测");
+    apiStatus.id = "localApiStatus";
+    apiStatus.classList.add("resource-curb-status");
+    apiStatus.setAttribute("role", "status");
+    rg.appendChild(row("本地连接服务", "接收浏览器扩展提交的任务", apiStatus));
 
     const IDLE_OPTIONS = [
       { value: "0", label: "不自动收束" },
@@ -2558,13 +2592,57 @@ window.Settings = (() => {
     const idleOptions = IDLE_OPTIONS.some(opt => opt.value === String(currentIdleMinutes))
       ? IDLE_OPTIONS
       : [...IDLE_OPTIONS, { value: String(currentIdleMinutes), label: `${currentIdleMinutes} 分钟` }];
-    const refreshLiveResourceStatus = () => {
-      if (typeof AppApi.resourceStatus !== "function") return;
-      AppApi.resourceStatus().then((res) => {
-        if (!res || res.ok === false) return;
-        AppState.resources = res;
-        if (inSection("startup") && pane.isConnected) syncRuntimeState();
-      }).catch(() => {});
+    const history = group("休眠与下载设置记录");
+    history.id = "resourceSettingsHistory";
+    history.hidden = true;
+    const recent = document.createElement("ol");
+    const earlier = document.createElement("details");
+    earlier.className = "set-advanced";
+    const earlierTitle = document.createElement("summary");
+    earlierTitle.textContent = "更早记录";
+    const older = document.createElement("ol");
+    earlier.append(earlierTitle, older);
+    history.append(recent, earlier);
+    let requestId = 0, pollTimer, historyPending = false;
+    const active = () => inSection("startup") && pane.isConnected;
+    const refreshLiveResourceStatus = async (includeHistory = true) => {
+      if (typeof AppApi.resourceStatus !== "function" || !active()) return;
+      clearTimeout(pollTimer);
+      const ticket = ++requestId, previous = AppState.resources;
+      try {
+        if (!includeHistory && document.hidden) return;
+        historyPending ||= includeHistory;
+        const res = await AppApi.resourceStatus(historyPending);
+        if (ticket !== requestId || !active()) return;
+        if (!res || res.ok === false) throw new Error("暂时无法读取");
+        historyPending = false;
+        const {settings_history: records, ...snapshot} = res;
+        mismatch.dataset.confirmed = String(snapshot.startup_registered === true);
+        mismatch.hidden = !(s().launch_at_startup === true && snapshot.startup_registered === false);
+        // Runtime pushes and manual actions do not carry preference history.
+        // A slow query must never undo a newer wake/curb notification.
+        if (Array.isArray(records)) {
+          const rows = records.map(resourceHistoryRow).filter(Boolean);
+          recent.replaceChildren(...rows.slice(0, 5));
+          older.replaceChildren(...rows.slice(5));
+          older.start = 6;
+          earlier.hidden = rows.length <= 5;
+          history.hidden = !rows.length;
+        }
+        if (AppState.resources === previous) {
+          AppState.resources = snapshot;
+          syncRuntimeState();
+        }
+      } catch {
+        if (ticket === requestId && active()) {
+          apiStatus.dataset.checked = "unavailable";
+          showLocalApiStatus(apiStatus, "unavailable");
+        }
+      } finally {
+        if (ticket === requestId && active()) {
+          pollTimer = setTimeout(() => refreshLiveResourceStatus(false), 5000);
+        }
+      }
     };
     const idleMinutesSelect = selectEl(String(currentIdleMinutes), idleOptions, async (v) => {
       const saved = await save({ idle_curb_minutes: Number(v) });
@@ -2572,7 +2650,7 @@ window.Settings = (() => {
       return saved;
     }, () => String(Number.isInteger(s().idle_curb_minutes) ? s().idle_curb_minutes : 15));
     idleMinutesSelect.id = "idleCurbMinutesSelect";
-    rg.appendChild(row("闲置自动收束", "无活跃下载或转写超过该时长后自动释放本地占用", idleMinutesSelect));
+    rg.appendChild(row("闲置自动收束", "标准模式按转写空闲时间释放内存和显存，下载或等待浏览器不会延长计时。", idleMinutesSelect));
 
     const currentCurbMode = s().idle_curb_mode === "deep" ? "deep" : "standard";
     const curbModeSelect = selectEl(currentCurbMode, [
@@ -2584,7 +2662,7 @@ window.Settings = (() => {
       return saved;
     }, () => (s().idle_curb_mode === "deep" ? "deep" : "standard"));
     curbModeSelect.id = "idleCurbModeSelect";
-    rg.appendChild(row("收束范围", "标准收束释放 Worker 内存/显存并保留扩展连接；深度收束一并暂停本地 API 服务", curbModeSelect));
+    rg.appendChild(row("收束范围", "标准模式保留扩展连接。深度模式等任务结束并空闲后，也会暂停本地连接服务。", curbModeSelect));
 
     const windowControls = document.createElement("div");
     windowControls.className = "row-controls resource-window-actions";
@@ -2640,7 +2718,7 @@ window.Settings = (() => {
     });
     cancelWindowBtn.syncConfirmedDisplay = () => syncRuntimeState();
     windowControls.appendChild(cancelWindowBtn);
-    rg.appendChild(row("限时保持活跃", "开启后在指定时间内保持服务活跃，到时自动收束（不中断进行中的任务）", windowControls));
+    rg.appendChild(row("限时保持活跃", "仅本次生效，到时等任务结束再收束。", windowControls));
 
     curbNowBtn.onclick = () => runControl(curbNowBtn, async () => {
       try {
@@ -2673,10 +2751,66 @@ window.Settings = (() => {
     });
     wakeBtn.syncConfirmedDisplay = () => syncRuntimeState();
 
-    pane.appendChild(rg);
+    pane.append(rg, history);
     syncRuntimeState(pane);
     queueMicrotask(refreshLiveResourceStatus);
     return pane;
+  }
+
+  const resourceFields = {
+    idle_curb_minutes: "闲置自动收束", idle_curb_mode: "收束范围", download_pending_timeout_minutes: "等待浏览器超时",
+  };
+  const resourceSources = {
+    ui: "设置页", agent: "Agent", restore: "恢复备份", migration: "版本迁移",
+    external: "核对时发现", baseline: "首次记录", local: "程序保存",
+  };
+
+  function resourceHistoryRow(entry) {
+    if (typeof entry?.at !== "string" || !Object.hasOwn(resourceFields, entry.field) || !Object.hasOwn(resourceSources, entry.source)) return null;
+    const when = new Date(entry.at);
+    if (!Number.isFinite(when.getTime())) return null;
+    const display = value => {
+      if (entry.field === "idle_curb_mode") return value === "deep" ? "深度" : value === "standard" ? "标准" : "";
+      if (value === 0 && entry.field === "idle_curb_minutes") return "不自动收束";
+      return Number.isInteger(value) && value > 0 && value <= 1440 ? `${value} 分钟` : "";
+    };
+    const before = display(entry.before), after = display(entry.after);
+    if (!after || (entry.before != null && !before)) return null;
+    const line = document.createElement("li");
+    const field = document.createElement("span");
+    field.textContent = resourceFields[entry.field];
+    const value = document.createElement("span");
+    if (before) value.append(valueEl(before), " → ");
+    value.append(valueEl(after));
+    const source = document.createElement("span");
+    source.textContent = resourceSources[entry.source];
+    const time = document.createElement("time");
+    time.dateTime = when.toISOString();
+    time.textContent = when.toLocaleString("zh-CN", {
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+    });
+    line.append(field, value, source, time);
+    return line;
+  }
+
+  const localApiLabels = {
+    online: "在线", unresponsive: "无响应", recovering: "正在恢复", stopped: "已停止",
+    suspended: "已暂停", disabled: "未启用", checking: "正在检测", unavailable: "暂时无法读取",
+    pending_disable: "重启后停用", pending_enable: "重启后启用", starting: "等待启动",
+  };
+  const localApiHints = {
+    pending_disable: "本地连接服务仍在运行，重启 FoilPage 后停用。",
+    pending_enable: "重启 FoilPage 后启用本地连接服务。",
+    starting: "本地连接服务即将自动启动。",
+  };
+
+  function showLocalApiStatus(el, status) {
+    if (el.dataset.state === status) return;
+    el.dataset.state = status;
+    el.textContent = localApiLabels[status];
+    el.closest(".set-row").querySelector(".set-hint").textContent =
+      localApiHints[status] || (["unresponsive", "recovering"].includes(status)
+        ? "正在尝试恢复连接，无需重复提交任务。" : "接收浏览器扩展提交的任务");
   }
 
   function syncRuntimeState(root) {
@@ -2704,9 +2838,19 @@ window.Settings = (() => {
         : "自动收束已关闭（可在下方开启闲置收束或临时限时）",
     };
     const state = info.state || (info.curbed ? "curbed" : "active");
-    labelEl.dataset.state = state;
+    labelEl.dataset.state = info.worker_idle_suspended && state === "active" ? "curbed" : state;
     labelEl.textContent = info.label || "正常待命";
     summaryEl.textContent = info.summary || "";
+    const api = pane.querySelector("#localApiStatus");
+    if (api) {
+      // Unsolicited resource snapshots omit the dedicated API health check.
+      if (Object.hasOwn(localApiLabels, info.local_api_status)) api.dataset.checked = info.local_api_status;
+      else if (info.local_api_idle_suspended || api.dataset.checked === "suspended") delete api.dataset.checked;
+      const status = api.dataset.checked || (s().local_api_enabled === false
+        ? info.local_api_running && !info.local_api_idle_suspended ? "pending_disable" : "disabled" : info.local_api_idle_suspended
+        ? "suspended" : info.local_api_running ? "online" : info.local_api_running === false ? "stopped" : "checking");
+      showLocalApiStatus(api, status);
+    }
     const alreadyCurbedAtMode = Boolean(info.curbed && info.curb_level === selectedMode);
     if (curbBtn && !curbBtn.hasAttribute("aria-busy")) {
       curbBtn.disabled = Boolean(info.pending_curb || alreadyCurbedAtMode);
@@ -2789,7 +2933,7 @@ window.Settings = (() => {
   function buildAbout() {
     const pane = document.createElement("div");
       let g = group("FoilPage");
-      const version = valueEl("v" + (window.APP_VERSION || "0.1.10"));
+      const version = valueEl("v" + (window.APP_VERSION || "0.1.12"));
       g.appendChild(row("版本", "", version));
       g.appendChild(row("产品", "", valueEl("FoilPage")));
       const updateBtn = document.createElement("button");

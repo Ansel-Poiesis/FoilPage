@@ -19,9 +19,12 @@ window.Library = (() => {
   let readingFrame = 0;
   let readerObserver = null;
   let tagIndexRequest = 0;
+  let searchTimer = null, searchCache = null;
+  const search = window.DocumentSearch;
   const readingSignatures = new WeakMap();
   let state = {
     tagFilter: "",
+    query: "",
     sortOrder: "",
     activeDoc: null,
     listError: false,
@@ -46,7 +49,27 @@ window.Library = (() => {
     readerVersionParam: "",
     verifyMeta: null,
     verifyOpen: false,
+    selectMode: false,
+    selectedIds: new Set(),
+    selectAnchorId: null,
+    selectRangeBaseline: null,
+    selectRangeAnchor: null,
+    batchBusy: false,
+    batchDeleteScope: 'texts',
+    batchTagIndex: [],
+    batchShowAllChips: false,
+    batchAgentReceipt: null,
   };
+  let batchAgentTimer = null, batchAgentChecking = false, batchAgentStarting = false;
+  let lastBatchPanelKey = '';
+  const BATCH_EDITING_LEVELS = [
+    { value: '', label: '沿用当前设置' },
+    { value: 'auto', label: '智能（按内容自选）' },
+    { value: 'light', label: '轻整理（保真）' },
+    { value: 'balanced', label: '适度整理（平衡）' },
+    { value: 'structured', label: '结构整理（成篇）' },
+    { value: 'rewrite', label: '精炼改写（自由）' },
+  ];
   const VERIFY_CATEGORY_LABELS = {
     hallucination: '疑似幻听',
     homophone: '同音错词',
@@ -174,6 +197,8 @@ window.Library = (() => {
       state.translationView = 'page';
     } else if (preferredTab === 'raw' && doc.has_raw) {
       state.tab = 'raw'; state.translationView = 'off';
+    } else if (preferredTab === 'timeline' && doc.has_replay_timeline && !doc.has_raw) {
+      state.tab = 'timeline'; state.translationView = 'off';
     } else if (preferredTab === 'final' && doc.has_final) {
       state.tab = 'final'; state.translationView = 'off';
     }
@@ -228,13 +253,21 @@ window.Library = (() => {
     if (!select) return;
     const request = ++tagIndexRequest;
     let tags;
+    let indexItems = [];
     try {
       const items = await AppApi.tagIndex();
-      if (Array.isArray(items)) tags = items.map(item => item.tag);
+      if (Array.isArray(items)) {
+        indexItems = items.filter(item => item && item.tag).map(item => ({tag: String(item.tag), count: Number(item.count) || 0}));
+        tags = indexItems.map(item => item.tag);
+      }
     } catch (_) { /* The current results still supply available tags. */ }
     if (request !== tagIndexRequest || !select.isConnected) return;
-    if (tags) select.dataset.tagIndexLoaded = 'true';
+    if (tags) {
+      select.dataset.tagIndexLoaded = 'true';
+      state.batchTagIndex = indexItems;
+    }
     fillTagFilter(tags);
+    if (state.selectMode) renderBatchPanel();
   }
 
   function fillTagFilter(tags = state.docs.flatMap(doc => doc.tags || [])) {
@@ -304,10 +337,11 @@ window.Library = (() => {
     if (!host) return;
     const bar = document.getElementById('libResultsBar');
     const retry = document.getElementById('libRetry');
-    const filtering = Boolean(state.tagFilter);
+    const filtering = Boolean(state.tagFilter || state.query);
     const excluded = filtering && currentDoc() && !state.docs.some(doc => doc.task_id === state.selectedId);
     const status = state.listLoading ? '正在查找文稿' : state.listError
       ? (state.docs.length ? '读取失败，显示上次结果' : '读取文本列表失败')
+      : state.query ? '匹配 ' + state.docs.length + ' 篇文稿'
       : excluded ? '当前文稿不在筛选结果中' : '';
     if (bar) bar.hidden = !status && !state.listError;
     host.classList.toggle('is-message', Boolean(status));
@@ -336,30 +370,39 @@ window.Library = (() => {
     if (!list) return;
     if (activeMenu && list.contains(activeMenu._returnFocus)) closeContextMenu(true);
     const focused = document.activeElement, oldRow = focused?.closest?.('.doc');
-    const focusedId = oldRow?.dataset.docId, focusMenu = focused?.classList.contains('doc-menu-trigger');
+    const focusedId = oldRow?.dataset.docId;
+    const focusControl = focused?.classList.contains('doc-menu-trigger') ? '.doc-menu-trigger'
+      : focused?.classList.contains('doc-check-input') ? '.doc-check-input' : '.doc-open';
     const scroll = list.scrollTop;
     list.innerHTML = "";
     renderListStatus();
+    reconcileLibrarySelection();
+    renderSelectionBar();
     if (!state.docs.length) {
-      const filtering = Boolean(state.tagFilter);
+      const filtering = Boolean(state.tagFilter || state.query);
       const title = state.listError ? '读取文本失败' : filtering ? '没有找到文本' : '还没有文稿';
       list.innerHTML = `<div class="empty"><span class="empty-symbol" aria-hidden="true">${AppIcons('library')}</span><div class="big">${title}</div>${state.listError ? '' : filtering ? '<button class="btn" type="button" id="clearEmptyFilter">清除筛选</button>' : '<button class="btn" type="button" id="importEmptyLibrary">导入媒体</button>'}</div>`;
       list.querySelector('#clearEmptyFilter')?.addEventListener('click', clearFilters);
       list.querySelector('#importEmptyLibrary')?.addEventListener('click', () => switchView('import'));
       if (focusedId) document.getElementById('libTagFilter')?.focus({preventScroll:true});
+      if (state.selectMode) renderBatchPanel();
       return;
     }
     const frag = document.createDocumentFragment();
     state.docs.forEach((doc) => {
       const el = createDocRowNode();
       const selected = doc.task_id === state.selectedId;
-      if (selected) el.classList.add("selected");
+      const checked = state.selectMode && state.selectedIds.has(doc.task_id);
+      if (selected && !state.selectMode) el.classList.add("selected");
+      if (checked) el.classList.add("is-checked");
       el.dataset.docId = doc.task_id;
-      el.querySelector('.doc-open').setAttribute('aria-current', String(selected));
+      el.querySelector('.doc-open').setAttribute('aria-current', String(selected && !state.selectMode));
+      if (state.selectMode) el.querySelector('.doc-open').setAttribute('aria-pressed', String(checked));
       const title = el.querySelector('.doc-title');
       title.textContent = doc.title;
       title.title = doc.tags?.length ? doc.title + '\n' + I18n.t('标签：') + doc.tags.join('、') : doc.title;
       renderDocMetadata(el, doc);
+      if (state.query) search.preview(el, searchCache?.hits.get(doc.task_id));
       bindDocRow(el, doc);
       frag.appendChild(el);
     });
@@ -367,13 +410,15 @@ window.Library = (() => {
     list.scrollTop = scroll;
     if (focusedId) {
       const row = [...list.querySelectorAll('.doc')].find(el => el.dataset.docId === focusedId) || list.querySelector('.doc');
-      row?.querySelector(focusMenu ? '.doc-menu-trigger' : '.doc-open')?.focus({preventScroll:true});
+      row?.querySelector(focusControl)?.focus({preventScroll:true});
     }
+    if (state.selectMode) renderBatchPanel();
   }
 
   function clearFilters() {
     targetIds = null;
     state.tagFilter = '';
+    resetQuery();
     const tags = document.getElementById('libTagFilter');
     if (tags) {
       tags.value = '';
@@ -386,7 +431,57 @@ window.Library = (() => {
     return loadDocs(false, true);
   }
 
+  function resetQuery() {
+    clearTimeout(searchTimer); searchTimer = null;
+    state.query = '';
+    searchCache = null;
+    search.clear();
+    document.getElementById('libSearch').value = '';
+    document.getElementById('libSearchClear').hidden = true;
+  }
+
+  function bindSearch() {
+    const field = document.getElementById('libSearch');
+    const clear = document.getElementById('libSearchClear');
+    field.value = state.query;
+    clear.hidden = !field.value;
+    const submit = () => {
+      clearTimeout(searchTimer); searchTimer = null;
+      return reloadList();
+    };
+    const changed = () => {
+      clear.hidden = !field.value;
+      const query = field.value.trim();
+      if (query === state.query) return;
+      ++docsRequest; targetIds = null;
+      state.query = query; search.clear();
+      clearTimeout(searchTimer);
+      if (query) {
+        state.listLoading = true;
+        renderListStatus();
+        searchTimer = setTimeout(submit, 240);
+      } else submit();
+    };
+    field.oninput = event => { if (!event.isComposing) changed(); };
+    field.oncompositionend = changed;
+    clear.onclick = () => { resetQuery(); field.focus(); submit(); };
+    field.onkeydown = async event => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape' && field.value) {
+        event.preventDefault(); event.stopPropagation(); clear.click();
+      } else if (event.key === 'Enter' && field.value.trim() && !state.selectMode) {
+        event.preventDefault();
+        const query = field.value.trim();
+        if (searchTimer || state.listLoading || state.listError) await submit();
+        if (document.activeElement === field && query === state.query && !state.listLoading && !state.listError) {
+          document.querySelector('#docList .doc-open')?.click();
+        }
+      }
+    };
+  }
+
   function bindListControls() {
+    bindSearch();
     const tags = document.getElementById('libTagFilter');
     const sort = document.getElementById('libSort');
     const retry = document.createElement('button');
@@ -402,6 +497,16 @@ window.Library = (() => {
       renderDocList();
     };
     document.getElementById('libResetFilters').onclick = clearFilters;
+    document.getElementById('libSelAll').onclick = () => selectAllVisibleDocs();
+    document.getElementById('libSelInvert').onclick = () => invertVisibleDocs();
+    document.getElementById('libSelClear').onclick = () => clearLibrarySelection();
+    document.getElementById('libSelOpenPanel').onclick = () => {
+      if (!state.selectedIds.size) return;
+      document.querySelector('#page-library .lib')?.classList.add('reading');
+      renderBatchPanel(true);
+    };
+    document.getElementById('libSelExit').onclick = () => exitSelectMode(true);
+    document.getElementById('page-library').onkeydown = handleLibrarySelectionKeydown;
   }
 
   function renderTagEditor() {
@@ -503,6 +608,11 @@ window.Library = (() => {
       <div class="lib">
         <div class="lib-list" id="libList">
           <div class="lib-tools">
+            <div class="lib-query">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l6 6"/></svg>
+              <input type="search" id="libSearch" placeholder="搜索全文、标题或标签" aria-label="搜索全文、标题或标签" aria-keyshortcuts="Control+k" maxlength="1000" spellcheck="false" autocomplete="off">
+              <button id="libSearchClear" type="button" aria-label="清空搜索词" class="icon-btn" hidden>${ICONS.close}</button>
+            </div>
             <div class="lib-facets">
               <select id="libTagFilter" class="lib-tag-filter" title="按标签筛选" aria-label="按标签筛选"><option value="">全部标签</option></select>
               <select id="libSort" aria-label="文稿排序"><option value="newest">最近更新</option><option value="oldest">最早更新</option></select>
@@ -511,12 +621,22 @@ window.Library = (() => {
             <div class="lib-results-bar" id="libResultsBar" hidden>
               <span id="libResults" class="lib-results" role="status"></span>
             </div>
+            <div class="lib-selection-bar" id="libSelectionBar" hidden>
+              <span class="lib-sel-count" id="libSelCount" role="status">已选 0 篇</span>
+              <div class="lib-sel-actions">
+                <button class="btn ghost tiny" id="libSelAll" type="button">全选</button>
+                <button class="btn ghost tiny" id="libSelInvert" type="button">反选</button>
+                <button class="btn ghost tiny" id="libSelClear" type="button">清空</button>
+                <button class="btn primary tiny lib-sel-open-panel" id="libSelOpenPanel" type="button" disabled>处理</button>
+                <button class="btn ghost tiny" id="libSelExit" type="button">完成</button>
+              </div>
+            </div>
           </div>
           <div class="doc-list" id="docList" role="list" aria-label="文本列表"></div>
         </div>
         <div class="lib-resizer" id="libResizer" role="separator" tabindex="0" aria-label="文稿列表宽度" aria-orientation="vertical" aria-controls="libList" title="拖动或按左右方向键调宽，双击恢复"></div>
         <div class="reader">
-          <div class="reader-toolbar">
+          <div class="reader-toolbar" id="readerToolbar">
             <button class="btn ghost small reader-back" id="readerBack" type="button">${AppIcons('back')}<span>文稿列表</span></button>
             <div class="reader-views">
               <div class="reader-tabs" id="readerTabs" role="group" aria-label="文本版本"></div>
@@ -536,6 +656,7 @@ window.Library = (() => {
               <button class="icon-btn reader-menu-trigger" id="readerMenuBtn" type="button" aria-label="文本操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" disabled>${AppIcons('more')}</button>
             </div>
           </div>
+          <div id="readerMatches" class="reader-matches" hidden></div>
           <div class="reader-preview-notice" id="readerPreviewNotice" hidden>
             <span role="status">当前显示部分文稿</span>
             <div class="reader-preview-actions">
@@ -558,6 +679,7 @@ window.Library = (() => {
             </header>
             <div class="reader-empty"><div class="big">选择一篇文本</div></div>
           </div>
+          <section class="lib-batch-panel" id="libBatchPanel" aria-label="批量编辑与处理" hidden></section>
         </div>
       </div>`;
     bindListControls();
@@ -581,6 +703,7 @@ window.Library = (() => {
       if (doc) showContextMenu(doc, event.currentTarget);
     };
     document.getElementById('readerBack').onclick = () => {
+      window.TranscriptReplay?.stop();
       saveReadingPosition(); host.querySelector('.lib').classList.remove('reading');
       reading.open = false; writeReadingState();
       (host.querySelector('.doc.selected .doc-open') || document.getElementById('libTagFilter'))?.focus();
@@ -722,6 +845,11 @@ window.Library = (() => {
       return;
     }
     const rect = anchor.getBoundingClientRect();
+    if (anchor.classList?.contains('doc-menu-trigger') && rect.right + gap + mw <= window.innerWidth - pad) {
+      menu.style.left = (rect.right + gap) + 'px';
+      menu.style.top = Math.max(pad, Math.min(rect.top, window.innerHeight - mh - pad)) + 'px';
+      return;
+    }
     const preferBelow = rect.bottom + gap + mh <= window.innerHeight - pad || rect.top - gap - mh < pad;
     const top = preferBelow ? rect.bottom + gap : rect.top - mh - gap;
     const left = rect.right - mw;
@@ -870,7 +998,7 @@ window.Library = (() => {
     if (selection) {
       items.push(`<button class="ctx-item menu-item" type="button" data-act="copy-selection"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>复制选中文字</button>`);
     }
-    const copyLabel = state.readerTruncated && state.translationView === "off" ? "复制可见部分" : "复制全部 Markdown";
+    const copyLabel = state.tab === "timeline" ? "复制时间轴原句" : state.readerTruncated && state.translationView === "off" ? "复制可见部分" : "复制全部 Markdown";
     items.push(`<button class="ctx-item menu-item" type="button" data-act="copy-all"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13"/><path d="M16 12h5"/><path d="M8 18h13"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>${copyLabel}</button>`);
     if (hasSource(doc)) {
       items.push(`<button class="ctx-item menu-item" type="button" data-act="copy-video-path"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/></svg>复制视频地址</button>`);
@@ -890,18 +1018,111 @@ window.Library = (() => {
     bindMenuKeyboard(menu, document.activeElement);
   }
 
+  let lastRecordedOpenId = null;
+
+  const ZHENG_STROKES = [
+    'M4.5 5.5H19.5',
+    'M12 5.5V19.5',
+    'M12 12H18.5',
+    'M6.8 10.5V19.5',
+    'M3.5 19.5H20.5',
+  ];
+
+  function renderZhengTallyButton(button, openCount) {
+    const n = Math.max(0, Math.floor(Number(openCount) || 0));
+    const strokes = n === 0 ? 0 : ((n - 1) % 5) + 1;
+    const guides = ZHENG_STROKES.map(d => `<path class="zheng-guide" d="${d}"/>`).join('');
+    const active = ZHENG_STROKES.slice(0, strokes).map(d => `<path class="zheng-stroke" d="${d}"/>`).join('');
+    button.classList.toggle('has-opens', n > 0);
+    button.dataset.openCount = String(n);
+    button.dataset.strokes = String(strokes);
+    button.title = n > 0 ? I18n.t(`已点开 ${n} 次 · 点击打开操作菜单`) : I18n.t('尚未点开 · 点击打开操作菜单');
+    button.innerHTML = `<svg class="doc-tally-svg" viewBox="0 0 24 24" aria-hidden="true">${guides}${active}</svg>`
+      + (n > 5 ? `<span class="doc-tally-count" aria-hidden="true">${n}</span>` : '');
+  }
+
+  function applyDocOpenCount(taskId, count) {
+    const safe = Math.max(0, Math.floor(Number(count) || 0));
+    const listed = state.docs.find(d => d.task_id === taskId);
+    if (listed) listed.open_count = safe;
+    if (state.activeDoc?.task_id === taskId) state.activeDoc.open_count = safe;
+    const list = document.getElementById('docList');
+    if (!list) return;
+    const row = [...list.children].find(el => el.dataset?.docId === taskId);
+    const btn = row?.querySelector('.doc-menu-trigger');
+    if (btn) renderZhengTallyButton(btn, safe);
+  }
+
+  function recordDocumentOpen(doc) {
+    if (!doc?.task_id) return;
+    const liveDoc = state.docs.find(d => d.task_id === doc.task_id) || doc;
+    lastRecordedOpenId = liveDoc.task_id;
+    const optimistic = Math.max(0, Math.floor(Number(liveDoc.open_count) || 0)) + 1;
+    applyDocOpenCount(liveDoc.task_id, optimistic);
+    if (typeof AppApi.recordDocumentOpen !== 'function') return;
+    Promise.resolve(AppApi.recordDocumentOpen(liveDoc.task_id)).then(res => {
+      if (res?.ok && Number.isInteger(res.open_count) && res.open_count >= 0) {
+        applyDocOpenCount(liveDoc.task_id, res.open_count);
+      }
+    }).catch(() => { /* Keep optimistic count in current session; next sync reconciles. */ });
+  }
+
   function bindDocRow(el, doc) {
     const open = el.querySelector('.doc-open');
-    el.onclick = () => {
+    if (state.selectMode) {
+      const checkLabel = document.createElement('label');
+      checkLabel.className = 'doc-check';
+      const checked = state.selectedIds.has(doc.task_id);
+      checkLabel.innerHTML = `<input class="doc-check-input" type="checkbox"${checked ? ' checked' : ''}><svg class="doc-check-visual" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path class="doc-check-tick" pathLength="1" d="m6 12 4 4 8-9"/></svg>`;
+      const cb = checkLabel.querySelector('input');
+      cb.setAttribute('aria-label', I18n.t('选择文稿 ') + (doc.title || '未命名文稿'));
+      checkLabel.onclick = e => e.stopPropagation();
+      cb.onclick = e => {
+        e.stopPropagation();
+        toggleLibraryRow(doc.task_id, e, true);
+      };
+      el.prepend(checkLabel);
+    }
+    el.onclick = (e) => {
+      if (state.selectMode) {
+        toggleLibraryRow(doc.task_id, e, false);
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        e.preventDefault();
+        discardBefore(() => {
+          const anchor = e.shiftKey && state.docs.some(d => d.task_id === state.selectedId)
+            ? state.selectedId : null;
+          enterSelectMode({ initialAnchor: anchor, skipRender: true });
+          toggleLibraryRow(doc.task_id, e, false);
+        });
+        return;
+      }
       const layout = el.closest('.lib');
+      const wasReading = layout.classList.contains('reading');
+      if (state.query && !state.listError && !state.listLoading && searchCache?.hits.get(doc.task_id)?.matches.length) {
+        discardBefore(() => {
+          layout.classList.add('reading');
+          if (!wasReading || lastRecordedOpenId !== doc.task_id) recordDocumentOpen(doc);
+          openMatch(doc, 0);
+        });
+        return;
+      }
       const showReader = () => {
         layout.classList.add('reading');
         if (!document.getElementById('libList')?.clientWidth) focusReaderHeading();
       };
-      if (state.selectedId === doc.task_id && (state.editing || state.readerReady)) { showReader(); return; }
+      if (state.selectedId === doc.task_id && (state.editing || state.readerReady)) {
+        if (!state.editing && (!wasReading || lastRecordedOpenId !== doc.task_id)) {
+          recordDocumentOpen(doc);
+        }
+        showReader();
+        return;
+      }
       discardBefore(() => {
         saveReadingPosition(); chooseDocument(doc);
         layout.classList.add('reading');
+        recordDocumentOpen(doc);
         renderDocs(); renderListStatus(); loadReader(doc.task_id, true); showReader();
       });
     };
@@ -917,15 +1138,850 @@ window.Library = (() => {
       showContextMenu(doc, e.target.closest('.doc-menu-trigger') || open, e);
     };
     const actions = document.createElement('button');
-    actions.type = 'button'; actions.className = 'icon-btn doc-menu-trigger';
-    actions.setAttribute('aria-label', '文本操作'); actions.title = '文本操作';
+    actions.type = 'button'; actions.className = 'icon-btn doc-menu-trigger doc-tally-trigger';
+    actions.setAttribute('aria-label', '文本操作');
     actions.setAttribute('aria-haspopup', 'menu'); actions.setAttribute('aria-expanded', 'false');
-    actions.innerHTML = AppIcons('more');
+    renderZhengTallyButton(actions, doc.open_count);
     actions.onclick = e => {
       e.stopPropagation();
       showContextMenu(doc, actions);
     };
     el.append(actions);
+  }
+
+  /* ------------------------------------------------------------ 文本库多选编辑与批量工作区 */
+  function selectedLibraryDocs() {
+    if (!state.selectedIds.size) return [];
+    return state.docs.filter(d => state.selectedIds.has(d.task_id));
+  }
+
+  function reconcileLibrarySelection() {
+    if (!state.selectedIds.size) return;
+    const visible = new Set(state.docs.map(d => d.task_id));
+    for (const id of [...state.selectedIds]) {
+      if (!visible.has(id)) state.selectedIds.delete(id);
+    }
+    if (state.selectAnchorId && !visible.has(state.selectAnchorId)) {
+      state.selectAnchorId = null;
+      state.selectRangeBaseline = null;
+      state.selectRangeAnchor = null;
+    }
+  }
+
+  function updateSelectToggleButton() {
+    const btn = document.getElementById('toggleLibSelect');
+    if (!btn) return;
+    btn.classList.toggle('is-active', state.selectMode);
+    btn.setAttribute('aria-pressed', String(state.selectMode));
+    btn.textContent = I18n.t(state.selectMode ? '退出多选' : '多选编辑');
+  }
+
+  function syncReaderWorkspaceVisibility() {
+    const lib = document.querySelector('#page-library .lib');
+    const toolbar = document.getElementById('readerToolbar');
+    const previewNotice = document.getElementById('readerPreviewNotice');
+    const body = document.getElementById('readerBody');
+    const batchPanel = document.getElementById('libBatchPanel');
+    if (lib) lib.classList.toggle('is-selecting', state.selectMode);
+    if (toolbar) toolbar.hidden = state.selectMode;
+    if (body) body.hidden = state.selectMode;
+    if (state.selectMode) window.TranscriptReplay?.stop();
+    if (previewNotice && state.selectMode) previewNotice.hidden = true;
+    if (batchPanel) batchPanel.hidden = !state.selectMode;
+    if (!state.selectMode) updateReaderActions();
+    updateSelectToggleButton();
+  }
+
+  function renderSelectionBar() {
+    const bar = document.getElementById('libSelectionBar');
+    if (!bar) return;
+    bar.hidden = !state.selectMode;
+    if (!state.selectMode) return;
+    const total = state.docs.length;
+    const count = state.selectedIds.size;
+    const countEl = document.getElementById('libSelCount');
+    if (countEl) countEl.textContent = I18n.t(`已选 ${count} / ${total} 篇`);
+    const allBtn = document.getElementById('libSelAll');
+    const invBtn = document.getElementById('libSelInvert');
+    const clrBtn = document.getElementById('libSelClear');
+    const openBtn = document.getElementById('libSelOpenPanel');
+    if (allBtn) allBtn.disabled = state.batchBusy || !total || count === total;
+    if (invBtn) invBtn.disabled = state.batchBusy || !total;
+    if (clrBtn) clrBtn.disabled = state.batchBusy || count === 0;
+    if (openBtn) {
+      openBtn.disabled = state.batchBusy || count === 0;
+      openBtn.textContent = count > 0 ? I18n.t(`处理 (${count})`) : I18n.t('处理');
+    }
+  }
+
+  function syncDocCheckboxes() {
+    const list = document.getElementById('docList');
+    if (!list) return;
+    for (const row of list.querySelectorAll('.doc')) {
+      const id = row.dataset.docId;
+      const checked = state.selectMode && state.selectedIds.has(id);
+      row.classList.toggle('is-checked', checked);
+      const cb = row.querySelector('.doc-check-input');
+      if (cb) cb.checked = checked;
+      const btn = row.querySelector('.doc-open');
+      if (btn && state.selectMode) btn.setAttribute('aria-pressed', String(checked));
+    }
+    renderSelectionBar();
+  }
+
+  function enterSelectMode({ initialAnchor = null, skipRender = false } = {}) {
+    if (state.selectMode) return;
+    closeContextMenu();
+    saveReadingPosition();
+    state.selectMode = true;
+    state.selectAnchorId = initialAnchor;
+    state.selectRangeBaseline = null;
+    state.selectRangeAnchor = null;
+    state.batchShowAllChips = false;
+    lastBatchPanelKey = '';
+    const lib = document.querySelector('#page-library .lib');
+    if (lib && !document.getElementById('libList')?.clientWidth) {
+      lib.classList.remove('reading');
+    }
+    syncReaderWorkspaceVisibility();
+    renderDocList();
+    if (!skipRender) renderBatchPanel(true);
+  }
+
+  function exitSelectMode(restoreFocus = false) {
+    if (!state.selectMode) return;
+    const anchor = state.selectAnchorId || [...state.selectedIds].at(-1) || state.selectedId;
+    state.selectMode = false;
+    state.selectedIds.clear();
+    state.selectAnchorId = null;
+    state.selectRangeBaseline = null;
+    state.selectRangeAnchor = null;
+    state.batchShowAllChips = false;
+    lastBatchPanelKey = '';
+    syncReaderWorkspaceVisibility();
+    renderDocList();
+    if (restoreFocus) {
+      const row = [...document.querySelectorAll('#docList .doc')].find(el => el.dataset.docId === anchor);
+      (row?.querySelector('.doc-open') || document.getElementById('toggleLibSelect'))?.focus({ preventScroll: true });
+    }
+  }
+
+  function toggleLibraryRow(docId, event, fromCheckbox) {
+    const rows = state.docs;
+    const cur = rows.findIndex(d => d.task_id === docId);
+    if (cur < 0) return;
+    const beforeSize = state.selectedIds.size;
+    const wasSelected = state.selectedIds.has(docId);
+    const list = document.getElementById('docList');
+    if (list) list.dataset.selectionInput = event?.detail === 0 ? 'keyboard' : 'pointer';
+    const anchorIdx = rows.findIndex(d => d.task_id === state.selectAnchorId);
+    if (event?.shiftKey && anchorIdx >= 0) {
+      if (state.selectRangeAnchor !== state.selectAnchorId || !state.selectRangeBaseline) {
+        state.selectRangeAnchor = state.selectAnchorId;
+        state.selectRangeBaseline = new Set(state.selectedIds);
+      }
+      const rangeIds = rows.slice(Math.min(anchorIdx, cur), Math.max(anchorIdx, cur) + 1).map(d => d.task_id);
+      const selecting = !fromCheckbox || state.selectRangeBaseline.has(state.selectAnchorId);
+      state.selectedIds = new Set(state.selectRangeBaseline);
+      rangeIds.forEach(id => selecting ? state.selectedIds.add(id) : state.selectedIds.delete(id));
+    } else {
+      if (state.selectedIds.has(docId)) state.selectedIds.delete(docId);
+      else state.selectedIds.add(docId);
+      state.selectAnchorId = docId;
+      state.selectRangeBaseline = null;
+      state.selectRangeAnchor = null;
+    }
+    const isNowSelected = state.selectedIds.has(docId);
+    if (isNowSelected !== wasSelected || state.selectedIds.size !== beforeSize) {
+      window.AppSound?.playCheck(isNowSelected || state.selectedIds.size > beforeSize);
+    }
+    syncDocCheckboxes();
+    renderBatchPanel();
+  }
+
+  function selectAllVisibleDocs() {
+    if (!state.docs.length) return;
+    if (!state.selectMode) enterSelectMode({ skipRender: true });
+    const list = document.getElementById('docList');
+    if (list) list.dataset.selectionInput = 'keyboard';
+    state.selectedIds = new Set(state.docs.map(d => d.task_id));
+    state.selectAnchorId ||= state.docs[0]?.task_id || null;
+    state.selectRangeBaseline = null;
+    state.selectRangeAnchor = null;
+    syncDocCheckboxes();
+    renderBatchPanel();
+  }
+
+  function invertVisibleDocs() {
+    if (!state.docs.length) return;
+    const next = new Set();
+    for (const doc of state.docs) {
+      if (!state.selectedIds.has(doc.task_id)) next.add(doc.task_id);
+    }
+    state.selectedIds = next;
+    state.selectRangeBaseline = null;
+    state.selectRangeAnchor = null;
+    syncDocCheckboxes();
+    renderBatchPanel();
+  }
+
+  function clearLibrarySelection() {
+    state.selectedIds.clear();
+    state.selectAnchorId = null;
+    state.selectRangeBaseline = null;
+    state.selectRangeAnchor = null;
+    syncDocCheckboxes();
+    renderBatchPanel();
+  }
+
+  function handleLibrarySelectionKeydown(event) {
+    if (event.defaultPrevented || activeMenu || document.querySelector('.modal')) return;
+    if (event.target.isContentEditable || event.target.closest('textarea,select,input:not([type="checkbox"])')) return;
+    if (event.key === 'Escape' && state.selectMode) {
+      event.preventDefault();
+      event.stopPropagation();
+      exitSelectMode(true);
+    } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a' && event.target.closest('#docList')) {
+      event.preventDefault();
+      discardBefore(() => selectAllVisibleDocs());
+    }
+  }
+
+  function pickBatchEditingLevel(onPick) {
+    const mask = openModal(
+      '选择整理力度',
+      '<div class="task-action-list" id="libEditingLevelList"></div>',
+      '<button class="btn ghost" id="dlgCancel" type="button">取消</button>',
+    );
+    const list = mask.querySelector('#libEditingLevelList');
+    BATCH_EDITING_LEVELS.forEach(item => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn ghost small';
+      btn.textContent = I18n.t(item.label);
+      btn.onclick = () => { closeModal(); onPick(item.value); };
+      list.appendChild(btn);
+    });
+    mask.querySelector('#dlgCancel').onclick = closeModal;
+  }
+
+  async function runBatchTagUpdate({ addTags = [], removeTags = [], replaceTags = null } = {}) {
+    const ids = [...state.selectedIds];
+    if (!ids.length || state.batchBusy || typeof AppApi.batchUpdateTags !== 'function') return;
+    state.batchBusy = true;
+    renderSelectionBar();
+    renderBatchPanel(true);
+    try {
+      let updated = 0, skipped = 0;
+      const mergedMap = {};
+      for (let offset = 0; offset < ids.length; offset += 500) {
+        const chunk = ids.slice(offset, offset + 500);
+        const res = await AppApi.batchUpdateTags(chunk, addTags, removeTags, replaceTags);
+        if (!res?.ok) throw new Error(res?.error || '批量编辑标签失败');
+        updated += Number(res.updated) || 0;
+        skipped += Number(res.skipped) || 0;
+        if (res.tags_by_id && typeof res.tags_by_id === 'object') {
+          Object.assign(mergedMap, res.tags_by_id);
+        }
+      }
+      for (const doc of state.docs) {
+        if (Object.hasOwn(mergedMap, doc.task_id)) {
+          doc.tags = mergedMap[doc.task_id];
+        }
+      }
+      if (state.activeDoc && Object.hasOwn(mergedMap, state.activeDoc.task_id)) {
+        state.activeDoc.tags = mergedMap[state.activeDoc.task_id];
+      }
+      const actionText = replaceTags !== null
+        ? (replaceTags.length ? `已为 ${updated} 篇文稿统一替换标签` : `已清空 ${updated} 篇文稿的标签`)
+        : addTags.length && !removeTags.length
+          ? `已为 ${updated} 篇文稿添加标签`
+          : removeTags.length && !addTags.length
+            ? `已从 ${updated} 篇文稿移除标签`
+            : `已更新 ${updated} 篇文稿的标签`;
+      toast(skipped > 0 ? `${actionText}（跳过 ${skipped} 篇）` : actionText, 'success');
+      await loadTagIndex();
+      renderDocList();
+      await loadDocs(true);
+    } catch (error) {
+      toast(error?.message || '批量编辑标签失败，请重试', 'error');
+    } finally {
+      state.batchBusy = false;
+      renderSelectionBar();
+      renderBatchPanel(true);
+    }
+  }
+
+  async function runBatchClearDoubts() {
+    const ids = [...state.selectedIds];
+    if (!ids.length || state.batchBusy || typeof AppApi.batchClearDoubts !== 'function') return;
+    state.batchBusy = true;
+    renderSelectionBar();
+    renderBatchPanel(true);
+    try {
+      let updated = 0, stripped = 0, skipped = 0;
+      for (let offset = 0; offset < ids.length; offset += 500) {
+        const chunk = ids.slice(offset, offset + 500);
+        const res = await AppApi.batchClearDoubts(chunk);
+        if (!res?.ok) throw new Error(res?.error || '批量消除存疑失败');
+        updated += Number(res.updated) || 0;
+        stripped += Number(res.stripped) || 0;
+        skipped += Number(res.skipped) || 0;
+      }
+      if (!updated && !stripped) {
+        toast('所选文稿当前没有待处理的存疑项或文末存疑清单');
+      } else {
+        const parts = [];
+        if (updated > 0) parts.push(`已处理 ${updated} 篇文稿`);
+        if (stripped > 0) parts.push(`清除 ${stripped} 份文末存疑清单`);
+        if (skipped > 0) parts.push(`跳过 ${skipped} 篇处理中文稿`);
+        toast(parts.join('，'), 'success');
+      }
+      await loadDocs(true);
+      if (state.selectedId && ids.includes(state.selectedId) && state.readerReady && !state.editing) {
+        loadReader(state.selectedId, false);
+      }
+    } catch (error) {
+      toast(error?.message || '批量消除存疑失败，请重试', 'error');
+    } finally {
+      state.batchBusy = false;
+      renderSelectionBar();
+      renderBatchPanel(true);
+    }
+  }
+
+  async function startLibraryBatchAgent(ids, level) {
+    if (batchAgentStarting || !ids.length) return;
+    batchAgentStarting = true;
+    renderBatchPanel(true);
+    try {
+      const result = await AppApi.batchAgentTranslate(ids, level);
+      if (!result?.ok) throw new Error(result?.error || '批量整理启动失败');
+      clearTimeout(batchAgentTimer); batchAgentTimer = null;
+      state.batchAgentReceipt = {
+        runId: result.run_id || '',
+        taskIds: ids.slice(),
+        running: true,
+        done: 0,
+        skipped: 0,
+        failed: 0,
+        errors: [],
+        failedIds: [],
+        message: `正在整理 ${result.count || ids.length} 篇文稿…`,
+      };
+      toast(`已开始批量 AI 整理（${result.count || ids.length} 篇）`);
+      renderBatchPanel(true);
+      pollLibraryBatchAgent();
+    } catch (error) {
+      toast(error?.message || '批量整理启动失败', 'error');
+    } finally {
+      batchAgentStarting = false;
+      renderBatchPanel(true);
+    }
+  }
+
+  async function pollLibraryBatchAgent() {
+    if (batchAgentChecking || !state.batchAgentReceipt?.running) return;
+    clearTimeout(batchAgentTimer); batchAgentTimer = null;
+    batchAgentChecking = true;
+    const receipt = state.batchAgentReceipt;
+    try {
+      const status = await AppApi.batchAgentStatus();
+      if (state.batchAgentReceipt?.runId !== receipt.runId) return;
+      if (!status || (receipt.runId && status.run_id && status.run_id !== receipt.runId)) {
+        state.batchAgentReceipt = { ...receipt, running: false, message: '该批次的进度已更新，请查看文稿列表。' };
+        renderBatchPanel(true);
+        return;
+      }
+      state.batchAgentReceipt = {
+        ...receipt,
+        running: status.running === true,
+        done: Number(status.done) || 0,
+        skipped: Number(status.skipped) || 0,
+        failed: Number(status.failed) || 0,
+        message: status.message || '',
+        errors: Array.isArray(status.errors) ? status.errors : [],
+        failedIds: (Array.isArray(status.failed_ids) ? status.failed_ids : []).filter(id => receipt.taskIds.includes(id)),
+      };
+      renderBatchPanel(true);
+      if (status.running) {
+        batchAgentTimer = setTimeout(pollLibraryBatchAgent, 2500);
+      } else {
+        await loadDocs(true);
+      }
+    } catch (_) {
+      if (state.batchAgentReceipt?.runId === receipt.runId) {
+        batchAgentTimer = setTimeout(pollLibraryBatchAgent, 3000);
+      }
+    } finally {
+      batchAgentChecking = false;
+    }
+  }
+
+  function showBatchRetranscribeDialog(docs) {
+    const eligible = docs.filter(d => hasSource(d));
+    if (!eligible.length) {
+      toast('所选文稿均缺少本机源文件，无法重新转写', 'error');
+      return;
+    }
+    const s = AppState.settings || {};
+    const mask = openModal(
+      `批量重新转写（${eligible.length} 篇）`,
+      `<div class="modal-field"><label for="batchRetranscribeMode">转写模式</label>
+        <select id="batchRetranscribeMode" class="ctrl" style="width:100%">
+          <option value="default">按当前设置（整理跟随全局开关）</option>
+          <option value="raw">仅原稿（本次不跑 AI 整理，速度快）</option>
+          <option value="article">原稿＋AI 整理稿（本次强制整理，消耗 AI 额度）</option>
+        </select></div>
+       <div class="modal-field"><label for="batchRetranscribeLevel">整理力度</label>
+        <select id="batchRetranscribeLevel" class="ctrl" style="width:100%">
+          <option value="">沿用当前设置</option>
+          <option value="auto">智能（按内容自选）</option>
+          <option value="light">轻整理（保真）</option>
+          <option value="balanced">适度整理（平衡）</option>
+          <option value="structured">结构整理（成篇）</option>
+          <option value="rewrite">精炼改写（自由）</option>
+        </select></div>
+       <p class="modal-note">${eligible.length < docs.length ? `已自动跳过 ${docs.length - eligible.length} 篇源文件不在本机的文稿。` : ''}提交后可在「工作台」查看转写进度。</p>`,
+      `<button class="btn ghost" id="batchRetranscribeCancel" type="button">取消</button><button class="btn primary" id="batchRetranscribeStart" type="button">开始批量转写</button>`,
+    );
+    mask.querySelector('#batchRetranscribeMode').value = s.reorganize_last_mode || 'article';
+    mask.querySelector('#batchRetranscribeLevel').value = s.reorganize_last_level || 'auto';
+    mask.querySelector('#batchRetranscribeCancel').onclick = closeModal;
+    const startBtn = mask.querySelector('#batchRetranscribeStart');
+    startBtn.onclick = async () => {
+      const mode = mask.querySelector('#batchRetranscribeMode').value;
+      const level = mask.querySelector('#batchRetranscribeLevel').value;
+      startBtn.disabled = true;
+      try {
+        const res = await AppApi.retranscribe(eligible.map(d => d.task_id), mode, level);
+        if (!res?.ok) throw new Error(res?.error || '批量重新转写失败');
+        closeModal();
+        const created = Array.isArray(res.created) ? res.created.length : 0;
+        const skipped = Array.isArray(res.skipped) ? res.skipped.length : 0;
+        if (created > 0) {
+          toast(skipped > 0 ? `已提交 ${created} 篇重新转写，跳过 ${skipped} 篇` : `已提交 ${created} 篇重新转写，进度见工作台`, 'success');
+          if (typeof refreshAll === 'function') refreshAll();
+        } else {
+          toast('未能重新转写：源文件可能已移走，或同源任务正在处理', 'error');
+        }
+      } catch (error) {
+        if (startBtn.isConnected) startBtn.disabled = false;
+        toast(error?.message || '批量重新转写失败', 'error');
+      }
+    };
+  }
+
+  function batchDeleteScopeCopy(scope, count, recycle) {
+    const mode = recycle ? '（移入回收站）' : '（永久删除，不可恢复）';
+    if (scope === 'videos') {
+      return `仅删除选中的 ${count} 篇文稿对应的托管原视频？文稿正文与任务记录完整保留，手动导入的外部文件不受影响${mode}。`;
+    }
+    if (scope === 'files') {
+      return `删除选中的 ${count} 篇文稿及其关联的托管下载视频？任务记录与手动导入的外部源文件保留${mode}。`;
+    }
+    if (scope === 'all') {
+      return `删除选中的 ${count} 篇文稿、关联托管视频并移除任务记录？手动导入的外部源文件保留${mode}。`;
+    }
+    return `仅删除选中的 ${count} 篇文稿正文（原稿、整理稿、译文与精简稿）？原视频与任务记录完整保留${mode}。`;
+  }
+
+  function runBatchDeleteFromLibrary() {
+    const ids = [...state.selectedIds];
+    if (!ids.length || state.batchBusy) return;
+    if (state.editing && ids.includes(state.selectedId)) {
+      toast('请先保存或取消当前文稿的修改', 'error');
+      return;
+    }
+    const scope = state.batchDeleteScope || 'texts';
+    const recycle = AppState.settings?.delete_to_recycle_bin !== false;
+    ConfirmDelete.run({
+      message: batchDeleteScopeCopy(scope, ids.length, recycle),
+      onConfirm: async () => {
+        state.batchBusy = true;
+        renderSelectionBar();
+        renderBatchPanel(true);
+        try {
+          const removedIds = [];
+          let skippedCount = 0;
+          let freedBytes = 0;
+          let allOk = true;
+          let lastError = '';
+          for (let offset = 0; offset < ids.length; offset += 500) {
+            const chunk = ids.slice(offset, offset + 500);
+            const res = scope === 'texts'
+              ? await AppApi.deleteTexts(chunk)
+              : scope === 'videos'
+                ? await AppApi.deleteTaskVideos(chunk)
+                : await AppApi.deleteLibraryItems(chunk, scope === 'all');
+            if (Array.isArray(res?.removed)) removedIds.push(...res.removed);
+            if (Number.isFinite(Number(res?.skipped))) skippedCount += Number(res.skipped);
+            if (Number.isFinite(Number(res?.freed_bytes))) freedBytes += Number(res.freed_bytes);
+            if (!res?.ok) {
+              allOk = false;
+              if (res?.error) lastError = res.error;
+            }
+          }
+          const removedSet = new Set(removedIds.map(id => String(id).startsWith('job:') ? String(id) : `job:${id}`));
+          if (scope === 'videos') {
+            if (!removedIds.length) {
+              toast(lastError || '所选文稿没有可删除的托管下载视频（外部导入或已删除）');
+            } else {
+              const freedText = freedBytes > 0 ? `，释放 ${formatLibBytes(freedBytes)}` : '';
+              toast(skippedCount > 0
+                ? `已删除 ${removedIds.length} 个托管视频${freedText}，跳过 ${skippedCount} 篇（文稿已保留）`
+                : `已删除 ${removedIds.length} 个托管视频${freedText}（文稿已保留）`, 'success');
+              for (const rid of removedSet) state.selectedIds.delete(rid);
+            }
+          } else {
+            const removed = removedIds.length;
+            const failed = ids.length - removed;
+            if (!allOk && !removed) {
+              toast(lastError || '批量清理失败，请重试', 'error');
+            } else if (!allOk || failed > 0) {
+              for (const rid of removedSet) state.selectedIds.delete(rid);
+              toast(`已清理 ${removed} 篇，仍有 ${failed} 篇未能处理。${lastError || ''}`, 'error');
+            } else {
+              state.selectedIds.clear();
+              toast(`已清理 ${removed} 篇文稿`, 'success');
+            }
+            if (state.selectedId && removedSet.has(state.selectedId)) {
+              state.activeDoc = null;
+              state.selectedId = null;
+              state.readerReady = false;
+              state.readerText = '';
+            }
+          }
+          await loadTagIndex();
+          await loadDocs(false, true);
+        } catch (error) {
+          toast(error?.message || '批量清理失败，请重试', 'error');
+        } finally {
+          state.batchBusy = false;
+          renderSelectionBar();
+          renderBatchPanel(true);
+        }
+      },
+    });
+  }
+
+  function renderBatchPanel(force = false) {
+    const panel = document.getElementById('libBatchPanel');
+    if (!panel || !state.selectMode) return;
+    const selected = selectedLibraryDocs();
+    const key = JSON.stringify([
+      selected.map(d => [d.task_id, d.title, d.tags, d.has_final, d.has_raw, d.source_available, d.verify_status, d.verify_verdict, d.verify_issue_count]),
+      state.batchBusy,
+      state.batchDeleteScope,
+      state.batchShowAllChips,
+      batchAgentStarting,
+      state.batchAgentReceipt,
+      state.batchTagIndex.slice(0, 12),
+      state.docs.length,
+    ]);
+    const oldInput = panel.querySelector('#libBatchTagInput');
+    const draftTagInput = oldInput ? oldInput.value : '';
+    const keepInputFocus = oldInput && document.activeElement === oldInput;
+    if (!force && key === lastBatchPanelKey) return;
+    lastBatchPanelKey = key;
+
+    if (!selected.length) {
+      panel.innerHTML = `
+        <div class="lib-batch-empty">
+          <div class="lib-batch-empty-title">${I18n.t('多选编辑')}</div>
+          <p class="lib-batch-empty-desc">${I18n.t('在左侧勾选需要处理的文稿，即可批量编辑标签、AI 整理、打包导出或分级清理。')}</p>
+          <p class="selection-shortcuts"><kbd>Shift</kbd> ${I18n.t('连选')} <span>·</span> <kbd>Ctrl+A</kbd> ${I18n.t('全选')} <span>·</span> <kbd>Esc</kbd> ${I18n.t('退出')}</p>
+          <div class="lib-batch-empty-actions">
+            <button class="btn primary small" id="libBatchSelectAllEmpty" type="button"${state.docs.length ? '' : ' disabled'}>${I18n.t(`全选当前列表（${state.docs.length} 篇）`)}</button>
+            <button class="btn ghost small" id="libBatchExitEmpty" type="button">${I18n.t('退出多选')}</button>
+          </div>
+        </div>`;
+      panel.querySelector('#libBatchSelectAllEmpty')?.addEventListener('click', () => selectAllVisibleDocs());
+      panel.querySelector('#libBatchExitEmpty')?.addEventListener('click', () => exitSelectMode(true));
+      return;
+    }
+
+    const total = selected.length;
+    const finalCount = selected.filter(d => d.has_final).length;
+    const rawOnlyCount = selected.filter(d => !d.has_final && d.has_raw).length;
+    const sourceCount = selected.filter(d => hasSource(d)).length;
+    const doubtCount = selected.filter(d => (d.verify_status === 'done' && (d.verify_verdict === 'warning' || d.verify_verdict === 'fail' || (Number(d.verify_issue_count) || 0) > 0)) || d.asr_low_confidence).length;
+
+    // Aggregate tags across selected documents
+    const tagCounts = new Map();
+    for (const doc of selected) {
+      for (const tag of (doc.tags || [])) {
+        tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+      }
+    }
+    const sharedTags = [...tagCounts.entries()].filter(([, c]) => c === total).map(([t]) => t);
+    const partialTags = [...tagCounts.entries()].filter(([, c]) => c < total).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    const sharedSet = new Set(sharedTags);
+    const suggestions = state.batchTagIndex
+      .map(item => item.tag)
+      .filter(tag => tag && !sharedSet.has(tag))
+      .slice(0, 10);
+
+    const recycle = AppState.settings?.delete_to_recycle_bin !== false;
+    const scopeNotes = {
+      texts: '删除文稿正文（原稿、整理稿、译文与精简稿），原视频与任务记录保留。',
+      videos: '仅删除关联的托管下载视频，文稿与任务记录保留；外部导入文件不受影响。',
+      files: '删除文稿及关联的托管下载视频，保留任务记录与外部导入文件。',
+      all: '删除文稿、托管下载视频并移除任务记录；外部导入文件不受影响。',
+    };
+
+    const visibleChips = state.batchShowAllChips ? selected : selected.slice(0, 8);
+    const hiddenChipCount = selected.length - visibleChips.length;
+
+    panel.innerHTML = `
+      <div class="lib-batch-scroll">
+        <header class="lib-batch-head">
+          <div class="lib-batch-head-top">
+            <button class="btn ghost small lib-batch-back" id="libBatchBack" type="button">${AppIcons('back')}<span>${I18n.t('文稿列表')}</span></button>
+            <h2 class="lib-batch-title">${I18n.t(`已选 ${total} 篇文稿`)}</h2>
+            <div class="lib-batch-head-actions">
+              <button class="btn ghost small" id="libBatchClearSel" type="button"${state.batchBusy ? ' disabled' : ''}>${I18n.t('清空选择')}</button>
+            </div>
+          </div>
+          <div class="lib-batch-stats">
+            <span>${I18n.t(`整理稿 ${finalCount}`)}</span>
+            ${rawOnlyCount ? `<span>${I18n.t(`仅原稿 ${rawOnlyCount}`)}</span>` : ''}
+            <span>${I18n.t(`本机含源文件 ${sourceCount}`)}</span>
+            ${doubtCount ? `<span class="is-warn">${I18n.t(`含核验存疑 ${doubtCount}`)}</span>` : ''}
+          </div>
+          <div class="lib-batch-chips" id="libBatchChips"></div>
+        </header>
+
+        <section class="lib-batch-section" aria-label="批量编辑标签">
+          <div class="lib-batch-sec-head">
+            <h3>${I18n.t('批量编辑标签')}</h3>
+            <span class="lib-batch-sec-hint">${I18n.t('不改变文稿更新时间排序')}</span>
+          </div>
+          <div class="lib-batch-tag-matrix" id="libBatchTagMatrix"></div>
+          <div class="lib-batch-tag-compose">
+            <input id="libBatchTagInput" class="ctrl lib-batch-tag-input" type="text" placeholder="${I18n.t('输入标签，逗号或顿号分隔，回车添加到全部所选')}" aria-label="批量标签输入" spellcheck="false"${state.batchBusy ? ' disabled' : ''}>
+            <button class="btn primary small" id="libBatchTagAdd" type="button"${state.batchBusy ? ' disabled' : ''}>${I18n.t('批量添加')}</button>
+            <button class="btn ghost small" id="libBatchTagReplace" type="button"${state.batchBusy ? ' disabled' : ''}>${I18n.t('统一替换')}</button>
+          </div>
+          <div class="lib-batch-tag-suggest" id="libBatchTagSuggest"${suggestions.length ? '' : ' hidden'}></div>
+        </section>
+
+        <section class="lib-batch-section" aria-label="批量内容处理">
+          <div class="lib-batch-sec-head">
+            <h3>${I18n.t('批量处理')}</h3>
+          </div>
+          <div class="lib-batch-ops">
+            <button class="btn ghost small" id="libBatchAgentBtn" type="button"${state.batchBusy || batchAgentStarting || state.batchAgentReceipt?.running ? ' disabled' : ''}>${ICONS.spark}<span>${I18n.t('批量 AI 整理…')}</span></button>
+            <button class="btn ghost small" id="libBatchRetranscribeBtn" type="button"${state.batchBusy || !sourceCount ? ' disabled' : ''}>${AppIcons('retry')}<span>${I18n.t(`批量重新转写（${sourceCount}）`)}</span></button>
+            <button class="btn ghost small" id="libBatchExportBtn" type="button"${state.batchBusy ? ' disabled' : ''}>${ICONS.folder}<span>${I18n.t(`导出所选 ZIP（${total}）`)}</span></button>
+            <button class="btn ghost small" id="libBatchClearDoubtsBtn" type="button"${state.batchBusy ? ' disabled' : ''}>${ICONS.verify}<span>${I18n.t(doubtCount ? `一键消除存疑（${doubtCount}）` : '批量清除文末存疑')}</span></button>
+          </div>
+          <div class="lib-batch-receipt" id="libBatchReceipt" hidden></div>
+        </section>
+
+        <section class="lib-batch-section lib-batch-danger-sec" aria-label="批量清理与删除">
+          <div class="lib-batch-sec-head">
+            <h3>${I18n.t('批量清理')}</h3>
+            <span class="lib-batch-sec-hint">${I18n.t(recycle ? '优先移入系统回收站' : '当前为永久删除模式')}</span>
+          </div>
+          <div class="lib-batch-scopes" id="libBatchScopes" role="radiogroup" aria-label="批量清理范围">
+            <button class="seg${state.batchDeleteScope === 'texts' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'texts'}" data-scope="texts">${I18n.t('仅删文稿')}</button>
+            <button class="seg${state.batchDeleteScope === 'videos' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'videos'}" data-scope="videos">${I18n.t('仅删原视频')}</button>
+            <button class="seg${state.batchDeleteScope === 'files' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'files'}" data-scope="files">${I18n.t('删文稿和视频')}</button>
+            <button class="seg${state.batchDeleteScope === 'all' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'all'}" data-scope="all">${I18n.t('彻底删除')}</button>
+          </div>
+          <div class="lib-batch-danger-foot">
+            <p class="lib-batch-scope-note">${I18n.t(scopeNotes[state.batchDeleteScope] || scopeNotes.texts)}</p>
+            <button class="btn danger small" id="libBatchDeleteBtn" type="button"${state.batchBusy ? ' disabled' : ''}>${I18n.t(`执行清理（${total} 篇）`)}</button>
+          </div>
+        </section>
+      </div>`;
+
+    // Selected document chips
+    const chipsBox = panel.querySelector('#libBatchChips');
+    visibleChips.forEach(doc => {
+      const chip = document.createElement('span');
+      chip.className = 'lib-batch-doc-chip';
+      const label = document.createElement('span');
+      label.className = 'lib-batch-doc-chip-text';
+      label.dataset.i18nSkip = '';
+      label.textContent = doc.title || '未命名文稿';
+      label.title = doc.title || '';
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'lib-batch-chip-x';
+      rm.setAttribute('aria-label', '取消选择 ' + (doc.title || ''));
+      rm.textContent = '×';
+      rm.disabled = state.batchBusy;
+      rm.onclick = () => {
+        state.selectedIds.delete(doc.task_id);
+        syncDocCheckboxes();
+        renderBatchPanel(true);
+      };
+      chip.append(label, rm);
+      chipsBox.append(chip);
+    });
+    if (hiddenChipCount > 0 || state.batchShowAllChips) {
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'lib-batch-chip-toggle';
+      moreBtn.textContent = state.batchShowAllChips ? I18n.t('收起列表') : I18n.t(`+ 其余 ${hiddenChipCount} 篇`);
+      moreBtn.onclick = () => { state.batchShowAllChips = !state.batchShowAllChips; renderBatchPanel(true); };
+      chipsBox.append(moreBtn);
+    }
+
+    // Tag matrix (shared + partial)
+    const matrix = panel.querySelector('#libBatchTagMatrix');
+    if (!sharedTags.length && !partialTags.length) {
+      const none = document.createElement('span');
+      none.className = 'lib-batch-tag-none';
+      none.textContent = I18n.t('所选文稿暂无标签');
+      matrix.append(none);
+    } else {
+      sharedTags.forEach(tag => {
+        const pill = document.createElement('span');
+        pill.className = 'tag tag-editable lib-batch-tag-shared';
+        const txt = document.createElement('span');
+        txt.dataset.i18nSkip = '';
+        txt.textContent = tag;
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'tag-x';
+        rm.disabled = state.batchBusy;
+        rm.title = I18n.t(`从全部 ${total} 篇移除「${tag}」`);
+        rm.setAttribute('aria-label', `从全部所选移除标签 ${tag}`);
+        rm.textContent = '×';
+        rm.onclick = () => runBatchTagUpdate({ removeTags: [tag] });
+        pill.append(txt, rm);
+        matrix.append(pill);
+      });
+      partialTags.forEach(([tag, count]) => {
+        const pill = document.createElement('span');
+        pill.className = 'tag tag-editable lib-batch-tag-partial';
+        const txt = document.createElement('span');
+        txt.dataset.i18nSkip = '';
+        txt.textContent = tag;
+        const badge = document.createElement('span');
+        badge.className = 'lib-batch-tag-ratio';
+        badge.textContent = `${count}/${total}`;
+        const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'tag-x lib-batch-tag-promote';
+        addBtn.disabled = state.batchBusy;
+        addBtn.title = I18n.t(`补齐「${tag}」到全部 ${total} 篇`);
+        addBtn.setAttribute('aria-label', `将标签 ${tag} 应用到全部所选`);
+        addBtn.textContent = '+';
+        addBtn.onclick = () => runBatchTagUpdate({ addTags: [tag] });
+        const rm = document.createElement('button');
+        rm.type = 'button';
+        rm.className = 'tag-x';
+        rm.disabled = state.batchBusy;
+        rm.title = I18n.t(`从这 ${count} 篇移除「${tag}」`);
+        rm.setAttribute('aria-label', `从所选移除标签 ${tag}`);
+        rm.textContent = '×';
+        rm.onclick = () => runBatchTagUpdate({ removeTags: [tag] });
+        pill.append(txt, badge, addBtn, rm);
+        matrix.append(pill);
+      });
+    }
+
+    // Tag suggestions
+    const suggestBox = panel.querySelector('#libBatchTagSuggest');
+    if (suggestions.length) {
+      const label = document.createElement('span');
+      label.className = 'lib-batch-suggest-label';
+      label.textContent = I18n.t('常用标签：');
+      suggestBox.append(label);
+      suggestions.forEach(tag => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'lib-batch-suggest-chip';
+        btn.dataset.i18nSkip = '';
+        btn.disabled = state.batchBusy;
+        btn.textContent = '+ ' + tag;
+        btn.title = I18n.t(`批量添加标签「${tag}」`);
+        btn.onclick = () => runBatchTagUpdate({ addTags: [tag] });
+        suggestBox.append(btn);
+      });
+    }
+
+    // Batch AI receipt
+    const receiptBox = panel.querySelector('#libBatchReceipt');
+    const receipt = state.batchAgentReceipt;
+    if (receipt && receiptBox) {
+      receiptBox.hidden = false;
+      const summary = receipt.running
+        ? (receipt.message || `正在整理 ${receipt.taskIds.length} 篇文稿…`)
+        : `批量整理结束：成功 ${receipt.done || 0} · 跳过 ${receipt.skipped || 0} · 失败 ${receipt.failed || 0}`;
+      const textEl = document.createElement('span');
+      textEl.setAttribute('role', 'status');
+      textEl.textContent = summary;
+      receiptBox.replaceChildren(textEl);
+      if (!receipt.running && receipt.failedIds?.length) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'btn ghost tiny';
+        retryBtn.textContent = I18n.t(`重试失败项（${receipt.failedIds.length}）`);
+        retryBtn.onclick = () => pickBatchEditingLevel(level => startLibraryBatchAgent([...receipt.failedIds], level));
+        receiptBox.append(retryBtn);
+      }
+      if (!receipt.running) {
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'btn ghost tiny';
+        dismissBtn.textContent = I18n.t('关闭');
+        dismissBtn.onclick = () => { state.batchAgentReceipt = null; renderBatchPanel(true); };
+        receiptBox.append(dismissBtn);
+      }
+    }
+
+    // Bind controls
+    const tagInput = panel.querySelector('#libBatchTagInput');
+    if (draftTagInput) tagInput.value = draftTagInput;
+    if (keepInputFocus) tagInput.focus({ preventScroll: true });
+    const parseInputTags = () => tagInput.value.split(/[,，、;；]/).map(v => v.trim()).filter(Boolean);
+    const submitAddTags = () => {
+      const next = parseInputTags();
+      if (!next.length) { toast('请先输入至少一个标签', 'error'); tagInput.focus(); return; }
+      tagInput.value = '';
+      runBatchTagUpdate({ addTags: next });
+    };
+    tagInput.onkeydown = e => {
+      if (e.key === 'Enter' && !e.isComposing && !state.batchBusy) {
+        e.preventDefault();
+        submitAddTags();
+      }
+    };
+    panel.querySelector('#libBatchTagAdd').onclick = submitAddTags;
+    panel.querySelector('#libBatchTagReplace').onclick = () => {
+      const next = parseInputTags();
+      const msg = next.length
+        ? `将选中的 ${total} 篇文稿的标签全部替换为「${next.join('、')}」？原有其他标签会被覆盖。`
+        : `清空选中的 ${total} 篇文稿的全部标签？`;
+      ConfirmDelete.run({
+        message: msg,
+        onConfirm: () => { tagInput.value = ''; runBatchTagUpdate({ replaceTags: next }); },
+      });
+    };
+    panel.querySelector('#libBatchBack').onclick = () => {
+      document.querySelector('#page-library .lib')?.classList.remove('reading');
+    };
+    panel.querySelector('#libBatchClearSel').onclick = () => clearLibrarySelection();
+    panel.querySelector('#libBatchAgentBtn').onclick = () => {
+      const ids = selected.map(d => d.task_id);
+      pickBatchEditingLevel(level => startLibraryBatchAgent(ids, level));
+    };
+    panel.querySelector('#libBatchRetranscribeBtn').onclick = () => showBatchRetranscribeDialog(selected);
+    panel.querySelector('#libBatchExportBtn').onclick = () => showBatchExportDialog(selected.map(d => d.task_id));
+    panel.querySelector('#libBatchClearDoubtsBtn').onclick = () => runBatchClearDoubts();
+    panel.querySelectorAll('#libBatchScopes [data-scope]').forEach(btn => {
+      btn.onclick = () => {
+        if (state.batchBusy) return;
+        state.batchDeleteScope = btn.dataset.scope || 'texts';
+        renderBatchPanel(true);
+      };
+    });
+    panel.querySelector('#libBatchDeleteBtn').onclick = () => runBatchDeleteFromLibrary();
   }
 
   function renderTabs(task) {
@@ -934,6 +1990,7 @@ window.Library = (() => {
     const tabs = [
       { key: "final", label: "整理稿", enabled: !!(task && task.has_final) },
       { key: "raw", label: "原始转写", enabled: !!(task && task.has_raw) },
+      { key: "timeline", label: "原声时间轴", enabled: !!(task?.has_replay_timeline && !task.has_raw) },
       { key: "distill", label: "精简稿", enabled: !!(task && task.has_distill) },
     ];
     tabs.forEach((t) => {
@@ -960,13 +2017,24 @@ window.Library = (() => {
   async function loadDocs(light = false, keepReader = false) {
     const list = document.getElementById("docList");
     if (!list || AppState.currentView !== 'library' || (light && state.listLoading)) return;
-    const serial = ++docsRequest, filter = state.tagFilter;
+    const serial = ++docsRequest, filter = state.tagFilter, query = state.query;
     const reset = document.getElementById('libResetFilters'); if (reset) reset.hidden = !filter;
     if (!light) { state.listLoading = true; renderListStatus(); }
-    let docs;
+    const currentRequest = () => serial === docsRequest && AppState.currentView === 'library' && list.isConnected;
+    let docs, hitsChanged = false;
     try {
       docs = await AppApi.documents("", "全部");
       if (!Array.isArray(docs)) throw new Error('Invalid document list');
+      if (!currentRequest()) return;
+      if (query) {
+        const key = JSON.stringify(docs.map(d => [d.task_id, d.updated_at, d.title, d.tags, d.has_final, d.has_raw, d.has_replay_timeline, d.distill_count]));
+        if (!light || searchCache?.query !== query || searchCache.key !== key || performance.now() - searchCache.time > 60000) {
+          const hits = await search.fetchResults(query, currentRequest);
+          if (!hits || !currentRequest()) return;
+          hitsChanged = !light || JSON.stringify([...hits]) !== JSON.stringify([...(searchCache?.hits || [])]);
+          searchCache = {query, key, hits, time:performance.now()};
+        }
+      } else searchCache = null;
     } catch (_) {
       if (serial === docsRequest && AppState.currentView === 'library' && list.isConnected) {
         const hadError = state.listError;
@@ -980,12 +2048,13 @@ window.Library = (() => {
     const repeat = !state.listError && !state.listLoading;
     state.listLoading = false; state.listError = false;
     const selection = docs.find(doc => doc.task_id === state.selectedId);
-    const matching = sortedDocs(applyTagFilter(docs, filter));
-    const fingerprint = arr => JSON.stringify(arr.map(d => d && [d.task_id,d.title,d.status,d.updated_at,d.tags,d.has_final,d.has_raw,d.has_distill,d.distill_mode,d.distill_target_chars,d.distill_count,d.verify_status,d.verify_verdict,d.verify_score,d.verify_issue_count,d.asr_low_confidence,d.source_path,d.source_available,d.has_translation,d.translation_lang,d.translation_source_tab]));
+    const filtered = applyTagFilter(docs, filter);
+    const matching = sortedDocs(query ? filtered.filter(doc => searchCache.hits.has(doc.task_id)) : filtered);
+    const fingerprint = arr => JSON.stringify(arr.map(d => d && [d.task_id,d.title,d.status,d.updated_at,d.tags,d.has_final,d.has_raw,d.has_replay_timeline,d.has_distill,d.distill_mode,d.distill_target_chars,d.distill_count,d.verify_status,d.verify_verdict,d.verify_score,d.verify_issue_count,d.asr_low_confidence,d.open_count,d.source_path,d.source_available,d.has_translation,d.translation_lang,d.translation_source_tab]));
     const previous = currentDoc();
     // A tag filter cannot prove a document was removed. Keep the open record even when the results exclude it.
     state.activeDoc = selection || ((filter || state.editing) ? previous : null);
-    if (light && repeat && fingerprint(matching) === fingerprint(state.docs)
+    if (light && repeat && !hitsChanged && fingerprint(matching) === fingerprint(state.docs)
         && fingerprint([state.activeDoc]) === fingerprint([previous])) return;
     state.docs = matching;
     if (!document.getElementById('libTagFilter')?.dataset.tagIndexLoaded) fillTagFilter(docs.flatMap(doc => doc.tags || []));
@@ -997,7 +2066,10 @@ window.Library = (() => {
       const target = sortedDocs(matching, 'newest').find(doc => targetIds.includes(doc.task_id));
       const wantedTab = targetTab;
       targetTab = '';
-      if (target) chooseDocument(target, openVerify ? (target.has_final ? 'final' : 'raw') : wantedTab);
+      if (target) {
+        chooseDocument(target, openVerify ? (target.has_final ? 'final' : 'raw') : wantedTab);
+        recordDocumentOpen(target);
+      }
       else {
         state.activeDoc = null; state.selectedId = null; state.readerReady = false;
         renderDocList(); renderTabs(null); updateReaderActions();
@@ -1006,10 +2078,11 @@ window.Library = (() => {
       }
     }
     const current = currentDoc();
-    const versionRemoved = current && ((state.tab === 'raw' && !current.has_raw) || (state.tab === 'final' && !current.has_final) || (state.tab === 'distill' && !current.has_distill));
+    const versionRemoved = current && ((state.tab === 'raw' && !current.has_raw) || (state.tab === 'final' && !current.has_final)
+      || (state.tab === 'distill' && !current.has_distill) || (state.tab === 'timeline' && (!current.has_replay_timeline || current.has_raw)));
     const needReader = current && ((!keepReader && !state.readerReady) || versionRemoved);
     if (!state.editing && !current) {
-      if (matching.length && !filter) chooseDocument(matching[0]);
+      if (matching.length && !filter && !query) chooseDocument(matching[0]);
       else {
         state.selectedId = null; state.readerReady = false; state.readerText = ''; ++readerRequest;
         renderTabs(null); updateReaderActions();
@@ -1098,7 +2171,7 @@ window.Library = (() => {
     const host = document.getElementById('readerTransTabs');
     const toggle = document.getElementById('readerTranslationBtn');
     const doc = currentDoc(), run = translationActivity.get(state.selectedId);
-    const available = !!(doc?.has_translation || run?.hasTranslation) && state.readerReady && !state.comparing;
+    const available = !!(doc?.has_translation || run?.hasTranslation) && state.readerReady && !state.comparing && state.tab !== 'timeline';
     picker.hidden = !available;
     const show = (open) => {
       host.hidden = !open;
@@ -1407,6 +2480,106 @@ window.Library = (() => {
     setTimeout(poll, 2000);
   }
 
+  let verifyActionBusy = false;
+
+  const DOUBT_HEADING_RE = /^#{1,6}\s*存疑\s*$/m;
+
+  function inferVerifyReplacement(item) {
+    const explicit = String(item?.replacement || '').trim();
+    if (explicit) return explicit;
+    const sug = String(item?.suggestion || '').trim();
+    const match = sug.match(/^(?:建议)?(?:改为|替换为|修正为|改作)[「『"“]([^」』"”]{1,60})[」』"”]$/);
+    return match ? match[1].trim() : '';
+  }
+
+  function syncDocVerifyFields(taskId, meta) {
+    const count = Array.isArray(meta.issues) ? meta.issues.length : 0;
+    const patch = {
+      verify_status: meta.status || 'done',
+      verify_verdict: meta.verdict || 'pass',
+      verify_score: Number(meta.score) || 0,
+      verify_summary: meta.summary || '',
+      verify_issue_count: count,
+    };
+    const match = state.docs.find(d => d.task_id === taskId);
+    if (match) Object.assign(match, patch);
+    if (state.activeDoc?.task_id === taskId) Object.assign(state.activeDoc, patch);
+  }
+
+  function refreshFinalBodyText(text, revision, hasDoubt) {
+    const body = document.getElementById('readerBody');
+    const prevScroll = body ? body.scrollTop : 0;
+    state.readerText = text;
+    if (typeof revision === 'string' && revision) state.readerRevision = revision;
+    state.hasDoubtSection = Boolean(hasDoubt);
+    replaceReaderContent(Markdown.render(text));
+    window.TranscriptReplay?.attach({taskId:state.selectedId, root:body});
+    if (body) body.scrollTop = prevScroll;
+  }
+
+  async function resolveVerify(doc, issueIndex, action, replacement = '') {
+    if (!doc?.task_id || verifyActionBusy || typeof AppApi.resolveVerifyIssue !== 'function') return;
+    verifyActionBusy = true;
+    renderVerifyUi();
+    try {
+      const res = await AppApi.resolveVerifyIssue(doc.task_id, issueIndex, action, replacement);
+      if (state.selectedId !== doc.task_id || AppState.currentView !== 'library') return;
+      if (!res?.ok) {
+        toast(res?.error || '操作失败，请重试', 'error');
+        return;
+      }
+      state.verifyMeta = {
+        ...(state.verifyMeta || {}),
+        taskId: doc.task_id,
+        status: String(res.verify_status || 'done'),
+        verdict: String(res.verify_verdict || 'pass'),
+        score: Number(res.verify_score) || 0,
+        summary: String(res.verify_summary || ''),
+        issues: Array.isArray(res.verify_issues) ? res.verify_issues : [],
+      };
+      syncDocVerifyFields(doc.task_id, state.verifyMeta);
+      if (typeof res.text === 'string' && state.tab === 'final' && !state.editing && !state.comparing) {
+        refreshFinalBodyText(res.text, res.revision, res.has_doubt_section);
+      }
+      renderDocList();
+      if (action === 'apply') toast('已采纳替换并更新文稿');
+      else if (action === 'dismiss_all') toast('已忽略全部存疑项');
+      else toast('已忽略该条存疑');
+      void loadDocs(true);
+    } catch (error) {
+      toast(error?.message || '操作失败，请重试', 'error');
+    } finally {
+      verifyActionBusy = false;
+      renderVerifyUi();
+    }
+  }
+
+  async function stripDoubtSection(doc) {
+    if (!doc?.task_id || verifyActionBusy || typeof AppApi.stripDoubtSection !== 'function') return;
+    verifyActionBusy = true;
+    renderVerifyUi();
+    try {
+      const res = await AppApi.stripDoubtSection(doc.task_id);
+      if (state.selectedId !== doc.task_id || AppState.currentView !== 'library') return;
+      if (!res?.ok) {
+        toast(res?.error || '清除失败，请重试', 'error');
+        return;
+      }
+      if (typeof res.text === 'string' && state.tab === 'final' && !state.editing && !state.comparing) {
+        refreshFinalBodyText(res.text, res.revision, false);
+      } else {
+        state.hasDoubtSection = false;
+      }
+      toast(res.removed ? '已清除文末存疑清单' : '当前文稿不含存疑清单');
+      void loadDocs(true);
+    } catch (error) {
+      toast(error?.message || '清除失败，请重试', 'error');
+    } finally {
+      verifyActionBusy = false;
+      renderVerifyUi();
+    }
+  }
+
   async function runVerify(doc) {
     if (!doc?.task_id || typeof AppApi.verifyText !== 'function') return;
     try {
@@ -1557,7 +2730,22 @@ window.Library = (() => {
       btn.title = I18n.t('由 Agent 对照原始转写二次核验是否存在幻听、错词、漏段或编造');
       btn.onclick = () => runVerify(doc);
     }
-    wrap.replaceChildren(btn);
+    const wrapNodes = [btn];
+    const showStripDoubt = state.tab === 'final'
+      && state.hasDoubtSection
+      && !state.readerTruncated
+      && typeof AppApi.stripDoubtSection === 'function';
+    if (showStripDoubt) {
+      const stripBtn = document.createElement('button');
+      stripBtn.type = 'button';
+      stripBtn.id = 'readerStripDoubtBtn';
+      stripBtn.className = 'reader-verify-pill is-idle';
+      stripBtn.disabled = verifyActionBusy || running;
+      stripBtn.textContent = I18n.t('清除文末存疑');
+      stripBtn.onclick = () => stripDoubtSection(doc);
+      wrapNodes.push(stripBtn);
+    }
+    wrap.replaceChildren(...wrapNodes);
 
     if (!done || !state.verifyOpen) {
       panel.hidden = true;
@@ -1592,8 +2780,19 @@ window.Library = (() => {
     }
     const right = document.createElement('div');
     right.className = 'verify-panel-actions';
+    if (issues.length && typeof AppApi.resolveVerifyIssue === 'function') {
+      const dismissAll = document.createElement('button');
+      dismissAll.type = 'button';
+      dismissAll.id = 'verifyDismissAllBtn';
+      dismissAll.className = 'btn ghost small';
+      dismissAll.disabled = verifyActionBusy;
+      dismissAll.textContent = I18n.t('全部忽略');
+      dismissAll.onclick = () => resolveVerify(doc, -1, 'dismiss_all');
+      right.append(dismissAll);
+    }
     const rerun = document.createElement('button');
     rerun.type = 'button'; rerun.className = 'btn ghost small';
+    rerun.disabled = verifyActionBusy;
     rerun.textContent = I18n.t('重新核验');
     rerun.onclick = () => runVerify(doc);
     const collapse = document.createElement('button');
@@ -1611,7 +2810,7 @@ window.Library = (() => {
     if (issues.length) {
       const list = document.createElement('div');
       list.className = 'verify-issue-list';
-      issues.forEach(item => {
+      issues.forEach((item, idx) => {
         const card = document.createElement('div');
         card.className = `verify-issue-item is-${item.severity || 'medium'}`;
         const metaRow = document.createElement('div');
@@ -1624,9 +2823,9 @@ window.Library = (() => {
         sev.textContent = `${I18n.t('风险：')}${I18n.t(VERIFY_SEVERITY_LABELS[item.severity] || '中')}`;
         metaRow.append(cat, sev);
         if (item.timestamp) {
-          const ts = document.createElement('span');
+          const ts = window.TranscriptReplay?.timecode(item.timestamp, doc.task_id) || document.createElement('span');
           ts.className = 'verify-issue-ts';
-          ts.textContent = `[${item.timestamp}]`;
+          if (!ts.textContent) ts.textContent = '[' + item.timestamp + ']';
           metaRow.append(ts);
         }
         card.append(metaRow);
@@ -1645,6 +2844,32 @@ window.Library = (() => {
           sug.className = 'verify-issue-sug';
           sug.textContent = `${I18n.t('建议：')}${item.suggestion}`;
           card.append(sug);
+        }
+        if (typeof AppApi.resolveVerifyIssue === 'function') {
+          const actions = document.createElement('div');
+          actions.className = 'verify-issue-actions';
+          const rep = inferVerifyReplacement(item);
+          const canApply = state.tab === 'final'
+            && !state.readerTruncated
+            && Boolean(item.quote && rep && rep !== item.quote);
+          if (canApply) {
+            const applyBtn = document.createElement('button');
+            applyBtn.type = 'button';
+            applyBtn.className = 'btn small verify-apply-btn';
+            applyBtn.disabled = verifyActionBusy;
+            applyBtn.textContent = I18n.t('采纳替换');
+            applyBtn.title = `替换为「${rep}」`;
+            applyBtn.onclick = () => resolveVerify(doc, idx, 'apply', rep);
+            actions.append(applyBtn);
+          }
+          const dismissBtn = document.createElement('button');
+          dismissBtn.type = 'button';
+          dismissBtn.className = 'btn ghost small verify-dismiss-btn';
+          dismissBtn.disabled = verifyActionBusy;
+          dismissBtn.textContent = I18n.t('忽略');
+          dismissBtn.onclick = () => resolveVerify(doc, idx, 'dismiss');
+          actions.append(dismissBtn);
+          card.append(actions);
         }
         list.append(card);
       });
@@ -1926,6 +3151,28 @@ window.Library = (() => {
     });
   }
 
+  function openMatch(doc, index, direction = 0) {
+    const hit = searchCache?.hits.get(doc.task_id);
+    const match = hit?.matches[index];
+    if (!match || !state.query || state.selectMode) return;
+    const query = state.query;
+    const locate = () => {
+      if (state.query !== query || state.selectedId !== doc.task_id || state.editing || state.selectMode) return;
+      const body = document.getElementById('readerBody');
+      search.locate(body, state.readerText, hit, index, (next, step) => openMatch(doc, next, step));
+      if (direction) document.querySelector('#readerMatches [data-step="' + direction + '"]')?.focus({preventScroll:true});
+      else if (!document.getElementById('libList')?.clientWidth) focusReaderHeading();
+      saveReadingPosition();
+    };
+    if (direction && state.tab === match.tab && (!match.version_id || state.distillVersionId === match.version_id)) {
+      locate();
+      return;
+    }
+    saveReadingPosition(); chooseDocument(doc, match.tab);
+    renderDocs(); renderListStatus();
+    loadReader(doc.task_id, true, {full:true, versionId:match.version_id, locate});
+  }
+
   async function loadReader(taskId, rebuildTabs, options = {}) {
     const body = document.getElementById("readerBody");
     if (!body) return;
@@ -1946,7 +3193,7 @@ window.Library = (() => {
     if (rebuildTabs) renderTabs(currentDoc());
     replaceReaderContent('<div class="reader-empty" role="status"><div class="big">正在读取文本</div></div>');
     try {
-      const data = await (requestFull || requestVersion
+      const data = await (requestedTab === 'timeline' ? AppApi.transcriptTimeline(taskId) : requestFull || requestVersion
         ? AppApi.reader(taskId, requestedTab, requestFull, requestVersion)
         : AppApi.reader(taskId, requestedTab));
       if (serial !== readerRequest || taskId !== state.selectedId || requestedTab !== state.tab || AppState.currentView !== "library" || !body.isConnected) return;
@@ -1961,6 +3208,8 @@ window.Library = (() => {
       state.readerRevision = typeof data.revision === "string" ? data.revision : null;
       state.readerTruncated = !!data.truncated;
       state.readerFullOverLimit = Boolean(data.full_loaded && !data.revision);
+      state.hasDoubtSection = data.has_doubt_section === true
+        || (state.tab === 'final' && DOUBT_HEADING_RE.test(state.readerText));
       const prevVerifyTask = state.verifyMeta?.taskId;
       state.verifyMeta = {
         taskId,
@@ -1990,7 +3239,7 @@ window.Library = (() => {
         runId: String(data.distill_run_id || ''),
         versions: Array.isArray(data.distill_versions) ? data.distill_versions : [],
       } : null;
-      const html = Markdown.render(data.text);
+      const html = state.tab === 'timeline' ? '' : Markdown.render(data.text);
       let distillBar = null;
       if (state.tab === 'distill') {
         const meta = state.distillMeta;
@@ -2090,6 +3339,22 @@ window.Library = (() => {
         distillBar = bar;
       }
       replaceReaderContent(html, distillBar);
+      if (state.tab === 'timeline') {
+        // Subtitle text is literal and immutable. Keep it out of Markdown and
+        // never recreate a raw file that the user's cleanup policy removed.
+        const fragment = document.createDocumentFragment();
+        for (const line of state.readerText.split(/\r?\n/)) {
+          if (!line.trim()) continue;
+          const paragraph = document.createElement('p');
+          paragraph.textContent = line;
+          fragment.append(paragraph);
+        }
+        body.append(fragment);
+      }
+      window.TranscriptReplay?.attach({
+        taskId, root:body, text:state.readerText, title:currentDoc()?.title || data.title || taskId,
+        info:data.replay, raw:(state.tab === 'raw' || state.tab === 'timeline') && !data.truncated,
+      });
       await document.fonts.ready;
       if (serial !== readerRequest || taskId !== state.selectedId || AppState.currentView !== 'library') return;
       updateReaderActions(state.tab);
@@ -2103,6 +3368,7 @@ window.Library = (() => {
       }
       if (serial !== readerRequest || taskId !== state.selectedId || AppState.currentView !== 'library') return;
       restoreReadingPosition(taskId);
+      options.locate?.();
       if (options.openVerify) document.getElementById('readerVerifyPanel')?.scrollIntoView({block:'nearest'});
       if (rebuildTabs) {
         renderTabs(currentDoc());
@@ -2123,7 +3389,7 @@ window.Library = (() => {
     const cancel = document.getElementById("cancelReaderBtn");
     const ready = state.readerReady && !!state.selectedId;
     const inTranslation = state.translationView !== "off";
-    const editable = ready && !state.readerTruncated && !state.readerFullOverLimit && !inTranslation && !state.comparing;
+    const editable = ready && state.tab !== 'timeline' && !state.readerTruncated && !state.readerFullOverLimit && !inTranslation && !state.comparing;
     const preview = ready && state.readerTruncated && !inTranslation && !state.comparing;
     const menu = document.getElementById('readerMenuBtn');
     const selected = currentDoc();
@@ -2139,10 +3405,10 @@ window.Library = (() => {
     if (copy) {
       copy.hidden = preview || state.editing;
       copy.disabled = !ready || state.comparing;
-      copy.title = I18n.t(inTranslation ? '复制译文' : state.tab === 'raw' ? '复制原始转写' : state.tab === 'distill' ? '复制精简稿' : '复制整理稿');
+      copy.title = I18n.t(inTranslation ? '复制译文' : state.tab === 'timeline' ? '复制时间轴原句' : state.tab === 'raw' ? '复制原始转写' : state.tab === 'distill' ? '复制精简稿' : '复制整理稿');
     }
-    document.getElementById("readerPreviewNotice").hidden = !preview;
-    if (edit) { edit.hidden = state.editing; edit.disabled = !editable; }
+    document.getElementById("readerPreviewNotice").hidden = state.selectMode || !preview;
+    if (edit) { edit.hidden = state.editing || state.tab === 'timeline'; edit.disabled = !editable; }
     const editor = document.querySelector('#readerBody .reader-editor');
     const saving = pendingSaves.has(state.selectedId + '@' + state.tab);
     if (save) { save.hidden = !state.editing; save.disabled = saving || editor?.dataset.needsLatest === 'true'; }
@@ -2171,7 +3437,7 @@ window.Library = (() => {
       return;
     }
     if (!state.readerText) return;
-    copyText(state.readerText, state.readerTruncated ? "已复制可见部分" : "Markdown 已复制");
+    copyText(state.readerText, state.readerTruncated ? "已复制可见部分" : state.tab === 'timeline' ? '已复制时间轴原句' : "Markdown 已复制");
   }
 
   function copyPlainReaderText() {
@@ -2190,6 +3456,13 @@ window.Library = (() => {
     return num + " B";
   }
 
+  function formatAgeDays(days) {
+    const num = Number(days);
+    if (!Number.isFinite(num) || num < 1) return "今天";
+    const rounded = Math.round(num);
+    return rounded === 1 ? "昨天" : `${rounded} 天前`;
+  }
+
   function openLibraryCleaner() {
     closeContextMenu();
     const mask = openModal(
@@ -2203,6 +3476,7 @@ window.Library = (() => {
          <div class="cleaner-toolbar">
            <div class="cleaner-filters" id="lcFilters" role="group" aria-label="筛选条件">
              <button class="seg active" type="button" data-filter="all">全部文稿</button>
+             <button class="seg" type="button" data-filter="older_7d">7 天前</button>
              <button class="seg" type="button" data-filter="older_30d">30 天前</button>
              <button class="seg" type="button" data-filter="older_90d">90 天前</button>
              <button class="seg" type="button" data-filter="with_video">含托管视频</button>
@@ -2213,9 +3487,12 @@ window.Library = (() => {
              <option value="size_desc">占用最大</option>
            </select>
          </div>
-         <div class="cleaner-tier">
-           <label for="lcTier">清理范围</label>
-           <select id="lcTier" class="ctrl">
+         <div class="cleaner-tier cleaner-tier-row">
+           <input id="lcSearch" class="ctrl cleaner-search" type="search" placeholder="搜索标题或标签…" aria-label="搜索待清理文稿" spellcheck="false">
+           <select id="lcTagSelect" class="ctrl cleaner-tag-select" aria-label="按标签筛选待清理文稿">
+             <option value="">全部标签</option>
+           </select>
+           <select id="lcTier" class="ctrl cleaner-tier-select" aria-label="清理范围">
              <option value="texts">仅删除文稿（保留视频与任务记录）</option>
              <option value="files">删除文稿和托管下载视频（保留任务记录）</option>
              <option value="all">删除文件并移除任务记录</option>
@@ -2226,6 +3503,7 @@ window.Library = (() => {
       `<div class="cleaner-foot">
          <div class="cleaner-foot-left">
            <button class="btn ghost small" id="lcSelectAll" type="button" disabled>全选当前</button>
+           <button class="btn ghost small" id="lcInvert" type="button" disabled>反选</button>
            <button class="btn ghost small" id="lcSelectNone" type="button" disabled>清空选择</button>
            <span class="cleaner-sel-info" id="lcSelInfo" role="status">已选 0 篇</span>
          </div>
@@ -2242,9 +3520,12 @@ window.Library = (() => {
     const cleanShellBtn = mask.querySelector("#lcCleanShellBtn");
     const filtersEl = mask.querySelector("#lcFilters");
     const sortEl = mask.querySelector("#lcSort");
+    const searchEl = mask.querySelector("#lcSearch");
+    const tagSelectEl = mask.querySelector("#lcTagSelect");
     const tierEl = mask.querySelector("#lcTier");
     const listEl = mask.querySelector("#lcList");
     const selAllBtn = mask.querySelector("#lcSelectAll");
+    const invertBtn = mask.querySelector("#lcInvert");
     const selNoneBtn = mask.querySelector("#lcSelectNone");
     const selInfo = mask.querySelector("#lcSelInfo");
     const delBtn = mask.querySelector("#lcDelete");
@@ -2252,11 +3533,35 @@ window.Library = (() => {
 
     let filterMode = "all";
     let sortBy = "oldest";
+    let modalTagFilter = state.tagFilter || "";
+    let searchQuery = "";
     let items = [];
+    let visibleItems = [];
     let recycleBin = true;
     const selected = new Set();
+    let lastCheckedIndex = -1;
     let busy = false;
     let loadSeq = 0;
+
+    // Populate tag dropdown from cached tag index + current docs
+    const populateCleanerTags = (sourceItems = []) => {
+      const set = new Set(state.batchTagIndex.map(x => x.tag));
+      for (const it of sourceItems) (it.tags || []).forEach(t => set.add(t));
+      if (modalTagFilter) set.add(modalTagFilter);
+      const prev = modalTagFilter;
+      tagSelectEl.replaceChildren(new Option("全部标签", ""));
+      for (const tag of set) if (tag) tagSelectEl.add(new Option(tag, tag));
+      tagSelectEl.value = prev;
+    };
+    populateCleanerTags();
+
+    function applySearchFilter() {
+      const q = searchQuery.trim().toLowerCase();
+      visibleItems = q
+        ? items.filter(it => (it.title || "").toLowerCase().includes(q)
+          || (it.tags || []).some(t => String(t).toLowerCase().includes(q)))
+        : items.slice();
+    }
 
     function syncSelection() {
       let bytes = 0;
@@ -2268,10 +3573,12 @@ window.Library = (() => {
           bytes += (Number(item.size_bytes) || 0) + (includeVideo ? (Number(item.video_size_bytes) || 0) : 0);
         }
       }
-      selAllBtn.disabled = busy || !items.length || count === items.length;
+      const visibleSelected = visibleItems.filter(it => selected.has(it.task_id)).length;
+      selAllBtn.disabled = busy || !visibleItems.length || visibleSelected === visibleItems.length;
+      invertBtn.disabled = busy || !visibleItems.length;
       selNoneBtn.disabled = busy || count === 0;
       delBtn.disabled = busy || count === 0;
-      sortEl.disabled = tierEl.disabled = busy;
+      sortEl.disabled = tierEl.disabled = tagSelectEl.disabled = searchEl.disabled = busy;
       cleanShellBtn.disabled = busy || shellBanner.hidden;
       const modeHint = recycleBin ? "（移入回收站）" : "（永久删除）";
       selInfo.textContent = count > 0
@@ -2280,28 +3587,46 @@ window.Library = (() => {
     }
 
     function renderList() {
+      applySearchFilter();
+      lastCheckedIndex = -1;
       listEl.replaceChildren();
-      if (!items.length) {
+      if (!visibleItems.length) {
         const empty = document.createElement("div");
         empty.className = "cleaner-empty";
-        empty.textContent = "当前筛选条件下没有匹配的文稿。";
+        empty.textContent = searchQuery.trim() ? "没有匹配该关键词的文稿。" : "当前筛选条件下没有匹配的文稿。";
         listEl.append(empty);
         syncSelection();
         return;
       }
       const frag = document.createDocumentFragment();
-      for (const item of items) {
+      visibleItems.forEach((item, idx) => {
         const row = document.createElement("label");
         row.className = "cleaner-row";
         row.setAttribute("role", "listitem");
         const cb = document.createElement("input");
         cb.type = "checkbox";
         cb.checked = selected.has(item.task_id);
-        cb.onchange = () => {
-          if (cb.checked) selected.add(item.task_id);
-          else selected.delete(item.task_id);
-          syncSelection();
-        };
+        cb.addEventListener("click", (e) => {
+          if (e.shiftKey && lastCheckedIndex >= 0 && lastCheckedIndex < visibleItems.length) {
+            const targetState = cb.checked;
+            const lo = Math.min(lastCheckedIndex, idx);
+            const hi = Math.max(lastCheckedIndex, idx);
+            const boxes = listEl.querySelectorAll('input[type="checkbox"]');
+            for (let i = lo; i <= hi; i++) {
+              const id = visibleItems[i].task_id;
+              if (targetState) selected.add(id);
+              else selected.delete(id);
+              if (boxes[i]) boxes[i].checked = targetState;
+            }
+            syncSelection();
+          } else {
+            if (cb.checked) selected.add(item.task_id);
+            else selected.delete(item.task_id);
+            syncSelection();
+          }
+          lastCheckedIndex = idx;
+          resetArm();
+        });
         const info = document.createElement("div");
         info.className = "cleaner-row-main";
         const title = document.createElement("div");
@@ -2318,7 +3643,7 @@ window.Library = (() => {
         }
         const detail = document.createElement("span");
         const tagPart = item.tags?.length ? ` · ${item.tags.slice(0, 3).join("/")}` : "";
-        detail.textContent = `${String(item.updated_at || "").slice(0, 10)} · ${item.age_days} 天前${tagPart}`;
+        detail.textContent = `${String(item.updated_at || "").slice(0, 10)} · ${formatAgeDays(item.age_days)}${tagPart}`;
         meta.append(detail);
         info.append(title, meta);
         const size = document.createElement("span");
@@ -2326,26 +3651,33 @@ window.Library = (() => {
         size.textContent = formatLibBytes(item.size_bytes);
         row.append(cb, info, size);
         frag.append(row);
-      }
+      });
       listEl.append(frag);
       syncSelection();
     }
 
-    async function load() {
+    async function load(preserveSelection = false) {
       const seq = ++loadSeq;
       summaryEl.textContent = "正在统计文稿与关联视频…";
+      const keptSelection = preserveSelection ? new Set(selected) : new Set();
       items = [];
+      visibleItems = [];
       selected.clear();
       shellBanner.hidden = true;
       listEl.replaceChildren();
       syncSelection();
       try {
-        const res = await AppApi.listCleanupCandidates("documents", filterMode, sortBy, state.tagFilter || "");
+        const res = await AppApi.listCleanupCandidates("documents", filterMode, sortBy, modalTagFilter);
         if (seq !== loadSeq || !mask.isConnected) return;
         if (!res?.ok) throw new Error(res?.error || "统计失败");
         items = Array.isArray(res.items) ? res.items : [];
+        if (preserveSelection && keptSelection.size) {
+          const present = new Set(items.map(it => it.task_id));
+          for (const id of keptSelection) if (present.has(id)) selected.add(id);
+        }
         recycleBin = res.delete_to_recycle_bin !== false;
-        summaryEl.textContent = `在库文稿共 ${res.all_count || 0} 篇（${formatLibBytes(res.total_bytes)}），当前筛选 ${items.length} 篇` + (state.tagFilter ? `（标签：${state.tagFilter}）` : "") + "。";
+        populateCleanerTags(items);
+        summaryEl.textContent = `在库文稿共 ${res.all_count || 0} 篇（${formatLibBytes(res.total_bytes)}），当前筛选 ${items.length} 篇` + (modalTagFilter ? `（标签：${modalTagFilter}）` : "") + "。";
         const shells = Number(res.empty_shell_count) || 0;
         shellBanner.hidden = shells <= 0;
         if (shells > 0) shellText.textContent = `${shells} 条任务缺少正文，仅清理记录，保留文件。`;
@@ -2361,16 +3693,25 @@ window.Library = (() => {
         if (busy) return;
         filterMode = btn.dataset.filter || "all";
         filtersEl.querySelectorAll("button").forEach(b => b.classList.toggle("active", b === btn));
-        selected.clear();
-        load();
+        load(false);
       };
     });
-    sortEl.onchange = () => { sortBy = sortEl.value; load(); };
-    tierEl.onchange = syncSelection;
+    sortEl.onchange = () => { sortBy = sortEl.value; load(true); };
+    tagSelectEl.onchange = () => { modalTagFilter = tagSelectEl.value; load(false); };
+    searchEl.oninput = () => { searchQuery = searchEl.value; renderList(); };
     selAllBtn.onclick = () => {
-      items.forEach(item => selected.add(item.task_id));
+      visibleItems.forEach(item => selected.add(item.task_id));
       listEl.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = true; });
       syncSelection();
+    };
+    invertBtn.onclick = () => {
+      const boxes = listEl.querySelectorAll('input[type="checkbox"]');
+      visibleItems.forEach((item, i) => {
+        if (selected.has(item.task_id)) { selected.delete(item.task_id); if (boxes[i]) boxes[i].checked = false; }
+        else { selected.add(item.task_id); if (boxes[i]) boxes[i].checked = true; }
+      });
+      syncSelection();
+      resetArm();
     };
     selNoneBtn.onclick = () => {
       selected.clear();
@@ -2385,7 +3726,7 @@ window.Library = (() => {
         if (!res?.ok) throw new Error(res?.error || "清理空壳记录失败");
         if (Array.isArray(res.tasks)) AppState.tasks = res.tasks;
         toast(res.removed > 0 ? `已清理 ${res.removed} 条空壳任务记录` : "没有可清理的空壳记录", "success");
-        await load();
+        await load(true);
       } catch (err) {
         toast(err?.message || "清理失败", "error");
       } finally {
@@ -2433,10 +3774,16 @@ window.Library = (() => {
           }
         }
         const removed = removedIds.length;
-        if (!allOk && !removed) throw new Error(lastError || "清理失败");
-        toast(allOk ? `已清理 ${removed} 篇文稿` : (lastError || `已清理 ${removed} 篇，部分失败`), allOk ? "success" : "error");
-        selected.clear();
+        const failed = ids.length - removed;
         const removedSet = new Set(removedIds.map(id => String(id).startsWith("job:") ? String(id) : `job:${id}`));
+        if (!allOk && !removed) throw new Error(lastError || "清理失败");
+        if (allOk && failed === 0) {
+          selected.clear();
+          toast(`已清理 ${removed} 篇文稿`, "success");
+        } else {
+          for (const rid of removedSet) selected.delete(rid);
+          toast(`已清理 ${removed} 篇，仍有 ${failed} 篇未能清理。${lastError || ""}`, "error");
+        }
         if (state.selectedId && removedSet.has(state.selectedId)) {
           state.activeDoc = null;
           state.selectedId = null;
@@ -2445,7 +3792,7 @@ window.Library = (() => {
         }
         await loadTagIndex();
         await loadDocs(false, true);
-        await load();
+        await load(!allOk || failed > 0);
       } catch (err) {
         toast(err?.message || "清理失败，请重试", "error");
       } finally {
@@ -2454,18 +3801,21 @@ window.Library = (() => {
         syncSelection();
       }
     };
-    listEl.addEventListener("change", resetArm);
     tierEl.addEventListener("change", resetArm);
     selAllBtn.addEventListener("click", resetArm);
     selNoneBtn.addEventListener("click", resetArm);
-    load();
+    load(false);
   }
 
-  function showBatchExportDialog() {
-    const visibleIds = (state.docs || []).map(d => d.task_id).filter(Boolean);
+  function showBatchExportDialog(explicitIds = null) {
+    const visibleIds = (Array.isArray(explicitIds) && explicitIds.length
+      ? explicitIds
+      : (state.docs || []).map(d => d.task_id)
+    ).filter(Boolean);
+    const isSelection = Array.isArray(explicitIds) && explicitIds.length > 0;
     if (!visibleIds.length) { toast("当前没有可导出的文稿", "error"); return; }
     const mask = openModal(
-      "批量导出文稿",
+      isSelection ? `导出已选文稿（${visibleIds.length} 篇）` : "批量导出文稿",
       `<div class="modal-field">
          <label for="batchExportFormat">导出格式</label>
          <select id="batchExportFormat" class="ctrl" style="width:100%">
@@ -2473,7 +3823,7 @@ window.Library = (() => {
            <option value="txt">纯文本（.txt，去除 Markdown 符号，适合直接粘贴）</option>
          </select>
        </div>
-       <p class="modal-note">将打包当前列表中的 ${visibleIds.length} 篇文稿（含已生成的精简稿）为一个 ZIP 压缩包。</p>`,
+       <p class="modal-note">将打包${isSelection ? "已选中的" : "当前列表中的"} ${visibleIds.length} 篇文稿（含已生成的精简稿）为一个 ZIP 压缩包。</p>`,
       `<button class="btn ghost" id="batchExportCancel" type="button">取消</button><button class="btn primary" id="batchExportConfirm" type="button">选择保存位置</button>`
     );
     mask.querySelector("#batchExportCancel").onclick = closeModal;
@@ -2496,6 +3846,7 @@ window.Library = (() => {
   }
 
   function beginEditing() {
+    if (state.tab === 'timeline') return;
     if (!state.readerReady || !state.selectedId || deleting.has(state.selectedId) || state.translationView !== 'off' || state.readerTruncated || state.comparing) return;
     saveReadingPosition();
     renderedReading = null;
@@ -2546,6 +3897,7 @@ window.Library = (() => {
         if (state.selectedId === id && state.tab === tab && !state.editing) document.getElementById('editReaderBtn')?.focus({preventScroll:true});
       }
       toast('修改已保存');
+      if (state.query && AppState.currentView === 'library') loadDocs(false, true);
     } finally {
       pendingSaves.delete(key);
       editor.readOnly = false;
@@ -2675,8 +4027,8 @@ window.Library = (() => {
     const title = heading.querySelector('.reader-doc-title');
     if (title.textContent !== doc.title) title.textContent = doc.title;
     const versionNote = document.getElementById('readerVersionNote');
-    versionNote.hidden = doc.has_raw === doc.has_final;
-    versionNote.textContent = I18n.t(doc.has_final ? '仅有整理稿' : '仅有原始转写');
+    versionNote.hidden = state.tab !== 'timeline' && (doc.has_raw === doc.has_final || doc.has_replay_timeline);
+    versionNote.textContent = I18n.t(state.tab === 'timeline' ? '字幕原句 · 只读' : doc.has_final ? '仅有整理稿' : '仅有原始转写');
     renderTagEditor();
     renderVerifyUi();
     renderTranslationStatus();
@@ -2688,6 +4040,8 @@ window.Library = (() => {
   }
 
   function replaceReaderContent(html, leadingNode = null) {
+    window.TranscriptReplay?.detach();
+    search.clear();
     const body = document.getElementById('readerBody');
     const heading = document.getElementById('readerHeading');
     while (heading.nextSibling) heading.nextSibling.remove();
@@ -2829,7 +4183,7 @@ window.Library = (() => {
     saveReadingPosition();
     reading.open = Boolean(document.getElementById('readerBody')?.clientHeight);
     writeReadingState();
-    savedContext = {tagFilter: state.tagFilter, sortOrder: state.sortOrder,
+    savedContext = {tagFilter: state.tagFilter, sortOrder: state.sortOrder, query:state.query,
       selectedId: state.selectedId, activeDoc: currentDoc(),
       listScroll: document.getElementById('docList')?.scrollTop || 0,
       reading: reading.open};
@@ -2839,7 +4193,11 @@ window.Library = (() => {
   async function render(context = savedContext) {
     if (state.editing && !context?.taskIds && document.querySelector('#readerBody .reader-editor')) { await refreshLight(); return; }
     if (context?.taskIds) state.editing = false;
+    window.TranscriptReplay?.detach();
     renderedReading = null; state.comparing = false;
+    clearTimeout(searchTimer); searchTimer = null;
+    search.clear(); searchCache = null;
+    state.query = context?.taskIds ? '' : (context?.query || '');
     if (context?.taskIds) {
       targetIds = context.taskIds; targetTab = context.tab || ''; state.tagFilter = '';
     } else if (context) {
@@ -2851,15 +4209,30 @@ window.Library = (() => {
       targetIds = null; targetTab = '';
     }
     state.readerReady = false;
-    buildLayout(); updateReaderActions();
+    state.selectMode = false;
+    state.selectedIds.clear();
+    state.selectAnchorId = null;
+    state.selectRangeBaseline = null;
+    state.selectRangeAnchor = null;
+    lastBatchPanelKey = '';
+    buildLayout(); updateReaderActions(); syncReaderWorkspaceVisibility();
     const actions = document.getElementById("viewActions");
     if (actions && !actions.querySelector("#openLibraryCleaner")) {
+      const selectBtn = document.createElement("button");
+      selectBtn.id = "toggleLibSelect"; selectBtn.type = "button"; selectBtn.className = "btn ghost small";
+      selectBtn.textContent = "多选编辑";
+      selectBtn.setAttribute("aria-pressed", "false");
+      selectBtn.title = "多选文稿批量编辑标签、AI 整理、导出或清理（也支持 Ctrl/Shift 点击）";
+      selectBtn.onclick = () => {
+        if (state.selectMode) exitSelectMode(true);
+        else discardBefore(() => enterSelectMode());
+      };
       const btn = document.createElement("button");
       btn.id = "openLibraryCleaner"; btn.type = "button"; btn.className = "btn ghost small";
       btn.textContent = "批量清理";
-      btn.title = "按时间或是否含本地视频批量清理文稿与空壳记录";
+      btn.title = "按时间、关键词或是否含本地视频批量清理文稿与空壳记录";
       btn.onclick = () => openLibraryCleaner();
-      actions.replaceChildren(btn);
+      actions.replaceChildren(selectBtn, btn);
     }
     if (context?.taskIds || context?.reading || (!context && reading.selectedId && reading.open !== false)) {
       document.querySelector('#page-library .lib').classList.add('reading');
@@ -2868,8 +4241,20 @@ window.Library = (() => {
       const host = document.getElementById('page-library');
       pageObserver = new MutationObserver(() => {
         if (!host.classList.contains('active')) {
+          window.TranscriptReplay?.detach();
           ++docsRequest; ++readerRequest;
+          clearTimeout(searchTimer); searchTimer = null;
+          search.clear(); searchCache = null;
           state.listLoading = false;
+          lastRecordedOpenId = null;
+          clearTimeout(batchAgentTimer); batchAgentTimer = null;
+          if (state.selectMode) {
+            state.selectMode = false;
+            state.selectedIds.clear();
+            state.selectAnchorId = null;
+            state.selectRangeBaseline = null;
+            state.selectRangeAnchor = null;
+          }
           closeContextMenu();
         }
       });

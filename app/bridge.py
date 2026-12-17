@@ -52,7 +52,7 @@ log = logging.getLogger(__name__)
 ACTIVE_STATUSES = {"queued", "running", "retryable", "received", "resolving", "awaiting_browser", "downloading", "imported", "transcribing"}
 TERMINAL_STATUSES = {"done", "failed", "cancelled"}
 
-APP_VERSION = "0.1.10"
+APP_VERSION = "0.1.12"
 RELEASE_CHANNEL = "formal"
 UPDATE_URL = "https://api.github.com/repos/Ansel-Poiesis/FoilPage/releases/latest"
 
@@ -434,6 +434,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         self._window = window_provider
         self._on_quit = on_quit
         self._local_api_provider = local_api_provider or (lambda: None)
+        self._api_enabled_at_start = controller.settings.get("local_api_enabled", True)
         self._native_theme_applier = native_theme_applier
         self._notifier = notifier
         self._beeper = beeper
@@ -510,6 +511,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         facade = {name: getattr(self, name) for name in AGENT_BRIDGE_METHODS
                 if callable(getattr(self, name, None))}
         facade["quit_app"] = self._agent_request_quit
+        # Setting history belongs to the local desktop, not the loopback API.
+        facade["get_resource_status"] = self._service_resource_status
         return facade
 
     def _agent_request_quit(self) -> dict:
@@ -2398,11 +2401,22 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         rows_out = []
         for task in rows:
             error = task.get("error")
-            if not error:
+            retry_stage = ""
+            readable_tab = ""
+            if not error and task.get("status") == "done":
                 for stage in ("body", "title"):
-                    if task.get(f"{stage}_status") == "skipped" and task.get(f"{stage}_error_code"):
-                        error = {"code": task[f"{stage}_error_code"], "message": task.get(f"{stage}_error", "AI 整理未完成"),
-                                 "retryable": True, "diagnostic": {"phase": stage, "transcript_preserved": True}}
+                    if (task.get(f"{stage}_status") in ("skipped", "failed")
+                            and (task.get(f"{stage}_error_code") or task.get(f"{stage}_enabled_snapshot"))):
+                        retry_stage = stage
+                        raw = task.get("raw_path")
+                        final = task.get("final_path")
+                        if raw and Path(raw).is_file():
+                            readable_tab = "raw"
+                        elif final and Path(final).is_file():
+                            readable_tab = "timeline" if self._subtitle_segments_path(task) else "final"
+                        error = {"code": task.get(f"{stage}_error_code") or f"{stage}_incomplete",
+                                 "message": task.get(f"{stage}_error") or "AI 整理未完成",
+                                 "retryable": True, "diagnostic": {"phase": stage, "transcript_preserved": bool(readable_tab)}}
                         break
             error_details = _safe_task_error_details(error)
             error_message = (
@@ -2422,6 +2436,11 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 "updated_at": str(task.get("updated_at") or "").replace("T", " "),
                 "error": str(error_message or ""),
                 "error_details": error_details,
+                "retry_stage": retry_stage,
+                "readable_tab": readable_tab,
+                "download_saved": task.get("download_saved"),
+                "can_keep_download": bool(task.get("can_keep_download")),
+                "local_asr_only": bool(task.get("local_asr_only")),
                 "final_path": task.get("final_path") or "",
                 "raw_path": task.get("raw_path") or "",
                 "source_path": task.get("source_path") or "",
@@ -2457,7 +2476,34 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             downs = _prefixed_ids(task_ids, "dl:")
             self.controller.cancel_jobs(trans)
             self.controller.cancel_download_tasks(downs)
+            coordinator = getattr(self._local_api(), "coordinator", None) if downs else None
+            if callable(getattr(coordinator, "release_cancelled_download", None)):
+                for download_id in downs:
+                    item = self.controller.downloads.get(download_id)
+                    if item and item.get("status") == "cancelled":
+                        coordinator.release_cancelled_download(download_id)
             return {"ok": True}
+
+    def resolve_failed_transcription(self, task_id: str, action: str) -> dict:
+        """Keep or retry the completed local download, without another transfer."""
+        import sqlite3
+        from engine.download_store import DownloadStoreError
+        from engine.media_store import MediaStoreError
+        if (not isinstance(task_id, str) or not task_id.startswith("job:")
+                or action not in ("keep", "retry")):
+            return {"ok": False, "error": "无效的任务操作"}
+        with self._lock:
+            if error := self._processing_entry_error():
+                return error
+            try:
+                selected = self.controller.resolve_failed_transcription(task_id[4:], retry=action == "retry")
+            except (ValueError, DownloadStoreError, MediaStoreError) as exc:
+                return {"ok": False, "error": str(exc)}
+            except (OSError, sqlite3.Error):
+                return {"ok": False, "error": "无法核对下载记录，请刷新后重试"}
+            if action == "retry":
+                self._notify_work_enqueued("transcription")
+            return {"ok": True, "task_id": selected}
 
     def requeue_tasks(self, task_ids: list[str]) -> dict:
         with self._lock:
@@ -2488,20 +2534,18 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             return {"ok": True, "created": result.created, "skipped": result.skipped}
 
     def retry_downloads(self, task_ids: list[str]) -> dict:
-        """重试失败的下载行。
+        """重试选中的下载。抖音视频交给配对扩展重新取址，保留原任务。"""
+        from app.download_coordinator import douyin_recovery_video
+        from engine.download_store import DownloadNotFoundError, DownloadStateError
 
-        - 非抖音平台：走本地重试（yt-dlp 重新解析，B 站/YouTube 可成）。
-        - 抖音失败行：签名/播放地址有时效且进程内直链已失，桌面端无法
-          自行恢复——返回 needs_page 让前端引导回视频页重新点击下载。
-          （此前检查器的「重试」对下载行误调转写接口，id 被静默丢弃，
-          点击无任何效果与提示。）
-        """
         with self._lock:
             if error := self._processing_entry_error():
                 return error
-            downs = _prefixed_ids(task_ids, "dl:")
+            downs = dict.fromkeys(_prefixed_ids(task_ids, "dl:"))
+            api = self._local_api()
             retried: list[str] = []
             needs_page: list[dict] = []
+            reason = ""
             skipped = 0
             for download_id in downs:
                 item = self.controller.downloads.get(download_id)
@@ -2512,6 +2556,21 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     skipped += 1
                     continue
                 if item.get("platform_hint") == "douyin":
+                    if item.get("status") == "failed" and douyin_recovery_video(item):
+                        if api is None:
+                            reason = "请先在设置中启用本地连接服务"
+                            skipped += 1
+                            continue
+                        try:
+                            api.request_douyin_recovery(download_id)
+                            retried.append(f"dl:{download_id}")
+                        except (DownloadStateError, DownloadNotFoundError) as exc:
+                            reason = str(exc)
+                            skipped += 1
+                        continue
+                    if item.get("status") not in ("failed", "cancelled"):
+                        skipped += 1
+                        continue
                     needs_page.append({
                         "task_id": f"dl:{download_id}",
                         "url": item.get("url", ""),
@@ -2524,7 +2583,6 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     skipped += 1
             if retried:
                 self._notify_work_enqueued("download")
-                api = self._local_api()
                 coordinator = getattr(api, "coordinator", None)
                 if coordinator is not None and callable(getattr(coordinator, "wake", None)):
                     coordinator.wake()
@@ -2532,6 +2590,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 "ok": True,
                 "retried": retried,
                 "needs_page": needs_page,
+                "error": reason,
                 "skipped": skipped,
             }
 
@@ -2575,10 +2634,36 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             return {"ok": False, "error": "未找到可用的浏览器"}
 
     def open_video_page(self, task_id: str) -> dict:
-        """在系统浏览器打开任务的视频页（仅 http/https，供失败行回页重下）。"""
+        """验证时使用配对的浏览器，其他任务仍由系统浏览器打开。"""
+        if isinstance(task_id, str) and task_id.startswith("job:"):
+            from app.local_api import _safe_failure_page_url
+            from engine.downloader import is_direct_media_url
+            import webbrowser
+
+            # Missing local file: resolve the original page on demand. Do not
+            # send a signed URL to the renderer or replay a retired download.
+            with self._lock:
+                linked = [row for row in self.controller.downloads.list(limit=None)
+                          if row.get("job_id") and row["job_id"] == task_id[4:]]
+            for row in linked:
+                try:
+                    page = _safe_failure_page_url(row.get("url"))
+                except ValueError:
+                    continue
+                if not is_direct_media_url(page):
+                    if webbrowser.open(page):
+                        return {"ok": True}
+                    return {"ok": False, "error": "无法打开视频页"}
+            return {"ok": False, "error": "该任务没有可打开的视频页地址"}
         bare = task_id[3:] if isinstance(task_id, str) and task_id.startswith("dl:") else task_id
         with self._lock:
             item = self.controller.downloads.get(bare) if bare else None
+        if (item and item.get("status") == "awaiting_browser"
+                and (item.get("error") or {}).get("code") == "douyin_recovery"):
+            api = self._local_api()
+            if api and api.open_douyin_recovery_page(bare):
+                return {"ok": True}
+            return {"ok": False, "error": "请先打开已配对的浏览器"}
         url = str((item or {}).get("url") or "")
         try:
             parsed = urllib.parse.urlparse(url)
@@ -2668,10 +2753,14 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             result["tasks"] = self._tasks()
             return result
 
-    def clean_failed_tasks(self) -> dict:
+    def clean_failed_tasks(self, task_ids: list[str] | None = None) -> dict:
         """仅清理失败和已取消的任务记录，保留文件。"""
         with self._lock:
-            result = self.controller.clean_failed_and_cancelled_tasks()
+            if task_ids is None:
+                result = self.controller.clean_failed_and_cancelled_tasks()
+            else:
+                scope = {key for key in task_ids if isinstance(key, str)} if isinstance(task_ids, list) else set()
+                result = self.controller.clean_failed_and_cancelled_tasks(scope)
             result["tasks"] = self._tasks()
             return result
 
@@ -2681,10 +2770,14 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             removed = self.controller.clean_empty_shell_jobs()
             return {"ok": True, "removed": removed, "tasks": self._tasks()}
 
-    def clear_completed(self) -> dict:
+    def clear_completed(self, task_ids: list[str] | None = None) -> dict:
         """清除完成：将已完成的转写任务从工作台归档，文本库结果保留。"""
         with self._lock:
-            cleared = self.controller.clear_completed()
+            if task_ids is None:
+                cleared = self.controller.clear_completed()
+            else:
+                ids = set(_prefixed_ids(task_ids, "job:")) if isinstance(task_ids, list) else set()
+                cleared = self.controller.clear_completed(ids)
             return {"ok": True, "removed": cleared}
 
     def set_category(self, task_ids: list[str], category: str) -> dict:
@@ -2910,10 +3003,31 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         for key in stale:
             self._doc_preview_cache.pop(key, None)
 
+    def search_documents(self, query: str, offset: int = 0, limit: int = 100) -> dict:
+        """Return excerpt-only search pages; join to the normal list by job ID."""
+        from app.document_search import MAX_QUERY, search_documents
+
+        if (type(query) is not str or len(query) > MAX_QUERY or type(offset) is not int or offset < 0
+                or type(limit) is not int or not 1 <= limit <= 200):
+            return {"ok": False, "message": "请检查搜索内容和分页参数"}
+        try:
+            rows = search_documents(self.controller, query, continuation=offset > 0)
+        except (OSError, ValueError, RuntimeError):
+            return {"ok": False, "message": "暂时无法搜索文本库，请稍后重试"}
+        keys = ("task_id", "metadata_match", "matches", "has_more_matches")
+        return {"ok": True, "total": len(rows), "offset": offset, "has_more": offset + limit < len(rows),
+                "items": [{key: row[key] for key in keys} for row in rows[offset:offset + limit]]}
+
     def get_documents(self, query: str = "", filter_name: str = "全部") -> list[dict]:
         from app.distill_service import normalize_distill_versions
+        from app.transcript_replay import timeline_path
         from app.ui.markdown_render import strip_markdown
 
+        q = (query or "").strip().lower()
+        hits = None
+        if q and isinstance(self.controller, AppController):
+            from app.document_search import search_documents
+            hits = {item["task_id"]: item for item in search_documents(self.controller, q)}
         with self._lock:
             tasks = [t for t in self._task_rows_including_archived() if t.get("kind") == "transcription"]
             tasks.sort(key=lambda t: (t.get("status") != "done", str(t.get("updated_at") or "")))
@@ -2923,9 +3037,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             out_root_is_dir = out_root.is_dir()
             out_root_str = str(out_root)
             dir_cache: dict[str, bool] = {}
-            q = (query or "").strip().lower()
             docs = []
             for task in tasks:
+                if hits is not None and "job:" + task["task_id"] not in hits:
+                    continue
                 final_stat = self._stat_regular_file(
                     task.get("final_path"), dir_cache=dir_cache, check_grandparent=True,
                 )
@@ -2951,7 +3066,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                         file_stats={"final_path": final_stat, "raw_path": raw_stat},
                         strip_md=strip_markdown,
                     )
-                    if q not in (title + preview + " ".join(tags)).lower():
+                    if hits is None and q not in (title + preview + " ".join(tags)).lower():
                         continue
                 else:
                     preview = self._document_preview(
@@ -2975,6 +3090,12 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 verify_score = raw_score if isinstance(raw_score, int) and not isinstance(raw_score, bool) else 0
                 raw_issues = manifest.get("verify_issues")
                 verify_issue_count = len(raw_issues) if isinstance(raw_issues, list) else 0
+                raw_open_count = manifest.get("open_count")
+                open_count = (
+                    raw_open_count
+                    if isinstance(raw_open_count, int) and not isinstance(raw_open_count, bool) and raw_open_count >= 0
+                    else 0
+                )
                 src_expanded = (
                     os.path.expanduser(source_path) if "~" in source_path else source_path
                 ) if source_path else ""
@@ -2994,6 +3115,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "updated_at": str(task.get("updated_at") or "").replace("T", " "),
                     "has_final": has_final,
                     "has_raw": has_raw,
+                    "has_replay_timeline": timeline_path(task, manifest, raw_out_dir) is not None,
                     "has_translation": self._translation_exists(manifest),
                     "translation_lang": str(manifest.get("translation_lang") or ""),
                     "translation_source_tab": str(manifest.get("translation_source_tab") or ""),
@@ -3009,6 +3131,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "verify_issue_count": verify_issue_count,
                     "verify_checked_at": str(manifest.get("verify_checked_at") or ""),
                     "asr_low_confidence": manifest.get("asr_low_confidence") is True,
+                    "open_count": open_count,
                     "source_path": source_path,
                     "source_available": source_available,
                     "tags": tags,
@@ -3029,6 +3152,42 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             except Exception as exc:  # noqa: BLE001 - bridge 返回结构化错误
                 return {"ok": False, "error": str(exc)}
             return {"ok": True, "tags": normalized}
+
+    def batch_update_tags(
+        self,
+        task_ids: list[str],
+        add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
+        replace_tags: list[str] | None = None,
+    ) -> dict:
+        """Batch add/remove/replace tags across up to 500 completed library documents."""
+        if not isinstance(task_ids, list) or not task_ids or len(task_ids) > 500:
+            return {"ok": False, "error": "请选择要编辑标签的文稿（单次最多 500 篇）"}
+        bare_ids: list[str] = []
+        for raw in task_ids:
+            if not isinstance(raw, str):
+                continue
+            cleaned = raw[4:] if raw.startswith("job:") else ("" if raw.startswith("dl:") else raw.strip())
+            if cleaned:
+                bare_ids.append(cleaned)
+        if not bare_ids:
+            return {"ok": False, "error": "请选择要编辑标签的文稿"}
+        with self._lock:
+            try:
+                updated_map, skipped = self.controller.batch_update_tags(
+                    bare_ids,
+                    add_tags=add_tags,
+                    remove_tags=remove_tags,
+                    replace_tags=replace_tags,
+                )
+            except Exception as exc:  # noqa: BLE001 - bridge 返回结构化错误
+                return {"ok": False, "error": str(exc)}
+            return {
+                "ok": True,
+                "updated": len(updated_map),
+                "skipped": len(skipped),
+                "tags_by_id": {f"job:{jid}": tags for jid, tags in updated_map.items()},
+            }
 
     def get_tag_index(self) -> list[dict]:
         """Return all distinct tags with occurrence counts for the library filter."""
@@ -3212,13 +3371,20 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             verify_score = raw_vscore if isinstance(raw_vscore, int) and not isinstance(raw_vscore, bool) else 0
             raw_vissues = manifest.get("verify_issues")
             verify_issues = list(raw_vissues) if isinstance(raw_vissues, list) else []
+            from engine.agent_client import has_doubt_section as _has_doubt_section
+            from app.transcript_replay import replay_info, timeline_path
+            timeline = self._subtitle_segments_path(task)
+            replay_timeline = timeline_path(task, manifest, self.controller.settings.get("output_dir")) if tab == "raw" else None
             return {
                 "ok": True,
                 "task_id": task_id,
                 "title": str(task.get("display_title") or path.stem),
                 "text": visible_text,
                 "path": str(path),
-                "has_subtitle_timeline": self._subtitle_segments_path(task) is not None,
+                "has_subtitle_timeline": timeline is not None,
+                "replay": replay_info(task, manifest, visible_text if tab == "raw" and not truncated else None,
+                                      replay_timeline) if tab == "raw" or verify_issues else None,
+                "has_doubt_section": _has_doubt_section(text) if tab == "final" else False,
                 "size": path.stat().st_size,
                 "tab": tab,
                 "truncated": truncated,
@@ -3253,6 +3419,19 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             self._invalidate_preview_cache(result.get("path"))
             return {"ok": True, **result}
 
+    def record_document_open(self, task_id: str) -> dict:
+        """Increment and persist the library open count for a completed document."""
+        with self._lock:
+            if error := self._restore_entry_error():
+                return error
+            bare_id = task_id[4:] if isinstance(task_id, str) and task_id.startswith("job:") else str(task_id or "").strip()
+            if not bare_id:
+                return {"ok": False, "error": "任务不存在"}
+            count = self.controller.queue.record_document_open(bare_id)
+            self._cached_manifests_token = None
+            self._cached_manifests_map = None
+            return {"ok": True, "task_id": f"job:{bare_id}", "open_count": count}
+
     @staticmethod
     def _subtitle_segments_path(task: dict) -> Path | None:
         raw_value = task.get("raw_path")
@@ -3263,6 +3442,61 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             return None
         segments_file = raw_path.with_name(raw_path.stem.removesuffix("_raw") + "_segments.json")
         return segments_file if segments_file.is_file() else None
+
+    def get_transcript_timeline(self, task_id: str) -> dict:
+        """Read original ASR cues independently of the editable Markdown output."""
+        from app.transcript_replay import load_transcript_timeline, replay_info, timeline_path
+        with self._lock, self.controller.media_action_lock:
+            blocked = self._restore_entry_error()
+            if blocked:
+                return blocked
+            job = (self.controller.queue.get_job(task_id[4:])
+                   if isinstance(task_id, str) and task_id.startswith("job:") else None)
+            if not job:
+                return {"ok": False, "code": "no_task", "error": "任务不存在"}
+            manifest = self._get_manifest_safe(job["id"])
+            path = timeline_path(job, manifest, self.controller.settings.get("output_dir") or "")
+            info = replay_info(job, manifest, None, None)
+            try:
+                text, cues = load_transcript_timeline(path, info["duration"])
+            except (OSError, ValueError):
+                return {"ok": False, "code": "no_timeline", "error": "缺少可用的转写时间轴"}
+            if info["code"] == "source_only":
+                info.update(code="ready", cues=cues, timeline=True)
+            return {"ok": True, "task_id": task_id, "tab": "timeline", "text": text,
+                    "title": job.get("source_title") or Path(job["source_path"]).stem,
+                    "revision": None, "readonly": True, "replay": info}
+
+    def get_transcript_clip(self, task_id: str, start: float, end: float) -> dict:
+        """Desktop-only clip from a registered source belonging to the given job."""
+        import subprocess
+        from app.transcript_replay import valid_interval
+        from engine.contracts import EngineError
+        if not isinstance(task_id, str) or not task_id.startswith("job:") or not valid_interval(start, end):
+            return {"ok": False, "code": "invalid_interval"}
+        try:
+            with self._lock, self.controller.media_action_lock:
+                blocked = self._restore_entry_error()
+                if blocked:
+                    return blocked
+                job = self.controller.queue.get_job(task_id[4:])
+                source = str((job or {}).get("source_path") or "")
+                if not source or not (job.get("raw_path") or job.get("final_path")):
+                    return {"ok": False, "code": "missing_source"}
+                media = next((row for row in self.controller.media.list_media(query=source)
+                              if os.path.normcase(row["source_path"]) == os.path.normcase(source)), None)
+                manifest = self._get_manifest_safe(task_id[4:])
+                if not media and (manifest.get("job_id") != job["id"]
+                                  or Path(manifest.get("source_path") or "") != Path(source)):
+                    return {"ok": False, "code": "missing_source"}
+                preview = self._preview_server()
+            # Never hold the main bridge or library lock while decoding.
+            return preview.transcript_clip(media["id"] if media else "", manifest.get("source_sha256", ""),
+                                           start, end, registered_source=Path(source))
+        except FileNotFoundError:
+            return {"ok": False, "code": "missing_source"}
+        except (OSError, ValueError, EngineError, subprocess.SubprocessError):
+            return {"ok": False, "code": "unplayable"}
 
     def export_subtitles(self, task_id: str, fmt: str, dest_path: str) -> dict:
         """把任务的转写时间轴导出为 SRT/VTT 字幕文件。
@@ -3456,7 +3690,9 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         if (type(changes) is not dict or not changes or len(changes) > 100 or
                 type(expected_revision) is not str or not re.fullmatch(r"[a-f0-9]{64}", expected_revision)):
             return {"ok": False, "code": "invalid_request", "error": "请提供设置变更及当前 revision"}
-        with self._lock, self.controller._settings_lock:
+        # Match AppController.save_settings: pinning an extension origin takes
+        # the media lock before the settings lock, without acquiring the bridge.
+        with self._lock, self.controller.media_action_lock, self.controller._settings_lock:
             if any(type(key) is not str or key not in self._agent_editable_settings() for key in changes):
                 return {"ok": False, "code": "protected_setting", "error": "该设置由账户、许可证或连接服务管理"}
             if not hmac.compare_digest(expected_revision, self._agent_settings_snapshot()["revision"]):
@@ -3468,7 +3704,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 # secret to a new endpoint. Explicit replacement stays possible.
                 changes["agent_api_key"] = ""
             try:
-                result = self.save_settings(changes)
+                result = self._save_settings(changes, source="agent")
             except (SettingsError, TypeError, ValueError):
                 return {"ok": False, "code": "invalid_setting", "error": "设置值无效，请按设置文档修改"}
             if result.get("ok") is False:
@@ -3476,6 +3712,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             return self._agent_settings_snapshot()
 
     def save_settings(self, changes: dict) -> dict:
+        return self._save_settings(changes, source="ui")
+
+    def _save_settings(self, changes: dict, *, source: str) -> dict:
+        from engine.resource_settings import RESOURCE_FIELDS
         with self._lock:
             if changes and "whisper_model" in changes:
                 from engine.model_manager import MODELS
@@ -3515,7 +3755,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 ):
                     changes = {**changes, "agent_api_key": ""}
                     agent_key_cleared = True
-            self.controller.save_settings(changes or {})
+            if changes and any(field in changes for field in RESOURCE_FIELDS):
+                self.controller.save_settings(changes, source=source)
+            else:
+                self.controller.save_settings(changes or {})
             if clear_account:
                 self._clear_account()
             elif changes and "subscription_license_public_key" in changes:
@@ -4071,13 +4314,41 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         return state
 
     # ------------------------------------------------------- resource curb
-    def get_resource_status(self) -> dict:
-        """Return current local-service and idle/timed resource curb status."""
+    def _service_resource_status(self) -> dict:
         with self._lock:
             guard = getattr(self, "_resource_guard", None)
-            if guard is not None:
-                return {"ok": True, **guard.status()}
-            return {"ok": True, **self._fallback_resource_status()}
+            status = guard.status() if guard is not None else self._fallback_resource_status()
+            api = self._local_api()
+            if not self.controller.settings.get("local_api_enabled", True):
+                # A saved switch does not close an existing listener.
+                running = getattr(api, "running", status.get("local_api_running", False))
+                state = "pending_disable" if running and not status.get("local_api_idle_suspended") else "disabled"
+            elif status.get("local_api_idle_suspended"):
+                state = "suspended"
+            elif api is None and not getattr(self, "_api_enabled_at_start", True):
+                # A live desktop guard starts the server on its next tick.
+                state = "starting" if guard is not None else "pending_enable"
+            else:
+                fallback = "online" if status.get("local_api_running") else "stopped"
+                state = getattr(api, "watchdog_status", fallback)
+            result = {"ok": True, **status, "local_api_status": state}
+            if sys.platform == "win32" and getattr(sys, "frozen", False):
+                from app.startup import startup_enabled
+
+                try:
+                    result["startup_registered"] = startup_enabled()
+                except OSError:
+                    # A registry access error is not evidence of a missing entry.
+                    result["startup_registered"] = None
+            return result
+
+    def get_resource_status(self, include_history: bool = True) -> dict:
+        """Return the local service status and desktop-only setting history."""
+        status = self._service_resource_status()
+        if not include_history:
+            return status
+        history = getattr(self.settings_store, "resource_history", None)
+        return {**status, "settings_history": history.entries() if history is not None else []}
 
     def curb_resources_now(self, mode: str = "") -> dict:
         """Immediately curb local services & memory, or defer until active work finishes."""
@@ -4145,27 +4416,34 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         return api if api is not None else None
 
     def download_from_url(self, url: str, title: str = "", transcribe: bool = True, quality: str = "") -> dict:
-        """Submit an external video URL (bilibili / YouTube / douyin share link)
-        to the local yt-dlp download rail. Requires the local API to be running,
-        which also powers the browser extension.
-
-        Unlike the extension's browser handoff (Chrome downloads), this path
-        downloads inside the desktop worker, so it works for any supported
-        host — bilibili included — without reading any browser cookies.
-        """
+        """Persist one desktop request before attempting a network handoff."""
         if error := self._processing_entry_error():
             return error
-        guard = getattr(self, "_resource_guard", None)
-        if guard is not None and getattr(guard, "local_api_idle_suspended", False):
-            guard.on_work_enqueued(kind="download")
         api = self._local_api()
-        if api is None or not api.running:
+        if not self.controller.settings.get("local_api_enabled", True):
+            return {"ok": False, "code": "service_disabled", "error": "请先在设置中启用本地连接服务"}
+        if api is None:
             return {"ok": False, "error": "本地下载服务尚未启动，请到「设置 → Agent 控制」开启本地服务，或重启 FoilPage 后重试"}
-        from engine.downloader import DownloadAdapterError, detect_platform, is_direct_media_url
+        from engine.downloader import DownloadAdapterError, detect_platform, is_direct_media_url, validate_supported_url
+        from app.local_api import _safe_failure_page_url
         source_url = _extract_pasted_url(url)
         try:
             selected_quality = str(quality or "").strip()
-            if detect_platform(source_url) == "douyin" and not is_direct_media_url(source_url):
+            platform = detect_platform(source_url)
+            direct = is_direct_media_url(source_url)
+            parsed = urllib.parse.urlsplit(source_url)
+            if direct and (parsed.query or parsed.fragment):
+                raise DownloadAdapterError("temporary_media_url", "请粘贴视频页链接，临时媒体地址不能保存")
+            if not direct and platform != "unknown":
+                normalized = validate_supported_url(source_url)
+                source_url = _safe_failure_page_url(urllib.parse.urlsplit(normalized)._replace(scheme="https").geturl())
+                if platform == "douyin" and not re.search(r"/(?:video|note)/\d+", parsed.path):
+                    modal_id = urllib.parse.parse_qs(parsed.query).get("modal_id", [""])[0]
+                    if re.fullmatch(r"[0-9]{10,24}", modal_id):
+                        source_url = f"https://www.douyin.com/video/{modal_id}"
+            elif platform == "unknown" and (parsed.query or parsed.fragment):
+                raise DownloadAdapterError("temporary_media_url", "请粘贴视频页链接，临时媒体地址不能保存")
+            if platform == "douyin" and not direct:
                 # The desktop WebView cannot read browser cookies. Ask the
                 # paired extension over its authenticated local socket so it
                 # reads a Douyin-only cookie set only for this click.
@@ -4175,9 +4453,12 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 }
                 if selected_quality:
                     douyin_kwargs["quality"] = selected_quality
-                item = api.submit_douyin_link_from_desktop(source_url, **douyin_kwargs)
+                submit = getattr(api, "queue_douyin_link_from_desktop", None) or api.submit_douyin_link_from_desktop
+                item = submit(source_url, **douyin_kwargs)
             else:
                 dl_options: dict = {"transcribe_after_download": bool(transcribe)}
+                if not api.running:
+                    dl_options["client_request_id"] = secrets.token_hex(16)
                 if selected_quality:
                     dl_options["quality"] = selected_quality
                 item = api.coordinator.submit(
@@ -4186,7 +4467,12 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     options=dl_options,
                     mode="local",
                 )
-            self._notify_work_enqueued("transcription" if transcribe else "download")
+            # Import will enqueue ASR when the media is actually available.
+            self._notify_work_enqueued("download")
+            waiting = (item.get("error") or {}).get("code") == "desktop_pending"
+            if waiting or (not api.running and item.get("status") == "received"):
+                return {"ok": True, "job": item, "task_id": f"dl:{item['id']}",
+                        "queued_for": "extension" if api.running else "service"}
             return {"ok": True, "job": item}
         except (DownloadAdapterError, ValueError) as exc:
             result = {
@@ -4220,9 +4506,9 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         api = self._local_api()
         if api is None:
             return {"ok": False, "error": "本地 API 未启用，请在设置中开启"}
-        if not api.running:
+        seconds = api.begin_pairing() if api.running else 0
+        if not seconds:
             return {"ok": False, "error": "本地 API 未运行，请在 设置 → 高级 中启用本地 API"}
-        seconds = api.begin_pairing()
         return {
             "ok": True,
             "seconds": seconds,

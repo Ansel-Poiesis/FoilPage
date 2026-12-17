@@ -160,6 +160,10 @@ class Worker:
         body_override = job.get("body_enabled_override")
         if isinstance(body_override, bool):
             agent_settings["agent_enabled"] = body_override
+            if not body_override:
+                # An explicit transcript-only run must not start a billable
+                # title request even when the global title switch is enabled.
+                agent_settings["title_optimization_enabled"] = False
         # 2026-11-02：重新转写可按单任务覆盖整理力度（空=沿用全局设置）。
         level_override = str(job.get("agent_level_override") or "").strip()
         if level_override:
@@ -321,6 +325,7 @@ class Worker:
             if (
                 agent_settings.get("delete_source_after_translation")
                 and manifest.get("agent_status") == "done"
+                and manifest.get("body_status") == "done"
             ):
                 self._delete_downloaded_source(job["source_path"], agent_settings)
             print(f"[worker] 完成 {job['id']}", flush=True)
@@ -378,25 +383,51 @@ class Worker:
     @staticmethod
     def _delete_downloaded_source(source_path: str, settings: Mapping[str, object]) -> None:
         """Remove only a completed browser download; never delete imported media."""
+        import sqlite3
+        from contextlib import closing
+        from engine.media_store import MediaStore, MediaStoreError, media_file_matches_record
+
+        database_path = str(settings.get("database_path") or "")
+        if not database_path or not settings.get("download_dir"):
+            return
         try:
-            source = Path(source_path).resolve(strict=True)
-            download_dir = Path(str(settings.get("download_dir") or "")).expanduser().resolve(strict=True)
-            source.relative_to(download_dir)
-        except (OSError, ValueError):
+            candidate = Path(source_path)
+            source = candidate.resolve(strict=True)
+            if candidate.is_symlink() or source != candidate.absolute():
+                return
+            source.relative_to(Path(str(settings["download_dir"])).expanduser().resolve(strict=True))
+            # A local import inside the download folder is not a managed download.
+            uri = Path(database_path).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=2)) as db:
+                db.row_factory = sqlite3.Row
+                record = db.execute(
+                    """SELECT m.*,d.options FROM download_jobs d JOIN media m ON m.id=d.media_id
+                       WHERE d.downloaded_path=? AND m.source_path=? LIMIT 1""",
+                    (source_path, source_path),
+                ).fetchone()
+            if not record:
+                return
+            options = json.loads(record["options"])
+            expected = options.get("download_content_sha256") or record["original_content_sha256"]
+            if not expected or expected != record["content_sha256"]:
+                return
+            # Omit modified_ns to require an actual hash even for large files.
+            before = source.stat()
+            if not media_file_matches_record(source, {"content_sha256": expected, "size_bytes": record["size_bytes"]}):
+                return
+            after = source.stat()
+            if (before.st_ino != after.st_ino or before.st_mtime_ns != after.st_mtime_ns
+                    or before.st_size != after.st_size or candidate.resolve(strict=True) != source or candidate.is_symlink()):
+                return
+        except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
             return
         try:
             source.unlink()
             # Preserve library provenance while accurately reflecting removal.
-            from engine.media_store import MediaStore
-            database_path = str(settings.get("database_path") or "")
-            if database_path:
-                media = MediaStore(database_path)
-                try:
-                    media.refresh_missing()
-                finally:
-                    media.close()
+            with closing(MediaStore(database_path)) as media:
+                media.refresh_missing()
             print(f"[worker] 已删除已转译下载源文件: {source.name}", flush=True)
-        except OSError as exc:
+        except (OSError, sqlite3.Error, MediaStoreError) as exc:
             # Output is durable; cleanup must not turn successful work into failure.
             print(f"[worker] 删除下载源文件失败: {source.name}: {exc}", flush=True)
 
@@ -405,37 +436,40 @@ class Worker:
         """转写成功后清理任务目录中的过程文件（原始稿等），保留最终稿、
         manifest 与字幕时间轴（*_segments.json 是资产，供 SRT/VTT 导出）。
 
-        引擎提取的中间音频在 run_engine 内部已随临时目录清理；这里兜底删除
-        任务输出目录中除 final_path、*_manifest.json、*_segments.json 之外的文件，
-        失败不阻断。
+        仅清理任务自己的原始稿、副本与中间 WAV，失败不阻断。
         """
         raw_value = manifest.get("raw_path")
         final_value = manifest.get("final_path")
         if not raw_value:
             return
         try:
-            job_dir = Path(str(raw_value)).expanduser().resolve().parent
+            raw = Path(str(raw_value)).expanduser()
+            if raw.is_symlink() or not final_value or Path(str(final_value)).expanduser().is_symlink():
+                return
+            job_dir = raw.resolve().parent
             final = Path(str(final_value)).expanduser().resolve() if final_value else None
         except OSError:
             return
-        if not job_dir.is_dir():
+        if not job_dir.is_dir() or not final or not final.is_file():
             return
         try:
+            if manifest.get("job_id") and job_dir.name != manifest["job_id"]:
+                return
+            if final.parent != job_dir or not final.read_text(encoding="utf-8-sig").strip():
+                return
+            original = Path(str(manifest["source_path"])).resolve() if manifest.get("source_path") else None
+            generated = {raw.name, raw.stem.removesuffix("_raw") + raw.suffix}
             for candidate in job_dir.iterdir():
-                if not candidate.is_file():
+                if candidate.name not in generated and candidate.suffix.lower() != ".wav":
                     continue
-                if (
-                    candidate == final
-                    or candidate.name.endswith("_manifest.json")
-                    or candidate.name.endswith("_segments.json")
-                ):
+                if candidate == final or candidate == original or candidate.is_symlink() or not candidate.is_file():
                     continue
                 try:
                     candidate.unlink(missing_ok=True)
                     print(f"[worker] 已删除过程文件: {candidate.name}", flush=True)
                 except OSError:
                     continue
-        except OSError:
+        except (OSError, UnicodeError):
             return
     def step(self) -> bool:
         """领取并处理一条作业；队列空返回 False。"""

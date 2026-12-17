@@ -7,6 +7,7 @@ import inspect
 import logging
 import re
 import hashlib
+import secrets
 import shutil
 import tempfile
 import threading
@@ -118,7 +119,7 @@ def _both_channels_blocked(current: dict, error: dict) -> bool:
 
 def matching_submission_receipt(
     receipt: DownloadJob, url: str, transcribe: bool, *, accepted_transcribe: bool,
-    allow_any_url: bool = False, request_options: dict | None = None,
+    accepted_variant: str, allow_any_url: bool = False, request_options: dict | None = None,
 ) -> DownloadJob:
     """A receipt can replay its accepted request, never change its identity."""
     if not isinstance(transcribe, bool):
@@ -127,8 +128,8 @@ def matching_submission_receipt(
     explicit = request_options or {}
     # Replaying a click that followed the default must survive settings changes.
     explicit_variant = explicit.get("audio_only") or explicit.get("quality") not in (None, "", "default")
-    if (receipt["url"] != normalized or accepted_transcribe != transcribe
-            or (explicit_variant and download_variant(receipt["options"]) != download_variant(explicit))):
+    if (normalized not in (receipt["url"], receipt["options"].get("desktop_page")) or accepted_transcribe != transcribe
+            or (explicit_variant and accepted_variant != download_variant(explicit))):
         raise DownloadAdapterError("invalid_client_request_id", "提交凭据与原任务不一致")
     return receipt
 
@@ -138,6 +139,47 @@ _DEDUP_ACTIVE_STATUSES = frozenset({
     "received", "resolving", "downloading", "awaiting_browser",
     "imported", "queued", "transcribing",
 })
+
+
+def douyin_recovery_video(item: dict) -> str:
+    """Only revisit a concrete Douyin video, never a gallery, CDN or arbitrary URL."""
+    if (item.get("platform_hint") != "douyin" or item.get("downloaded_path")
+            or item.get("media_id") or item.get("job_id") or (item.get("options") or {}).get("gallery_images")):
+        return ""
+    match = re.fullmatch(
+        r"https?://(?:[\w-]+\.)*douyin\.com/(?:share/)?video/([0-9]{10,24})/?(?:[?#].*)?",
+        str(item.get("url") or ""), re.ASCII | re.IGNORECASE,
+    )
+    return match.group(1) if match else ""
+
+
+def _fresh_local_candidates(candidates: object, rejected: set[str]) -> list[str]:
+    if not isinstance(candidates, list) or not 1 <= len(candidates) <= 8:
+        raise DownloadAdapterError("invalid_media_url", "需要 1 到 8 条新的媒体地址")
+    fresh = []
+    for url in candidates:
+        if (not isinstance(url, str) or len(url) > 4096 or url != url.strip()
+                or is_play_endpoint_url(url) or not (is_browser_download_url(url) or is_hls_media_url(url))):
+            raise DownloadAdapterError("invalid_media_url", "新的媒体地址无效")
+        if url not in fresh and hashlib.sha256(url.encode("utf-8")).hexdigest() not in rejected:
+            fresh.append(url)
+    if not fresh:
+        raise DownloadAdapterError("invalid_media_url", "媒体地址已经尝试过")
+    return fresh
+
+
+def _recovery_error(stage: str, remaining: int = 2) -> dict:
+    # Rotation invalidates late callbacks from a previous retry, including
+    # responses queued in a browser that was asleep during cancellation.
+    return {"code": "douyin_recovery", "message": "", "retryable": False,
+            "diagnostic": {"recovery_stage": stage, "recovery_id": secrets.token_hex(12),
+                           "recovery_remaining": remaining}}
+
+
+def _local_recovery_owns_transfer(item: dict) -> bool:
+    return ((item.get("error") or {}).get("code") == "douyin_recovery"
+            and item["status"] in ("received", "resolving", "downloading"))
+
 
 _CHROME_DOWNLOAD_ERRORS = {
     "FILE_FAILED", "FILE_ACCESS_DENIED", "FILE_NO_SPACE", "FILE_NAME_TOO_LONG",
@@ -222,6 +264,7 @@ class DownloadCoordinator:
         self._stale_sweep_at = 0.0
         self._standby = False
         self._submission_lock = threading.RLock()
+        self.dispatch_desktop_link: Callable[[], None] | None = None
         self._session_lock = threading.RLock()
         # Browser credentials are deliberately process-memory only. They are
         # never added to DownloadJob, SQLite, settings, or diagnostics.
@@ -239,6 +282,11 @@ class DownloadCoordinator:
         enabled = getattr(client_config, "covers_enabled", None)
         return callable(enabled) and bool(enabled())
 
+    @property
+    def worker_exited_unexpectedly(self) -> bool:
+        thread = self._thread
+        return thread is not None and not thread.is_alive() and not self._stop.is_set()
+
     def start(self) -> None:
         with self._lifecycle_lock:
             if self._thread and self._thread.is_alive():
@@ -251,7 +299,10 @@ class DownloadCoordinator:
             # A process restart loses only ephemeral URLs and credentials. Keep the
             # durable task and resume public-page resolution or its browser handoff.
             for item in self.store.list(("resolving", "downloading"), limit=500):
-                self.store.transition(item["id"], "received", progress=0.0)
+                if item.get("cancel_requested"):
+                    self.store.transition(item["id"], "cancelled", cancel_requested=False)
+                else:
+                    self.store.transition(item["id"], "received", progress=0.0)
             self._stop.clear()
             self._thread = threading.Thread(
                 target=self._worker_main, name="browser-download-worker", daemon=True,
@@ -292,6 +343,9 @@ class DownloadCoordinator:
             except DownloadReceiptError as exc:
                 self._erase_session(session)
                 raise DownloadAdapterError(exc.code, str(exc)) from exc
+            except Exception:
+                self._erase_session(session)
+                raise
 
     def submit(
         self,
@@ -305,20 +359,17 @@ class DownloadCoordinator:
         mode: str = "local",
         cover_url: str = "",
         gallery_images: list[list[str]] | None = None,
+        desktop_pending: bool = False,
+        desktop_task_id: str = "",
+        desktop_attempt: int = 0,
     ) -> DownloadJob:
         normalized = validate_supported_url(
             url,
             allow_any_url=bool(self.controller.settings.get("allow_any_url", False)),
         )
         platform = detect_platform(normalized)
-        transient_session: tuple[dict[str, object], ...] = ()
-        if session_cookies is not None:
-            if platform != "douyin":
-                raise DownloadAdapterError(
-                    "invalid_browser_session",
-                    "浏览器授权仅支持当前抖音下载任务。",
-                )
-            transient_session = sanitize_douyin_session_cookies(session_cookies)
+        if session_cookies is not None and platform != "douyin":
+            raise DownloadAdapterError("invalid_browser_session", "浏览器授权仅支持当前抖音下载任务。")
         if options is not None and not isinstance(options, dict):
             raise DownloadAdapterError("invalid_options", "下载选项必须是对象")
         merged: DownloadOptions = dict(DEFAULT_DOWNLOAD_OPTIONS)
@@ -350,6 +401,10 @@ class DownloadCoordinator:
             merged["transcribe_after_download"] = False
             merged["browser_fallback"] = False
         self._validate_options(merged)
+        if desktop_pending:
+            if platform != "douyin" or mode != "local" or not merged.get("client_request_id"):
+                raise DownloadAdapterError("invalid_request", "桌面链接提交无效")
+            merged["desktop_page"] = normalized
         # Server-owned snapshot: changing the folder affects new submissions,
         # while an already queued transfer keeps its original destination.
         merged["managed_download_root"] = str(Path(self.controller.settings["download_dir"]).expanduser().resolve())
@@ -388,7 +443,33 @@ class DownloadCoordinator:
             media_hints.insert(0, media_hint)
         elif media_hints and not media_hint:
             media_hint = media_hints[0]
+        transient_session = sanitize_douyin_session_cookies(session_cookies) if session_cookies is not None else ()
         with self._submission(transient_session):
+            if desktop_task_id:
+                current = self.store.get(desktop_task_id)
+                if (not current or current["url"] != normalized or current["status"] != "awaiting_browser"
+                        or (current.get("error") or {}).get("code") != "desktop_pending"
+                        or current["error"]["diagnostic"]["dispatch_attempts"] != desktop_attempt
+                        or self._stop.is_set()
+                        or current.get("cancel_requested") or current["platform_hint"] != "douyin"):
+                    self._erase_session(transient_session)
+                    if current:
+                        return current
+                    raise DownloadNotFoundError(desktop_task_id)
+                if not transient_session and not media_hints:
+                    raise DownloadAdapterError("authorization_required", "扩展未提供可用的视频地址或授权")
+                # The immutable request already owns a destination and quality.
+                # Preserve any transcription upgrade made while the browser slept.
+                restored = {**current["options"], "referer": normalized, "user_agent": merged.get("user_agent", "")}
+                item = self.store.transition(desktop_task_id, "received", expected_status="awaiting_browser",
+                                             options=restored, error=None)
+                with self._session_lock:
+                    if transient_session:
+                        self._transient_sessions[desktop_task_id] = transient_session
+                    if media_hints:
+                        self._transient_media_hints[desktop_task_id] = tuple(media_hints)
+                self._wake.set()
+                return item
             request_id = merged.get("client_request_id", "")
             if request_id and self.store.client_request_cancelled(request_id):
                 self._erase_session(transient_session)
@@ -397,6 +478,7 @@ class DownloadCoordinator:
             if receipt is not None:
                 matching_submission_receipt(receipt, normalized, bool(merged.get("transcribe_after_download")),
                     accepted_transcribe=self.store.accepted_transcription_intent(request_id, receipt),
+                    accepted_variant=self.store.accepted_variant(request_id, receipt),
                     request_options=incoming,
                     allow_any_url=bool(self.controller.settings.get("allow_any_url", False)))
                 self._erase_session(transient_session)
@@ -409,15 +491,15 @@ class DownloadCoordinator:
                     return True
                 # A full video download satisfies an audio-only transcription request;
                 # never let an audio-only record replace a video download request.
-                return transcribe and variant == "audio-only" and existing_variant != "audio-only"
+                return transcribe and variant == "audio-only" and existing_variant not in ("audio-only", "gallery")
 
             existing = next((row for row in self.store.list(_DEDUP_ACTIVE_STATUSES, url=normalized, limit=None)
                              if _variant_satisfies(download_variant(row["options"]))), None)
             if existing:
                 if transcribe and not existing["options"].get("transcribe_after_download"):
-                    existing = self.store.promote_transcription(existing["id"], request_id=request_id)
+                    existing = self.store.promote_transcription(existing["id"], request_id=request_id, variant=variant)
                 else:
-                    self.store.remember_client_request(request_id, existing["id"], transcribe)
+                    self.store.remember_client_request(request_id, existing["id"], transcribe, variant)
                 self._erase_session(transient_session)
                 return existing
             if transcribe:
@@ -432,7 +514,7 @@ class DownloadCoordinator:
                     linked = queued.created[0] if queued.created else self._active_job_for_media(existing["media_id"])
                     if not linked:
                         continue
-                    self.store.promote_transcription(existing["id"], request_id=request_id)
+                    self.store.promote_transcription(existing["id"], request_id=request_id, variant=variant)
                     promoted = self.store.transition(existing["id"], "queued", job_id=linked)
                     self._erase_session(transient_session)
                     self._wake.set()
@@ -503,7 +585,8 @@ class DownloadCoordinator:
         # was exhausted, and its late completion resurrects this task (1.3.10).
         if download_id:
             existing = self.store.get(download_id)
-            if existing and (existing.get("downloaded_path") or existing["status"] in {"done", "cancelled"}):
+            if existing and (existing.get("downloaded_path") or existing["status"] in {"done", "cancelled"}
+                             or _local_recovery_owns_transfer(existing)):
                 return {"media_id": existing.get("media_id"), "job_id": existing.get("job_id"), "path": existing.get("downloaded_path")}
         if validate_media:
             try:
@@ -517,7 +600,8 @@ class DownloadCoordinator:
                 # blaming the CDN and starting another network download.
                 with self.controller.media_action_lock:
                     current = self.store.get(download_id) if download_id else None
-                    if current and current["status"] == "awaiting_browser" and not current.get("downloaded_path"):
+                    if (current and current["status"] == "awaiting_browser" and not current.get("downloaded_path")
+                            and (current.get("error") or {}).get("code") != "douyin_recovery"):
                         self.store.transition(download_id, "awaiting_browser", error={
                             "code": exc.code, "message": exc.message, "retryable": True,
                             "diagnostic": {"channel": "local_api", "phase": "browser_import"},
@@ -548,7 +632,8 @@ class DownloadCoordinator:
         )
         with self.controller.media_action_lock:
             current = self.store.get(download_id) if download_id else None
-            if current and (current.get("downloaded_path") or current["status"] in {"done", "cancelled"}):
+            if current and (current.get("downloaded_path") or current["status"] in {"done", "cancelled"}
+                            or _local_recovery_owns_transfer(current)):
                 return {"media_id": current.get("media_id"), "job_id": current.get("job_id"), "path": current.get("downloaded_path")}
             # A later click can promote this same download to ASR while Chrome
             # is transferring it. The durable intent wins over old bridge data.
@@ -624,14 +709,18 @@ class DownloadCoordinator:
             return self.cancel(item["id"]) if item else None
 
     def cancel(self, download_id: str) -> DownloadJob:
-        item = self.store.get(download_id)
-        if item and item.get("job_id"):
-            self.controller.cancel_jobs([item["job_id"]])
-        updated = self.store.request_cancel(download_id)
-        if updated["status"] == "cancelled":
-            self._discard_transient_session(download_id)
-            self._discard_transient_media_hint(download_id)
-        return updated
+        with self.controller.media_action_lock:
+            item = self.store.get(download_id)
+            if item and item.get("job_id"):
+                self.controller.cancel_jobs([item["job_id"]])
+            updated = self.store.request_cancel(download_id)
+            if updated["status"] == "cancelled":
+                self.release_cancelled_download(download_id)
+            return updated
+
+    def release_cancelled_download(self, download_id: str) -> None:
+        self._discard_transient_session(download_id)
+        self._discard_transient_media_hint(download_id)
 
     def record_browser_download_failure(
         self,
@@ -664,7 +753,8 @@ class DownloadCoordinator:
         current = self.store.get(download_id)
         if current is None:
             raise DownloadNotFoundError(download_id)
-        if current.get("downloaded_path") or current["status"] in ("done", "failed", "cancelled"):
+        if (current.get("downloaded_path") or current["status"] in ("done", "failed", "cancelled")
+                or (current.get("error") or {}).get("code") == "douyin_recovery"):
             return current
         if current["options"].get("mode") != "browser" or current["status"] != "awaiting_browser":
             raise DownloadStateError("该任务不在等待浏览器下载")
@@ -859,6 +949,76 @@ class DownloadCoordinator:
                 current = self.store.transition(task_id, "resolving")
             return self.store.transition(task_id, "failed", error=report, cancel_requested=False)
 
+    def request_douyin_recovery(self, download_id: str) -> DownloadJob:
+        """Arm one explicit retry. Neither startup nor a reconnect scans failed history."""
+        with self._submission_lock, self.controller.media_action_lock:
+            item = self.store.get(download_id)
+            if item is None:
+                raise DownloadNotFoundError(download_id)
+            if (item["status"] == "awaiting_browser"
+                    and (item.get("error") or {}).get("code") == "douyin_recovery"):
+                return item
+            video_id = douyin_recovery_video(item)
+            if item["status"] != "failed" or not video_id:
+                raise DownloadStateError("该任务无法恢复视频下载")
+            if any(douyin_recovery_video(other) == video_id
+                   and download_variant(other["options"]) == download_variant(item["options"])
+                   for other in self.store.list(_DEDUP_ACTIVE_STATUSES, limit=None)):
+                raise DownloadStateError("同一视频正在下载")
+            options = _failure_options(item, item.get("error") or {}, "desktop_retry")
+            self._discard_transient_session(download_id)
+            self._discard_transient_media_hint(download_id)
+            return self.store.transition(
+                download_id, "awaiting_browser", expected_status="failed",
+                options=options, error=_recovery_error("capture"), progress=0.0,
+                bytes_done=0, bytes_total=None, cancel_requested=False,
+            )
+
+    def continue_douyin_recovery(
+        self, download_id: str, *, recovery_id: str, video_id: str, action: str,
+        media_candidates: object | None = None,
+    ) -> tuple[DownloadJob, bool]:
+        """Claim at most one background lookup, then accept only a matching local transfer."""
+        with self._submission_lock, self.controller.media_action_lock:
+            item = self.store.get(download_id)
+            if not item:
+                raise DownloadNotFoundError(download_id)
+            diagnostic = (item.get("error") or {}).get("diagnostic") or {}
+            phase = diagnostic.get("recovery_stage")
+            if (item["status"] != "awaiting_browser" or item.get("cancel_requested")
+                    or not recovery_id or recovery_id != diagnostic.get("recovery_id")
+                    or not video_id or video_id != douyin_recovery_video(item)
+                    or phase not in ("capture", "verify")):
+                return item, False
+            if action == "claim":
+                if phase != "capture":
+                    return item, False
+                # Commit the one-shot before opening a muted background tab.
+                # After an interrupted lookup a visible original page still works.
+                return self.store.transition(
+                    download_id, "awaiting_browser", expected_status="awaiting_browser",
+                    error=_recovery_error("verify"),
+                ), True
+            if action != "resume" or phase != "verify":
+                return item, False
+            options = item["options"]
+            blocked = set(options.get("rejected_media") or []) | set(options.get("browser_attempted") or [])
+            fresh = _fresh_local_candidates(media_candidates, blocked)
+            # Keep the task identity, download variant, ASR intent and receipts.
+            # A recovery may never start another Chrome download.
+            remaining = int(diagnostic.get("recovery_remaining", 1))
+            if remaining <= 0:
+                return item, False
+            item = self.store.transition(
+                download_id, "received", expected_status="awaiting_browser",
+                error=_recovery_error("local", remaining - 1), options={**options, "mode": "local"},
+                progress=0.0, bytes_done=0, bytes_total=None,
+            )
+            with self._session_lock:
+                self._transient_media_hints[download_id] = tuple(fresh)
+            self._wake.set()
+            return item, True
+
     def continue_fallback(
         self, download_id: str, *, stage: str, media_url: str = "",
         media_candidates: object | None = None, session_cookies: object | None = None,
@@ -873,9 +1033,24 @@ class DownloadCoordinator:
                 return item  # A duplicate handoff never restarts Chrome.
             if item["status"] != "awaiting_browser" or pending not in {"browser", "resolver"}:
                 raise DownloadStateError("该任务没有待接续的下载通道")
-            if stage not in {"browser", "resolver"} or (pending == "resolver" and stage != "resolver"):
+            if stage not in {"browser", "resolver", "refresh"} or (pending == "resolver" and stage != "resolver"):
                 raise DownloadStateError("下载通道顺序无效")
             options = dict(item["options"])
+            if stage == "refresh":
+                # One new set of signed URLs, still owned by the original task.
+                # Never store signed URLs in the job, or send cookies to a CDN.
+                if not item["error"]["diagnostic"].get("can_refresh_media") or options.get("fallback_stage"):
+                    raise DownloadStateError("该任务没有待更新的媒体地址")
+                if session_cookies is not None:
+                    raise DownloadAdapterError("invalid_media_url", "需要 1 到 8 条新的媒体地址")
+                fresh = _fresh_local_candidates(media_candidates, set(options.get("rejected_media") or []))
+                options.update(mode="local", fallback_stage="refresh")
+                item = self.store.transition(download_id, "received", options=options, error=None,
+                                             progress=0.0, bytes_done=0, bytes_total=None)
+                with self._session_lock:
+                    self._transient_media_hints[download_id] = tuple(fresh)
+                self._wake.set()
+                return item
             if stage == "browser":
                 candidates = media_candidates if media_candidates is not None else [media_url]
                 if not isinstance(candidates, list) or len(candidates) > 8:
@@ -1102,6 +1277,10 @@ class DownloadCoordinator:
             if not linked:
                 continue
             target = status_map.get(linked["status"])
+            if target == "failed" and item.get("downloaded_path") and Path(item["downloaded_path"]).is_file():
+                # ASR failure is carried by the linked transcription job. Do not
+                # discard the successful download or suggest fetching it again.
+                target = "done"
             if target and target != item["status"]:
                 changes = {}
                 if target == "failed":
@@ -1111,14 +1290,16 @@ class DownloadCoordinator:
                         "message": error.get("message", "转写失败")[:500],
                         "retryable": linked["status"] == "retryable",
                     }
-                self.store.transition(item["id"], target, **changes)
+                with self.controller.media_action_lock:
+                    current = self.store.get(item["id"])
+                    if current and current.get("job_id") == item["job_id"] and current["status"] == item["status"]:
+                        self.store.transition(item["id"], target, expected_status=item["status"], **changes)
 
     def sweep_stale_pending(self) -> list[str]:
         """悬挂在浏览器等待态的任务按设置限期自动判失败（先生 2026-10-25）。
 
-        页面采集窗口约两小时，超龄的媒体地址必然失效；与其让任务无限
-        悬挂到用户手动过问，不如到期给出带指引的失败（可重试）。时限由
-        设置 download_pending_timeout_minutes 控制，默认 120 分钟。
+        download_pending_timeout_minutes 只限制等待浏览器接续的时长，
+        与转写休眠、页面缓存时长和签名视频地址的实际有效期相互独立。
         """
         try:
             minutes = int(self.controller.settings.get("download_pending_timeout_minutes") or 120)
@@ -1129,9 +1310,9 @@ class DownloadCoordinator:
         error = {
             "code": "download_pending_timeout",
             "message": (
-                f"任务悬挂超过 {minutes} 分钟，已自动停止：视频页的下载地址有时效，"
-                "放置过久会失效。请收藏该视频，刷新页面等画面加载后重新下载；"
-                "悬挂时限可在 设置 → 下载 中调整。"
+                f"等待浏览器超过 {minutes} 分钟，任务已停止。请确认扩展已连接并重试。"
+                "如果视频地址已失效，请收藏该视频，刷新页面，等画面加载后重新下载。"
+                "等待时限可在「设置 → 数据 → 下载」中调整。"
             ),
             "retryable": True,
         }
@@ -1218,6 +1399,11 @@ class DownloadCoordinator:
                 self._probe_vpn_state()
             except Exception:
                 log.exception("vpn state probe failed")
+            if self.dispatch_desktop_link is not None:
+                try:
+                    self.dispatch_desktop_link()
+                except Exception:
+                    log.exception("desktop link dispatch deferred")
             try:
                 with self._submission_lock:
                     item = self.store.claim_next()
@@ -1267,6 +1453,15 @@ class DownloadCoordinator:
             # when yt-dlp must resolve the page itself.
             if (item["platform_hint"] == "douyin" and not session_cookies and not media_hints
                     and not is_direct_media_url(item["url"])):
+                if (item["options"].get("desktop_page") and not item["options"].get("fallback_stage")
+                        and (item.get("error") or {}).get("code") != "douyin_recovery"):
+                    # A process restart lost the one-shot material after acceptance.
+                    # Request fresh material on the same task, never store it.
+                    with self.controller.media_action_lock:
+                        if self.store.is_cancel_requested(download_id):
+                            raise DownloadCancelled()
+                        self.store.transition(download_id, "awaiting_browser", error=self.store.desktop_waiting())
+                    return
                 raise DownloadAdapterError(
                     "authorization_required",
                     "抖音下载需要在视频页面重新授权；FoilPage 不会保存浏览器登录态。",
@@ -1445,7 +1640,7 @@ class DownloadCoordinator:
             self._fail(download_id, "download_failed", f"{type(exc).__name__}: {_safe_resolver_error(exc)}", True)
         finally:
             current = self.store.get(download_id)
-            if not current or current["status"] in ("done", "failed", "cancelled"):
+            if not current or current.get("downloaded_path") or current["status"] in ("done", "failed", "cancelled"):
                 self._discard_transient_session(download_id)
                 self._discard_transient_media_hint(download_id)
 
@@ -1651,6 +1846,32 @@ class DownloadCoordinator:
                     error["diagnostic"] = {"vpn_tunnel": tunnel, "phase": "download_failure"}
             max_attempts = int(self.controller.settings.get("max_attempts", 3))
             failure_options = _failure_options(current, error, "local_download")
+            if (current.get("error") or {}).get("code") == "douyin_recovery":
+                if current.get("cancel_requested"):
+                    self.store.transition(download_id, "cancelled", cancel_requested=False, error=None)
+                    return
+                if current["status"] == "awaiting_browser":
+                    return
+                remaining = int(current["error"]["diagnostic"].get("recovery_remaining", 0))
+                # Restarting loses the in-memory signature. Return to passive
+                # page capture without spending another background-tab attempt.
+                hints = self._transient_media_hints_for(download_id)
+                if not hints and code == "authorization_required":
+                    self.store.transition(download_id, "awaiting_browser", error=_recovery_error("verify", remaining + 1))
+                    return
+                if code in {"media_forbidden", "douyin_verification_required", "authorization_required"}:
+                    rejected = list(failure_options.get("rejected_media") or [])
+                    rejected.extend(hashlib.sha256(url.encode("utf-8")).hexdigest() for url in hints)
+                    failure_options["rejected_media"] = list(dict.fromkeys(rejected))[-16:]
+                    # One further pool after the user verifies on the original
+                    # page. Do not reopen a tab or reuse a denied signature.
+                    if remaining > 0:
+                        self._discard_transient_media_hint(download_id)
+                        self.store.transition(download_id, "awaiting_browser",
+                                              error=_recovery_error("verify", remaining), options=failure_options)
+                        return
+                self.store.transition(download_id, "failed", error=error, options=failure_options)
+                return
             # Retry inside the same active task; intermediate errors are never a
             # terminal state and cannot trigger a completion notification.
             if (retryable and code != "insufficient_disk_space"
@@ -1673,8 +1894,13 @@ class DownloadCoordinator:
                 fallback_diagnostic.update(error.get("diagnostic") or {})
                 error["diagnostic"] = fallback_diagnostic
                 options = failure_options
-                if code in {"media_forbidden", "douyin_verification_required"}:
-                    options["rejected_media"] = [hashlib.sha256(value.encode("utf-8")).hexdigest() for value in self._transient_media_hints_for(download_id)][:8]
+                if code in {"media_forbidden", "douyin_verification_required", "authorization_required"}:
+                    rejected = list(options.get("rejected_media") or [])
+                    rejected.extend(hashlib.sha256(value.encode("utf-8")).hexdigest()
+                                    for value in self._transient_media_hints_for(download_id))
+                    options["rejected_media"] = list(dict.fromkeys(rejected))[-16:]
+                    if stage == "browser" and not options.get("fallback_stage"):
+                        fallback_diagnostic["can_refresh_media"] = True
                 self.store.transition(download_id, "awaiting_browser", error=error, options=options)
                 self._discard_transient_session(download_id)
                 return
@@ -1717,7 +1943,8 @@ class DownloadCoordinator:
             if field not in options:
                 continue
             values = options[field]
-            if not isinstance(values, list) or len(values) > 8 or any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value) for value in values):
+            max_values = 16 if field == "rejected_media" else 8
+            if not isinstance(values, list) or len(values) > max_values or any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value) for value in values):
                 raise DownloadAdapterError("invalid_options", "下载候选记录无效")
         # 候选签名年龄（毫秒，仅观测）与自动重捕获的取代血缘（原任务 id）。
         if "media_candidate_ages_ms" in options:
@@ -1741,7 +1968,7 @@ class DownloadCoordinator:
             raise DownloadAdapterError("invalid_options", "代理自动重试计数无效")
         if "browser_fallback" in options and not isinstance(options["browser_fallback"], bool):
             raise DownloadAdapterError("invalid_options", "browser_fallback 必须是布尔值")
-        if options.get("fallback_stage") not in (None, "browser", "resolver"):
+        if options.get("fallback_stage") not in (None, "browser", "resolver", "refresh"):
             raise DownloadAdapterError("invalid_options", "下载通道无效")
         if options.get("quality") not in DOWNLOAD_QUALITIES:
             raise DownloadAdapterError("invalid_options", "不支持的下载画质档位")

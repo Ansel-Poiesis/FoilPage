@@ -9,6 +9,18 @@ window.I18n = (() => {
     '试听失败':'Sound preview failed','选择成功提示音':'Choose a success sound','试听成功提示音':'Preview the success sound',
     '选择失败提示音':'Choose a failure sound','试听失败提示音':'Preview the failure sound',
     '准备':'Setup','任务':'Tasks','视频':'Videos','文本库':'Library','常见问题':'Help',
+    '原声回听':'Original audio', '点击原话或时间码回听':'Click the transcript or a timestamp to listen.',
+    '回听时间码附近的原声':'Listen around this timestamp', '回听标注片段':'Listen to this clip',
+    '重听':'Replay', '前扩 3 秒':'Start 3s earlier', '后扩 3 秒':'End 3s later', '停止回听':'Stop',
+    '复制原话':'Copy quote', '已复制原话与出处':'Quote and source copied',
+    '正在读取原声…':'Loading audio…', '正在回听':'Playing', '回听结束':'Finished',
+    '缺少可用的转写时间轴，暂不能逐句回听。':'There are no reliable timestamps for this transcript.',
+    '正文与时间轴不一致，已关闭逐句回听。':'The transcript no longer matches the timestamps. Playback is unavailable.',
+    '未找到原始媒体，重新关联后可回听。':'Relink the missing source media to listen.',
+    '原始媒体已改变，无法确认对应片段。':'The source media changed. This clip cannot be verified.',
+    '时间码超出原始媒体范围。':'This timestamp is outside the source media.',
+    '正在处理其他片段，请稍后再听。':'Other clips are loading. Try again shortly.',
+    '无法播放这段原声，请检查源文件。':'Cannot play this clip. Check the source file.',
     '通过网页登录':'Sign in on the web','恢复登录':'Restore sign-in',
     '正在通过浏览器登录…':'Signing in through your browser…','正在验证…':'Verifying…',
     '登录已失效，请重新登录':'Your session has expired. Sign in again.',
@@ -71,7 +83,8 @@ window.I18n = (() => {
     "高级参数，与整理力度无关":"An advanced sampling setting. Editing intensity is controlled separately.",
     "超时（秒）":"Timeout (seconds)",
     "视觉模型":"Vision model",
-    "留空跟随主模型；建议与主模型同厂商（当前预设建议 mimo-v2.6-flash）":"Leave blank to use the main model. Choose the same provider. This preset recommends mimo-v2.6-flash.",
+    "留空跟随主模型":"Leave blank to follow the main model",
+    "留空跟随主模型；多模态主模型（如 deepseek-flash、mimo-v2.6-flash）自动启用，纯文本模型可另填同厂商视觉模型":"Leave blank to follow the main model. Multimodal models (such as deepseek-flash or mimo-v2.6-flash) work automatically; text-only models can specify a same-provider vision model.",
     "视觉帧数":"Video frame limit",
     "每条任务最多发送的字幕候选帧，越高越容易覆盖字幕变化":"Maximum subtitle frames sent per task. A higher limit captures more subtitle changes.",
     "自定义 Agent":"Custom agents",
@@ -122,8 +135,8 @@ window.I18n = (() => {
     "下载封面":"Download cover images",
     "下载视频时同步保存平台封面，任务列表与详情显示缩略图；封面获取失败不影响下载":"Save cover images with downloaded videos to show thumbnails in the task list and details. Downloads continue if the cover is unavailable.",
     "下载限速（KiB/s）":"Download speed limit (KiB/s)",
-    "悬挂任务判失败（分钟）":"Stalled task timeout (minutes)",
-    "等待浏览器授权等悬挂状态超过此时限自动判失败并提示收藏→刷新→重新下载；默认 120 分钟，与视频页下载地址的有效期相当":"Mark tasks as failed if they stall while waiting for browser authorization or another step. FoilPage then suggests bookmarking, refreshing and downloading again. The default of 120 minutes matches the approximate lifetime of a video download URL.",
+    "等待浏览器超时（分钟）":"Browser timeout (minutes)",
+    "默认等待 120 分钟，超时后任务标记为失败，可重试。视频地址可能更早失效。":"By default, a task waiting for the browser times out after 120 minutes and can be retried. Video URLs may expire sooner.",
     "最低空闲空间（GiB）":"Minimum free space (GiB)",
     "网络策略":"Network routing",
     "B 站/抖音直连最稳（VPN 用户常见 412/无法解析的根因）；YouTube 等境外内容需要代理时可切换":"Direct connections work best for Bilibili and Douyin. A VPN can cause 412 errors or link resolution failures. Switch to a proxy for sites such as YouTube when needed.",
@@ -267,7 +280,7 @@ window.I18n = (() => {
     "没有可清理的缓存":"No cache to clear",
     "清理失败":"Cleanup failed",
     "全部删除":"Delete all",
-    "本地 API 设置已保存，重启后生效":"Local API settings saved. Restart to apply.",
+    "本地 API 设置已保存":"Local API settings saved.",
     "MCP 配置已复制":"MCP configuration copied",
     "复制失败，请手动选择配置":"Copy failed. Select and copy the configuration manually.",
     "正在读取…":"Loading…",
@@ -318,6 +331,11 @@ window.I18n = (() => {
     '搜索文本':'Search documents','搜索任务':'Search tasks','搜索视频':'Search videos',
     '按标签筛选':'Filter by tag','全部标签':'All tags','文本列表':'Documents','清空文本筛选':'Clear document filters',
     '当前文稿不在筛选结果中':'Current document is outside filtered results',
+    '搜索全文、标题或标签':'Search text, titles or tags','清空搜索词':'Clear search',
+    '原声时间轴':'Transcript cues','字幕原句 · 只读':'Subtitle text · read only',
+    '复制时间轴原句':'Copy transcript text','已复制时间轴原句':'Transcript text copied',
+    '正文未定位，请重新搜索':'Passage not found. Search again.',
+    '上一匹配':'Previous hit','下一匹配':'Next hit','关闭定位':'Dismiss match',
     '切换可用性筛选即可查看其他视频。':'Switch availability filter to view other videos.',
     '查看全部视频':'Show all videos','视频可用性':'Video availability','可播放':'Playable','位置待恢复':'Missing files',
     '添加内容':'Add content','添加方式':'Add method','粘贴链接下载':'Download from link',
@@ -391,6 +409,10 @@ window.I18n = (() => {
     '取消归档':'Unarchive','重新转写':'Transcribe again','重新整理':'Refine again',
     '本地转写':'Local transcription','链接':'Link','文件':'File','本地文件':'Local file',
     '已加入任务':'Added to tasks','粘贴视频链接':'Paste a video link','视频链接':'Video link',
+    '已保存链接，配对浏览器连接后自动继续。':'Link saved. Download will resume when your paired browser connects.',
+    '已保存链接，本地服务恢复后自动继续。':'Link saved. Download will resume when the local service returns.',
+    '查看或取消任务':'View or cancel task',
+    '请粘贴视频页链接，临时媒体地址不能保存':'Paste the video page link. Temporary media links cannot be saved.',
     '开始下载':'Start download','下载并转写':'Download & transcribe','添加任务':'Add task',
     '导入文件':'Import files','选择文件':'Choose files','选择文件夹':'Choose folder',
     '拖入文件或点击选择':'Drop files here or click to choose','批量导入':'Import multiple files',
@@ -486,6 +508,7 @@ window.I18n = (() => {
     ['base', '145 MB', '日常轻量', 'lightweight', '日常轻量转写', 'lightweight everyday transcription'],
     ['small', '488 MB', '质量速度平衡', 'balanced', '质量与速度平衡', 'balanced speed and quality'],
     ['medium', '1.5 GB', '更高中文质量', 'higher quality for Chinese', '更高中文质量', 'higher transcription quality for Chinese'],
+    ['large-v3-turbo', '1.6 GB', '高速高准确', 'fast & high accuracy', '高准确率且速度更快', 'high accuracy with faster speed'],
     ['large-v3', '3 GB', '最高质量', 'highest quality', '最高质量，耗时较长', 'highest quality, slower transcription'],
   ];
   for (const [name, size, shortZh, shortEn, detailZh, detailEn] of bundledModels) {
@@ -534,6 +557,36 @@ window.I18n = (() => {
   for(const [source,value] of Object.entries({
     '需处理':'Needs attention','完成度':'Progress','导入':'Import','未开始':'Not started',
     '未选择':'Nothing selected','查看任务详情':'View task details',
+    '在任务页搜索任务':'Search the task list','搜标题、平台或任务编号':'Title, platform, or task ID',
+    '任务概览':'Task overview','没有匹配的任务':'No matching tasks','全选当前列表':'Select visible tasks',
+    '回到原视频页':'Open original video page',
+    '等待浏览器接手':'Waiting for browser','需要平台验证':'Platform verification needed',
+    '未检测到人声':'No speech detected','音频噪声过多':'Excessive noise',
+    '原稿可读，整理未完成':'Transcript ready, editing incomplete','按原因查看':'Review by cause',
+    '下载未完成':'Download incomplete','转写未完成':'Transcription incomplete',
+    '下载已保存':'Download saved','标题':'Title','无语音':'No speech','疑似噪声':'Possible noise',
+    '文件缺失':'File missing','下载文件缺失':'Downloaded file missing','打开文件':'Open file',
+    '只保留视频':'Keep video only','只保留音频':'Keep audio only','只重试转写':'Retry transcription only',
+    '只重试整理':'Retry editing only','只重试标题':'Retry title only','阅读原稿':'Read transcript',
+    '确认重试':'Confirm retry','已提交重试':'Retry submitted',
+    '已保存链接。打开已配对的浏览器，连接后自动继续。':'Link saved. Open the paired browser to resume automatically.',
+    '下载文件已移走，请先核对文件位置。':'The downloaded file has moved. Check its location.',
+    '没有识别到语音。可以直接保留文件，或从原文件重试转写。':'No speech detected. Keep the file or retry transcription from the original.',
+    '声音不清或重复过多。请先试听，确认有人声再重试。':'The audio is unclear or repetitive. Check for speech before retrying.',
+    '原文件仍在本机，重试转写无需重新下载。':'The file is on this device. Retry transcription without downloading it again.',
+    '仅重试未完成的步骤。托管模式消耗 AI 积分，自带密钥按服务商计费。':'Only the unfinished step will run. Hosted AI uses credits. Your own provider may charge for API use.',
+    '处理完成后可在文本库查看结果。':'See the result in Library when processing finishes.',
+    '无效的任务操作':'Invalid task action','未找到已完成的下载记录':'No completed download found',
+    '任务状态已改变，请刷新后重试':'Task status changed. Refresh and try again.',
+    '下载文件已移走或替换，请先核对原文件':'The downloaded file moved or changed. Check the original.',
+    '无法核对下载记录，请刷新后重试':'Could not verify the download. Refresh and try again.',
+    '请先在设置中启用标题优化':'Enable title optimization in Settings first.',
+    '该任务不能仅保留下载或重试转写':'This download cannot be detached or transcribed again.',
+    '最近文稿':'Recent documents','接着读':'Resume','近 7 天更新':'Updated in the last 7 days',
+    '已出文稿':'Transcribed','仅下载完成':'Download only',
+    '重新注册':'Register again','开机启动项未匹配':'Startup entry mismatch',
+    '启动项缺失或仍指向其他路径，登录 Windows 后可能无法自动接收任务。':'Windows startup entry missing or pointing elsewhere. Background submissions may be unavailable after sign-in.',
+    '仅统计工作台未归档的音视频任务，按最后更新时间计算':'Unarchived audio and video tasks on this page, by last update',
     '单击选择，再次单击取消；':'Click to select, click again to deselect;',
     '勾选多项，批量处理。':'Check multiple items for batch actions.',
     '单击选择，再次单击取消；勾选多项，批量处理。':'Click to select, click again to deselect; check multiple items for batch actions.',
@@ -557,7 +610,30 @@ window.I18n = (() => {
     '以后随桌面升级更新扩展文件；任务完成、弹窗关闭后，插件空闲重载。已打开的视频页请刷新。':'Desktop updates replace the extension files. The extension reloads when idle, after tasks finish and its popup closes. Refresh open video pages.',
     '若版本仍不一致，请重新加载本页目录并配对。':'If the versions still differ, reload the extension from this folder and pair again.',
     '本地服务与资源收束':'Local services & resource curbing',
-    '当前状态':'Current status',
+    '资源状态':'Resource status',
+    '本地连接服务':'Local API',
+    '接收浏览器扩展提交的任务':'Receives tasks from the browser extension',
+    '正在尝试恢复连接，无需重复提交任务。':'Reconnecting automatically. You can leave submitted tasks in the queue.',
+    '等待扩展':'Waiting for extension', '等待原视频':'Waiting for video',
+    '恢复原任务':'Resume download', '打开原视频验证':'Open video to verify',
+    '请先打开已配对的浏览器':'Open your paired browser first.',
+    '请打开已配对的浏览器。扩展连接后会自动获取视频地址。':'Open your paired browser. The extension will fetch the video when connected.',
+    '正在获取视频地址。如果需要登录或验证，请在原视频页完成。视频播放后会自动续下，无需再次提交。':'Fetching the video. If prompted, sign in or verify on the original page. Playback resumes the download automatically.',
+    '请先在设置中启用本地连接服务':'Enable the local API in Settings first.',
+    '同一视频正在下载':'This video is already downloading.',
+    '在线':'Online', '无响应':'Not responding', '正在恢复':'Recovering', '已暂停':'Paused',
+    '未启用':'Disabled', '正在检测':'Checking',
+    '重启后停用':'Disables on restart', '重启后启用':'Enables on restart', '等待启动':'Starting soon',
+    '本地连接服务仍在运行，重启 FoilPage 后停用。':'The local API is still running. Restart FoilPage to disable it.',
+    '重启 FoilPage 后启用本地连接服务。':'Restart FoilPage to enable the local API.',
+    '本地连接服务即将自动启动。':'The local API will start automatically.',
+    '休眠与下载设置记录':'Sleep and download settings history',
+    '更早记录':'Earlier records', '等待浏览器超时':'Browser timeout',
+    '设置页':'Settings', '恢复备份':'Backup restore', '版本迁移':'Migration',
+    '核对时发现':'Detected on check', '首次记录':'Initial value', '程序保存':'Application',
+    '深度':'Deep', '标准':'Standard',
+    '转写已休眠':'Transcription asleep',
+    '新的转写任务会自动唤醒转写服务':'New transcription tasks wake the service automatically.',
     '正常待命':'Active standby',
     '限时运行中':'Timed window active',
     '等待任务结束后收束':'Will curb after active tasks finish',
@@ -566,7 +642,7 @@ window.I18n = (() => {
     '立即收束':'Curb now',
     '恢复服务':'Wake services',
     '闲置自动收束':'Auto-curb when idle',
-    '无活跃下载或转写超过该时长后自动释放本地占用':'Release local memory and services after being idle for this duration',
+    '标准模式按转写空闲时间释放内存和显存，下载或等待浏览器不会延长计时。':'Standard mode releases memory and VRAM when transcription is idle. Downloads and browser delays do not extend the timer.',
     '不自动收束':'Off',
     '5 分钟':'5 min',
     '10 分钟':'10 min',
@@ -576,11 +652,11 @@ window.I18n = (() => {
     '60 分钟':'60 min',
     '2 小时':'2 hours',
     '收束范围':'Curb scope',
-    '标准收束释放 Worker 内存/显存并保留扩展连接；深度收束一并暂停本地 API 服务':'Standard frees Worker memory/VRAM and keeps the browser API ready; Deep also pauses the local API',
+    '标准模式保留扩展连接。深度模式等任务结束并空闲后，也会暂停本地连接服务。':'Standard keeps the browser API online. Deep waits for all tasks to finish, then pauses the API after the idle period.',
     '标准（保留扩展 API）':'Standard (keep browser API)',
     '深度（暂停本地 API）':'Deep (also pause local API)',
     '限时保持活跃':'Timed active window',
-    '开启后在指定时间内保持服务活跃，到时自动收束（不中断进行中的任务）':'Keep local services active for a set time, then curb automatically without interrupting active tasks',
+    '仅本次生效，到时等任务结束再收束。':'Keep services active for this session, then wait for tasks to finish.',
     '取消限时':'Cancel timer',
     '自动收束已关闭（可在下方开启闲置收束或临时限时）':'Auto-curb is off (enable idle curbing or a timed window below)',
     '当前有进行中的任务，完成后将自动释放本地服务与占用':'Active tasks are running; local services will curb once they finish',
@@ -618,6 +694,30 @@ window.I18n = (() => {
     '已选 0 项':'0 selected',
     '删除所选':'Delete selected',
     '批量清理':'Batch cleanup',
+    '多选编辑':'Multi-select',
+    '退出多选':'Exit selection',
+    '反选':'Invert',
+    '处理':'Actions',
+    '批量编辑标签':'Batch edit tags',
+    '不改变文稿更新时间排序':'Preserves document sort order',
+    '输入标签，逗号或顿号分隔，回车添加到全部所选':'Add tags (comma-separated, press Enter)',
+    '批量添加':'Add to all',
+    '统一替换':'Replace all',
+    '常用标签：':'Frequent tags: ',
+    '所选文稿暂无标签':'No tags on selected documents',
+    '批量处理':'Batch actions',
+    '批量 AI 整理…':'Batch AI organize…',
+    '批量清除文末存疑':'Clear doubt sections',
+    '优先移入系统回收站':'Moves files to Recycle Bin',
+    '当前为永久删除模式':'Permanent delete mode',
+    '仅删原视频':'Videos only',
+    '删文稿和视频':'Docs & videos',
+    '彻底删除':'Delete all',
+    '收起列表':'Collapse',
+    '今天':'Today',
+    '昨天':'Yesterday',
+    '搜索标题或标签…':'Search titles or tags…',
+    '搜索标题或来源…':'Search titles or sources…',
     '批量清理文稿':'Batch clean documents',
     '批量清理文稿…':'Batch clean documents…',
     '全部文稿':'All documents',
@@ -635,6 +735,11 @@ window.I18n = (() => {
     '删文稿及托管下载视频（保留任务记录）':'Documents & managed videos (keep task record)',
     '彻底删除文稿、视频与任务记录':'Documents, managed videos & task records',
     '清理失败与取消任务':'Clean failed/cancelled',
+    '归档已完成转写':'Archive completed transcripts',
+    '归档选中或当前列表中的已完成转写':'Archive completed transcripts in the selection or current list',
+    '清理选中或当前列表中的失败和取消记录':'Clear failed and cancelled records in the selection or current list',
+    '没有可清除的完成记录':'No completed transcripts to archive',
+    '没有可清理的失败或取消任务':'No failed or cancelled tasks to clear',
     '仅删原视频（保留文稿）':'Delete video only (keep text)',
     '仅删视频（保留文稿）':'Delete videos (keep text)',
     '仅删文稿':'Delete texts only',
@@ -723,6 +828,19 @@ window.I18n = (() => {
     '应用内通知':'In-app notifications',
     '跳转到文本库并聚焦筛选':'Jump to Library and focus filter',
     '核验未通过':'Verification flagged',
+    '高速旗舰档':'Turbo flagship tier',
+    'large-v3-turbo（高速旗舰档，约 1.6 GB）':'large-v3-turbo (turbo flagship, about 1.6 GB)',
+    '采纳替换':'Apply fix',
+    '忽略':'Dismiss',
+    '全部忽略':'Dismiss all',
+    '清除文末存疑':'Clear doubts',
+    '已采纳替换并更新文稿':'Replacement applied to document',
+    '已忽略全部存疑项':'All verification items dismissed',
+    '已忽略该条存疑':'Verification item dismissed',
+    '已清除文末存疑清单':'Doubt checklist removed',
+    '当前文稿不含存疑清单':'No doubt checklist found',
+    '所有核验存疑项均已确认处理完毕。':'All flagged items have been reviewed and resolved.',
+    '尚未点开 · 点击打开操作菜单':'Not opened yet · Click for actions',
   }))en.set(source,value);
   const skip = 'script,style,[contenteditable],.reader-body > :not(.reader-heading,.reader-retry,.reader-edit-feedback),.doc-title,.job-title,.video-title,.video-card h3,.video-delete-title,.cleaner-row-title,#libTagFilter option:not([value=""]),[data-i18n-skip]';
   const textState = new WeakMap(), attrState = new WeakMap();
@@ -732,6 +850,16 @@ window.I18n = (() => {
     if (language !== 'en' || typeof text !== 'string') return text;
     const trimmed=text.trim();
     if (en.has(trimmed)) return text.replace(trimmed,en.get(trimmed));
+    const cleanup = trimmed.match(/^(归档|清理)(所选任务|当前列表)中的 (\d+) 条(?:已完成转写|失败或取消记录)？保留文稿和媒体文件。$/);
+    if (cleanup) {
+      const scope = cleanup[2] === '所选任务' ? 'selection' : 'current list';
+      const action = cleanup[1] === '归档' ? 'Archive ' + cleanup[3] + ' completed transcripts' : 'Clear ' + cleanup[3] + ' failed or cancelled records';
+      return action + ' in the ' + scope + '? Documents and media will be kept.';
+    }
+    const receipt = trimmed.match(/^(?:已归档 (\d+) 条完成记录|已清理 (\d+) 条失败\/取消任务)$/);
+    if (receipt) return receipt[1] ? 'Archived ' + receipt[1] + ' completed transcripts' : 'Cleared ' + receipt[2] + ' failed or cancelled tasks';
+    const foundDocs = trimmed.match(/^匹配 (\d+) 篇文稿$/);
+    if (foundDocs) return foundDocs[1] + (foundDocs[1] === '1' ? ' document found' : ' documents found');
     const scanProgress=trimmed.match(/^正在(扫描|取消扫描)（已读取 (\d+) 个视频）$/);
     if(scanProgress)return scanProgress[1]==='扫描'
       ? `Scanning videos (${scanProgress[2]} visited)`
@@ -750,6 +878,8 @@ window.I18n = (() => {
     if(missingVideos)return `${missingVideos[1]} ${missingVideos[1]==='1'?'missing file':'missing files'}`;
     const idleCurbSummary=trimmed.match(/^空闲 (\d+) 分钟后自动收束$/);
     if(idleCurbSummary)return `Auto-curb after ${idleCurbSummary[1]} min idle`;
+    const transcriptionIdle=trimmed.match(/^转写空闲 (\d+) 分钟后休眠，其他任务继续运行$/);
+    if(transcriptionIdle)return `Transcription sleeps after ${transcriptionIdle[1]} min idle. Other tasks continue running.`;
     const busyIdleSummary=trimmed.match(/^任务运行中；全部空闲 (\d+) 分钟后自动收束$/);
     if(busyIdleSummary)return `Tasks running; auto-curb after ${busyIdleSummary[1]} min idle`;
     const windowSummary=trimmed.match(/^约 (.+) 后自动收束本地服务与占用$/);
@@ -775,6 +905,12 @@ window.I18n = (() => {
     if(verifyFail)return `Issues found · ${verifyFail[1]}`;
     const scorePts=trimmed.match(/^(\d+) 分$/);
     if(scorePts)return `${scorePts[1]} pts`;
+    const remainVerify=trimmed.match(/^剩余 (\d+) 处待确认问题，建议重点抽查。$/);
+    if(remainVerify)return `${remainVerify[1]} item(s) still need review.`;
+    const replaceTip=trimmed.match(/^替换为「(.+)」$/);
+    if(replaceTip)return `Replace with "${replaceTip[1]}"`;
+    const openedTip=trimmed.match(/^已点开 (\d+) 次 · 点击打开操作菜单$/);
+    if(openedTip)return `Opened ${openedTip[1]} ${openedTip[1]==='1'?'time':'times'} · Click for actions`;
     return text;
   }
   function translate(root=document.body) {

@@ -228,6 +228,12 @@ window.Videos = (() => {
     if (num >= 1024) return Math.round(num / 1024) + " KB";
     return num + " B";
   }
+  function formatAgeDays(days) {
+    const num = Number(days);
+    if (!Number.isFinite(num) || num < 1) return "今天";
+    const rounded = Math.round(num);
+    return rounded === 1 ? "昨天" : `${rounded} 天前`;
+  }
   function openSpaceCleaner(onChanged = null) {
     closeMenu(); stopPlayer();
     const mask = openModal(
@@ -246,17 +252,21 @@ window.Videos = (() => {
              <button class="seg" type="button" data-filter="older_30d">30 天前</button>
              <button class="seg" type="button" data-filter="large_100m">大于 100 MB</button>
            </div>
-           <select id="vcSort" class="ctrl cleaner-sort" aria-label="排序方式">
-             <option value="size_desc">体积最大</option>
-             <option value="oldest">最旧优先</option>
-             <option value="newest">最新优先</option>
-           </select>
+           <div class="cleaner-toolbar-right">
+             <input id="vcSearch" class="ctrl cleaner-search" type="search" placeholder="搜索标题或来源…" aria-label="搜索待清理视频" spellcheck="false">
+             <select id="vcSort" class="ctrl cleaner-sort" aria-label="排序方式">
+               <option value="size_desc">体积最大</option>
+               <option value="oldest">最旧优先</option>
+               <option value="newest">最新优先</option>
+             </select>
+           </div>
          </div>
          <div class="cleaner-list" id="vcList" role="list" aria-label="可清理的托管视频"></div>
        </div>`,
       `<div class="cleaner-foot">
          <div class="cleaner-foot-left">
            <button class="btn ghost small" id="vcSelectAll" type="button" disabled>全选当前</button>
+           <button class="btn ghost small" id="vcInvert" type="button" disabled>反选</button>
            <button class="btn ghost small" id="vcSelectNone" type="button" disabled>清空选择</button>
            <span class="cleaner-sel-info" id="vcSelInfo" role="status">已选 0 项</span>
          </div>
@@ -272,9 +282,11 @@ window.Videos = (() => {
     const missingText = mask.querySelector("#vcMissingText");
     const cleanMissingBtn = mask.querySelector("#vcCleanMissingBtn");
     const filtersEl = mask.querySelector("#vcFilters");
+    const searchEl = mask.querySelector("#vcSearch");
     const sortEl = mask.querySelector("#vcSort");
     const listEl = mask.querySelector("#vcList");
     const selAllBtn = mask.querySelector("#vcSelectAll");
+    const invertBtn = mask.querySelector("#vcInvert");
     const selNoneBtn = mask.querySelector("#vcSelectNone");
     const selInfo = mask.querySelector("#vcSelInfo");
     const delBtn = mask.querySelector("#vcDelete");
@@ -282,11 +294,22 @@ window.Videos = (() => {
 
     let filterMode = "all";
     let sortBy = "size_desc";
+    let searchQuery = "";
     let items = [];
+    let visibleItems = [];
     let recycleBin = true;
     const selected = new Set();
+    let lastCheckedIndex = -1;
     let busy = false;
     let loadSeq = 0;
+
+    function applySearchFilter() {
+      const q = searchQuery.trim().toLowerCase();
+      visibleItems = q
+        ? items.filter(it => (it.title || it.filename || "").toLowerCase().includes(q)
+          || (it.source || "").toLowerCase().includes(q))
+        : items.slice();
+    }
 
     function syncSelection() {
       let bytes = 0;
@@ -297,10 +320,12 @@ window.Videos = (() => {
           bytes += Number(item.size_bytes) || 0;
         }
       }
-      selAllBtn.disabled = busy || !items.length || count === items.length;
+      const visibleSelected = visibleItems.filter(it => selected.has(it.id)).length;
+      selAllBtn.disabled = busy || !visibleItems.length || visibleSelected === visibleItems.length;
+      invertBtn.disabled = busy || !visibleItems.length;
       selNoneBtn.disabled = busy || count === 0;
       delBtn.disabled = busy || count === 0;
-      sortEl.disabled = busy;
+      sortEl.disabled = searchEl.disabled = busy;
       cleanMissingBtn.disabled = busy || missingBanner.hidden;
       const modeHint = recycleBin ? "（移入回收站）" : "（永久删除）";
       selInfo.textContent = count > 0
@@ -309,30 +334,50 @@ window.Videos = (() => {
     }
 
     function renderList() {
+      applySearchFilter();
+      lastCheckedIndex = -1;
       listEl.replaceChildren();
-      if (!items.length) {
+      if (!visibleItems.length) {
         const empty = document.createElement("div");
         empty.className = "cleaner-empty";
-        empty.textContent = filterMode === "all"
-          ? "当前没有可清理的托管下载视频（外部手动导入的文件受保护，不会出现在此列表）。"
-          : "当前筛选条件下没有匹配的托管视频。";
+        empty.textContent = searchQuery.trim()
+          ? "没有匹配该关键词的托管视频。"
+          : filterMode === "all"
+            ? "当前没有可清理的托管下载视频（外部手动导入的文件受保护，不会出现在此列表）。"
+            : "当前筛选条件下没有匹配的托管视频。";
         listEl.append(empty);
         syncSelection();
         return;
       }
       const frag = document.createDocumentFragment();
-      for (const item of items) {
+      visibleItems.forEach((item, idx) => {
         const row = document.createElement("label");
         row.className = "cleaner-row";
         row.setAttribute("role", "listitem");
         const cb = document.createElement("input");
         cb.type = "checkbox";
         cb.checked = selected.has(item.id);
-        cb.onchange = () => {
-          if (cb.checked) selected.add(item.id);
-          else selected.delete(item.id);
-          syncSelection();
-        };
+        cb.addEventListener("click", (e) => {
+          if (e.shiftKey && lastCheckedIndex >= 0 && lastCheckedIndex < visibleItems.length) {
+            const targetState = cb.checked;
+            const lo = Math.min(lastCheckedIndex, idx);
+            const hi = Math.max(lastCheckedIndex, idx);
+            const boxes = listEl.querySelectorAll('input[type="checkbox"]');
+            for (let i = lo; i <= hi; i++) {
+              const id = visibleItems[i].id;
+              if (targetState) selected.add(id);
+              else selected.delete(id);
+              if (boxes[i]) boxes[i].checked = targetState;
+            }
+            syncSelection();
+          } else {
+            if (cb.checked) selected.add(item.id);
+            else selected.delete(item.id);
+            syncSelection();
+          }
+          lastCheckedIndex = idx;
+          resetArm();
+        });
         const info = document.createElement("div");
         info.className = "cleaner-row-main";
         const title = document.createElement("div");
@@ -345,7 +390,7 @@ window.Videos = (() => {
         badge.className = "cleaner-badge" + (item.transcribed ? " is-done" : "");
         badge.textContent = item.transcribed ? "已转写" : "未转写";
         const detail = document.createElement("span");
-        detail.textContent = `${item.source || "下载"} · ${item.modified_at || ""} · ${item.age_days} 天前`;
+        detail.textContent = `${item.source || "下载"} · ${item.modified_at || ""} · ${formatAgeDays(item.age_days)}`;
         meta.append(badge, detail);
         info.append(title, meta);
         const size = document.createElement("span");
@@ -353,15 +398,17 @@ window.Videos = (() => {
         size.textContent = formatSize(item.size_bytes);
         row.append(cb, info, size);
         frag.append(row);
-      }
+      });
       listEl.append(frag);
       syncSelection();
     }
 
-    async function load() {
+    async function load(preserveSelection = false) {
       const seq = ++loadSeq;
       summaryEl.textContent = "正在扫描托管下载视频…";
+      const keptSelection = preserveSelection ? new Set(selected) : new Set();
       items = [];
+      visibleItems = [];
       selected.clear();
       missingBanner.hidden = true;
       listEl.replaceChildren();
@@ -371,6 +418,10 @@ window.Videos = (() => {
         if (seq !== loadSeq || !mask.isConnected) return;
         if (!res?.ok) throw new Error(res?.error || "扫描失败");
         items = Array.isArray(res.items) ? res.items : [];
+        if (preserveSelection && keptSelection.size) {
+          const present = new Set(items.map(it => it.id));
+          for (const id of keptSelection) if (present.has(id)) selected.add(id);
+        }
         recycleBin = res.delete_to_recycle_bin !== false;
         summaryEl.textContent = `托管视频 ${res.all_count || 0} 个（${formatSize(res.total_bytes)}），当前筛选 ${items.length} 个（${formatSize(res.matched_bytes)}）。保留外部原件。`;
         const miss = Number(res.missing_count) || 0;
@@ -388,15 +439,24 @@ window.Videos = (() => {
         if (busy) return;
         filterMode = btn.dataset.filter || "all";
         filtersEl.querySelectorAll("button").forEach(b => b.classList.toggle("active", b === btn));
-        selected.clear();
-        load();
+        load(false);
       };
     });
-    sortEl.onchange = () => { sortBy = sortEl.value; load(); };
+    sortEl.onchange = () => { sortBy = sortEl.value; load(true); };
+    searchEl.oninput = () => { searchQuery = searchEl.value; renderList(); };
     selAllBtn.onclick = () => {
-      items.forEach(item => selected.add(item.id));
+      visibleItems.forEach(item => selected.add(item.id));
       listEl.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = true; });
       syncSelection();
+    };
+    invertBtn.onclick = () => {
+      const boxes = listEl.querySelectorAll('input[type="checkbox"]');
+      visibleItems.forEach((item, i) => {
+        if (selected.has(item.id)) { selected.delete(item.id); if (boxes[i]) boxes[i].checked = false; }
+        else { selected.add(item.id); if (boxes[i]) boxes[i].checked = true; }
+      });
+      syncSelection();
+      resetArm();
     };
     selNoneBtn.onclick = () => {
       selected.clear();
@@ -413,7 +473,7 @@ window.Videos = (() => {
         if (AppState.currentView === "videos" && Array.isArray(res.items)) { ++request; applyItems(res.items); }
         toast(res.message || "已清理失效索引", "success");
         if (typeof onChanged === "function") onChanged();
-        await load();
+        await load(true);
       } catch (err) {
         toast(err?.message || "清理失败", "error");
       } finally {
@@ -480,7 +540,7 @@ window.Videos = (() => {
         );
         selected.clear();
         if (typeof onChanged === "function") onChanged();
-        await load();
+        await load(false);
       } catch (err) {
         toast(err?.message || "批量删除失败，请重试", "error");
       } finally {
@@ -489,10 +549,9 @@ window.Videos = (() => {
         syncSelection();
       }
     };
-    listEl.addEventListener("change", resetArm);
     selAllBtn.addEventListener("click", resetArm);
     selNoneBtn.addEventListener("click", resetArm);
-    load();
+    load(false);
   }
   function confirmCleanMissing() {
     if (cleaningMissing) return;

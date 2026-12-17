@@ -36,6 +36,7 @@ MODELS = (
     ModelSpec("base", "Systran/faster-whisper-base", "约 145 MB", "日常轻量转写"),
     ModelSpec("small", "Systran/faster-whisper-small", "约 488 MB", "质量与速度平衡"),
     ModelSpec("medium", "Systran/faster-whisper-medium", "约 1.5 GB", "更高中文质量"),
+    ModelSpec("large-v3-turbo", "mobiuslabsgmbh/faster-whisper-large-v3-turbo", "约 1.6 GB", "高准确率且速度更快"),
     ModelSpec("large-v3", "Systran/faster-whisper-large-v3", "约 3 GB", "最高质量，耗时较长"),
 )
 
