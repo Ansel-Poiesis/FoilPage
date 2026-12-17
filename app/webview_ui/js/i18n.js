@@ -851,13 +851,17 @@ window.I18n = (() => {
     const trimmed=text.trim();
     if (en.has(trimmed)) return text.replace(trimmed,en.get(trimmed));
     const cleanup = trimmed.match(/^(归档|清理)(所选任务|当前列表)中的 (\d+) 条(?:已完成转写|失败或取消记录)？保留文稿和媒体文件。$/);
+    const receipt = trimmed.match(/^(?:已归档 (\d+) 条完成记录|已清理 (\d+) 条失败\/取消任务)$/);
+    const taskCount = cleanup?.[3] || receipt?.[1] || receipt?.[2];
+    const plural = taskCount === '1' ? '' : 's';
     if (cleanup) {
       const scope = cleanup[2] === '所选任务' ? 'selection' : 'current list';
-      const action = cleanup[1] === '归档' ? 'Archive ' + cleanup[3] + ' completed transcripts' : 'Clear ' + cleanup[3] + ' failed or cancelled records';
-      return action + ' in the ' + scope + '? Documents and media will be kept.';
+      const action = cleanup[1] === '归档' ? `Archive ${taskCount} completed transcript${plural}` : `Clear ${taskCount} failed or cancelled record${plural}`;
+      return `${action} in the ${scope}? Documents and media will be kept.`;
     }
-    const receipt = trimmed.match(/^(?:已归档 (\d+) 条完成记录|已清理 (\d+) 条失败\/取消任务)$/);
-    if (receipt) return receipt[1] ? 'Archived ' + receipt[1] + ' completed transcripts' : 'Cleared ' + receipt[2] + ' failed or cancelled tasks';
+    if (receipt) {
+      return receipt[1] ? `Archived ${taskCount} completed transcript${plural}` : `Cleared ${taskCount} failed or cancelled task${plural}`;
+    }
     const foundDocs = trimmed.match(/^匹配 (\d+) 篇文稿$/);
     if (foundDocs) return foundDocs[1] + (foundDocs[1] === '1' ? ' document found' : ' documents found');
     const scanProgress=trimmed.match(/^正在(扫描|取消扫描)（已读取 (\d+) 个视频）$/);
