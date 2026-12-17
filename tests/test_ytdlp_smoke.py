@@ -116,7 +116,7 @@ def test_x_extractor_resolves_formats() -> None:
 
     url = _smoke_url(
         "SHENGJIAN_SMOKE_X_URL",
-        "https://x.com/NASA/status/1845873208926597324",
+        "https://x.com/BrooklynNets/status/1349794411333394432",
     )
     assert detect_platform(url) == "x"
     options = {
