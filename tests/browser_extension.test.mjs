@@ -3854,3 +3854,160 @@ test("manifest registers X (Twitter) content script with least-privilege hosts a
   });
   assert.equal(gifOnly.ensureControls(), false);
 });
+
+test("douyin floating and page-floating controls stay inside video stage when comment drawer widens player container", async () => {
+  const source = await readFile(new URL("../browser-extension/content.js", import.meta.url), "utf8");
+  const sandbox = buildContentSandbox({ scannedSources: [] });
+  sandbox.window.innerWidth = 1260;
+  sandbox.window.innerHeight = 1382;
+  sandbox.innerWidth = 1260;
+  sandbox.innerHeight = 1382;
+  sandbox.document.body.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1260, bottom: 1382, width: 1260, height: 1382 });
+  sandbox.getComputedStyle = () => ({ display: "flex", visibility: "visible", opacity: "1", position: "relative" });
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL("../browser-extension/douyin-hosts.js", import.meta.url), "utf8"), sandbox, { filename: "douyin-hosts.js" });
+  vm.runInContext(source, sandbox, { filename: "content.js" });
+  const internals = sandbox.__shengjianContentInternals;
+
+  const makeStyle = () => {
+    const props = {};
+    return {
+      props,
+      setProperty(k, v) { props[k] = v; },
+      removeProperty(k) { delete props[k]; },
+    };
+  };
+  const makeNode = () => ({ style: makeStyle() });
+
+  // 实机复现：外层 feed/player 容器横跨视频区（75..852）与展开的评论抽屉（852..1192）。
+  const videoContainer = { getBoundingClientRect: () => ({ left: 75, top: 56, right: 852, bottom: 1320, width: 777, height: 1264 }) };
+  const controlsBar = { getBoundingClientRect: () => ({ left: 75, top: 1325, right: 852, bottom: 1369, width: 777, height: 44 }) };
+  const rightGrid = { getBoundingClientRect: () => ({ left: 578, top: 1329, right: 835, bottom: 1365, width: 257, height: 36 }) };
+  const commentDrawer = { getBoundingClientRect: () => ({ left: 852, top: 56, right: 1192, bottom: 1369, width: 340, height: 1313 }) };
+  const widePlayer = {
+    getBoundingClientRect: () => ({ left: 75, top: 56, right: 1192, bottom: 1369, width: 1117, height: 1313 }),
+    querySelector(sel) {
+      if (sel.includes("xg-video-container")) return videoContainer;
+      if (sel.includes(".xg-inner-controls")) return controlsBar;
+      if (sel.includes(".xg-right-grid")) return rightGrid;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes("#videoSideBar")) return [commentDrawer];
+      return [];
+    },
+  };
+
+  const stage = internals.resolveDouyinStageRect(widePlayer, widePlayer);
+  assert.equal(stage.left, 75);
+  assert.equal(stage.right, 852, "stage rect must stop at comment drawer edge instead of wide player right");
+  assert.equal(stage.bottom, 1369);
+
+  // 1) 播放器内浮动兜底：自动加上右侧评论抽屉宽度（1192 - 852 = 340px）偏移，绝不漂进评论区。
+  const dl = makeNode();
+  const tr = makeNode();
+  internals.applyFloatingPosition(widePlayer, dl, tr, stage);
+  assert.equal(tr.style.props.right, "418px");
+  assert.equal(dl.style.props.right, "472px");
+
+  // 2) 页面级固定兜底（document.body）：同样锚定视频画面区右边缘而非视口最右侧。
+  const pageDl = makeNode();
+  const pageTr = makeNode();
+  internals.applyFloatingPosition(sandbox.document.body, pageDl, pageTr, stage);
+  assert.equal(pageTr.style.props.right, "486px");
+  assert.equal(pageDl.style.props.right, "540px");
+  assert.equal(pageTr.style.props.bottom, "65px");
+
+  // 3) 即使 video-container 和 controlsBar 保持全宽，只要 #videoSideBar 覆盖右侧，依然收窄到 852。
+  const overlayPlayer = {
+    getBoundingClientRect: () => ({ left: 75, top: 56, right: 1192, bottom: 1369, width: 1117, height: 1313 }),
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes("#videoSideBar") ? [commentDrawer] : []),
+  };
+  const overlayStage = internals.resolveDouyinStageRect(overlayPlayer, overlayPlayer);
+  assert.equal(overlayStage.right, 852, "right-docked comment sidebar must clamp floating stage rect even when overlaid");
+});
+
+test("douyin ignores transparent .xg-left-grid flex wrapper and un-rejects .xg-right-grid after native icons collapse", async () => {
+  const source = await readFile(new URL("../browser-extension/content.js", import.meta.url), "utf8");
+  const sandbox = buildContentSandbox({ scannedSources: [] });
+  sandbox.window.innerWidth = 1260;
+  sandbox.window.innerHeight = 1382;
+  sandbox.innerWidth = 1260;
+  sandbox.innerHeight = 1382;
+  sandbox.document.body.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1260, bottom: 1382, width: 1260, height: 1382 });
+  sandbox.getComputedStyle = (el) => el?._style || {
+    display: "flex", visibility: "visible", opacity: "1", position: "relative",
+    backgroundColor: "rgba(0, 0, 0, 0)", borderTopWidth: "0px", borderTopStyle: "none",
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL("../browser-extension/douyin-hosts.js", import.meta.url), "utf8"), sandbox, { filename: "douyin-hosts.js" });
+  vm.runInContext(source, sandbox, { filename: "content.js" });
+  const internals = sandbox.__shengjianContentInternals;
+
+  // 左侧弹幕容器在窄屏时隐藏输入框、保留宽透明 flex 占位与左侧 32px「弹」按钮：不得把空白中段判成障碍。
+  const danmuToggle = {
+    tagName: "BUTTON",
+    textContent: "弹",
+    children: [],
+    childNodes: [{ nodeType: 3, nodeValue: "弹" }],
+    getBoundingClientRect: () => ({ left: 220, right: 252, top: 1332, bottom: 1364, width: 32, height: 32 }),
+  };
+  const hiddenInput = {
+    tagName: "INPUT",
+    textContent: "",
+    children: [],
+    _style: { display: "none", visibility: "hidden", opacity: "0" },
+    getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 }),
+  };
+  const wideTransparentWrap = {
+    tagName: "DIV",
+    textContent: "弹",
+    children: [danmuToggle, hiddenInput],
+    childNodes: [danmuToggle, hiddenInput],
+    getBoundingClientRect: () => ({ left: 220, right: 570, top: 1329, bottom: 1365, width: 350, height: 36 }),
+  };
+  const leftGrid = {
+    tagName: "DIV",
+    textContent: "弹",
+    children: [wideTransparentWrap],
+    getBoundingClientRect: () => ({ left: 75, right: 570, top: 1329, bottom: 1365, width: 495, height: 36 }),
+  };
+  const bar = {
+    getBoundingClientRect: () => ({ left: 75, right: 852, top: 1325, bottom: 1369, width: 777, height: 44 }),
+    querySelectorAll: (sel) => (sel.includes(".xg-left-grid") ? [leftGrid] : []),
+  };
+  // 同排矮图标（height=16，居中对齐）与 28px 按钮中线一致，不得因 top 差误判换行。
+  const shortNativeIcon = {
+    classList: { contains: () => false },
+    getBoundingClientRect: () => ({ left: 580, right: 604, top: 1339, bottom: 1355, width: 24, height: 16 }),
+  };
+  const grid = {
+    children: [shortNativeIcon],
+    matches: (sel) => sel === ".xg-right-grid",
+    closest: () => bar,
+    getBoundingClientRect: () => ({ left: 465, right: 835, top: 1329, bottom: 1365, width: 370, height: 36 }),
+  };
+  const player = {
+    getBoundingClientRect: () => ({ left: 75, right: 1192, top: 56, bottom: 1369, width: 1117, height: 1313 }),
+    querySelector: (sel) => (sel.includes(".xg-right-grid") ? grid : sel.includes(".xg-inner-controls") ? bar : null),
+    querySelectorAll: (sel) => (sel.includes(".xg-right-grid") ? [grid] : []),
+  };
+  const dl = { getBoundingClientRect: () => ({ left: 468, right: 518, top: 1333, bottom: 1361, width: 50, height: 28 }) };
+  const tr = { getBoundingClientRect: () => ({ left: 522, right: 572, top: 1333, bottom: 1361, width: 50, height: 28 }) };
+  assert.equal(internals.controlBarHasCollision(grid, dl, tr, player), false, "transparent left spacer and centered shorter native icons must not trigger false collision");
+
+  // 原生图标在评论抽屉打开后从多图标折叠成齿轮（外层 player 宽度不变但原生图标宽/数骤降），自动解禁 .xg-right-grid。
+  const extraNative = {
+    classList: { contains: () => false },
+    getBoundingClientRect: () => ({ left: 610, right: 710, top: 1332, bottom: 1362, width: 100, height: 30 }),
+  };
+  grid.children = [shortNativeIcon, extraNative];
+  internals.clearRejectedOnLayoutChange(player, player);
+  internals.rejectContainer(grid, "7718318172047486395", 60000);
+  assert.equal(internals.isContainerRejected(grid, "7718318172047486395"), true);
+  // 折叠掉 extraNative（只剩齿轮），外层 player.width 仍是 1117px，布局指纹变化立即解禁！
+  grid.children = [shortNativeIcon];
+  internals.clearRejectedOnLayoutChange(player, player);
+  assert.equal(internals.isContainerRejected(grid, "7718318172047486395"), false, "collapsing native right icons must un-reject .xg-right-grid for immediate re-docking");
+});

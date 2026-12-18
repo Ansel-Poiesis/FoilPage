@@ -1122,6 +1122,8 @@
     const active = activeVideo();
     const playerEl = findDouyinPlayerRoot(active.root?.querySelector?.("video"), active.root)
       || document.querySelector?.(".xgplayer");
+    const fromStage = resolveDouyinStageRect(playerEl, active.root);
+    if (fromStage) return fromStage;
     const fromPlayer = pickVisibleRect(playerEl);
     if (fromPlayer) return fromPlayer;
     return null;
@@ -1582,41 +1584,229 @@
     return candidate;
   }
 
-  function applyFloatingBottomOffset(host, download, transcribe) {
-    try {
-      const pRect = host && host !== document.body ? host.getBoundingClientRect?.() : null;
-      const vh = window.innerHeight || 0;
-      const extra = pRect && vh > 0 && pRect.top < vh - 120 && pRect.bottom > vh
-        ? Math.min(Math.round(pRect.bottom - vh), Math.max(0, Math.round(pRect.height - 110)))
-        : 0;
-      for (const node of [download, transcribe]) {
-        if (!node?.style) continue;
-        if (extra > 0) node.style.setProperty?.("bottom", `${52 + extra}px`, "important");
-        else node.style.removeProperty?.("bottom");
+  function resolveDouyinStageRect(player, root = null, video = null) {
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    const clampViewport = (rect) => {
+      if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.right)
+          || !Number.isFinite(rect.top) || !Number.isFinite(rect.bottom)) return null;
+      const left = vw > 0 ? Math.max(0, rect.left) : rect.left;
+      const right = vw > 0 ? Math.min(vw, rect.right) : rect.right;
+      const top = vh > 0 ? Math.max(0, rect.top) : rect.top;
+      const bottom = vh > 0 ? Math.min(vh, rect.bottom) : rect.bottom;
+      const width = right - left;
+      const height = bottom - top;
+      if (width < 120 || height < 80) return null;
+      return { left, right, top, bottom, width, height };
+    };
+    const readBox = (el, minW = 120, minH = 20) => {
+      if (!el?.getBoundingClientRect) return null;
+      try {
+        const cs = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+        if (cs && cs.display === "none") return null;
+        const r = el.getBoundingClientRect();
+        if (!r || r.width < minW || r.height < minH) return null;
+        if (vw > 0 && (r.right <= 0 || r.left >= vw)) return null;
+        if (vh > 0 && (r.bottom <= 0 || r.top >= vh)) return null;
+        return r;
+      } catch {
+        return null;
       }
-    } catch { /* ignore */ }
+    };
+
+    const scope = player || root;
+    const activeVid = video || scope?.querySelector?.("video") || visibleVideo();
+    const playerBox = readBox(player, 140, 100);
+    const rootBox = readBox(root, 140, 100);
+    const videoBox = readBox(activeVid, 140, 100);
+    const videoContainer = activeVid?.closest?.("xg-video-container, .xg-video-container")
+      || scope?.querySelector?.("xg-video-container, .xg-video-container");
+    const vcBox = readBox(videoContainer, 140, 100);
+    const controlsEl = scope?.querySelector?.(".xg-inner-controls, xg-controls, .xgplayer-controls");
+    const controlsBox = readBox(controlsEl, 140, 16);
+    const rightGridEl = scope?.querySelector?.(".xg-right-grid");
+    const rightGridBox = readBox(rightGridEl, 16, 12);
+
+    // 纵向以完整播放器（含底栏）为主，横向剥离外层包裹的右侧评论/推荐抽屉。
+    const base = clampViewport(playerBox) || clampViewport(vcBox) || clampViewport(videoBox) || clampViewport(rootBox);
+    if (!base) return null;
+
+    let { left, right, top, bottom } = base;
+    if (controlsBox) {
+      const cLeft = vw > 0 ? Math.max(0, controlsBox.left) : controlsBox.left;
+      const cRight = vw > 0 ? Math.min(vw, controlsBox.right) : controlsBox.right;
+      const cBottom = vh > 0 ? Math.min(vh, controlsBox.bottom) : controlsBox.bottom;
+      if (cRight - cLeft >= 140) {
+        if (cRight < right - 8) right = cRight;
+        if (cLeft > left + 8 && cLeft < right - 120) left = cLeft;
+      }
+      if (cBottom > bottom && (!vh || cBottom <= vh)) {
+        bottom = cBottom;
+      }
+    }
+    if (vcBox) {
+      const vcRight = vw > 0 ? Math.min(vw, vcBox.right) : vcBox.right;
+      const vcLeft = vw > 0 ? Math.max(0, vcBox.left) : vcBox.left;
+      if (vcRight - vcLeft >= 140 && vcRight < right - 8) {
+        right = vcRight;
+      }
+    }
+    // 即使外层控制条通过 padding-right 给评论抽屉留白，.xg-right-grid 右边仍紧贴画面区全屏图标。
+    if (rightGridBox && rightGridBox.right >= left + 120 && rightGridBox.right < right - 40) {
+      right = Math.min(right, rightGridBox.right + 16);
+    }
+    // 显式避让展开在视频右侧的评论/侧边抽屉，绝不让浮动按钮落入评论区。
+    const sideSelectors = '#videoSideBar, [id*="videoSideBar"], .video-side-bar, [data-e2e="video-comment-list"], [data-e2e="comment-list"], [data-e2e="comment-container"]';
+    const sidePanels = new Set();
+    for (const hostScope of [root, player, document]) {
+      if (!hostScope?.querySelectorAll) continue;
+      try {
+        for (const panel of Array.from(hostScope.querySelectorAll(sideSelectors) || [])) {
+          sidePanels.add(panel);
+        }
+      } catch { /* ignore */ }
+    }
+    for (const panel of sidePanels) {
+      const pr = readBox(panel, 160, 200);
+      if (!pr) continue;
+      const overlapsVertically = pr.top < bottom - 80 && pr.bottom > top + 80;
+      const dockedOnRight = pr.left >= left + 160 && pr.left < right && pr.right >= right - 40;
+      if (overlapsVertically && dockedOnRight) {
+        right = pr.left;
+      }
+    }
+    if (right - left < 120) return base;
+    return { left, right, top, bottom, width: right - left, height: bottom - top };
+  }
+
+  function isUsableFloatingHost(el) {
+    if (!el || el === document.body) return false;
+    if (!el.getBoundingClientRect) return true;
+    try {
+      const bodyW = document.body?.getBoundingClientRect?.()?.width || 0;
+      if (bodyW <= 0) return true;
+      const r = el.getBoundingClientRect();
+      if (!r || r.width < 120 || r.height < 80) return false;
+      const vh = window.innerHeight || 9999;
+      return r.bottom > 40 && r.top < vh;
+    } catch {
+      return true;
+    }
   }
 
   function clearFloatingInlineOffsets(download, transcribe) {
     for (const node of [download, transcribe]) {
-      try { node?.style?.removeProperty?.("bottom"); } catch { /* ignore */ }
+      try {
+        node?.style?.removeProperty?.("bottom");
+        node?.style?.removeProperty?.("right");
+      } catch { /* ignore */ }
     }
   }
 
-  function collectLeftGridObstacles(leftGrid) {
+  function applyFloatingPosition(host, download, transcribe, stageRect = null) {
+    try {
+      const vw = window.innerWidth || 0;
+      const vh = window.innerHeight || 0;
+      const pageLevel = !host || host === document.body;
+      const active = activeVideo();
+      const stage = stageRect || resolveDouyinStageRect(pageLevel ? null : host, active.root);
+      if (pageLevel) {
+        if (!stage || vw <= 0 || vh <= 0) {
+          clearFloatingInlineOffsets(download, transcribe);
+          return;
+        }
+        const rightGap = Math.min(78, Math.max(8, Math.floor(stage.width - 112)));
+        const trRight = Math.max(8, Math.round(vw - stage.right) + rightGap);
+        const dlRight = trRight + 54;
+        const rawBottom = Math.max(0, Math.round(vh - stage.bottom)) + 52;
+        const maxBottom = Math.max(52, vh - Math.max(8, Math.round(stage.top)) - 40);
+        const bottom = Math.max(8, Math.min(rawBottom, maxBottom));
+        download?.style?.setProperty?.("right", `${dlRight}px`, "important");
+        transcribe?.style?.setProperty?.("right", `${trRight}px`, "important");
+        download?.style?.setProperty?.("bottom", `${bottom}px`, "important");
+        transcribe?.style?.setProperty?.("bottom", `${bottom}px`, "important");
+        return;
+      }
+      const pRect = host.getBoundingClientRect?.();
+      if (!pRect || pRect.width < 120 || pRect.height < 80) {
+        clearFloatingInlineOffsets(download, transcribe);
+        return;
+      }
+      const anchor = stage || {
+        left: vw > 0 ? Math.max(0, pRect.left) : pRect.left,
+        right: vw > 0 ? Math.min(vw, pRect.right) : pRect.right,
+        top: vh > 0 ? Math.max(0, pRect.top) : pRect.top,
+        bottom: vh > 0 ? Math.min(vh, pRect.bottom) : pRect.bottom,
+        width: pRect.width,
+        height: pRect.height,
+      };
+      // 横向锚定真实视频画面区右边缘（剥离右侧展开的评论抽屉），并防止超窄屏左溢。
+      const rightGap = Math.min(78, Math.max(8, Math.floor(anchor.width - 112)));
+      const rightInset = Math.max(0, Math.round(pRect.right - anchor.right));
+      const trRight = rightInset + rightGap;
+      const dlRight = trRight + 54;
+      const targetBottom = vh > 0 ? Math.min(anchor.bottom, vh) : anchor.bottom;
+      const extraBottom = targetBottom < pRect.bottom
+        ? Math.min(Math.round(pRect.bottom - targetBottom), Math.max(0, Math.round(pRect.height - 110)))
+        : 0;
+
+      if (trRight !== 78) transcribe?.style?.setProperty?.("right", `${trRight}px`, "important");
+      else transcribe?.style?.removeProperty?.("right");
+      if (dlRight !== 132) download?.style?.setProperty?.("right", `${dlRight}px`, "important");
+      else download?.style?.removeProperty?.("right");
+
+      if (extraBottom > 0) {
+        download?.style?.setProperty?.("bottom", `${52 + extraBottom}px`, "important");
+        transcribe?.style?.setProperty?.("bottom", `${52 + extraBottom}px`, "important");
+      } else {
+        download?.style?.removeProperty?.("bottom");
+        transcribe?.style?.removeProperty?.("bottom");
+      }
+    } catch { /* ignore */ }
+  }
+
+  function hasDirectVisibleText(el) {
+    try {
+      for (const node of Array.from(el.childNodes || [])) {
+        if (node.nodeType === 3 && String(node.nodeValue || "").trim()) return true;
+      }
+    } catch { /* ignore */ }
+    return false;
+  }
+
+  function collectLeftGridObstacles(leftGrid, depth = 0) {
     const kids = Array.from(leftGrid.children || []);
     if (!kids.length) {
       return elementHasVisibleContent(leftGrid) ? [leftGrid] : [];
     }
-    const visibleKids = kids.filter((child) => {
+    const obstacles = [];
+    for (const child of kids) {
+      let cs = null;
       try {
-        const cs = typeof getComputedStyle === "function" ? getComputedStyle(child) : null;
-        if (cs && (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity || 1) <= 0.05)) return false;
-        if (cs && (cs.position === "absolute" || cs.position === "fixed")) return false;
+        cs = typeof getComputedStyle === "function" ? getComputedStyle(child) : null;
+        if (cs && (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity || 1) <= 0.05)) continue;
+        if (cs && (cs.position === "absolute" || cs.position === "fixed")) continue;
       } catch { /* ignore */ }
-      return elementHasVisibleContent(child);
-    });
-    return visibleKids.length ? visibleKids : (elementHasVisibleContent(leftGrid) ? [leftGrid] : []);
+      if (!elementHasVisibleContent(child)) continue;
+      const tag = String(child.tagName || "").toUpperCase();
+      const childKids = Array.from(child.children || []);
+      const isInteractiveLeaf = tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON" || tag === "SVG" || tag === "CANVAS";
+      const hasPaint = Boolean(
+        cs && (
+          (cs.backgroundColor && cs.backgroundColor !== "transparent" && cs.backgroundColor !== "rgba(0, 0, 0, 0)")
+          || (parseFloat(cs.borderTopWidth || "0") > 0 && cs.borderTopStyle !== "none")
+        )
+      );
+      if (depth < 3 && !isInteractiveLeaf && childKids.length > 0 && !hasDirectVisibleText(child) && !hasPaint) {
+        const nested = collectLeftGridObstacles(child, depth + 1);
+        if (nested.length) {
+          obstacles.push(...nested);
+          continue;
+        }
+      }
+      obstacles.push(child);
+    }
+    return obstacles.length ? obstacles : (depth === 0 && elementHasVisibleContent(leftGrid) ? [leftGrid] : []);
   }
 
   function controlBarHasCollision(container, download, transcribe, player) {
@@ -1634,15 +1824,15 @@
       if (!dRect || !tRect || dRect.width < 8 || tRect.width < 8) return false;
       // 0) 按钮被挤换到控件栏下方第二行或向底边溢出（包含容器自身高度被撑高或掉出视口底部）
       if (dRect.top >= cRect.bottom - 4 || tRect.top >= cRect.bottom - 4
-          || dRect.bottom > cRect.bottom + 3 || tRect.bottom > cRect.bottom + 3
+          || dRect.bottom > cRect.bottom + 5 || tRect.bottom > cRect.bottom + 5
           || dRect.top < cRect.top - 6 || tRect.top < cRect.top - 6) {
         return true;
       }
       if (cRect.bottom <= vh + 2 && (dRect.bottom > vh + 1 || tRect.bottom > vh + 1)) {
         return true;
       }
-      // 1) 与同栏兄弟原生图标发生实质重叠，或相对原生首行发生纵向下掉（换行）
-      let nativeRowTop = null;
+      // 1) 与同栏兄弟原生图标发生实质重叠，或相对原生首行中线发生纵向下掉（换行）
+      let nativeRowMidY = null;
       for (const sibling of Array.from(container.children || [])) {
         if (sibling === download || sibling === transcribe) continue;
         const sStyle = typeof getComputedStyle === "function" ? getComputedStyle(sibling) : null;
@@ -1653,13 +1843,17 @@
         }
         const sRect = sibling.getBoundingClientRect?.();
         if (!sRect || sRect.width <= 1 || sRect.height <= 1) continue;
-        if (nativeRowTop === null && sRect.top >= cRect.top - 4 && sRect.bottom <= cRect.bottom + 4) {
-          nativeRowTop = sRect.top;
+        if (nativeRowMidY === null && sRect.top >= cRect.top - 6 && sRect.bottom <= cRect.bottom + 6) {
+          nativeRowMidY = (sRect.top + sRect.bottom) / 2;
         }
         if (rectsOverlap(dRect, sRect, 14, 12) || rectsOverlap(tRect, sRect, 14, 12)) return true;
       }
-      if (nativeRowTop !== null && (Math.abs(dRect.top - nativeRowTop) > 10 || Math.abs(tRect.top - nativeRowTop) > 10)) {
-        return true;
+      if (nativeRowMidY !== null) {
+        const dMidY = (dRect.top + dRect.bottom) / 2;
+        const tMidY = (tRect.top + tRect.bottom) / 2;
+        if (Math.abs(dMidY - nativeRowMidY) > 12 || Math.abs(tMidY - nativeRowMidY) > 12) {
+          return true;
+        }
       }
       // 2) 向左挤占并遮挡 .xg-left-grid（播放/时间/弹幕输入条）。
       // 实机取证：抖音 .xg-center-grid 是横跨整栏上方的进度条（bottom 覆盖
@@ -1675,8 +1869,8 @@
           }
         }
       }
-      // 3) 按钮溢出播放器左右或上下边界
-      const pRect = player?.getBoundingClientRect?.();
+      // 3) 按钮溢出真实视频画面区左右或上下边界
+      const pRect = resolveDouyinStageRect(player) || player?.getBoundingClientRect?.();
       if (pRect && pRect.width >= 160) {
         if (dRect.left < pRect.left - 4 || tRect.left < pRect.left - 4
             || dRect.right > pRect.right + 4 || tRect.right > pRect.right + 4) {
@@ -1692,19 +1886,53 @@
     return false;
   }
 
-  const lastPlayerWidths = new WeakMap();
-  function clearRejectedOnWidthChange(player) {
-    if (!player?.getBoundingClientRect) return;
+  const lastLayoutMetrics = new WeakMap();
+  function clearRejectedOnLayoutChange(player, root = null, video = null) {
+    if (!player) return;
     try {
-      const width = Math.round(player.getBoundingClientRect().width || 0);
-      if (width < 120) return;
-      const prev = lastPlayerWidths.get(player);
-      lastPlayerWidths.set(player, width);
-      if (prev && Math.abs(width - prev) > 20) {
+      const stage = resolveDouyinStageRect(player, root, video);
+      const pRect = player.getBoundingClientRect?.();
+      const stageW = Math.round(stage?.width || pRect?.width || 0);
+      if (stageW < 120) return;
+      const grid = player.querySelector?.(".xg-right-grid") || root?.querySelector?.(".xg-right-grid");
+      let nativeRightW = 0;
+      let nativeCount = 0;
+      if (grid?.children) {
+        for (const child of Array.from(grid.children)) {
+          if (child.classList?.contains?.(CONTROL_CLASS)) continue;
+          if (!isElementVisiblyRendered(child)) continue;
+          const r = child.getBoundingClientRect?.();
+          if (r && r.width > 1) {
+            nativeRightW += Math.round(r.width);
+            nativeCount += 1;
+          }
+        }
+      }
+      let leftEdge = 0;
+      const bar = grid?.closest?.(".xg-inner-controls, .xgplayer-controls, xg-controls")
+        || player.querySelector?.(".xg-inner-controls, xg-controls, .xgplayer-controls");
+      if (bar?.querySelectorAll) {
+        for (const lg of bar.querySelectorAll(".xg-left-grid")) {
+          for (const obs of collectLeftGridObstacles(lg)) {
+            const r = obs.getBoundingClientRect?.();
+            if (r && r.right > leftEdge) leftEdge = Math.round(r.right);
+          }
+        }
+      }
+      const prev = lastLayoutMetrics.get(player);
+      const next = { stageW, nativeRightW, nativeCount, leftEdge };
+      lastLayoutMetrics.set(player, next);
+      if (prev && (
+        Math.abs(next.stageW - prev.stageW) > 16
+        || Math.abs(next.nativeRightW - prev.nativeRightW) > 20
+        || next.nativeCount !== prev.nativeCount
+        || Math.abs(next.leftEdge - prev.leftEdge) > 20
+      )) {
         rejectedContainers.delete(player);
         for (const g of Array.from(player.querySelectorAll?.(".xg-right-grid") || [])) {
           rejectedContainers.delete(g);
         }
+        if (grid) rejectedContainers.delete(grid);
       }
     } catch { /* ignore */ }
   }
@@ -1714,7 +1942,7 @@
     const root = active.root;
     const video = root?.querySelector("video") || visibleVideo();
     const player = findDouyinPlayerRoot(video, root);
-    clearRejectedOnWidthChange(player);
+    clearRejectedOnLayoutChange(player, root, video);
     const inPlayer = Array.from(player?.querySelectorAll?.(".xg-right-grid") || []);
     const inRoot = !inPlayer.length && root && root !== player
       ? Array.from(root.querySelectorAll?.(".xg-right-grid") || [])
@@ -1741,7 +1969,9 @@
     const grid = grids.find(isGridUsable);
     if (grid) return { container: grid, anchor: resolveDouyinGridAnchor(grid), floating: false, player };
     const host = player || video?.parentElement || root;
-    if (host && !isContainerRejected(host, active.videoId)) return { container: host, anchor: null, floating: true, player: host };
+    if (host && !isContainerRejected(host, active.videoId) && isUsableFloatingHost(host)) {
+      return { container: host, anchor: null, floating: true, player: host };
+    }
     // 先生 2026-10-19：视频页绝不能没有入口——结构识别失败（如长视频页
     // 无 feed-active-video 容器）时退到页面级浮动按钮，而不是把按钮移除。
     // 先生 2026-11-19：兜底扩大到信息流——只要已识别到目标视频（含滑动的
@@ -1945,8 +2175,7 @@
     };
     if (floating) {
       placeControls(container, container === document.body);
-      if (container !== document.body) applyFloatingBottomOffset(container, download, transcribe);
-      else clearFloatingInlineOffsets(download, transcribe);
+      applyFloatingPosition(container, download, transcribe, resolveDouyinStageRect(player, activeVideo().root));
       verifyControlsVisible(container, download, transcribe, player);
       return;
     }
@@ -1970,8 +2199,10 @@
           container.append(transcribe, download);
         }
       } else {
-        if (!container.contains(download)) container.prepend(download);
-        if (!container.contains(transcribe)) container.insertBefore(transcribe, download.nextSibling);
+        if (container.firstElementChild !== download || download.nextElementSibling !== transcribe) {
+          container.prepend?.(download);
+          container.insertBefore?.(transcribe, download.nextSibling);
+        }
       }
     }
     verifyControlsVisible(container, download, transcribe, player);
@@ -2005,9 +2236,12 @@
           }
           delete container.dataset?.shengjianGrid;
           try { container.style?.removeProperty?.("flex-wrap"); } catch { /* ignore */ }
-          rejectContainer(container, activeVideo().videoId);
+          const active = activeVideo();
+          const stageRect = resolveDouyinStageRect(player, active.root);
+          rejectContainer(container, active.videoId);
           reportControlsHiddenOnce("controls_overlap");
-          const safeHost = player && player !== container && !isContainerRejected(player, activeVideo().videoId)
+          const safeHost = player && player !== container && !isContainerRejected(player, active.videoId)
+            && isUsableFloatingHost(player)
             ? player
             : document.body;
           download.remove();
@@ -2022,16 +2256,16 @@
             safeHost.classList.add("shengjian-player-host");
           }
           safeHost.append(download, transcribe);
-          if (!pageLevel) applyFloatingBottomOffset(safeHost, download, transcribe);
-          else clearFloatingInlineOffsets(download, transcribe);
+          applyFloatingPosition(safeHost, download, transcribe, stageRect);
           return;
         }
       } catch { /* 继续走常规 rect 校验 */ }
     }
     try {
       const rect = download.getBoundingClientRect();
+      const vw = window.innerWidth || 9999;
       if (rect.width >= 8 && rect.height >= 8) {
-        if (rect.bottom > 0 && rect.top < window.innerHeight) {
+        if (rect.bottom > 0 && rect.top < window.innerHeight && rect.right > 0 && rect.left < vw) {
           offscreenGrace.delete(container);
           return;
         }
@@ -2047,16 +2281,18 @@
       }
     } catch { /* 校验失败按不可见处理 */ }
     offscreenGrace.delete(container);
-    rejectContainer(container, activeVideo().videoId);
+    const active = activeVideo();
+    const stageRect = resolveDouyinStageRect(player, active.root);
+    rejectContainer(container, active.videoId);
     reportControlsHiddenOnce("invisible_container");
     download.remove();
     transcribe.remove();
-    clearFloatingInlineOffsets(download, transcribe);
     download.classList.remove("shengjian-floating-control");
     transcribe.classList.remove("shengjian-floating-control");
     download.classList.add("shengjian-page-floating");
     transcribe.classList.add("shengjian-page-floating");
     document.body.append(download, transcribe);
+    applyFloatingPosition(document.body, download, transcribe, stageRect);
   }
 
   let syncTimer = null;
@@ -2074,9 +2310,19 @@
     window.removeEventListener?.("message", acceptMainWorldCapture);
     window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
     document.removeEventListener?.("visibilitychange", onVisibilityChange);
+    document.removeEventListener?.("transitionend", onTransitionEnd, true);
     document.removeEventListener?.("loadedmetadata", queueSync, true);
     document.removeEventListener?.("playing", queueSync, true);
     chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+  };
+  const LAYOUT_TRANSITION_PROPS = new Set([
+    "width", "max-width", "min-width", "flex-basis", "transform", "right", "left", "margin-right", "padding-right",
+  ]);
+  const onTransitionEnd = (event) => {
+    if (LAYOUT_TRANSITION_PROPS.has(String(event?.propertyName || ""))) {
+      queueSync();
+      syncFeedbackCardPosition();
+    }
   };
   const onResize = () => {
     try {
@@ -2117,6 +2363,7 @@
   window.addEventListener?.("hashchange", queueSync, { passive: true });
   window.addEventListener?.("shengjian-content-superseded", onSuperseded);
   document.addEventListener?.("visibilitychange", onVisibilityChange, { passive: true });
+  document.addEventListener?.("transitionend", onTransitionEnd, true);
   document.addEventListener?.("loadedmetadata", queueSync, true);
   document.addEventListener?.("playing", queueSync, true);
   window.addEventListener("message", acceptMainWorldCapture);
@@ -2254,6 +2501,9 @@
     shouldHideControls,
     playerControlTarget,
     resolveDouyinGridAnchor,
+    resolveDouyinStageRect,
+    applyFloatingPosition,
+    clearRejectedOnLayoutChange,
     controlBarHasCollision,
     isContainerRejected,
     rejectContainer,

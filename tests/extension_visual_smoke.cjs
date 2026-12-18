@@ -283,6 +283,144 @@ async function verifyDouyinPlayerLayout(browser) {
   }
 }
 
+async function verifyDouyinCommentDrawerCoords(browser) {
+  const url = 'https://www.douyin.com/?recommend=1';
+  const page = await browser.newPage({ viewport: { width: 1260, height: 900 }, reducedMotion: 'reduce' });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  try {
+    await page.route(url, route => route.fulfill({
+      contentType: 'text/html',
+      body: `<!doctype html><meta charset="utf-8"><style>
+        *{box-sizing:border-box}
+        body{margin:0;background:#161823;color:#fff;font:13px system-ui;overflow:hidden}
+        .sidebar-nav{position:fixed;left:0;top:0;bottom:0;width:75px;background:#161823;border-right:1px solid #262938}
+        .slide-wrap{position:fixed;left:75px;top:56px;width:1117px;height:830px;background:#000}
+        .xgplayer{position:relative;width:1117px;height:830px;background:#0a0b10}
+        xg-video-container{display:block;position:absolute;left:0;top:0;width:777px;height:786px;background:radial-gradient(ellipse at 40% 45%,#36485e,#141922 65%,#090b10)}
+        video{display:block;width:100%;height:100%}
+        .action-rail{position:absolute;left:715px;bottom:86px;width:54px;display:flex;flex-direction:column;gap:14px;align-items:center;color:#e8edf5;font-size:12px}
+        .action-rail span{width:38px;height:38px;border-radius:50%;background:#ffffff1a;display:grid;place-items:center}
+        xg-controls{display:block;position:absolute;left:0;bottom:0;width:777px;height:44px;background:#000}
+        .xg-inner-controls{display:flex;align-items:center;justify-content:space-between;width:777px;height:44px;padding:0 14px}
+        .xg-left-grid{display:flex;align-items:center;gap:10px;flex:1 1 auto;min-width:0;height:36px}
+        .xg-left-time{white-space:nowrap;color:#d6dce6}
+        .danmu-wrap{display:flex;align-items:center;flex:1 1 auto;min-width:0;height:36px;background:transparent}
+        .danmu-toggle{flex:0 0 auto;width:30px;height:28px;border:0;border-radius:6px;background:transparent;color:#fff}
+        .danmu-input{display:none;flex:0 0 360px;height:28px;border-radius:14px;background:rgba(255,255,255,.16);color:#ccc;padding:0 12px;line-height:28px}
+        .danmu-input.is-open{display:block}
+        .xg-right-grid{display:flex;flex-direction:row-reverse;align-items:center;gap:6px;height:36px;flex:0 0 auto}
+        .xg-native-btn{display:inline-flex;align-items:center;justify-content:center;min-width:30px;height:24px;padding:0 5px;color:#dfe5ee;font-size:12px;white-space:nowrap}
+        #videoSideBar{position:absolute;right:0;top:0;width:340px;height:830px;background:#20222e;border-left:1px solid #303344;display:flex;flex-direction:column;justify-content:space-between;padding:16px}
+        .comment-input{height:40px;border-radius:10px;background:#2e3142;color:#9aa2b4;display:flex;align-items:center;padding:0 12px}
+      </style>
+      <div class="sidebar-nav"></div>
+      <div class="slide-wrap" data-e2e="feed-active-video" data-e2e-vid="7718318172047486395">
+        <div class="xgplayer">
+          <xg-video-container class="xg-video-container"><video></video></xg-video-container>
+          <div class="action-rail"><span>赞</span><span>评</span><span>藏</span><span>转</span></div>
+          <xg-controls class="xgplayer-controls">
+            <div class="xg-inner-controls">
+              <div class="xg-left-grid">
+                <span class="xg-left-time">00:24 / 04:01</span>
+                <div class="danmu-wrap">
+                  <button type="button" class="danmu-toggle">弹</button>
+                  <div class="danmu-input">发一条友善的弹幕见证当下</div>
+                </div>
+              </div>
+              <div class="xg-right-grid">
+                <xg-icon class="xg-native-btn">全屏</xg-icon>
+                <xg-icon class="xg-native-btn">宽屏</xg-icon>
+                <xg-icon class="xg-native-btn">音量</xg-icon>
+                <xg-icon class="xg-native-btn">小窗</xg-icon>
+                <xg-icon class="xg-native-btn">1.5x</xg-icon>
+                <xg-icon class="xg-native-btn">齿轮</xg-icon>
+              </div>
+            </div>
+          </xg-controls>
+          <aside id="videoSideBar">
+            <div>全部评论 (2611)</div>
+            <div class="comment-input">留下你的精彩评论吧</div>
+          </aside>
+        </div>
+      </div>`,
+    }));
+    await page.addInitScript(() => {
+      globalThis.chrome = { runtime: {
+        getManifest: () => ({ version: '0.1.12' }),
+        onMessage: { addListener() {} },
+        sendMessage(_message, callback) { callback?.({ ok: true }); },
+      } };
+    });
+    await page.goto(url);
+    await page.addStyleTag({ path: path.join(root, 'brand.css') });
+    await page.addStyleTag({ path: path.join(root, 'content.css') });
+    await page.addStyleTag({ path: path.join(root, 'page-actions.css') });
+    await page.addScriptTag({ path: path.join(root, 'douyin-hosts.js') });
+    await page.addScriptTag({ path: path.join(root, 'page-actions.js') });
+    await page.addScriptTag({ path: path.join(root, 'content.js') });
+
+    // 1) 透明左侧占位 + 评论抽屉展开：按钮必须留在原生 .xg-right-grid 空白中段，不误踢到评论区。
+    await page.locator('.xg-right-grid .shengjian-player-control').first().waitFor();
+    const docked = await page.evaluate(() => {
+      const dl = document.querySelector('.shengjian-download').getBoundingClientRect();
+      const tr = document.querySelector('.shengjian-transcribe').getBoundingClientRect();
+      const drawer = document.querySelector('#videoSideBar').getBoundingClientRect();
+      const toggle = document.querySelector('.danmu-toggle').getBoundingClientRect();
+      return { dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom }, tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom }, drawerLeft: drawer.left, toggleRight: toggle.right };
+    });
+    assert.ok(docked.dl.l > docked.toggleRight, `docked download must stay right of danmu toggle: ${JSON.stringify(docked)}`);
+    assert.ok(docked.tr.r < docked.drawerLeft, `docked transcribe must stay strictly left of comment drawer: ${JSON.stringify(docked)}`);
+    await page.screenshot({ path: path.join(output, 'douyin-drawer-docked.png') });
+
+    // 2) 当弹幕输入框真正展开并与按钮碰撞时：退至播放器内浮动位，仍必须锚定在视频画面区右侧（远离评论抽屉）。
+    await page.evaluate(() => document.querySelector('.danmu-input').classList.add('is-open'));
+    await page.locator('.shengjian-floating-control').first().waitFor();
+    const floating = await page.evaluate(() => {
+      const dl = document.querySelector('.shengjian-download').getBoundingClientRect();
+      const tr = document.querySelector('.shengjian-transcribe').getBoundingClientRect();
+      const drawer = document.querySelector('#videoSideBar').getBoundingClientRect();
+      const stage = document.querySelector('xg-video-container').getBoundingClientRect();
+      return { dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom }, tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom }, drawerLeft: drawer.left, stageLeft: stage.left, stageRight: stage.right };
+    });
+    assert.ok(floating.dl.l >= floating.stageLeft + 8, `floating download must stay inside video stage left: ${JSON.stringify(floating)}`);
+    assert.ok(floating.tr.r <= floating.drawerLeft - 68, `floating transcribe must clear right action rail & stay completely out of comment drawer: ${JSON.stringify(floating)}`);
+    await page.screenshot({ path: path.join(output, 'douyin-drawer-floating.png') });
+
+    // 3) 弹幕输入框重新收起后：即使外层 .xgplayer 宽度未变，布局指纹变化必须让按钮自动回锚原生底栏。
+    await page.evaluate(() => document.querySelector('.danmu-input').classList.remove('is-open'));
+    await page.locator('.xg-right-grid .shengjian-player-control').first().waitFor();
+    assert.equal(await page.locator('.shengjian-floating-control').count(), 0, 'controls must auto-redock when left obstacle clears');
+
+    // 4) 极端退回 document.body 页面级浮动位时：也必须锚定视频画面区，绝不飘到评论抽屉上方。
+    const pageFloating = await page.evaluate(() => {
+      const internals = window.__shengjianContentInternals;
+      const grid = document.querySelector('.xg-right-grid');
+      const player = document.querySelector('.xgplayer');
+      internals.rejectContainer(grid, '7718318172047486395', 60000);
+      internals.rejectContainer(player, '7718318172047486395', 60000);
+      window.dispatchEvent(new Event('hashchange'));
+      return true;
+    });
+    assert.equal(pageFloating, true);
+    await page.locator('.shengjian-page-floating').first().waitFor();
+    const pageFloatRects = await page.evaluate(() => {
+      const dl = document.querySelector('.shengjian-download').getBoundingClientRect();
+      const tr = document.querySelector('.shengjian-transcribe').getBoundingClientRect();
+      const drawer = document.querySelector('#videoSideBar').getBoundingClientRect();
+      return { dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom }, tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom }, drawerLeft: drawer.left };
+    });
+    assert.ok(pageFloatRects.tr.r <= pageFloatRects.drawerLeft - 68, `page-floating controls must anchor to video stage, never comment drawer: ${JSON.stringify(pageFloatRects)}`);
+    await page.screenshot({ path: path.join(output, 'douyin-drawer-page-floating.png') });
+
+    assert.deepEqual(errors, []);
+    results.push({ surface: 'douyin-comment-drawer-coords', docked, floating, pageFloatRects });
+  } finally {
+    await page.close();
+  }
+}
+
 async function verifyPopupPairing(browser, popupUrl) {
   for (const configured of [true, false]) {
     const page = await browser.newPage({viewport:{width:360,height:600},reducedMotion:'reduce'});
@@ -498,6 +636,7 @@ async function main(){
     await verifyPopupPairing(browser,`http://127.0.0.1:${server.address().port}/popup.html`);
     await verifyManifestActions(browser);
     await verifyDouyinPlayerLayout(browser);
+    await verifyDouyinCommentDrawerCoords(browser);
     await verifyDouyinFeedbackStartup(browser);
     for(const theme of ['light','dark']){
       const page=await browser.newPage({viewport:{width:360,height:600},colorScheme:theme,reducedMotion:'reduce'});
