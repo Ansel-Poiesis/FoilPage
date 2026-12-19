@@ -32,6 +32,8 @@ window.Library = (() => {
     selectedId: typeof reading.selectedId === 'string' ? reading.selectedId : null,
     tab: "final",
     docs: [],
+    allDocs: [],
+    allDocsById: new Map(),
     readerText: "",
     readerRevision: null,
     readerTruncated: false,
@@ -50,6 +52,7 @@ window.Library = (() => {
     verifyMeta: null,
     verifyOpen: false,
     selectMode: false,
+    selectQuickFilter: 'all',
     selectedIds: new Set(),
     selectAnchorId: null,
     selectRangeBaseline: null,
@@ -57,11 +60,25 @@ window.Library = (() => {
     batchBusy: false,
     batchDeleteScope: 'texts',
     batchTagIndex: [],
-    batchShowAllChips: false,
+    batchPopover: null,
+    batchShowAllPartialTags: false,
     batchAgentReceipt: null,
   };
   let batchAgentTimer = null, batchAgentChecking = false, batchAgentStarting = false;
-  let lastBatchPanelKey = '';
+  let lastBatchDockKey = '';
+  let tagMutationQueue = [], tagMutationProcessing = false;
+  let tagQueueStatus = '', tagQueueStatusTimer = null, tagIndexDebounceTimer = null;
+  let dragSelectState = null, dragSelectAbort = null, suppressCheckClickId = null;
+  let batchPopoverOutsideAbort = null;
+  let listResizeObserver = null;
+  const SELECT_QUICK_FILTERS = [
+    { key: 'all', label: '全部' },
+    { key: 'selected', label: '已选' },
+    { key: 'doubt', label: '存疑' },
+    { key: 'unread', label: '未读' },
+    { key: 'untagged', label: '无标签' },
+    { key: 'with_source', label: '含视频' },
+  ];
   const BATCH_EDITING_LEVELS = [
     { value: '', label: '沿用当前设置' },
     { value: 'auto', label: '智能（按内容自选）' },
@@ -214,6 +231,7 @@ window.Library = (() => {
     folder: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>`,
     spark: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9Z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8Z"/></svg>`,
     verify: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v6c0 4.6 3 8.1 7 9 4-0.9 7-4.4 7-9V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>`,
+    tag: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z"/><circle cx="7" cy="7" r="1.2"/></svg>`,
   };
 
   function hasDraft() {
@@ -267,7 +285,7 @@ window.Library = (() => {
       state.batchTagIndex = indexItems;
     }
     fillTagFilter(tags);
-    if (state.selectMode) renderBatchPanel();
+    if (state.selectMode) renderBatchDock();
   }
 
   function fillTagFilter(tags = state.docs.flatMap(doc => doc.tags || [])) {
@@ -288,27 +306,14 @@ window.Library = (() => {
     if (parts) {
       const [, year, month, day, time] = parts;
       date.dateTime = timestamp.replace(' ', 'T');
-      date.textContent = `${Number(year) === new Date().getFullYear() ? '' : year + '/'}${month}/${day}${time ? ' ' + time : ''}`;
+      const yearPrefix = Number(year) === new Date().getFullYear() ? '' : year + '/';
+      date.textContent = state.selectMode
+        ? `${yearPrefix}${month}/${day}`
+        : `${yearPrefix}${month}/${day}${time ? ' ' + time : ''}`;
       date.title = timestamp;
     }
-    const tags = doc.tags || [];
-    const tagGroup = row.querySelector('.doc-tags');
-    tagGroup.hidden = tags.length === 0;
-    if (tags.length) {
-      const allTags = I18n.t('标签：') + tags.join('、');
-      tagGroup.title = allTags;
-      tagGroup.querySelector('.doc-tag-label').textContent = allTags;
-      for (const tag of tags) {
-        const chip = document.createElement('span');
-        chip.className = 'doc-tag';
-        chip.textContent = tag;
-        chip.setAttribute('aria-hidden', 'true');
-        tagGroup.appendChild(chip);
-      }
-    }
-    const status = row.querySelector('.doc-status');
-    status.hidden = doc.has_final || !doc.has_raw;
     const verifyBadge = row.querySelector('.doc-verify-flag');
+    let hasVerifyBadge = false;
     if (verifyBadge) {
       const verdict = doc.verify_status === 'done' ? doc.verify_verdict : '';
       const count = Number(doc.verify_issue_count) || 0;
@@ -316,19 +321,48 @@ window.Library = (() => {
         verifyBadge.hidden = false;
         verifyBadge.className = 'doc-verify-flag is-fail';
         verifyBadge.textContent = I18n.t('建议复核');
+        hasVerifyBadge = true;
       } else if (verdict === 'warning') {
         verifyBadge.hidden = false;
         verifyBadge.className = 'doc-verify-flag is-warn';
         verifyBadge.textContent = count > 0 ? `存疑 ${count} 处` : I18n.t('核验存疑');
+        hasVerifyBadge = true;
       } else if (doc.asr_low_confidence) {
         verifyBadge.hidden = false;
         verifyBadge.className = 'doc-verify-flag is-warn';
         verifyBadge.textContent = I18n.t('低置信度');
+        hasVerifyBadge = true;
       } else {
         verifyBadge.hidden = true;
         verifyBadge.textContent = '';
       }
     }
+    const tags = doc.tags || [];
+    const tagGroup = row.querySelector('.doc-tags');
+    tagGroup.querySelectorAll('.doc-tag, .doc-tag-more').forEach(node => node.remove());
+    tagGroup.hidden = tags.length === 0;
+    if (tags.length) {
+      const allTags = I18n.t('标签：') + tags.join('、');
+      tagGroup.title = allTags;
+      tagGroup.querySelector('.doc-tag-label').textContent = allTags;
+      const limit = state.selectMode ? (hasVerifyBadge ? 1 : 2) : tags.length;
+      for (const tag of tags.slice(0, limit)) {
+        const chip = document.createElement('span');
+        chip.className = 'doc-tag';
+        chip.textContent = tag;
+        chip.setAttribute('aria-hidden', 'true');
+        tagGroup.appendChild(chip);
+      }
+      if (tags.length > limit) {
+        const more = document.createElement('span');
+        more.className = 'doc-tag doc-tag-more';
+        more.textContent = `+${tags.length - limit}`;
+        more.setAttribute('aria-hidden', 'true');
+        tagGroup.appendChild(more);
+      }
+    }
+    const status = row.querySelector('.doc-status');
+    status.hidden = doc.has_final || !doc.has_raw;
     row.querySelector('.doc-meta').hidden = tagGroup.hidden && status.hidden && (!verifyBadge || verifyBadge.hidden) && date.hidden;
   }
 
@@ -379,13 +413,23 @@ window.Library = (() => {
     reconcileLibrarySelection();
     renderSelectionBar();
     if (!state.docs.length) {
-      const filtering = Boolean(state.tagFilter || state.query);
-      const title = state.listError ? '读取文本失败' : filtering ? '没有找到文本' : '还没有文稿';
-      list.innerHTML = `<div class="empty"><span class="empty-symbol" aria-hidden="true">${AppIcons('library')}</span><div class="big">${title}</div>${state.listError ? '' : filtering ? '<button class="btn" type="button" id="clearEmptyFilter">清除筛选</button>' : '<button class="btn" type="button" id="importEmptyLibrary">导入媒体</button>'}</div>`;
+      const quickActive = state.selectMode && state.selectQuickFilter !== 'all';
+      const filtering = Boolean(state.tagFilter || state.query || quickActive);
+      const isSelectedEmpty = state.selectMode && state.selectQuickFilter === 'selected';
+      const title = state.listError ? '读取文本失败'
+        : isSelectedEmpty ? '暂无已选文稿'
+        : filtering ? '没有找到文本'
+        : '还没有文稿';
+      const emptyBtn = state.listError ? ''
+        : isSelectedEmpty ? '<button class="btn" type="button" id="clearQuickFilter">查看全部</button>'
+        : filtering ? '<button class="btn" type="button" id="clearEmptyFilter">清除筛选</button>'
+        : '<button class="btn" type="button" id="importEmptyLibrary">导入媒体</button>';
+      list.innerHTML = `<div class="empty"><span class="empty-symbol" aria-hidden="true">${AppIcons('library')}</span><div class="big">${I18n.t(title)}</div>${emptyBtn}</div>`;
+      list.querySelector('#clearQuickFilter')?.addEventListener('click', () => setSelectQuickFilter('all'));
       list.querySelector('#clearEmptyFilter')?.addEventListener('click', clearFilters);
       list.querySelector('#importEmptyLibrary')?.addEventListener('click', () => switchView('import'));
       if (focusedId) document.getElementById('libTagFilter')?.focus({preventScroll:true});
-      if (state.selectMode) renderBatchPanel();
+      if (state.selectMode) renderBatchDock();
       return;
     }
     const frag = document.createDocumentFragment();
@@ -394,10 +438,10 @@ window.Library = (() => {
       const selected = doc.task_id === state.selectedId;
       const checked = state.selectMode && state.selectedIds.has(doc.task_id);
       if (selected && !state.selectMode) el.classList.add("selected");
+      if (selected && state.selectMode) el.classList.add("is-previewing");
       if (checked) el.classList.add("is-checked");
       el.dataset.docId = doc.task_id;
-      el.querySelector('.doc-open').setAttribute('aria-current', String(selected && !state.selectMode));
-      if (state.selectMode) el.querySelector('.doc-open').setAttribute('aria-pressed', String(checked));
+      el.querySelector('.doc-open').setAttribute('aria-current', String(selected));
       const title = el.querySelector('.doc-title');
       title.textContent = doc.title;
       title.title = doc.tags?.length ? doc.title + '\n' + I18n.t('标签：') + doc.tags.join('、') : doc.title;
@@ -412,12 +456,13 @@ window.Library = (() => {
       const row = [...list.querySelectorAll('.doc')].find(el => el.dataset.docId === focusedId) || list.querySelector('.doc');
       row?.querySelector(focusControl)?.focus({preventScroll:true});
     }
-    if (state.selectMode) renderBatchPanel();
+    if (state.selectMode) renderBatchDock();
   }
 
   function clearFilters() {
     targetIds = null;
     state.tagFilter = '';
+    state.selectQuickFilter = 'all';
     resetQuery();
     const tags = document.getElementById('libTagFilter');
     if (tags) {
@@ -497,15 +542,15 @@ window.Library = (() => {
       renderDocList();
     };
     document.getElementById('libResetFilters').onclick = clearFilters;
-    document.getElementById('libSelAll').onclick = () => selectAllVisibleDocs();
+    document.getElementById('libSelAll').onclick = () => toggleSelectAllVisibleDocs();
     document.getElementById('libSelInvert').onclick = () => invertVisibleDocs();
     document.getElementById('libSelClear').onclick = () => clearLibrarySelection();
-    document.getElementById('libSelOpenPanel').onclick = () => {
-      if (!state.selectedIds.size) return;
-      document.querySelector('#page-library .lib')?.classList.add('reading');
-      renderBatchPanel(true);
+    document.getElementById('libSelHiddenPill').onclick = () => setSelectQuickFilter('selected');
+    document.getElementById('libQuickFilters').onclick = event => {
+      const btn = event.target.closest('[data-quick-filter]');
+      if (!btn || btn.disabled) return;
+      setSelectQuickFilter(btn.dataset.quickFilter || 'all');
     };
-    document.getElementById('libSelExit').onclick = () => exitSelectMode(true);
     document.getElementById('page-library').onkeydown = handleLibrarySelectionKeydown;
   }
 
@@ -569,10 +614,14 @@ window.Library = (() => {
         const result = await AppApi.setTags(doc.task_id, next);
         if (!result?.ok) throw new Error(result?.error || '保存标签失败');
         doc.tags = result.tags || next;
+        const cached = state.allDocsById.get(doc.task_id);
+        if (cached && cached !== doc) cached.tags = [...doc.tags];
         if (input.value === typed) input.value = '';
         loadTagIndex();
         if (serial === tagRequest && state.selectedId === doc.task_id && AppState.currentView === 'library') {
-          renderDocList(); renderTagEditor();
+          patchDocRowsInDom([doc.task_id]);
+          renderTagEditor();
+          if (state.selectMode) renderBatchDock(true);
           await loadDocs(true);
           if (state.selectedId === doc.task_id && document.activeElement === document.body) document.getElementById('tagInput')?.focus({preventScroll:true});
         }
@@ -622,13 +671,19 @@ window.Library = (() => {
               <span id="libResults" class="lib-results" role="status"></span>
             </div>
             <div class="lib-selection-bar" id="libSelectionBar" hidden>
-              <span class="lib-sel-count" id="libSelCount" role="status">已选 0 篇</span>
-              <div class="lib-sel-actions">
-                <button class="btn ghost tiny" id="libSelAll" type="button">全选</button>
-                <button class="btn ghost tiny" id="libSelInvert" type="button">反选</button>
-                <button class="btn ghost tiny" id="libSelClear" type="button">清空</button>
-                <button class="btn primary tiny lib-sel-open-panel" id="libSelOpenPanel" type="button" disabled>处理</button>
-                <button class="btn ghost tiny" id="libSelExit" type="button">完成</button>
+              <div class="lib-sel-top">
+                <div class="lib-sel-meta">
+                  <span class="lib-sel-count" id="libSelCount" role="status">已选 0 篇</span>
+                  <button class="lib-sel-hidden-pill" id="libSelHiddenPill" type="button" title="点击仅看全部已选文稿" hidden></button>
+                </div>
+                <div class="lib-sel-actions">
+                  <button class="btn ghost tiny" id="libSelAll" type="button">全选</button>
+                  <button class="btn ghost tiny" id="libSelInvert" type="button">反选</button>
+                  <button class="btn ghost tiny" id="libSelClear" type="button">清空</button>
+                </div>
+              </div>
+              <div class="lib-quick-filters" id="libQuickFilters" role="tablist" aria-label="快捷筛选">
+                ${SELECT_QUICK_FILTERS.map(item => `<button class="lib-qf-pill${item.key === 'all' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${item.key === 'all'}" data-quick-filter="${item.key}">${I18n.t(item.label)}</button>`).join('')}
               </div>
             </div>
           </div>
@@ -679,7 +734,11 @@ window.Library = (() => {
             </header>
             <div class="reader-empty"><div class="big">选择一篇文本</div></div>
           </div>
-          <section class="lib-batch-panel" id="libBatchPanel" aria-label="批量编辑与处理" hidden></section>
+        </div>
+        <div class="lib-batch-dock-wrap" id="libBatchDockWrap" hidden>
+          <div class="lib-batch-receipt" id="libBatchReceipt" hidden></div>
+          <section class="lib-batch-popover" id="libBatchPopover" role="dialog" aria-label="批量操作选项" hidden></section>
+          <div class="lib-batch-dock" id="libBatchDock" role="toolbar" aria-label="批量操作栏" hidden></div>
         </div>
       </div>`;
     bindListControls();
@@ -796,9 +855,11 @@ window.Library = (() => {
     const min = 220;
     const maximum = () => Math.max(min, Math.floor(library.clientWidth * 0.46));
     const refresh = () => {
+      const width = Math.round(list.getBoundingClientRect().width);
       rz.setAttribute('aria-valuemin', min);
       rz.setAttribute('aria-valuemax', maximum());
-      rz.setAttribute('aria-valuenow', Math.round(list.getBoundingClientRect().width));
+      rz.setAttribute('aria-valuenow', width);
+      if (width > 0) library.style.setProperty('--lib-list-w', width + 'px');
     };
     const resize = width => { list.style.width = Math.min(maximum(), Math.max(min, width)) + 'px'; refresh(); };
     const persist = () => {
@@ -811,6 +872,11 @@ window.Library = (() => {
       const saved = parseInt(localStorage.getItem("shengjian.libWidth"), 10);
       if (saved >= min) list.style.width = saved + 'px';
     } catch (_) { /* Default width remains available. */ }
+    listResizeObserver?.disconnect();
+    if (typeof ResizeObserver === 'function') {
+      listResizeObserver = new ResizeObserver(refresh);
+      listResizeObserver.observe(list);
+    }
     refresh();
     let drag;
     rz.addEventListener('pointerdown', e => {
@@ -900,14 +966,75 @@ window.Library = (() => {
     return !!doc?.source_path && doc.source_available !== false;
   }
 
-  function showContextMenu(doc, anchor, point) {
-    if (!point && activeMenu?._anchor === anchor) { closeContextMenu(true); return; }
+  function showBatchContextMenu(doc, anchor, point) {
+    const selected = selectedLibraryDocs();
+    const total = selected.length;
+    if (!total) { showContextMenu(doc, anchor, point, { forceSingle: true }); return; }
+    const ids = selected.map(d => d.task_id);
+    const sourceCount = selected.filter(d => hasSource(d)).length;
+    const doubtCount = selected.filter(d => hasDocDoubt(d)).length;
+    const menu = document.createElement('div');
+    menu.className = 'ctx-menu doc-context-menu';
+    menu.setAttribute('aria-label', I18n.t('批量文本操作'));
+    const groups = [
+      [
+        { key: 'batch-tags', label: I18n.t(`批量编辑标签（${total} 篇）…`), icon: ICONS.tag, run: () => setBatchPopover('tags', { focusInput: true }) },
+        { key: 'batch-agent', label: I18n.t(`批量 AI 整理（${total} 篇）…`), icon: ICONS.spark, disabled: state.batchBusy || batchAgentStarting || state.batchAgentReceipt?.running, run: () => pickBatchEditingLevel(level => startLibraryBatchAgent(ids, level)) },
+        { key: 'batch-doubts', label: I18n.t(doubtCount ? `一键消除存疑（${doubtCount}）` : '批量清除文末存疑'), icon: ICONS.verify, disabled: state.batchBusy, run: () => runBatchClearDoubts() },
+        { key: 'batch-export', label: I18n.t(`导出所选 ZIP（${total} 篇）…`), icon: ICONS.folder, disabled: state.batchBusy, run: () => showBatchExportDialog(ids) },
+        { key: 'batch-retranscribe', label: I18n.t(`批量重新转写（${sourceCount} 篇）…`), icon: AppIcons('retry'), disabled: state.batchBusy || !sourceCount, run: () => showBatchRetranscribeDialog(selected) },
+      ],
+      [
+        { key: 'batch-delete', label: I18n.t(`批量清理（${total} 篇）…`), icon: AppIcons('trash'), danger: true, disabled: state.batchBusy, run: () => setBatchPopover('delete', { focusDelete: true }) },
+      ],
+      [
+        { key: 'single-doc-menu', label: I18n.t('仅操作此篇 ▸'), icon: AppIcons('more'), keepOpen: true, run: () => showContextMenu(doc, anchor, point, { forceSingle: true }) },
+      ],
+    ];
+    const list = document.createElement('div');
+    list.className = 'menu-list';
+    menu.append(list);
+    groups.forEach((group, index) => {
+      if (index) {
+        const divider = document.createElement('div');
+        divider.className = 'menu-sep'; divider.setAttribute('role', 'separator');
+        list.append(divider);
+      }
+      for (const action of group) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ctx-item menu-item' + (action.danger ? ' danger' : '');
+        button.disabled = Boolean(action.disabled);
+        button.dataset.act = action.key;
+        button.innerHTML = action.icon + action.label;
+        button.onclick = async () => {
+          if (!action.keepOpen) closeContextMenu(true);
+          try { await action.run(button); }
+          catch (error) { toast(error.message || '操作失败，请重试', 'error'); }
+        };
+        list.append(button);
+      }
+    });
+    document.body.appendChild(menu);
+    positionMenu(menu, anchor, point);
+    bindMenuKeyboard(menu, anchor, point ? null : anchor);
+  }
+
+  function showContextMenu(doc, anchor, point, { forceSingle = false } = {}) {
+    if (!point && !forceSingle && activeMenu?._anchor === anchor) { closeContextMenu(true); return; }
     closeContextMenu();
+    if (state.selectMode && !forceSingle && state.selectedIds.size > 0 && state.selectedIds.has(doc.task_id)) {
+      showBatchContextMenu(doc, anchor, point);
+      return;
+    }
     const menu = document.createElement('div');
     menu.className = 'ctx-menu doc-context-menu';
     menu.setAttribute('aria-label', '文本操作');
     const available = hasSource(doc), hasDocument = doc.has_final || doc.has_raw;
     const selectedId = state.selectedId;
+    const selectActions = state.selectMode && !forceSingle && !state.selectedIds.has(doc.task_id)
+      ? [{ key: 'add-to-selection', label: I18n.t('加入已选'), icon: ICONS.tag, run: () => toggleLibraryRow(doc.task_id, null, false) }]
+      : [];
     const sourceActions = [
       AppState.tasks.some(item => item.task_id === doc.task_id) && {key: 'view-task', label: '查看任务', icon: AppIcons('tasks'), run: () => MaterialNavigation.go('workbench', {taskIds: [doc.task_id]})},
       MaterialNavigation.isVideo(doc.source_path) && {key: 'view-video', label: '在视频库定位', icon: AppIcons('video'), run: button => MaterialNavigation.openVideo(doc.task_id, button, selectedId)},
@@ -940,7 +1067,7 @@ window.Library = (() => {
       {key: 'delete-all', label: '删除文件并移除任务', effects: '任务记录、文稿、任务生成文件及未被其他任务使用的 FoilPage 下载视频将删除。手动导入的源文件保留。',
         remove: id => AppApi.deleteLibraryItems([id], true), done: '任务及相关文件已删除'},
     ].map(action => ({...action, icon: AppIcons('trash'), danger: true, run: () => confirmDocumentDelete(doc, action)}));
-    const groups = state.editing && anchor.id === 'readerMenuBtn' ? [sourceActions] : [sourceActions, fileActions, processing, deletion];
+    const groups = state.editing && anchor.id === 'readerMenuBtn' ? [sourceActions] : [selectActions, sourceActions, fileActions, processing, deletion];
     const actions = groups.map(group => group.filter(Boolean)).filter(group => group.length);
     const list = document.createElement('div');
     list.className = 'menu-list';
@@ -1045,6 +1172,8 @@ window.Library = (() => {
     const safe = Math.max(0, Math.floor(Number(count) || 0));
     const listed = state.docs.find(d => d.task_id === taskId);
     if (listed) listed.open_count = safe;
+    const cached = state.allDocsById.get(taskId);
+    if (cached && cached !== listed) cached.open_count = safe;
     if (state.activeDoc?.task_id === taskId) state.activeDoc.open_count = safe;
     const list = document.getElementById('docList');
     if (!list) return;
@@ -1067,6 +1196,105 @@ window.Library = (() => {
     }).catch(() => { /* Keep optimistic count in current session; next sync reconciles. */ });
   }
 
+  function abortDragSelect() {
+    dragSelectAbort?.abort();
+    dragSelectAbort = null;
+    dragSelectState = null;
+    document.getElementById('docList')?.classList.remove('is-drag-selecting');
+  }
+
+  function startDragSelect(docId, event) {
+    if (!state.selectMode || state.batchBusy) return;
+    if (event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey) return;
+    abortDragSelect();
+    dragSelectState = {
+      pointerId: event.pointerId,
+      startId: docId,
+      lastId: docId,
+      targetChecked: !state.selectedIds.has(docId),
+      moved: false,
+      startY: event.clientY,
+    };
+    dragSelectAbort = new AbortController();
+    const signal = dragSelectAbort.signal;
+    const applyRange = (fromId, toId, checked) => {
+      const a = state.docs.findIndex(d => d.task_id === fromId);
+      const b = state.docs.findIndex(d => d.task_id === toId);
+      if (a < 0 || b < 0) return;
+      const start = Math.min(a, b), end = Math.max(a, b);
+      for (let i = start; i <= end; i++) {
+        const id = state.docs[i].task_id;
+        if (checked) state.selectedIds.add(id);
+        else state.selectedIds.delete(id);
+      }
+    };
+    window.addEventListener('pointermove', moveEvent => {
+      if (!dragSelectState || moveEvent.pointerId !== dragSelectState.pointerId) return;
+      const hitTarget = document.elementFromPoint(moveEvent.clientX, moveEvent.clientY) || moveEvent.target;
+      const hitRow = hitTarget?.closest?.('#docList .doc');
+      const hitId = hitRow?.dataset?.docId;
+      if (!dragSelectState.moved) {
+        if (!hitId || (hitId === dragSelectState.startId && Math.abs(moveEvent.clientY - dragSelectState.startY) < 10)) return;
+        dragSelectState.moved = true;
+        document.getElementById('docList')?.classList.add('is-drag-selecting');
+        if (dragSelectState.targetChecked) state.selectedIds.add(dragSelectState.startId);
+        else state.selectedIds.delete(dragSelectState.startId);
+      }
+      if (!hitId || hitId === dragSelectState.lastId) {
+        syncDocCheckboxes();
+        renderBatchDock();
+        return;
+      }
+      applyRange(dragSelectState.lastId, hitId, dragSelectState.targetChecked);
+      dragSelectState.lastId = hitId;
+      state.selectAnchorId = hitId;
+      state.selectRangeBaseline = null;
+      state.selectRangeAnchor = null;
+      syncDocCheckboxes();
+      renderBatchDock();
+    }, { signal });
+    const finish = endEvent => {
+      if (!dragSelectState || (endEvent.pointerId !== undefined && endEvent.pointerId !== dragSelectState.pointerId)) return;
+      const wasMoved = dragSelectState.moved;
+      const startId = dragSelectState.startId;
+      const targetChecked = dragSelectState.targetChecked;
+      abortDragSelect();
+      if (wasMoved) {
+        suppressCheckClickId = startId;
+        setTimeout(() => { if (suppressCheckClickId === startId) suppressCheckClickId = null; }, 0);
+        window.AppSound?.playCheck(targetChecked);
+        syncDocCheckboxes();
+        renderBatchDock();
+      }
+    };
+    window.addEventListener('pointerup', finish, { signal });
+    window.addEventListener('pointercancel', finish, { signal });
+  }
+
+  function previewDocumentInSelectMode(doc, el, { openNarrowReader = true } = {}) {
+    const layout = el?.closest('.lib') || document.querySelector('#page-library .lib');
+    const narrow = typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 1000px)').matches;
+    if (state.query && !state.listError && !state.listLoading && searchCache?.hits.get(doc.task_id)?.matches.length) {
+      discardBefore(() => {
+        if (openNarrowReader && narrow) layout?.classList.add('reading');
+        openMatch(doc, 0);
+      });
+      return;
+    }
+    if (state.selectedId === doc.task_id && (state.editing || state.readerReady)) {
+      if (openNarrowReader && narrow) layout?.classList.add('reading');
+      return;
+    }
+    discardBefore(() => {
+      saveReadingPosition();
+      chooseDocument(doc);
+      if (openNarrowReader && narrow) layout?.classList.add('reading');
+      renderDocs();
+      renderListStatus();
+      loadReader(doc.task_id, true);
+    });
+  }
+
   function bindDocRow(el, doc) {
     const open = el.querySelector('.doc-open');
     if (state.selectMode) {
@@ -1076,16 +1304,28 @@ window.Library = (() => {
       checkLabel.innerHTML = `<input class="doc-check-input" type="checkbox"${checked ? ' checked' : ''}><svg class="doc-check-visual" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path class="doc-check-tick" pathLength="1" d="m6 12 4 4 8-9"/></svg>`;
       const cb = checkLabel.querySelector('input');
       cb.setAttribute('aria-label', I18n.t('选择文稿 ') + (doc.title || '未命名文稿'));
+      checkLabel.onpointerdown = e => startDragSelect(doc.task_id, e);
       checkLabel.onclick = e => e.stopPropagation();
       cb.onclick = e => {
         e.stopPropagation();
+        if (suppressCheckClickId && suppressCheckClickId === doc.task_id) {
+          suppressCheckClickId = null;
+          e.preventDefault();
+          cb.checked = state.selectedIds.has(doc.task_id);
+          return;
+        }
         toggleLibraryRow(doc.task_id, e, true);
       };
       el.prepend(checkLabel);
     }
     el.onclick = (e) => {
       if (state.selectMode) {
-        toggleLibraryRow(doc.task_id, e, false);
+        if (e.ctrlKey || e.metaKey || e.shiftKey) {
+          e.preventDefault();
+          toggleLibraryRow(doc.task_id, e, false);
+        } else {
+          previewDocumentInSelectMode(doc, el, { openNarrowReader: true });
+        }
         return;
       }
       if (e.ctrlKey || e.metaKey || e.shiftKey) {
@@ -1149,18 +1389,71 @@ window.Library = (() => {
     el.append(actions);
   }
 
-  /* ------------------------------------------------------------ 文本库多选编辑与批量工作区 */
+  /* ------------------------------------------------------------ 文本库多选编辑与悬浮批量条 */
+  function hasDocDoubt(doc) {
+    return Boolean(
+      (doc?.verify_status === 'done' && (doc.verify_verdict === 'warning' || doc.verify_verdict === 'fail' || (Number(doc.verify_issue_count) || 0) > 0))
+      || doc?.asr_low_confidence
+    );
+  }
+
+  function applyQuickFilter(docs, quick = state.selectQuickFilter) {
+    if (!state.selectMode || !quick || quick === 'all') return docs;
+    if (quick === 'selected') return docs.filter(d => state.selectedIds.has(d.task_id));
+    if (quick === 'doubt') return docs.filter(d => hasDocDoubt(d));
+    if (quick === 'unread') return docs.filter(d => !(Number(d.open_count) > 0));
+    if (quick === 'untagged') return docs.filter(d => !(d.tags && d.tags.length));
+    if (quick === 'with_source') return docs.filter(d => hasSource(d));
+    return docs;
+  }
+
+  function computeMatchingDocs(docs, filter = state.tagFilter, query = state.query) {
+    if (state.selectMode && state.selectQuickFilter === 'selected') {
+      return sortedDocs(docs.filter(d => state.selectedIds.has(d.task_id)));
+    }
+    const filtered = applyTagFilter(docs, filter);
+    const searched = query && searchCache?.hits ? filtered.filter(doc => searchCache.hits.has(doc.task_id)) : filtered;
+    const quickFiltered = state.selectMode && state.selectQuickFilter !== 'all'
+      ? applyQuickFilter(searched, state.selectQuickFilter)
+      : searched;
+    return sortedDocs(quickFiltered);
+  }
+
+  function recomputeVisibleDocsFromCache() {
+    if (!state.allDocs.length) return;
+    state.docs = computeMatchingDocs(state.allDocs, state.tagFilter, state.query);
+    renderDocList();
+  }
+
+  function setSelectQuickFilter(quick) {
+    const next = SELECT_QUICK_FILTERS.some(item => item.key === quick) ? quick : 'all';
+    if (state.selectQuickFilter === next) return;
+    state.selectQuickFilter = next;
+    recomputeVisibleDocsFromCache();
+    const list = document.getElementById('docList');
+    if (list) list.scrollTop = 0;
+  }
+
   function selectedLibraryDocs() {
     if (!state.selectedIds.size) return [];
-    return state.docs.filter(d => state.selectedIds.has(d.task_id));
+    const out = [];
+    const seen = new Set();
+    for (const d of state.docs) {
+      if (state.selectedIds.has(d.task_id)) { out.push(d); seen.add(d.task_id); }
+    }
+    for (const d of state.allDocs) {
+      if (state.selectedIds.has(d.task_id) && !seen.has(d.task_id)) { out.push(d); seen.add(d.task_id); }
+    }
+    return out;
   }
 
   function reconcileLibrarySelection() {
     if (!state.selectedIds.size) return;
-    const visible = new Set(state.docs.map(d => d.task_id));
+    const known = state.allDocsById.size ? state.allDocsById : new Map(state.docs.map(d => [d.task_id, d]));
     for (const id of [...state.selectedIds]) {
-      if (!visible.has(id)) state.selectedIds.delete(id);
+      if (!known.has(id)) state.selectedIds.delete(id);
     }
+    const visible = new Set(state.docs.map(d => d.task_id));
     if (state.selectAnchorId && !visible.has(state.selectAnchorId)) {
       state.selectAnchorId = null;
       state.selectRangeBaseline = null;
@@ -1179,17 +1472,13 @@ window.Library = (() => {
   function syncReaderWorkspaceVisibility() {
     const lib = document.querySelector('#page-library .lib');
     const toolbar = document.getElementById('readerToolbar');
-    const previewNotice = document.getElementById('readerPreviewNotice');
     const body = document.getElementById('readerBody');
-    const batchPanel = document.getElementById('libBatchPanel');
     if (lib) lib.classList.toggle('is-selecting', state.selectMode);
-    if (toolbar) toolbar.hidden = state.selectMode;
-    if (body) body.hidden = state.selectMode;
-    if (state.selectMode) window.TranscriptReplay?.stop();
-    if (previewNotice && state.selectMode) previewNotice.hidden = true;
-    if (batchPanel) batchPanel.hidden = !state.selectMode;
-    if (!state.selectMode) updateReaderActions();
+    if (toolbar) toolbar.hidden = false;
+    if (body) body.hidden = false;
+    updateReaderActions();
     updateSelectToggleButton();
+    renderBatchDock(true);
   }
 
   function renderSelectionBar() {
@@ -1197,20 +1486,43 @@ window.Library = (() => {
     if (!bar) return;
     bar.hidden = !state.selectMode;
     if (!state.selectMode) return;
-    const total = state.docs.length;
-    const count = state.selectedIds.size;
+    const totalVisible = state.docs.length;
+    const totalSelected = state.selectedIds.size;
+    let visibleSelected = 0;
+    for (const doc of state.docs) {
+      if (state.selectedIds.has(doc.task_id)) visibleSelected += 1;
+    }
+    const hiddenSelected = Math.max(0, totalSelected - visibleSelected);
     const countEl = document.getElementById('libSelCount');
-    if (countEl) countEl.textContent = I18n.t(`已选 ${count} / ${total} 篇`);
+    if (countEl) countEl.textContent = I18n.t(`已选 ${totalSelected} 篇`);
+    const hiddenPill = document.getElementById('libSelHiddenPill');
+    if (hiddenPill) {
+      hiddenPill.hidden = hiddenSelected === 0;
+      if (hiddenSelected > 0) {
+        hiddenPill.textContent = I18n.t(`含筛选外 ${hiddenSelected}`);
+      }
+    }
+    const allChecked = totalVisible > 0 && visibleSelected === totalVisible;
     const allBtn = document.getElementById('libSelAll');
     const invBtn = document.getElementById('libSelInvert');
     const clrBtn = document.getElementById('libSelClear');
-    const openBtn = document.getElementById('libSelOpenPanel');
-    if (allBtn) allBtn.disabled = state.batchBusy || !total || count === total;
-    if (invBtn) invBtn.disabled = state.batchBusy || !total;
-    if (clrBtn) clrBtn.disabled = state.batchBusy || count === 0;
-    if (openBtn) {
-      openBtn.disabled = state.batchBusy || count === 0;
-      openBtn.textContent = count > 0 ? I18n.t(`处理 (${count})`) : I18n.t('处理');
+    if (allBtn) {
+      allBtn.disabled = state.batchBusy || !totalVisible;
+      allBtn.textContent = I18n.t(allChecked ? '取消全选' : '全选');
+    }
+    if (invBtn) invBtn.disabled = state.batchBusy || !totalVisible;
+    if (clrBtn) clrBtn.disabled = state.batchBusy || totalSelected === 0;
+    const qfHost = document.getElementById('libQuickFilters');
+    if (qfHost) {
+      for (const pill of qfHost.querySelectorAll('[data-quick-filter]')) {
+        const key = pill.dataset.quickFilter;
+        const active = state.selectQuickFilter === key;
+        pill.classList.toggle('is-active', active);
+        pill.setAttribute('aria-selected', String(active));
+        if (key === 'selected') {
+          pill.textContent = totalSelected > 0 ? I18n.t(`已选 ${totalSelected}`) : I18n.t('已选');
+        }
+      }
     }
   }
 
@@ -1223,10 +1535,67 @@ window.Library = (() => {
       row.classList.toggle('is-checked', checked);
       const cb = row.querySelector('.doc-check-input');
       if (cb) cb.checked = checked;
-      const btn = row.querySelector('.doc-open');
-      if (btn && state.selectMode) btn.setAttribute('aria-pressed', String(checked));
     }
     renderSelectionBar();
+  }
+
+  function patchDocRowsInDom(ids) {
+    const list = document.getElementById('docList');
+    if (!list || !ids?.length) return;
+    const idSet = new Set(ids);
+    for (const row of list.querySelectorAll('.doc')) {
+      const id = row.dataset.docId;
+      if (!idSet.has(id)) continue;
+      const doc = state.allDocsById.get(id) || state.docs.find(d => d.task_id === id);
+      if (!doc) continue;
+      const title = row.querySelector('.doc-title');
+      if (title) {
+        title.textContent = doc.title;
+        title.title = doc.tags?.length ? doc.title + '\n' + I18n.t('标签：') + doc.tags.join('、') : doc.title;
+      }
+      renderDocMetadata(row, doc);
+    }
+  }
+
+  function closeBatchPopoverOutsideListener() {
+    batchPopoverOutsideAbort?.abort();
+    batchPopoverOutsideAbort = null;
+  }
+
+  function setBatchPopover(next, { focusInput = false, focusDelete = false, restoreFocus = false } = {}) {
+    const prev = state.batchPopover;
+    const target = next && next === prev && !focusInput && !focusDelete ? null : (next || null);
+    state.batchPopover = target;
+    state.batchShowAllPartialTags = false;
+    closeBatchPopoverOutsideListener();
+    if (target) {
+      batchPopoverOutsideAbort = new AbortController();
+      const signal = batchPopoverOutsideAbort.signal;
+      document.addEventListener('pointerdown', ev => {
+        const popover = document.getElementById('libBatchPopover');
+        const dock = document.getElementById('libBatchDock');
+        if (popover?.contains(ev.target) || dock?.contains(ev.target)) return;
+        if (ev.target?.closest?.('.doc-check, .modal, .ctx-menu')) return;
+        setBatchPopover(null);
+      }, { capture: true, signal });
+      document.addEventListener('keydown', ev => {
+        if (ev.defaultPrevented || activeMenu || document.querySelector('.modal')) return;
+        if (ev.key === 'Escape' && state.selectMode && state.batchPopover) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setBatchPopover(null, { restoreFocus: true });
+        }
+      }, { signal });
+    }
+    renderBatchDock(true);
+    if (target === 'tags' && focusInput) {
+      document.getElementById('libBatchTagInput')?.focus({ preventScroll: true });
+    } else if (target === 'delete' && focusDelete) {
+      document.getElementById('libBatchDeleteBtn')?.focus({ preventScroll: true });
+    } else if (!target && restoreFocus) {
+      const btnId = prev === 'delete' ? 'libDockDeleteBtn' : 'libDockTagsBtn';
+      document.getElementById(btnId)?.focus({ preventScroll: true });
+    }
   }
 
   function enterSelectMode({ initialAnchor = null, skipRender = false } = {}) {
@@ -1234,30 +1603,40 @@ window.Library = (() => {
     closeContextMenu();
     saveReadingPosition();
     state.selectMode = true;
+    state.selectQuickFilter = 'all';
     state.selectAnchorId = initialAnchor;
     state.selectRangeBaseline = null;
     state.selectRangeAnchor = null;
-    state.batchShowAllChips = false;
-    lastBatchPanelKey = '';
+    state.batchPopover = null;
+    state.batchShowAllPartialTags = false;
+    lastBatchDockKey = '';
     const lib = document.querySelector('#page-library .lib');
     if (lib && !document.getElementById('libList')?.clientWidth) {
       lib.classList.remove('reading');
     }
     syncReaderWorkspaceVisibility();
     renderDocList();
-    if (!skipRender) renderBatchPanel(true);
+    if (!skipRender) renderBatchDock(true);
   }
 
   function exitSelectMode(restoreFocus = false) {
     if (!state.selectMode) return;
     const anchor = state.selectAnchorId || [...state.selectedIds].at(-1) || state.selectedId;
+    const hadQuickFilter = state.selectQuickFilter !== 'all';
+    abortDragSelect();
+    closeBatchPopoverOutsideListener();
     state.selectMode = false;
+    state.selectQuickFilter = 'all';
     state.selectedIds.clear();
     state.selectAnchorId = null;
     state.selectRangeBaseline = null;
     state.selectRangeAnchor = null;
-    state.batchShowAllChips = false;
-    lastBatchPanelKey = '';
+    state.batchPopover = null;
+    state.batchShowAllPartialTags = false;
+    lastBatchDockKey = '';
+    if (hadQuickFilter && state.allDocs.length) {
+      state.docs = computeMatchingDocs(state.allDocs, state.tagFilter, state.query);
+    }
     syncReaderWorkspaceVisibility();
     renderDocList();
     if (restoreFocus) {
@@ -1296,7 +1675,7 @@ window.Library = (() => {
       window.AppSound?.playCheck(isNowSelected || state.selectedIds.size > beforeSize);
     }
     syncDocCheckboxes();
-    renderBatchPanel();
+    renderBatchDock();
   }
 
   function selectAllVisibleDocs() {
@@ -1304,25 +1683,49 @@ window.Library = (() => {
     if (!state.selectMode) enterSelectMode({ skipRender: true });
     const list = document.getElementById('docList');
     if (list) list.dataset.selectionInput = 'keyboard';
-    state.selectedIds = new Set(state.docs.map(d => d.task_id));
+    for (const doc of state.docs) state.selectedIds.add(doc.task_id);
     state.selectAnchorId ||= state.docs[0]?.task_id || null;
     state.selectRangeBaseline = null;
     state.selectRangeAnchor = null;
     syncDocCheckboxes();
-    renderBatchPanel();
+    renderBatchDock();
+  }
+
+  function toggleSelectAllVisibleDocs() {
+    if (!state.docs.length) return;
+    const allChecked = state.docs.every(d => state.selectedIds.has(d.task_id));
+    if (!allChecked) {
+      selectAllVisibleDocs();
+      return;
+    }
+    for (const doc of state.docs) state.selectedIds.delete(doc.task_id);
+    state.selectRangeBaseline = null;
+    state.selectRangeAnchor = null;
+    if (state.selectQuickFilter === 'selected' && !state.selectedIds.size) {
+      state.selectQuickFilter = 'all';
+      recomputeVisibleDocsFromCache();
+      renderBatchDock();
+      return;
+    }
+    syncDocCheckboxes();
+    renderBatchDock();
   }
 
   function invertVisibleDocs() {
     if (!state.docs.length) return;
-    const next = new Set();
     for (const doc of state.docs) {
-      if (!state.selectedIds.has(doc.task_id)) next.add(doc.task_id);
+      if (state.selectedIds.has(doc.task_id)) state.selectedIds.delete(doc.task_id);
+      else state.selectedIds.add(doc.task_id);
     }
-    state.selectedIds = next;
     state.selectRangeBaseline = null;
     state.selectRangeAnchor = null;
+    if (state.selectQuickFilter === 'selected') {
+      recomputeVisibleDocsFromCache();
+      renderBatchDock();
+      return;
+    }
     syncDocCheckboxes();
-    renderBatchPanel();
+    renderBatchDock();
   }
 
   function clearLibrarySelection() {
@@ -1330,20 +1733,61 @@ window.Library = (() => {
     state.selectAnchorId = null;
     state.selectRangeBaseline = null;
     state.selectRangeAnchor = null;
+    if (state.batchPopover) setBatchPopover(null);
+    if (state.selectQuickFilter === 'selected') {
+      state.selectQuickFilter = 'all';
+      recomputeVisibleDocsFromCache();
+      renderBatchDock();
+      return;
+    }
     syncDocCheckboxes();
-    renderBatchPanel();
+    renderBatchDock();
   }
 
   function handleLibrarySelectionKeydown(event) {
     if (event.defaultPrevented || activeMenu || document.querySelector('.modal')) return;
+    if (event.key === 'Escape' && state.selectMode && state.batchPopover) {
+      event.preventDefault();
+      event.stopPropagation();
+      setBatchPopover(null, { restoreFocus: true });
+      return;
+    }
     if (event.target.isContentEditable || event.target.closest('textarea,select,input:not([type="checkbox"])')) return;
     if (event.key === 'Escape' && state.selectMode) {
       event.preventDefault();
       event.stopPropagation();
       exitSelectMode(true);
-    } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a' && event.target.closest('#docList')) {
+    } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a'
+        && (event.target.closest('#docList') || state.selectMode)) {
       event.preventDefault();
       discardBefore(() => selectAllVisibleDocs());
+    } else if (state.selectMode && (event.key === 'Delete' || event.key === 'Backspace') && state.selectedIds.size > 0) {
+      event.preventDefault();
+      if (state.batchPopover === 'delete') runBatchDeleteFromLibrary();
+      else setBatchPopover('delete', { focusDelete: true });
+    } else if (state.selectMode && event.key === ' ' && event.target.closest('#docList .doc-open')) {
+      const row = event.target.closest('.doc');
+      if (row?.dataset.docId) {
+        event.preventDefault();
+        toggleLibraryRow(row.dataset.docId, event, false);
+      }
+    } else if (state.selectMode && (event.key === 'ArrowDown' || event.key === 'ArrowUp') && event.target.closest('#docList')) {
+      const list = document.getElementById('docList');
+      const rows = [...(list?.querySelectorAll('.doc') || [])];
+      const curRow = event.target.closest('.doc');
+      const curIdx = rows.indexOf(curRow);
+      if (curIdx >= 0) {
+        const nextIdx = Math.max(0, Math.min(rows.length - 1, curIdx + (event.key === 'ArrowDown' ? 1 : -1)));
+        if (nextIdx !== curIdx) {
+          event.preventDefault();
+          const nextRow = rows[nextIdx];
+          const selector = event.target.classList.contains('doc-check-input') ? '.doc-check-input' : '.doc-open';
+          nextRow.querySelector(selector)?.focus();
+          nextRow.scrollIntoView({ block: 'nearest' });
+          const nextDoc = state.docs[nextIdx];
+          if (nextDoc) previewDocumentInSelectMode(nextDoc, nextRow, { openNarrowReader: false });
+        }
+      }
     }
   }
 
@@ -1365,50 +1809,107 @@ window.Library = (() => {
     mask.querySelector('#dlgCancel').onclick = closeModal;
   }
 
-  async function runBatchTagUpdate({ addTags = [], removeTags = [], replaceTags = null } = {}) {
+  function applyOptimisticTagsToMemory(ids, { addTags = [], removeTags = [], replaceTags = null }) {
+    const removeSet = new Set(removeTags);
+    const affectedActive = state.activeDoc && ids.includes(state.activeDoc.task_id);
+    for (const id of ids) {
+      const targets = new Set();
+      const cached = state.allDocsById.get(id);
+      if (cached) targets.add(cached);
+      const listed = state.docs.find(d => d.task_id === id);
+      if (listed) targets.add(listed);
+      if (state.activeDoc?.task_id === id) targets.add(state.activeDoc);
+      if (!targets.size) continue;
+      const baseDoc = cached || listed || state.activeDoc;
+      let next;
+      if (replaceTags !== null) {
+        next = [...new Set(replaceTags)];
+      } else {
+        next = (baseDoc.tags || []).filter(t => !removeSet.has(t));
+        for (const t of addTags) if (!next.includes(t)) next.push(t);
+      }
+      for (const obj of targets) obj.tags = [...next];
+    }
+    patchDocRowsInDom(ids);
+    if (affectedActive) renderTagEditor();
+  }
+
+  function reconcileServerTags(mergedMap) {
+    const updatedIds = Object.keys(mergedMap);
+    if (!updatedIds.length) return;
+    let affectedActive = false;
+    for (const id of updatedIds) {
+      const next = mergedMap[id];
+      const cached = state.allDocsById.get(id);
+      if (cached) cached.tags = [...next];
+      const listed = state.docs.find(d => d.task_id === id);
+      if (listed && listed !== cached) listed.tags = [...next];
+      if (state.activeDoc?.task_id === id) {
+        state.activeDoc.tags = [...next];
+        affectedActive = true;
+      }
+    }
+    patchDocRowsInDom(updatedIds);
+    if (affectedActive) renderTagEditor();
+  }
+
+  function enqueueBatchTagUpdate({ addTags = [], removeTags = [], replaceTags = null } = {}) {
     const ids = [...state.selectedIds];
-    if (!ids.length || state.batchBusy || typeof AppApi.batchUpdateTags !== 'function') return;
-    state.batchBusy = true;
-    renderSelectionBar();
-    renderBatchPanel(true);
+    if (!ids.length || typeof AppApi.batchUpdateTags !== 'function') return;
+    clearTimeout(tagQueueStatusTimer);
+    tagQueueStatusTimer = null;
+    applyOptimisticTagsToMemory(ids, { addTags, removeTags, replaceTags });
+    tagQueueStatus = 'saving';
+    renderBatchDock(true);
+    tagMutationQueue.push({ ids, addTags, removeTags, replaceTags });
+    processTagMutationQueue();
+  }
+
+  async function processTagMutationQueue() {
+    if (tagMutationProcessing) return;
+    tagMutationProcessing = true;
+    let hadError = false;
     try {
-      let updated = 0, skipped = 0;
-      const mergedMap = {};
-      for (let offset = 0; offset < ids.length; offset += 500) {
-        const chunk = ids.slice(offset, offset + 500);
-        const res = await AppApi.batchUpdateTags(chunk, addTags, removeTags, replaceTags);
-        if (!res?.ok) throw new Error(res?.error || '批量编辑标签失败');
-        updated += Number(res.updated) || 0;
-        skipped += Number(res.skipped) || 0;
-        if (res.tags_by_id && typeof res.tags_by_id === 'object') {
-          Object.assign(mergedMap, res.tags_by_id);
+      while (tagMutationQueue.length) {
+        const op = tagMutationQueue.shift();
+        const mergedMap = {};
+        for (let offset = 0; offset < op.ids.length; offset += 500) {
+          const chunk = op.ids.slice(offset, offset + 500);
+          const res = await AppApi.batchUpdateTags(chunk, op.addTags, op.removeTags, op.replaceTags);
+          if (!res?.ok) throw new Error(res?.error || '批量编辑标签失败');
+          if (res.tags_by_id && typeof res.tags_by_id === 'object') {
+            Object.assign(mergedMap, res.tags_by_id);
+          }
+        }
+        if (tagMutationQueue.length === 0) {
+          reconcileServerTags(mergedMap);
         }
       }
-      for (const doc of state.docs) {
-        if (Object.hasOwn(mergedMap, doc.task_id)) {
-          doc.tags = mergedMap[doc.task_id];
-        }
-      }
-      if (state.activeDoc && Object.hasOwn(mergedMap, state.activeDoc.task_id)) {
-        state.activeDoc.tags = mergedMap[state.activeDoc.task_id];
-      }
-      const actionText = replaceTags !== null
-        ? (replaceTags.length ? `已为 ${updated} 篇文稿统一替换标签` : `已清空 ${updated} 篇文稿的标签`)
-        : addTags.length && !removeTags.length
-          ? `已为 ${updated} 篇文稿添加标签`
-          : removeTags.length && !addTags.length
-            ? `已从 ${updated} 篇文稿移除标签`
-            : `已更新 ${updated} 篇文稿的标签`;
-      toast(skipped > 0 ? `${actionText}（跳过 ${skipped} 篇）` : actionText, 'success');
-      await loadTagIndex();
-      renderDocList();
-      await loadDocs(true);
     } catch (error) {
+      hadError = true;
+      tagMutationQueue = [];
+      tagQueueStatus = 'error';
       toast(error?.message || '批量编辑标签失败，请重试', 'error');
+      loadDocs(true);
     } finally {
-      state.batchBusy = false;
-      renderSelectionBar();
-      renderBatchPanel(true);
+      tagMutationProcessing = false;
+      if (tagMutationQueue.length) {
+        processTagMutationQueue();
+        return;
+      }
+      if (!hadError) {
+        tagQueueStatus = 'saved';
+        clearTimeout(tagQueueStatusTimer);
+        tagQueueStatusTimer = setTimeout(() => {
+          if (tagQueueStatus === 'saved') {
+            tagQueueStatus = '';
+            renderBatchDock(true);
+          }
+        }, 1800);
+        clearTimeout(tagIndexDebounceTimer);
+        tagIndexDebounceTimer = setTimeout(() => { loadTagIndex(); }, 350);
+      }
+      renderBatchDock(true);
     }
   }
 
@@ -1417,7 +1918,7 @@ window.Library = (() => {
     if (!ids.length || state.batchBusy || typeof AppApi.batchClearDoubts !== 'function') return;
     state.batchBusy = true;
     renderSelectionBar();
-    renderBatchPanel(true);
+    renderBatchDock(true);
     try {
       let updated = 0, stripped = 0, skipped = 0;
       for (let offset = 0; offset < ids.length; offset += 500) {
@@ -1446,14 +1947,14 @@ window.Library = (() => {
     } finally {
       state.batchBusy = false;
       renderSelectionBar();
-      renderBatchPanel(true);
+      renderBatchDock(true);
     }
   }
 
   async function startLibraryBatchAgent(ids, level) {
     if (batchAgentStarting || !ids.length) return;
     batchAgentStarting = true;
-    renderBatchPanel(true);
+    renderBatchDock(true);
     try {
       const result = await AppApi.batchAgentTranslate(ids, level);
       if (!result?.ok) throw new Error(result?.error || '批量整理启动失败');
@@ -1470,13 +1971,13 @@ window.Library = (() => {
         message: `正在整理 ${result.count || ids.length} 篇文稿…`,
       };
       toast(`已开始批量 AI 整理（${result.count || ids.length} 篇）`);
-      renderBatchPanel(true);
+      renderBatchDock(true);
       pollLibraryBatchAgent();
     } catch (error) {
       toast(error?.message || '批量整理启动失败', 'error');
     } finally {
       batchAgentStarting = false;
-      renderBatchPanel(true);
+      renderBatchDock(true);
     }
   }
 
@@ -1490,7 +1991,7 @@ window.Library = (() => {
       if (state.batchAgentReceipt?.runId !== receipt.runId) return;
       if (!status || (receipt.runId && status.run_id && status.run_id !== receipt.runId)) {
         state.batchAgentReceipt = { ...receipt, running: false, message: '该批次的进度已更新，请查看文稿列表。' };
-        renderBatchPanel(true);
+        renderBatchDock(true);
         return;
       }
       state.batchAgentReceipt = {
@@ -1503,7 +2004,7 @@ window.Library = (() => {
         errors: Array.isArray(status.errors) ? status.errors : [],
         failedIds: (Array.isArray(status.failed_ids) ? status.failed_ids : []).filter(id => receipt.taskIds.includes(id)),
       };
-      renderBatchPanel(true);
+      renderBatchDock(true);
       if (status.running) {
         batchAgentTimer = setTimeout(pollLibraryBatchAgent, 2500);
       } else {
@@ -1600,7 +2101,7 @@ window.Library = (() => {
       onConfirm: async () => {
         state.batchBusy = true;
         renderSelectionBar();
-        renderBatchPanel(true);
+        renderBatchDock(true);
         try {
           const removedIds = [];
           let skippedCount = 0;
@@ -1652,6 +2153,7 @@ window.Library = (() => {
               state.readerText = '';
             }
           }
+          setBatchPopover(null);
           await loadTagIndex();
           await loadDocs(false, true);
         } catch (error) {
@@ -1659,329 +2161,358 @@ window.Library = (() => {
         } finally {
           state.batchBusy = false;
           renderSelectionBar();
-          renderBatchPanel(true);
+          renderBatchDock(true);
         }
       },
     });
   }
 
-  function renderBatchPanel(force = false) {
-    const panel = document.getElementById('libBatchPanel');
-    if (!panel || !state.selectMode) return;
-    const selected = selectedLibraryDocs();
-    const key = JSON.stringify([
-      selected.map(d => [d.task_id, d.title, d.tags, d.has_final, d.has_raw, d.source_available, d.verify_status, d.verify_verdict, d.verify_issue_count]),
-      state.batchBusy,
-      state.batchDeleteScope,
-      state.batchShowAllChips,
-      batchAgentStarting,
-      state.batchAgentReceipt,
-      state.batchTagIndex.slice(0, 12),
-      state.docs.length,
-    ]);
-    const oldInput = panel.querySelector('#libBatchTagInput');
-    const draftTagInput = oldInput ? oldInput.value : '';
-    const keepInputFocus = oldInput && document.activeElement === oldInput;
-    if (!force && key === lastBatchPanelKey) return;
-    lastBatchPanelKey = key;
-
-    if (!selected.length) {
-      panel.innerHTML = `
-        <div class="lib-batch-empty">
-          <div class="lib-batch-empty-title">${I18n.t('多选编辑')}</div>
-          <p class="lib-batch-empty-desc">${I18n.t('在左侧勾选需要处理的文稿，即可批量编辑标签、AI 整理、打包导出或分级清理。')}</p>
-          <p class="selection-shortcuts"><kbd>Shift</kbd> ${I18n.t('连选')} <span>·</span> <kbd>Ctrl+A</kbd> ${I18n.t('全选')} <span>·</span> <kbd>Esc</kbd> ${I18n.t('退出')}</p>
-          <div class="lib-batch-empty-actions">
-            <button class="btn primary small" id="libBatchSelectAllEmpty" type="button"${state.docs.length ? '' : ' disabled'}>${I18n.t(`全选当前列表（${state.docs.length} 篇）`)}</button>
-            <button class="btn ghost small" id="libBatchExitEmpty" type="button">${I18n.t('退出多选')}</button>
-          </div>
-        </div>`;
-      panel.querySelector('#libBatchSelectAllEmpty')?.addEventListener('click', () => selectAllVisibleDocs());
-      panel.querySelector('#libBatchExitEmpty')?.addEventListener('click', () => exitSelectMode(true));
+  function renderBatchReceipt(receiptBox) {
+    const receipt = state.batchAgentReceipt;
+    if (!receiptBox) return;
+    if (!receipt) {
+      receiptBox.hidden = true;
+      receiptBox.innerHTML = '';
       return;
     }
+    receiptBox.hidden = false;
+    const summary = receipt.running
+      ? (receipt.message || `正在整理 ${receipt.taskIds.length} 篇文稿…`)
+      : `批量整理结束：成功 ${receipt.done || 0} · 跳过 ${receipt.skipped || 0} · 失败 ${receipt.failed || 0}`;
+    const textEl = document.createElement('span');
+    textEl.className = 'lib-batch-receipt-text';
+    textEl.setAttribute('role', 'status');
+    textEl.textContent = summary;
+    receiptBox.replaceChildren(textEl);
+    if (!receipt.running && receipt.failedIds?.length) {
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'btn ghost tiny';
+      retryBtn.textContent = I18n.t(`重试失败项（${receipt.failedIds.length}）`);
+      retryBtn.onclick = () => pickBatchEditingLevel(level => startLibraryBatchAgent([...receipt.failedIds], level));
+      receiptBox.append(retryBtn);
+    }
+    if (!receipt.running) {
+      const dismissBtn = document.createElement('button');
+      dismissBtn.type = 'button';
+      dismissBtn.className = 'btn ghost tiny';
+      dismissBtn.textContent = I18n.t('关闭');
+      dismissBtn.onclick = () => { state.batchAgentReceipt = null; renderBatchDock(true); };
+      receiptBox.append(dismissBtn);
+    }
+  }
+
+  function renderBatchPopover(popover, selected) {
+    if (!popover) return;
+    const mode = state.selectMode && selected.length ? state.batchPopover : null;
+    if (!mode) {
+      popover.hidden = true;
+      popover.innerHTML = '';
+      return;
+    }
+    const oldInput = popover.querySelector('#libBatchTagInput');
+    const draftTagInput = oldInput ? oldInput.value : '';
+    const keepInputFocus = oldInput && document.activeElement === oldInput;
+    const selStart = keepInputFocus ? oldInput.selectionStart : null;
+    const selEnd = keepInputFocus ? oldInput.selectionEnd : null;
+    const total = selected.length;
+    popover.hidden = false;
+    popover.dataset.popover = mode;
+
+    if (mode === 'tags') {
+      const tagCounts = new Map();
+      for (const doc of selected) {
+        for (const tag of (doc.tags || [])) {
+          tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
+        }
+      }
+      const sharedTags = [...tagCounts.entries()].filter(([, c]) => c === total).map(([t]) => t);
+      const partialTags = [...tagCounts.entries()].filter(([, c]) => c < total).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      const sharedSet = new Set(sharedTags);
+      const suggestions = state.batchTagIndex
+        .map(item => item.tag)
+        .filter(tag => tag && !sharedSet.has(tag))
+        .slice(0, 8);
+      const statusText = tagQueueStatus === 'saving' ? I18n.t('保存中…')
+        : tagQueueStatus === 'saved' ? I18n.t('已保存')
+        : tagQueueStatus === 'error' ? I18n.t('保存失败')
+        : I18n.t('不改排序');
+
+      popover.innerHTML = `
+        <div class="lib-pop-head">
+          <span class="lib-pop-title">${I18n.t(`批量标签（已选 ${total} 篇）`)}</span>
+          <div class="lib-pop-head-right">
+            <span class="lib-pop-status${tagQueueStatus ? ' is-' + tagQueueStatus : ''}" role="status">${statusText}</span>
+            <button class="icon-btn lib-pop-close" type="button" aria-label="关闭">${ICONS.close}</button>
+          </div>
+        </div>
+        <div class="lib-batch-tag-compose">
+          <input id="libBatchTagInput" class="ctrl lib-batch-tag-input" type="text" placeholder="${I18n.t('输入标签，逗号或顿号分隔，回车添加')}" aria-label="批量标签输入" spellcheck="false">
+          <button class="btn primary small" id="libBatchTagAdd" type="button">${I18n.t('添加')}</button>
+          <button class="btn ghost small" id="libBatchTagReplace" type="button">${I18n.t('替换')}</button>
+        </div>
+        <div class="lib-batch-tag-suggest" id="libBatchTagSuggest"${suggestions.length ? '' : ' hidden'}></div>
+        <div class="lib-batch-tag-matrix" id="libBatchTagMatrix"></div>`;
+
+      popover.querySelector('.lib-pop-close').onclick = () => setBatchPopover(null, { restoreFocus: true });
+
+      const suggestBox = popover.querySelector('#libBatchTagSuggest');
+      if (suggestions.length) {
+        const label = document.createElement('span');
+        label.className = 'lib-batch-suggest-label';
+        label.textContent = I18n.t('常用：');
+        suggestBox.append(label);
+        suggestions.forEach(tag => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'lib-batch-suggest-chip';
+          btn.dataset.i18nSkip = '';
+          btn.textContent = '+ ' + tag;
+          btn.title = I18n.t(`批量添加标签「${tag}」`);
+          btn.onclick = () => enqueueBatchTagUpdate({ addTags: [tag] });
+          suggestBox.append(btn);
+        });
+      }
+
+      const matrix = popover.querySelector('#libBatchTagMatrix');
+      if (!sharedTags.length && !partialTags.length) {
+        const none = document.createElement('span');
+        none.className = 'lib-batch-tag-none';
+        none.textContent = I18n.t('所选文稿暂无标签');
+        matrix.append(none);
+      } else {
+        sharedTags.forEach(tag => {
+          const pill = document.createElement('span');
+          pill.className = 'tag tag-editable lib-batch-tag-shared';
+          const txt = document.createElement('span');
+          txt.dataset.i18nSkip = '';
+          txt.textContent = tag;
+          const rm = document.createElement('button');
+          rm.type = 'button';
+          rm.className = 'tag-x';
+          rm.title = I18n.t(`从全部 ${total} 篇移除「${tag}」`);
+          rm.setAttribute('aria-label', `从全部所选移除标签 ${tag}`);
+          rm.textContent = '×';
+          rm.onclick = () => enqueueBatchTagUpdate({ removeTags: [tag] });
+          pill.append(txt, rm);
+          matrix.append(pill);
+        });
+        const partialLimit = 8;
+        const shownPartial = state.batchShowAllPartialTags ? partialTags : partialTags.slice(0, partialLimit);
+        shownPartial.forEach(([tag, count]) => {
+          const pill = document.createElement('span');
+          pill.className = 'tag tag-editable lib-batch-tag-partial';
+          const txt = document.createElement('span');
+          txt.dataset.i18nSkip = '';
+          txt.textContent = tag;
+          const badge = document.createElement('span');
+          badge.className = 'lib-batch-tag-ratio';
+          badge.textContent = `${count}/${total}`;
+          const addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = 'tag-x lib-batch-tag-promote';
+          addBtn.title = I18n.t(`补齐「${tag}」到全部 ${total} 篇`);
+          addBtn.setAttribute('aria-label', `将标签 ${tag} 应用到全部所选`);
+          addBtn.textContent = '+';
+          addBtn.onclick = () => enqueueBatchTagUpdate({ addTags: [tag] });
+          const rm = document.createElement('button');
+          rm.type = 'button';
+          rm.className = 'tag-x';
+          rm.title = I18n.t(`从这 ${count} 篇移除「${tag}」`);
+          rm.setAttribute('aria-label', `从所选移除标签 ${tag}`);
+          rm.textContent = '×';
+          rm.onclick = () => enqueueBatchTagUpdate({ removeTags: [tag] });
+          pill.append(txt, badge, addBtn, rm);
+          matrix.append(pill);
+        });
+        if (partialTags.length > partialLimit) {
+          const moreBtn = document.createElement('button');
+          moreBtn.type = 'button';
+          moreBtn.className = 'lib-batch-chip-toggle';
+          moreBtn.id = 'libBatchTogglePartialTags';
+          moreBtn.textContent = state.batchShowAllPartialTags
+            ? I18n.t('收起部分标签')
+            : I18n.t(`展开其余 ${partialTags.length - partialLimit} 个`);
+          moreBtn.onclick = () => {
+            state.batchShowAllPartialTags = !state.batchShowAllPartialTags;
+            renderBatchDock(true);
+          };
+          matrix.append(moreBtn);
+        }
+      }
+
+      const tagInput = popover.querySelector('#libBatchTagInput');
+      if (draftTagInput) tagInput.value = draftTagInput;
+      if (keepInputFocus) {
+        tagInput.focus({ preventScroll: true });
+        if (selStart !== null && selEnd !== null) {
+          try { tagInput.setSelectionRange(selStart, selEnd); } catch (_) {}
+        }
+      }
+      const parseInputTags = () => tagInput.value.split(/[,，、;；]/).map(v => v.trim()).filter(Boolean);
+      const submitAddTags = () => {
+        const next = parseInputTags();
+        if (!next.length) { toast('请先输入至少一个标签', 'error'); tagInput.focus(); return; }
+        tagInput.value = '';
+        enqueueBatchTagUpdate({ addTags: next });
+        document.getElementById('libBatchTagInput')?.focus({ preventScroll: true });
+      };
+      tagInput.onkeydown = e => {
+        if (e.key === 'Escape') {
+          e.preventDefault(); e.stopPropagation();
+          setBatchPopover(null, { restoreFocus: true });
+          return;
+        }
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          submitAddTags();
+        }
+      };
+      popover.querySelector('#libBatchTagAdd').onclick = submitAddTags;
+      popover.querySelector('#libBatchTagReplace').onclick = () => {
+        const next = parseInputTags();
+        const msg = next.length
+          ? `将选中的 ${total} 篇文稿的标签全部替换为「${next.join('、')}」？原有其他标签会被覆盖。`
+          : `清空选中的 ${total} 篇文稿的全部标签？`;
+        ConfirmDelete.run({
+          message: msg,
+          onConfirm: () => { tagInput.value = ''; enqueueBatchTagUpdate({ replaceTags: next }); },
+        });
+      };
+      return;
+    }
+
+    if (mode === 'delete') {
+      const recycle = AppState.settings?.delete_to_recycle_bin !== false;
+      const scopeNotes = {
+        texts: '删除文稿正文（原稿、整理稿、译文与精简稿），原视频与任务记录保留。',
+        videos: '仅删除关联的托管下载视频，文稿与任务记录保留；外部导入文件不受影响。',
+        files: '删除文稿及关联的托管下载视频，保留任务记录与外部导入文件。',
+        all: '删除文稿、托管下载视频并移除任务记录；外部导入文件不受影响。',
+      };
+      popover.innerHTML = `
+        <div class="lib-pop-head">
+          <span class="lib-pop-title">${I18n.t(`批量清理（已选 ${total} 篇）`)}</span>
+          <div class="lib-pop-head-right">
+            <span class="lib-pop-status">${I18n.t(recycle ? '优先移入系统回收站' : '当前为永久删除模式')}</span>
+            <button class="icon-btn lib-pop-close" type="button" aria-label="关闭">${ICONS.close}</button>
+          </div>
+        </div>
+        <div class="lib-batch-scopes" id="libBatchScopes" role="radiogroup" aria-label="批量清理范围">
+          <button class="seg${state.batchDeleteScope === 'texts' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'texts'}" data-scope="texts">${I18n.t('仅删文稿')}</button>
+          <button class="seg${state.batchDeleteScope === 'videos' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'videos'}" data-scope="videos">${I18n.t('仅删原视频')}</button>
+          <button class="seg${state.batchDeleteScope === 'files' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'files'}" data-scope="files">${I18n.t('删文稿和视频')}</button>
+          <button class="seg${state.batchDeleteScope === 'all' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'all'}" data-scope="all">${I18n.t('彻底删除')}</button>
+        </div>
+        <div class="lib-batch-danger-foot">
+          <p class="lib-batch-scope-note">${I18n.t(scopeNotes[state.batchDeleteScope] || scopeNotes.texts)}</p>
+          <button class="btn danger small" id="libBatchDeleteBtn" type="button"${state.batchBusy ? ' disabled' : ''}>${I18n.t(`执行清理（${total} 篇）`)}</button>
+        </div>`;
+      popover.querySelector('.lib-pop-close').onclick = () => setBatchPopover(null, { restoreFocus: true });
+      popover.querySelectorAll('#libBatchScopes [data-scope]').forEach(btn => {
+        btn.onclick = () => {
+          if (state.batchBusy) return;
+          state.batchDeleteScope = btn.dataset.scope || 'texts';
+          renderBatchDock(true);
+        };
+      });
+      popover.querySelector('#libBatchDeleteBtn').onclick = () => runBatchDeleteFromLibrary();
+    }
+  }
+
+  function renderBatchDock(force = false) {
+    const wrap = document.getElementById('libBatchDockWrap');
+    const dock = document.getElementById('libBatchDock');
+    const popover = document.getElementById('libBatchPopover');
+    const receiptBox = document.getElementById('libBatchReceipt');
+    const lib = document.querySelector('#page-library .lib');
+    if (!wrap || !dock) return;
+
+    const selected = state.selectMode ? selectedLibraryDocs() : [];
+    const hasReceipt = Boolean(state.batchAgentReceipt);
+    const showDock = state.selectMode && selected.length > 0;
+    const showWrap = showDock || hasReceipt;
+
+    wrap.hidden = !showWrap;
+    if (lib) lib.classList.toggle('has-batch-dock', showWrap);
+    renderBatchReceipt(receiptBox);
+
+    if (!showDock) {
+      dock.hidden = true;
+      dock.innerHTML = '';
+      if (state.batchPopover) {
+        state.batchPopover = null;
+        closeBatchPopoverOutsideListener();
+      }
+      if (popover) { popover.hidden = true; popover.innerHTML = ''; }
+      lastBatchDockKey = '';
+      return;
+    }
+
+    const key = JSON.stringify([
+      selected.map(d => [d.task_id, d.tags, d.has_final, d.has_raw, d.source_available, d.verify_status, d.verify_verdict, d.verify_issue_count, d.asr_low_confidence]),
+      state.batchBusy,
+      state.batchDeleteScope,
+      state.batchPopover,
+      state.batchShowAllPartialTags,
+      tagQueueStatus,
+      batchAgentStarting,
+      Boolean(state.batchAgentReceipt?.running),
+      state.batchTagIndex.slice(0, 10),
+    ]);
+    if (!force && key === lastBatchDockKey) return;
+    lastBatchDockKey = key;
 
     const total = selected.length;
     const finalCount = selected.filter(d => d.has_final).length;
     const rawOnlyCount = selected.filter(d => !d.has_final && d.has_raw).length;
     const sourceCount = selected.filter(d => hasSource(d)).length;
-    const doubtCount = selected.filter(d => (d.verify_status === 'done' && (d.verify_verdict === 'warning' || d.verify_verdict === 'fail' || (Number(d.verify_issue_count) || 0) > 0)) || d.asr_low_confidence).length;
+    const doubtCount = selected.filter(d => hasDocDoubt(d)).length;
+    const breakdown = [
+      `整理稿 ${finalCount}`,
+      rawOnlyCount ? `仅原稿 ${rawOnlyCount}` : '',
+      `含源文件 ${sourceCount}`,
+      doubtCount ? `存疑 ${doubtCount}` : '',
+    ].filter(Boolean).join(' · ');
 
-    // Aggregate tags across selected documents
-    const tagCounts = new Map();
-    for (const doc of selected) {
-      for (const tag of (doc.tags || [])) {
-        tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
-      }
-    }
-    const sharedTags = [...tagCounts.entries()].filter(([, c]) => c === total).map(([t]) => t);
-    const partialTags = [...tagCounts.entries()].filter(([, c]) => c < total).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-    const sharedSet = new Set(sharedTags);
-    const suggestions = state.batchTagIndex
-      .map(item => item.tag)
-      .filter(tag => tag && !sharedSet.has(tag))
-      .slice(0, 10);
-
-    const recycle = AppState.settings?.delete_to_recycle_bin !== false;
-    const scopeNotes = {
-      texts: '删除文稿正文（原稿、整理稿、译文与精简稿），原视频与任务记录保留。',
-      videos: '仅删除关联的托管下载视频，文稿与任务记录保留；外部导入文件不受影响。',
-      files: '删除文稿及关联的托管下载视频，保留任务记录与外部导入文件。',
-      all: '删除文稿、托管下载视频并移除任务记录；外部导入文件不受影响。',
-    };
-
-    const visibleChips = state.batchShowAllChips ? selected : selected.slice(0, 8);
-    const hiddenChipCount = selected.length - visibleChips.length;
-
-    panel.innerHTML = `
-      <div class="lib-batch-scroll">
-        <header class="lib-batch-head">
-          <div class="lib-batch-head-top">
-            <button class="btn ghost small lib-batch-back" id="libBatchBack" type="button">${AppIcons('back')}<span>${I18n.t('文稿列表')}</span></button>
-            <h2 class="lib-batch-title">${I18n.t(`已选 ${total} 篇文稿`)}</h2>
-            <div class="lib-batch-head-actions">
-              <button class="btn ghost small" id="libBatchClearSel" type="button"${state.batchBusy ? ' disabled' : ''}>${I18n.t('清空选择')}</button>
-            </div>
-          </div>
-          <div class="lib-batch-stats">
-            <span>${I18n.t(`整理稿 ${finalCount}`)}</span>
-            ${rawOnlyCount ? `<span>${I18n.t(`仅原稿 ${rawOnlyCount}`)}</span>` : ''}
-            <span>${I18n.t(`本机含源文件 ${sourceCount}`)}</span>
-            ${doubtCount ? `<span class="is-warn">${I18n.t(`含核验存疑 ${doubtCount}`)}</span>` : ''}
-          </div>
-          <div class="lib-batch-chips" id="libBatchChips"></div>
-        </header>
-
-        <section class="lib-batch-section" aria-label="批量编辑标签">
-          <div class="lib-batch-sec-head">
-            <h3>${I18n.t('批量编辑标签')}</h3>
-            <span class="lib-batch-sec-hint">${I18n.t('不改变文稿更新时间排序')}</span>
-          </div>
-          <div class="lib-batch-tag-matrix" id="libBatchTagMatrix"></div>
-          <div class="lib-batch-tag-compose">
-            <input id="libBatchTagInput" class="ctrl lib-batch-tag-input" type="text" placeholder="${I18n.t('输入标签，逗号或顿号分隔，回车添加到全部所选')}" aria-label="批量标签输入" spellcheck="false"${state.batchBusy ? ' disabled' : ''}>
-            <button class="btn primary small" id="libBatchTagAdd" type="button"${state.batchBusy ? ' disabled' : ''}>${I18n.t('批量添加')}</button>
-            <button class="btn ghost small" id="libBatchTagReplace" type="button"${state.batchBusy ? ' disabled' : ''}>${I18n.t('统一替换')}</button>
-          </div>
-          <div class="lib-batch-tag-suggest" id="libBatchTagSuggest"${suggestions.length ? '' : ' hidden'}></div>
-        </section>
-
-        <section class="lib-batch-section" aria-label="批量内容处理">
-          <div class="lib-batch-sec-head">
-            <h3>${I18n.t('批量处理')}</h3>
-          </div>
-          <div class="lib-batch-ops">
-            <button class="btn ghost small" id="libBatchAgentBtn" type="button"${state.batchBusy || batchAgentStarting || state.batchAgentReceipt?.running ? ' disabled' : ''}>${ICONS.spark}<span>${I18n.t('批量 AI 整理…')}</span></button>
-            <button class="btn ghost small" id="libBatchRetranscribeBtn" type="button"${state.batchBusy || !sourceCount ? ' disabled' : ''}>${AppIcons('retry')}<span>${I18n.t(`批量重新转写（${sourceCount}）`)}</span></button>
-            <button class="btn ghost small" id="libBatchExportBtn" type="button"${state.batchBusy ? ' disabled' : ''}>${ICONS.folder}<span>${I18n.t(`导出所选 ZIP（${total}）`)}</span></button>
-            <button class="btn ghost small" id="libBatchClearDoubtsBtn" type="button"${state.batchBusy ? ' disabled' : ''}>${ICONS.verify}<span>${I18n.t(doubtCount ? `一键消除存疑（${doubtCount}）` : '批量清除文末存疑')}</span></button>
-          </div>
-          <div class="lib-batch-receipt" id="libBatchReceipt" hidden></div>
-        </section>
-
-        <section class="lib-batch-section lib-batch-danger-sec" aria-label="批量清理与删除">
-          <div class="lib-batch-sec-head">
-            <h3>${I18n.t('批量清理')}</h3>
-            <span class="lib-batch-sec-hint">${I18n.t(recycle ? '优先移入系统回收站' : '当前为永久删除模式')}</span>
-          </div>
-          <div class="lib-batch-scopes" id="libBatchScopes" role="radiogroup" aria-label="批量清理范围">
-            <button class="seg${state.batchDeleteScope === 'texts' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'texts'}" data-scope="texts">${I18n.t('仅删文稿')}</button>
-            <button class="seg${state.batchDeleteScope === 'videos' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'videos'}" data-scope="videos">${I18n.t('仅删原视频')}</button>
-            <button class="seg${state.batchDeleteScope === 'files' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'files'}" data-scope="files">${I18n.t('删文稿和视频')}</button>
-            <button class="seg${state.batchDeleteScope === 'all' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'all'}" data-scope="all">${I18n.t('彻底删除')}</button>
-          </div>
-          <div class="lib-batch-danger-foot">
-            <p class="lib-batch-scope-note">${I18n.t(scopeNotes[state.batchDeleteScope] || scopeNotes.texts)}</p>
-            <button class="btn danger small" id="libBatchDeleteBtn" type="button"${state.batchBusy ? ' disabled' : ''}>${I18n.t(`执行清理（${total} 篇）`)}</button>
-          </div>
-        </section>
+    dock.hidden = false;
+    dock.innerHTML = `
+      <span class="lib-dock-count" id="libDockCount" title="${breakdown}">${I18n.t(`已选 ${total} 篇`)}${doubtCount ? '<span class="lib-dock-warn-dot" aria-hidden="true"></span>' : ''}</span>
+      <span class="lib-dock-sep" aria-hidden="true"></span>
+      <div class="lib-dock-actions">
+        <button class="dock-btn${state.batchPopover === 'tags' ? ' is-active' : ''}" id="libDockTagsBtn" type="button" aria-expanded="${state.batchPopover === 'tags'}" title="${I18n.t('批量添加、移除或替换标签')}">${ICONS.tag}<span>${I18n.t('标签')}</span></button>
+        <button class="dock-btn" id="libBatchAgentBtn" type="button"${state.batchBusy || batchAgentStarting || state.batchAgentReceipt?.running ? ' disabled' : ''} title="${I18n.t('批量 AI 整理所选文稿')}">${ICONS.spark}<span>${I18n.t('AI 整理')}</span></button>
+        <button class="dock-btn" id="libBatchClearDoubtsBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(doubtCount ? `一键消除 ${doubtCount} 篇存疑` : '批量清除文末存疑清单')}">${ICONS.verify}<span>${I18n.t(doubtCount ? `消存疑 (${doubtCount})` : '清存疑')}</span></button>
+        <button class="dock-btn" id="libBatchExportBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(`导出所选 ${total} 篇为 ZIP`)}">${ICONS.folder}<span>${I18n.t('导出')}</span></button>
+        <button class="dock-btn" id="libBatchRetranscribeBtn" type="button"${state.batchBusy || !sourceCount ? ' disabled' : ''} title="${I18n.t(sourceCount ? `批量重新转写（${sourceCount} 篇含源文件）` : '所选文稿均缺少本机源文件')}">${AppIcons('retry')}<span>${I18n.t('重转写')}</span></button>
+      </div>
+      <span class="lib-dock-sep" aria-hidden="true"></span>
+      <div class="lib-dock-tail">
+        <button class="dock-btn is-danger${state.batchPopover === 'delete' ? ' is-active' : ''}" id="libDockDeleteBtn" type="button" aria-expanded="${state.batchPopover === 'delete'}"${state.batchBusy ? ' disabled' : ''} title="${I18n.t('按范围批量清理所选（快捷键 Delete）')}">${AppIcons('trash')}<span>${I18n.t('删除')}</span></button>
+        <button class="dock-btn dock-icon-only" id="libDockClearBtn" type="button" aria-label="清空选择" title="${I18n.t('清空选择')}"${state.batchBusy ? ' disabled' : ''}>${ICONS.close}</button>
       </div>`;
 
-    // Selected document chips
-    const chipsBox = panel.querySelector('#libBatchChips');
-    visibleChips.forEach(doc => {
-      const chip = document.createElement('span');
-      chip.className = 'lib-batch-doc-chip';
-      const label = document.createElement('span');
-      label.className = 'lib-batch-doc-chip-text';
-      label.dataset.i18nSkip = '';
-      label.textContent = doc.title || '未命名文稿';
-      label.title = doc.title || '';
-      const rm = document.createElement('button');
-      rm.type = 'button';
-      rm.className = 'lib-batch-chip-x';
-      rm.setAttribute('aria-label', '取消选择 ' + (doc.title || ''));
-      rm.textContent = '×';
-      rm.disabled = state.batchBusy;
-      rm.onclick = () => {
-        state.selectedIds.delete(doc.task_id);
-        syncDocCheckboxes();
-        renderBatchPanel(true);
-      };
-      chip.append(label, rm);
-      chipsBox.append(chip);
-    });
-    if (hiddenChipCount > 0 || state.batchShowAllChips) {
-      const moreBtn = document.createElement('button');
-      moreBtn.type = 'button';
-      moreBtn.className = 'lib-batch-chip-toggle';
-      moreBtn.textContent = state.batchShowAllChips ? I18n.t('收起列表') : I18n.t(`+ 其余 ${hiddenChipCount} 篇`);
-      moreBtn.onclick = () => { state.batchShowAllChips = !state.batchShowAllChips; renderBatchPanel(true); };
-      chipsBox.append(moreBtn);
-    }
+    dock.querySelector('#libDockTagsBtn').onclick = () => setBatchPopover('tags', { focusInput: state.batchPopover !== 'tags' });
+    dock.querySelector('#libBatchAgentBtn').onclick = () => {
+      setBatchPopover(null);
+      pickBatchEditingLevel(level => startLibraryBatchAgent(selected.map(d => d.task_id), level));
+    };
+    dock.querySelector('#libBatchClearDoubtsBtn').onclick = () => {
+      setBatchPopover(null);
+      runBatchClearDoubts();
+    };
+    dock.querySelector('#libBatchExportBtn').onclick = () => {
+      setBatchPopover(null);
+      showBatchExportDialog(selected.map(d => d.task_id));
+    };
+    dock.querySelector('#libBatchRetranscribeBtn').onclick = () => {
+      setBatchPopover(null);
+      showBatchRetranscribeDialog(selected);
+    };
+    dock.querySelector('#libDockDeleteBtn').onclick = () => setBatchPopover('delete', { focusDelete: state.batchPopover !== 'delete' });
+    dock.querySelector('#libDockClearBtn').onclick = () => clearLibrarySelection();
 
-    // Tag matrix (shared + partial)
-    const matrix = panel.querySelector('#libBatchTagMatrix');
-    if (!sharedTags.length && !partialTags.length) {
-      const none = document.createElement('span');
-      none.className = 'lib-batch-tag-none';
-      none.textContent = I18n.t('所选文稿暂无标签');
-      matrix.append(none);
-    } else {
-      sharedTags.forEach(tag => {
-        const pill = document.createElement('span');
-        pill.className = 'tag tag-editable lib-batch-tag-shared';
-        const txt = document.createElement('span');
-        txt.dataset.i18nSkip = '';
-        txt.textContent = tag;
-        const rm = document.createElement('button');
-        rm.type = 'button';
-        rm.className = 'tag-x';
-        rm.disabled = state.batchBusy;
-        rm.title = I18n.t(`从全部 ${total} 篇移除「${tag}」`);
-        rm.setAttribute('aria-label', `从全部所选移除标签 ${tag}`);
-        rm.textContent = '×';
-        rm.onclick = () => runBatchTagUpdate({ removeTags: [tag] });
-        pill.append(txt, rm);
-        matrix.append(pill);
-      });
-      partialTags.forEach(([tag, count]) => {
-        const pill = document.createElement('span');
-        pill.className = 'tag tag-editable lib-batch-tag-partial';
-        const txt = document.createElement('span');
-        txt.dataset.i18nSkip = '';
-        txt.textContent = tag;
-        const badge = document.createElement('span');
-        badge.className = 'lib-batch-tag-ratio';
-        badge.textContent = `${count}/${total}`;
-        const addBtn = document.createElement('button');
-        addBtn.type = 'button';
-        addBtn.className = 'tag-x lib-batch-tag-promote';
-        addBtn.disabled = state.batchBusy;
-        addBtn.title = I18n.t(`补齐「${tag}」到全部 ${total} 篇`);
-        addBtn.setAttribute('aria-label', `将标签 ${tag} 应用到全部所选`);
-        addBtn.textContent = '+';
-        addBtn.onclick = () => runBatchTagUpdate({ addTags: [tag] });
-        const rm = document.createElement('button');
-        rm.type = 'button';
-        rm.className = 'tag-x';
-        rm.disabled = state.batchBusy;
-        rm.title = I18n.t(`从这 ${count} 篇移除「${tag}」`);
-        rm.setAttribute('aria-label', `从所选移除标签 ${tag}`);
-        rm.textContent = '×';
-        rm.onclick = () => runBatchTagUpdate({ removeTags: [tag] });
-        pill.append(txt, badge, addBtn, rm);
-        matrix.append(pill);
-      });
-    }
-
-    // Tag suggestions
-    const suggestBox = panel.querySelector('#libBatchTagSuggest');
-    if (suggestions.length) {
-      const label = document.createElement('span');
-      label.className = 'lib-batch-suggest-label';
-      label.textContent = I18n.t('常用标签：');
-      suggestBox.append(label);
-      suggestions.forEach(tag => {
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'lib-batch-suggest-chip';
-        btn.dataset.i18nSkip = '';
-        btn.disabled = state.batchBusy;
-        btn.textContent = '+ ' + tag;
-        btn.title = I18n.t(`批量添加标签「${tag}」`);
-        btn.onclick = () => runBatchTagUpdate({ addTags: [tag] });
-        suggestBox.append(btn);
-      });
-    }
-
-    // Batch AI receipt
-    const receiptBox = panel.querySelector('#libBatchReceipt');
-    const receipt = state.batchAgentReceipt;
-    if (receipt && receiptBox) {
-      receiptBox.hidden = false;
-      const summary = receipt.running
-        ? (receipt.message || `正在整理 ${receipt.taskIds.length} 篇文稿…`)
-        : `批量整理结束：成功 ${receipt.done || 0} · 跳过 ${receipt.skipped || 0} · 失败 ${receipt.failed || 0}`;
-      const textEl = document.createElement('span');
-      textEl.setAttribute('role', 'status');
-      textEl.textContent = summary;
-      receiptBox.replaceChildren(textEl);
-      if (!receipt.running && receipt.failedIds?.length) {
-        const retryBtn = document.createElement('button');
-        retryBtn.type = 'button';
-        retryBtn.className = 'btn ghost tiny';
-        retryBtn.textContent = I18n.t(`重试失败项（${receipt.failedIds.length}）`);
-        retryBtn.onclick = () => pickBatchEditingLevel(level => startLibraryBatchAgent([...receipt.failedIds], level));
-        receiptBox.append(retryBtn);
-      }
-      if (!receipt.running) {
-        const dismissBtn = document.createElement('button');
-        dismissBtn.type = 'button';
-        dismissBtn.className = 'btn ghost tiny';
-        dismissBtn.textContent = I18n.t('关闭');
-        dismissBtn.onclick = () => { state.batchAgentReceipt = null; renderBatchPanel(true); };
-        receiptBox.append(dismissBtn);
-      }
-    }
-
-    // Bind controls
-    const tagInput = panel.querySelector('#libBatchTagInput');
-    if (draftTagInput) tagInput.value = draftTagInput;
-    if (keepInputFocus) tagInput.focus({ preventScroll: true });
-    const parseInputTags = () => tagInput.value.split(/[,，、;；]/).map(v => v.trim()).filter(Boolean);
-    const submitAddTags = () => {
-      const next = parseInputTags();
-      if (!next.length) { toast('请先输入至少一个标签', 'error'); tagInput.focus(); return; }
-      tagInput.value = '';
-      runBatchTagUpdate({ addTags: next });
-    };
-    tagInput.onkeydown = e => {
-      if (e.key === 'Enter' && !e.isComposing && !state.batchBusy) {
-        e.preventDefault();
-        submitAddTags();
-      }
-    };
-    panel.querySelector('#libBatchTagAdd').onclick = submitAddTags;
-    panel.querySelector('#libBatchTagReplace').onclick = () => {
-      const next = parseInputTags();
-      const msg = next.length
-        ? `将选中的 ${total} 篇文稿的标签全部替换为「${next.join('、')}」？原有其他标签会被覆盖。`
-        : `清空选中的 ${total} 篇文稿的全部标签？`;
-      ConfirmDelete.run({
-        message: msg,
-        onConfirm: () => { tagInput.value = ''; runBatchTagUpdate({ replaceTags: next }); },
-      });
-    };
-    panel.querySelector('#libBatchBack').onclick = () => {
-      document.querySelector('#page-library .lib')?.classList.remove('reading');
-    };
-    panel.querySelector('#libBatchClearSel').onclick = () => clearLibrarySelection();
-    panel.querySelector('#libBatchAgentBtn').onclick = () => {
-      const ids = selected.map(d => d.task_id);
-      pickBatchEditingLevel(level => startLibraryBatchAgent(ids, level));
-    };
-    panel.querySelector('#libBatchRetranscribeBtn').onclick = () => showBatchRetranscribeDialog(selected);
-    panel.querySelector('#libBatchExportBtn').onclick = () => showBatchExportDialog(selected.map(d => d.task_id));
-    panel.querySelector('#libBatchClearDoubtsBtn').onclick = () => runBatchClearDoubts();
-    panel.querySelectorAll('#libBatchScopes [data-scope]').forEach(btn => {
-      btn.onclick = () => {
-        if (state.batchBusy) return;
-        state.batchDeleteScope = btn.dataset.scope || 'texts';
-        renderBatchPanel(true);
-      };
-    });
-    panel.querySelector('#libBatchDeleteBtn').onclick = () => runBatchDeleteFromLibrary();
+    renderBatchPopover(popover, selected);
   }
 
   function renderTabs(task) {
@@ -2047,15 +2578,19 @@ window.Library = (() => {
     if (serial !== docsRequest || AppState.currentView !== 'library' || !list.isConnected) return;
     const repeat = !state.listError && !state.listLoading;
     state.listLoading = false; state.listError = false;
+    state.allDocs = docs;
+    state.allDocsById = new Map(docs.map(doc => [doc.task_id, doc]));
     const selection = docs.find(doc => doc.task_id === state.selectedId);
-    const filtered = applyTagFilter(docs, filter);
-    const matching = sortedDocs(query ? filtered.filter(doc => searchCache.hits.has(doc.task_id)) : filtered);
+    const matching = computeMatchingDocs(docs, filter, query);
     const fingerprint = arr => JSON.stringify(arr.map(d => d && [d.task_id,d.title,d.status,d.updated_at,d.tags,d.has_final,d.has_raw,d.has_replay_timeline,d.has_distill,d.distill_mode,d.distill_target_chars,d.distill_count,d.verify_status,d.verify_verdict,d.verify_score,d.verify_issue_count,d.asr_low_confidence,d.open_count,d.source_path,d.source_available,d.has_translation,d.translation_lang,d.translation_source_tab]));
     const previous = currentDoc();
     // A tag filter cannot prove a document was removed. Keep the open record even when the results exclude it.
     state.activeDoc = selection || ((filter || state.editing) ? previous : null);
     if (light && repeat && !hitsChanged && fingerprint(matching) === fingerprint(state.docs)
-        && fingerprint([state.activeDoc]) === fingerprint([previous])) return;
+        && fingerprint([state.activeDoc]) === fingerprint([previous])) {
+      if (state.selectMode) { reconcileLibrarySelection(); renderSelectionBar(); renderBatchDock(); }
+      return;
+    }
     state.docs = matching;
     if (!document.getElementById('libTagFilter')?.dataset.tagIndexLoaded) fillTagFilter(docs.flatMap(doc => doc.tags || []));
     const sort = document.getElementById('libSort');
@@ -2082,7 +2617,7 @@ window.Library = (() => {
       || (state.tab === 'distill' && !current.has_distill) || (state.tab === 'timeline' && (!current.has_replay_timeline || current.has_raw)));
     const needReader = current && ((!keepReader && !state.readerReady) || versionRemoved);
     if (!state.editing && !current) {
-      if (matching.length && !filter && !query) chooseDocument(matching[0]);
+      if (matching.length && !filter && !query && !(state.selectMode && state.selectQuickFilter !== 'all')) chooseDocument(matching[0]);
       else {
         state.selectedId = null; state.readerReady = false; state.readerText = ''; ++readerRequest;
         renderTabs(null); updateReaderActions();
@@ -3146,18 +3681,20 @@ window.Library = (() => {
     if (!list) return;
     Array.from(list.children).forEach((el, i) => {
       const doc = state.docs[i];
-      el.classList.toggle("selected", !!doc && doc.task_id === state.selectedId);
-      el.querySelector(".doc-open")?.setAttribute("aria-current", String(!!doc && doc.task_id === state.selectedId));
+      const isCurrent = !!doc && doc.task_id === state.selectedId;
+      el.classList.toggle("selected", isCurrent && !state.selectMode);
+      el.classList.toggle("is-previewing", isCurrent && state.selectMode);
+      el.querySelector(".doc-open")?.setAttribute("aria-current", String(isCurrent));
     });
   }
 
   function openMatch(doc, index, direction = 0) {
     const hit = searchCache?.hits.get(doc.task_id);
     const match = hit?.matches[index];
-    if (!match || !state.query || state.selectMode) return;
+    if (!match || !state.query) return;
     const query = state.query;
     const locate = () => {
-      if (state.query !== query || state.selectedId !== doc.task_id || state.editing || state.selectMode) return;
+      if (state.query !== query || state.selectedId !== doc.task_id || state.editing) return;
       const body = document.getElementById('readerBody');
       search.locate(body, state.readerText, hit, index, (next, step) => openMatch(doc, next, step));
       if (direction) document.querySelector('#readerMatches [data-step="' + direction + '"]')?.focus({preventScroll:true});
@@ -3407,7 +3944,7 @@ window.Library = (() => {
       copy.disabled = !ready || state.comparing;
       copy.title = I18n.t(inTranslation ? '复制译文' : state.tab === 'timeline' ? '复制时间轴原句' : state.tab === 'raw' ? '复制原始转写' : state.tab === 'distill' ? '复制精简稿' : '复制整理稿');
     }
-    document.getElementById("readerPreviewNotice").hidden = state.selectMode || !preview;
+    document.getElementById("readerPreviewNotice").hidden = !preview;
     if (edit) { edit.hidden = state.editing || state.tab === 'timeline'; edit.disabled = !editable; }
     const editor = document.querySelector('#readerBody .reader-editor');
     const saving = pendingSaves.has(state.selectedId + '@' + state.tab);
@@ -4209,12 +4746,17 @@ window.Library = (() => {
       targetIds = null; targetTab = '';
     }
     state.readerReady = false;
+    abortDragSelect();
+    closeBatchPopoverOutsideListener();
     state.selectMode = false;
+    state.selectQuickFilter = 'all';
     state.selectedIds.clear();
     state.selectAnchorId = null;
     state.selectRangeBaseline = null;
     state.selectRangeAnchor = null;
-    lastBatchPanelKey = '';
+    state.batchPopover = null;
+    state.batchShowAllPartialTags = false;
+    lastBatchDockKey = '';
     buildLayout(); updateReaderActions(); syncReaderWorkspaceVisibility();
     const actions = document.getElementById("viewActions");
     if (actions && !actions.querySelector("#openLibraryCleaner")) {
@@ -4248,12 +4790,19 @@ window.Library = (() => {
           state.listLoading = false;
           lastRecordedOpenId = null;
           clearTimeout(batchAgentTimer); batchAgentTimer = null;
+          clearTimeout(tagQueueStatusTimer); tagQueueStatusTimer = null;
+          clearTimeout(tagIndexDebounceTimer); tagIndexDebounceTimer = null;
+          abortDragSelect();
+          closeBatchPopoverOutsideListener();
           if (state.selectMode) {
             state.selectMode = false;
+            state.selectQuickFilter = 'all';
             state.selectedIds.clear();
             state.selectAnchorId = null;
             state.selectRangeBaseline = null;
             state.selectRangeAnchor = null;
+            state.batchPopover = null;
+            state.batchShowAllPartialTags = false;
           }
           closeContextMenu();
         }

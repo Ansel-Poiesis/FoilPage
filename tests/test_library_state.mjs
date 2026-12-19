@@ -1139,16 +1139,17 @@ test('library row menu button renders Zheng tally strokes on the right without o
   } finally { await p.close(); }
 });
 
-test('library multi-select supports Ctrl/Shift/Ctrl+A/Esc, batch tag editing, export selected ZIP, clear doubts, and partial-failure delete', async () => {
+test('library multi-select keeps reader live, supports drag-select, cross-filter persistence, optimistic tags, batch context menu, Delete/Esc shortcuts, export ZIP, clear doubts, and partial-failure delete', async () => {
   const p = await open();
   try {
     await p.evaluate(() => {
       window.__docs = [
-        {task_id:'job:1', title:'文稿一', status:'done', has_final:true, has_raw:true, source_path:'1.mp4', source_available:true, updated_at:'2026-11-01 10:00:00', tags:['共有', '独甲'], verify_status:'done', verify_verdict:'warning', verify_issue_count:2},
-        {task_id:'job:2', title:'文稿二', status:'done', has_final:true, has_raw:true, source_path:'2.mp4', source_available:true, updated_at:'2026-11-02 10:00:00', tags:['共有']},
-        {task_id:'job:3', title:'文稿三', status:'done', has_final:false, has_raw:true, source_path:'', source_available:false, updated_at:'2026-11-03 10:00:00', tags:['独丙']},
+        {task_id:'job:1', title:'文稿一', status:'done', has_final:true, has_raw:true, source_path:'1.mp4', source_available:true, updated_at:'2026-11-01 10:00:00', open_count:0, tags:['共有', '独甲', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9'], verify_status:'done', verify_verdict:'warning', verify_issue_count:2},
+        {task_id:'job:2', title:'文稿二', status:'done', has_final:true, has_raw:true, source_path:'2.mp4', source_available:true, updated_at:'2026-11-02 10:00:00', open_count:2, tags:['共有']},
+        {task_id:'job:3', title:'文稿三', status:'done', has_final:false, has_raw:true, source_path:'', source_available:false, updated_at:'2026-11-03 10:00:00', open_count:0, tags:['独丙']},
+        {task_id:'job:4', title:'文稿四（无标签）', status:'done', has_final:true, has_raw:true, source_path:'', source_available:false, updated_at:'2026-11-04 10:00:00', open_count:0, tags:[]},
       ];
-      window.__texts = {'job:1':'# 文稿一', 'job:2':'# 文稿二', 'job:3':'# 文稿三'};
+      window.__texts = {'job:1':'# 文稿一\n\n正文一内容', 'job:2':'# 文稿二\n\n正文二内容', 'job:3':'# 文稿三\n\n正文三内容', 'job:4':'# 文稿四\n\n正文四内容'};
       window.__batchTagCalls = [];
       window.__batchExportCalls = [];
       window.__batchClearDoubtsCalls = [];
@@ -1190,26 +1191,91 @@ test('library multi-select supports Ctrl/Shift/Ctrl+A/Esc, batch tag editing, ex
     // Normal mode has no checkboxes
     assert.equal(await p.locator('.doc-check-input').count(), 0);
 
-    // Ctrl+Click enters multi-select and selects clicked doc; Shift+Click selects range
+    // Ctrl+Click enters multi-select, selects clicked doc, keeps reader visible, shows floating dock
     await p.locator('.doc[data-doc-id="job:3"]').click({modifiers: ['Control']});
-    await p.waitForSelector('#libBatchPanel:not([hidden])');
+    await p.waitForSelector('#libBatchDock:not([hidden])');
+    assert.equal(await p.locator('#readerBody').isVisible(), true);
+    assert.equal(await p.locator('#readerToolbar').isVisible(), true);
     assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
-    await p.locator('.doc[data-doc-id="job:1"] .doc-check-input').click({modifiers: ['Shift']});
-    assert.equal(await p.locator('.doc-check-input:checked').count(), 3);
-    assert.match(await p.locator('.lib-batch-title').textContent(), /已选 3 篇文稿/);
 
-    // Batch add tag via input + Enter
+    // Compact row caps rendered tag chips cleanly in multi-select mode (1 + "+N" when verify badge is shown)
+    assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-tag:not(.doc-tag-more)').count(), 1);
+    assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-tag-more').textContent(), '+10');
+
+    // Clicking row body previews that document in the right-hand reader WITHOUT toggling its checkbox
+    await p.locator('.doc[data-doc-id="job:2"] .doc-open').click();
+    await p.waitForFunction(() => document.querySelector('#readerBody')?.textContent?.includes('正文二内容'));
+    assert.equal(await p.locator('.doc[data-doc-id="job:2"]').evaluate(el => el.classList.contains('is-previewing')), true);
+    assert.equal(await p.locator('.doc[data-doc-id="job:2"] .doc-check-input').isChecked(), false);
+    assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
+
+    // Pointer drag-select across checkboxes checks contiguous range smoothly
+    const box4 = await p.locator('.doc[data-doc-id="job:4"] .doc-check').boundingBox();
+    const box2 = await p.locator('.doc[data-doc-id="job:2"] .doc-check').boundingBox();
+    await p.mouse.move(box4.x + box4.width / 2, box4.y + box4.height / 2);
+    await p.mouse.down();
+    await p.mouse.move(box2.x + box2.width / 2, box2.y + box2.height / 2, {steps: 6});
+    await p.mouse.up();
+    assert.equal(await p.locator('.doc[data-doc-id="job:4"] .doc-check-input').isChecked(), true);
+    assert.equal(await p.locator('.doc[data-doc-id="job:3"] .doc-check-input').isChecked(), true);
+    assert.equal(await p.locator('.doc[data-doc-id="job:2"] .doc-check-input').isChecked(), true);
+
+    // Cross-filter persistence: switching tag filter keeps off-filter selections & shows hidden badge
+    await p.locator('#libTagFilter').selectOption('共有');
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 2);
+    assert.equal(await p.locator('#libSelCount').textContent(), '已选 3 篇');
+    assert.equal(await p.locator('#libSelHiddenPill').isVisible(), true);
+    assert.match(await p.locator('#libSelHiddenPill').textContent(), /含筛选外 2/);
+
+    // Check job:1 under the tag filter too -> total selected becomes 4 across filters
+    await p.locator('.doc[data-doc-id="job:1"] .doc-check-input').click();
+    assert.equal(await p.locator('#libSelCount').textContent(), '已选 4 篇');
+
+    // Quick-filter "已选" shows all 4 selected docs across filters; "存疑" shows only job:1; then back to "全部"
+    await p.locator('#libSelHiddenPill').click();
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 4);
+    await p.locator('#libTagFilter').selectOption('');
+    await p.locator('#libQuickFilters [data-quick-filter="doubt"]').click();
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 1);
+    assert.equal(await p.locator('.doc').first().getAttribute('data-doc-id'), 'job:1');
+    await p.locator('#libQuickFilters [data-quick-filter="all"]').click();
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 4);
+
+    // Open Tags popover from dock -> partial tags capped at 8 + toggle button; optimistic non-blocking edits
+    await p.locator('.doc[data-doc-id="job:4"] .doc-check-input').click(); // leave 3 checked (job:1, job:2, job:3)
+    await p.locator('#libDockTagsBtn').click();
+    await p.waitForSelector('#libBatchPopover[data-popover="tags"]:not([hidden])');
+    assert.equal(await p.locator('.lib-batch-tag-partial').count(), 8);
+    await p.locator('#libBatchTogglePartialTags').click();
+    assert.ok(await p.locator('.lib-batch-tag-partial').count() > 8);
+
+    // Batch add tag via input + Enter, then immediate partial promote (+) without blocking
     await p.locator('#libBatchTagInput').fill('批量新标签, 运营');
     await p.locator('#libBatchTagInput').press('Enter');
-    await p.waitForFunction(() => window.__batchTagCalls.length === 1);
-    assert.deepEqual(await p.evaluate(() => window.__batchTagCalls[0].addTags), ['批量新标签', '运营']);
-
-    // Partial tag promote (+) applies to all selected
     await p.locator('.lib-batch-tag-partial', {hasText: '独甲'}).locator('.lib-batch-tag-promote').click();
     await p.waitForFunction(() => window.__batchTagCalls.length === 2);
+    assert.deepEqual(await p.evaluate(() => window.__batchTagCalls[0].addTags), ['批量新标签', '运营']);
     assert.deepEqual(await p.evaluate(() => window.__batchTagCalls[1].addTags), ['独甲']);
 
-    // Batch export selected ZIP exports ONLY selected IDs
+    // First Escape closes popover without exiting multi-select
+    await p.keyboard.press('Escape');
+    assert.equal(await p.locator('#libBatchPopover').isHidden(), true);
+    assert.equal(await p.locator('#libBatchDock').isVisible(), true);
+
+    // Right-click on checked row opens batch context menu; right-click on unchecked row offers "加入已选"
+    await p.locator('.doc[data-doc-id="job:1"]').click({button: 'right'});
+    const batchMenu = p.getByRole('menu', {name: '批量文本操作'});
+    await batchMenu.waitFor({state: 'visible'});
+    assert.equal(await batchMenu.locator('[data-act="batch-delete"]').isVisible(), true);
+    assert.equal(await batchMenu.locator('[data-act="single-doc-menu"]').isVisible(), true);
+    await p.keyboard.press('Escape');
+    await p.locator('.doc[data-doc-id="job:4"]').click({button: 'right'});
+    const singleMenu = p.getByRole('menu', {name: '文本操作'});
+    await singleMenu.waitFor({state: 'visible'});
+    assert.equal(await singleMenu.locator('[data-act="add-to-selection"]').isVisible(), true);
+    await p.keyboard.press('Escape');
+
+    // Batch export selected ZIP exports ONLY selected IDs (uncheck job:3 -> 2 selected)
     await p.locator('.doc[data-doc-id="job:3"] .doc-check-input').click();
     assert.equal(await p.locator('.doc-check-input:checked').count(), 2);
     await p.locator('#libBatchExportBtn').click();
@@ -1221,23 +1287,26 @@ test('library multi-select supports Ctrl/Shift/Ctrl+A/Esc, batch tag editing, ex
     await p.locator('#libBatchClearDoubtsBtn').click();
     await p.waitForFunction(() => window.__batchClearDoubtsCalls.length === 1);
 
-    // Partial deletion failure keeps ONLY the failed doc checked
+    // Delete key opens delete popover; partial deletion failure keeps ONLY the failed doc checked
     await p.evaluate(() => {
       __MOCK__.delete_texts = (ids) => {
         __docs = __docs.filter(d => d.task_id !== 'job:2');
         return {ok: false, removed: ['job:2'], error: '部分文件被占用'};
       };
     });
+    await p.locator('.doc[data-doc-id="job:1"] .doc-open').focus();
+    await p.keyboard.press('Delete');
+    await p.waitForSelector('#libBatchPopover[data-popover="delete"]:not([hidden])');
     await p.locator('#libBatchDeleteBtn').click();
     await p.locator('#dlgOk').click();
-    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 2);
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 3);
     assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-check-input').isChecked(), true);
     assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
 
-    // Escape exits multi-select cleanly and restores reader
+    // Escape exits multi-select cleanly and hides floating dock
     await p.locator('#docList .doc-open').first().focus();
     await p.keyboard.press('Escape');
-    assert.equal(await p.locator('#libBatchPanel').isHidden(), true);
+    assert.equal(await p.locator('#libBatchDock').isHidden(), true);
     assert.equal(await p.locator('.doc-check-input').count(), 0);
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }
