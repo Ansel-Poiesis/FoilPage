@@ -4021,3 +4021,53 @@ test("douyin ignores transparent .xg-left-grid flex wrapper and un-rejects .xg-r
   internals.clearRejectedOnLayoutChange(player, player);
   assert.equal(internals.isContainerRejected(grid, "7718318172047486395"), false, "collapsing native right icons must un-reject .xg-right-grid for immediate re-docking");
 });
+
+test("douyin tolerates hanging xg-controls below xgplayer and allows encroaching only wide danmaku tail", async () => {
+  const source = await readFile(new URL("../browser-extension/content.js", import.meta.url), "utf8");
+  const sandbox = buildContentSandbox({ scannedSources: [] });
+  sandbox.window.innerWidth = 1260;
+  sandbox.window.innerHeight = 1382;
+  sandbox.innerWidth = 1260;
+  sandbox.innerHeight = 1382;
+  sandbox.document.body.getBoundingClientRect = () => ({ left: 0, top: 0, right: 1260, bottom: 1382, width: 1260, height: 1382 });
+  sandbox.getComputedStyle = () => ({ display: "flex", visibility: "visible", opacity: "1", position: "relative" });
+  vm.createContext(sandbox);
+  vm.runInContext(await readFile(new URL("../browser-extension/douyin-hosts.js", import.meta.url), "utf8"), sandbox, { filename: "douyin-hosts.js" });
+  vm.runInContext(source, sandbox, { filename: "content.js" });
+  const internals = sandbox.__shengjianContentInternals;
+
+  // 1) 外挂底栏（xg-controls 位于 xgplayer.bottom=1320 下方 1323..1369）：按钮与底栏对齐时不得被 player 纵界误踢。
+  const hangingPlayer = {
+    getBoundingClientRect: () => ({ left: 75, top: 56, right: 1198, bottom: 1320, width: 1123, height: 1264 }),
+  };
+  const hangingGrid = {
+    children: [{ getBoundingClientRect: () => ({ left: 770, right: 820, top: 1332, bottom: 1360, width: 50, height: 28 }) }],
+    matches: (sel) => sel === ".xg-right-grid",
+    closest: () => ({ querySelectorAll: () => [] }),
+    getBoundingClientRect: () => ({ left: 650, right: 1185, top: 1326, bottom: 1366, width: 535, height: 40 }),
+  };
+  const dl = { getBoundingClientRect: () => ({ left: 654, right: 704, top: 1332, bottom: 1360, width: 50, height: 28 }) };
+  const tr = { getBoundingClientRect: () => ({ left: 708, right: 758, top: 1332, bottom: 1360, width: 50, height: 28 }) };
+  assert.equal(internals.controlBarHasCollision(hangingGrid, dl, tr, hangingPlayer), false, "native hanging control bar below xgplayer must not be misclassified as overflow");
+
+  // 2) 半屏超宽弹幕栏（421px，左侧留白 > 140px）在无法通过样式压缩时，允许沿用 0.1.8 语义挤占尾端嵌入，
+  //    但触及时间/播放键（01:42 / 10:01）依然严格判碰撞。
+  const wideDanmaku = {
+    textContent: "发一条友好的弹幕吧 发送",
+    children: [],
+    getBoundingClientRect: () => ({ left: 310, right: 731, top: 1330, bottom: 1362, width: 421, height: 32 }),
+  };
+  const timeBlock = {
+    textContent: "01:42 / 10:01",
+    children: [],
+    getBoundingClientRect: () => ({ left: 85, right: 240, top: 1330, bottom: 1362, width: 155, height: 32 }),
+  };
+  const barWithDanmaku = { querySelectorAll: (sel) => (sel.includes(".xg-left-grid") ? [{ children: [timeBlock, wideDanmaku], getBoundingClientRect: () => ({ left: 85, right: 731, top: 1326, bottom: 1366, width: 646, height: 40 }) }] : []) };
+  const tightGrid = { ...hangingGrid, closest: () => barWithDanmaku };
+  assert.equal(internals.controlBarHasCollision(tightGrid, dl, tr, hangingPlayer), true, "strict check still detects overlap so compaction runs first");
+  assert.equal(internals.controlBarHasCollision(tightGrid, dl, tr, hangingPlayer, { allowDanmakuTailOverlap: true }), false, "danmaku-tail mode keeps controls inline when >=140px of danmaku pill stays clear");
+
+  const dlOnTime = { getBoundingClientRect: () => ({ left: 190, right: 240, top: 1332, bottom: 1360, width: 50, height: 28 }) };
+  const trOnTime = { getBoundingClientRect: () => ({ left: 244, right: 294, top: 1332, bottom: 1360, width: 50, height: 28 }) };
+  assert.equal(internals.controlBarHasCollision(tightGrid, dlOnTime, trOnTime, hangingPlayer, { allowDanmakuTailOverlap: true }), true, "overlapping playback time must always remain a collision");
+});

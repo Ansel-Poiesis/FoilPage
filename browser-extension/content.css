@@ -3,6 +3,7 @@
    字体沿用站点自身字体栈，不再向页面注入自定义字体。 */
 xg-icon.shengjian-player-control {
   position: relative !important;
+  z-index: 10 !important;
   flex: 0 0 auto !important;
   display: flex !important;
   align-items: center !important;
@@ -60,8 +61,17 @@ xg-controls .xg-inner-controls .xg-right-grid[data-shengjian-grid="true"],
 .xgplayer .xg-right-grid[data-shengjian-grid="true"],
 .xg-right-grid[data-shengjian-grid="true"] {
   flex-wrap: nowrap !important;
+  flex-shrink: 0 !important;
+  width: auto !important;
+  max-width: none !important;
   align-items: center !important;
   overflow: visible !important;
+}
+
+.xg-inner-controls:has(.xg-right-grid[data-shengjian-grid="true"]) .xg-left-grid,
+xg-controls:has(.xg-right-grid[data-shengjian-grid="true"]) .xg-left-grid {
+  min-width: 0 !important;
+  flex-shrink: 1 !important;
 }
 
 .shengjian-player-host {
