@@ -52,6 +52,11 @@ window.Library = (() => {
     verifyMeta: null,
     verifyOpen: false,
     selectMode: false,
+    selectLayout: (() => {
+      try { return localStorage.getItem('foilpage.libSelectLayout.v1') === 'cards' ? 'cards' : 'rows'; }
+      catch (_) { return 'rows'; }
+    })(),
+    selectPreviewOpen: false,
     selectQuickFilter: 'all',
     selectedIds: new Set(),
     selectAnchorId: null,
@@ -232,6 +237,9 @@ window.Library = (() => {
     spark: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.3L19 10.2l-5.1 1.9L12 17.4l-1.9-5.3L5 10.2l5.1-1.9Z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8Z"/></svg>`,
     verify: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v6c0 4.6 3 8.1 7 9 4-0.9 7-4.4 7-9V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>`,
     tag: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z"/><circle cx="7" cy="7" r="1.2"/></svg>`,
+    rows: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>`,
+    cards: `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7.5" height="7" rx="1.5"/><rect x="13.5" y="4" width="7.5" height="7" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7" rx="1.5"/></svg>`,
+    eye: `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.6"/></svg>`,
   };
 
   function hasDraft() {
@@ -307,13 +315,10 @@ window.Library = (() => {
       const [, year, month, day, time] = parts;
       date.dateTime = timestamp.replace(' ', 'T');
       const yearPrefix = Number(year) === new Date().getFullYear() ? '' : year + '/';
-      date.textContent = state.selectMode
-        ? `${yearPrefix}${month}/${day}`
-        : `${yearPrefix}${month}/${day}${time ? ' ' + time : ''}`;
+      date.textContent = `${yearPrefix}${month}/${day}${time ? ' ' + time : ''}`;
       date.title = timestamp;
     }
     const verifyBadge = row.querySelector('.doc-verify-flag');
-    let hasVerifyBadge = false;
     if (verifyBadge) {
       const verdict = doc.verify_status === 'done' ? doc.verify_verdict : '';
       const count = Number(doc.verify_issue_count) || 0;
@@ -321,21 +326,22 @@ window.Library = (() => {
         verifyBadge.hidden = false;
         verifyBadge.className = 'doc-verify-flag is-fail';
         verifyBadge.textContent = I18n.t('建议复核');
-        hasVerifyBadge = true;
       } else if (verdict === 'warning') {
         verifyBadge.hidden = false;
         verifyBadge.className = 'doc-verify-flag is-warn';
         verifyBadge.textContent = count > 0 ? `存疑 ${count} 处` : I18n.t('核验存疑');
-        hasVerifyBadge = true;
       } else if (doc.asr_low_confidence) {
         verifyBadge.hidden = false;
         verifyBadge.className = 'doc-verify-flag is-warn';
         verifyBadge.textContent = I18n.t('低置信度');
-        hasVerifyBadge = true;
       } else {
         verifyBadge.hidden = true;
         verifyBadge.textContent = '';
       }
+    }
+    const sourceFlag = row.querySelector('.doc-source-flag');
+    if (sourceFlag) {
+      sourceFlag.hidden = !state.selectMode || !hasSource(doc);
     }
     const tags = doc.tags || [];
     const tagGroup = row.querySelector('.doc-tags');
@@ -345,25 +351,25 @@ window.Library = (() => {
       const allTags = I18n.t('标签：') + tags.join('、');
       tagGroup.title = allTags;
       tagGroup.querySelector('.doc-tag-label').textContent = allTags;
-      const limit = state.selectMode ? (hasVerifyBadge ? 1 : 2) : tags.length;
-      for (const tag of tags.slice(0, limit)) {
-        const chip = document.createElement('span');
-        chip.className = 'doc-tag';
-        chip.textContent = tag;
-        chip.setAttribute('aria-hidden', 'true');
-        tagGroup.appendChild(chip);
-      }
-      if (tags.length > limit) {
-        const more = document.createElement('span');
-        more.className = 'doc-tag doc-tag-more';
-        more.textContent = `+${tags.length - limit}`;
-        more.setAttribute('aria-hidden', 'true');
-        tagGroup.appendChild(more);
+      if (state.selectMode) {
+        const summary = document.createElement('span');
+        summary.className = 'doc-tag doc-tag-summary';
+        summary.textContent = I18n.t(`${tags.length} 标签`);
+        summary.setAttribute('aria-hidden', 'true');
+        tagGroup.appendChild(summary);
+      } else {
+        for (const tag of tags) {
+          const chip = document.createElement('span');
+          chip.className = 'doc-tag';
+          chip.textContent = tag;
+          chip.setAttribute('aria-hidden', 'true');
+          tagGroup.appendChild(chip);
+        }
       }
     }
     const status = row.querySelector('.doc-status');
     status.hidden = doc.has_final || !doc.has_raw;
-    row.querySelector('.doc-meta').hidden = tagGroup.hidden && status.hidden && (!verifyBadge || verifyBadge.hidden) && date.hidden;
+    row.querySelector('.doc-meta').hidden = tagGroup.hidden && status.hidden && (!sourceFlag || sourceFlag.hidden) && (!verifyBadge || verifyBadge.hidden) && date.hidden;
   }
 
   function renderListStatus() {
@@ -394,7 +400,7 @@ window.Library = (() => {
   function createDocRowNode() {
     if (!docRowTemplate) {
       docRowTemplate = document.createElement('template');
-      docRowTemplate.innerHTML = '<div class="doc" role="listitem"><button class="doc-open" type="button"><span class="doc-title"></span><span class="doc-meta"><span class="doc-tags" data-i18n-skip><span class="doc-tag-label"></span></span><span class="doc-status">仅原始转写</span><span class="doc-verify-flag" hidden></span><time class="doc-date"></time></span></button></div>';
+      docRowTemplate.innerHTML = '<div class="doc" role="listitem"><button class="doc-open" type="button"><span class="doc-title"></span><span class="doc-meta"><span class="doc-status">仅原始转写</span><span class="doc-verify-flag" hidden></span><span class="doc-source-flag" hidden>含视频</span><span class="doc-tags" data-i18n-skip><span class="doc-tag-label"></span></span><time class="doc-date"></time></span></button></div>';
     }
     return docRowTemplate.content.firstElementChild.cloneNode(true);
   }
@@ -438,7 +444,7 @@ window.Library = (() => {
       const selected = doc.task_id === state.selectedId;
       const checked = state.selectMode && state.selectedIds.has(doc.task_id);
       if (selected && !state.selectMode) el.classList.add("selected");
-      if (selected && state.selectMode) el.classList.add("is-previewing");
+      if (selected && state.selectMode && state.selectPreviewOpen) el.classList.add("is-previewing");
       if (checked) el.classList.add("is-checked");
       el.dataset.docId = doc.task_id;
       el.querySelector('.doc-open').setAttribute('aria-current', String(selected));
@@ -545,6 +551,17 @@ window.Library = (() => {
     document.getElementById('libSelAll').onclick = () => toggleSelectAllVisibleDocs();
     document.getElementById('libSelInvert').onclick = () => invertVisibleDocs();
     document.getElementById('libSelClear').onclick = () => clearLibrarySelection();
+    document.getElementById('libSelDelete').onclick = () => {
+      if (!state.selectedIds.size || state.batchBusy) return;
+      if (state.batchPopover === 'delete') runBatchDeleteFromLibrary();
+      else setBatchPopover('delete', { focusDelete: true });
+    };
+    document.getElementById('libSelPreviewToggle').onclick = () => setSelectPreviewOpen(!state.selectPreviewOpen);
+    document.getElementById('libSelectLayoutToggle').onclick = event => {
+      const btn = event.target.closest('[data-select-layout]');
+      if (!btn) return;
+      setSelectLayout(btn.dataset.selectLayout);
+    };
     document.getElementById('libSelHiddenPill').onclick = () => setSelectQuickFilter('selected');
     document.getElementById('libQuickFilters').onclick = event => {
       const btn = event.target.closest('[data-quick-filter]');
@@ -657,15 +674,17 @@ window.Library = (() => {
       <div class="lib">
         <div class="lib-list" id="libList">
           <div class="lib-tools">
-            <div class="lib-query">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l6 6"/></svg>
-              <input type="search" id="libSearch" placeholder="搜索全文、标题或标签" aria-label="搜索全文、标题或标签" aria-keyshortcuts="Control+k" maxlength="1000" spellcheck="false" autocomplete="off">
-              <button id="libSearchClear" type="button" aria-label="清空搜索词" class="icon-btn" hidden>${ICONS.close}</button>
-            </div>
-            <div class="lib-facets">
-              <select id="libTagFilter" class="lib-tag-filter" title="按标签筛选" aria-label="按标签筛选"><option value="">全部标签</option></select>
-              <select id="libSort" aria-label="文稿排序"><option value="newest">最近更新</option><option value="oldest">最早更新</option></select>
-              <button id="libResetFilters" class="icon-btn" type="button" aria-label="清空文本筛选" title="清空文本筛选" hidden>${ICONS.close}</button>
+            <div class="lib-tools-head">
+              <div class="lib-query">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l6 6"/></svg>
+                <input type="search" id="libSearch" placeholder="搜索全文、标题或标签" aria-label="搜索全文、标题或标签" aria-keyshortcuts="Control+k" maxlength="1000" spellcheck="false" autocomplete="off">
+                <button id="libSearchClear" type="button" aria-label="清空搜索词" class="icon-btn" hidden>${ICONS.close}</button>
+              </div>
+              <div class="lib-facets">
+                <select id="libTagFilter" class="lib-tag-filter" title="按标签筛选" aria-label="按标签筛选"><option value="">全部标签</option></select>
+                <select id="libSort" aria-label="文稿排序"><option value="newest">最近更新</option><option value="oldest">最早更新</option></select>
+                <button id="libResetFilters" class="icon-btn" type="button" aria-label="清空文本筛选" title="清空文本筛选" hidden>${ICONS.close}</button>
+              </div>
             </div>
             <div class="lib-results-bar" id="libResultsBar" hidden>
               <span id="libResults" class="lib-results" role="status"></span>
@@ -677,9 +696,15 @@ window.Library = (() => {
                   <button class="lib-sel-hidden-pill" id="libSelHiddenPill" type="button" title="点击仅看全部已选文稿" hidden></button>
                 </div>
                 <div class="lib-sel-actions">
+                  <div class="lib-layout-seg" id="libSelectLayoutToggle" role="group" aria-label="多选视图切换">
+                    <button class="lib-layout-btn is-active" type="button" data-select-layout="rows" aria-pressed="true" title="横向详情列表">${ICONS.rows}<span>横向</span></button>
+                    <button class="lib-layout-btn" type="button" data-select-layout="cards" aria-pressed="false" title="卡片网格">${ICONS.cards}<span>卡片</span></button>
+                  </div>
                   <button class="btn ghost tiny" id="libSelAll" type="button">全选</button>
                   <button class="btn ghost tiny" id="libSelInvert" type="button">反选</button>
                   <button class="btn ghost tiny" id="libSelClear" type="button">清空</button>
+                  <button class="btn danger tiny lib-sel-delete" id="libSelDelete" type="button" disabled title="按范围删除所选文稿（快捷键 Delete）">${AppIcons('trash')}<span>删除</span></button>
+                  <button class="btn ghost tiny lib-sel-preview" id="libSelPreviewToggle" type="button" aria-pressed="false" title="展开或收起右侧正文预览">${ICONS.eye}<span>预览</span></button>
                 </div>
               </div>
               <div class="lib-quick-filters" id="libQuickFilters" role="tablist" aria-label="快捷筛选">
@@ -709,6 +734,7 @@ window.Library = (() => {
               <button class="btn primary small" id="saveReaderBtn" type="button" hidden>保存修改</button>
               <button class="btn ghost small" id="cancelReaderBtn" type="button" hidden>取消</button>
               <button class="icon-btn reader-menu-trigger" id="readerMenuBtn" type="button" aria-label="文本操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" disabled>${AppIcons('more')}</button>
+              <button class="icon-btn lib-preview-close" id="libPreviewClose" type="button" aria-label="关闭预览" title="关闭预览返回全宽多选" hidden>${ICONS.close}</button>
             </div>
           </div>
           <div id="readerMatches" class="reader-matches" hidden></div>
@@ -761,7 +787,12 @@ window.Library = (() => {
       const doc = currentDoc();
       if (doc) showContextMenu(doc, event.currentTarget);
     };
+    document.getElementById('libPreviewClose').onclick = () => setSelectPreviewOpen(false);
     document.getElementById('readerBack').onclick = () => {
+      if (state.selectMode && state.selectPreviewOpen) {
+        setSelectPreviewOpen(false);
+        return;
+      }
       window.TranscriptReplay?.stop();
       saveReadingPosition(); host.querySelector('.lib').classList.remove('reading');
       reading.open = false; writeReadingState();
@@ -1271,7 +1302,11 @@ window.Library = (() => {
     window.addEventListener('pointercancel', finish, { signal });
   }
 
-  function previewDocumentInSelectMode(doc, el, { openNarrowReader = true } = {}) {
+  function previewDocumentInSelectMode(doc, el, { openNarrowReader = true, ensureOpen = true } = {}) {
+    if (ensureOpen && !state.selectPreviewOpen) {
+      state.selectPreviewOpen = true;
+      syncReaderWorkspaceVisibility();
+    }
     const layout = el?.closest('.lib') || document.querySelector('#page-library .lib');
     const narrow = typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 1000px)').matches;
     if (state.query && !state.listError && !state.listLoading && searchCache?.hits.get(doc.task_id)?.matches.length) {
@@ -1283,6 +1318,7 @@ window.Library = (() => {
     }
     if (state.selectedId === doc.task_id && (state.editing || state.readerReady)) {
       if (openNarrowReader && narrow) layout?.classList.add('reading');
+      renderDocs();
       return;
     }
     discardBefore(() => {
@@ -1320,11 +1356,11 @@ window.Library = (() => {
     }
     el.onclick = (e) => {
       if (state.selectMode) {
-        if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        if (e.ctrlKey || e.metaKey || e.shiftKey || !state.selectPreviewOpen) {
           e.preventDefault();
           toggleLibraryRow(doc.task_id, e, false);
         } else {
-          previewDocumentInSelectMode(doc, el, { openNarrowReader: true });
+          previewDocumentInSelectMode(doc, el, { openNarrowReader: true, ensureOpen: true });
         }
         return;
       }
@@ -1377,6 +1413,10 @@ window.Library = (() => {
       e.stopPropagation();
       showContextMenu(doc, e.target.closest('.doc-menu-trigger') || open, e);
     };
+    el.ondblclick = (e) => {
+      if (!state.selectMode || e.target.closest('button, .doc-check')) return;
+      previewDocumentInSelectMode(doc, el, { openNarrowReader: true, ensureOpen: true });
+    };
     const actions = document.createElement('button');
     actions.type = 'button'; actions.className = 'icon-btn doc-menu-trigger doc-tally-trigger';
     actions.setAttribute('aria-label', '文本操作');
@@ -1386,7 +1426,39 @@ window.Library = (() => {
       e.stopPropagation();
       showContextMenu(doc, actions);
     };
-    el.append(actions);
+    if (state.selectMode) {
+      const cluster = document.createElement('div');
+      cluster.className = 'doc-row-actions';
+      const previewBtn = document.createElement('button');
+      previewBtn.type = 'button';
+      previewBtn.className = 'icon-btn doc-preview-btn';
+      previewBtn.innerHTML = ICONS.eye;
+      previewBtn.setAttribute('aria-label', I18n.t('预览文稿 ') + (doc.title || '未命名文稿'));
+      previewBtn.title = I18n.t('预览正文');
+      previewBtn.onclick = e => {
+        e.stopPropagation();
+        previewDocumentInSelectMode(doc, el, { openNarrowReader: true, ensureOpen: true });
+      };
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'icon-btn doc-quick-delete';
+      delBtn.innerHTML = AppIcons('trash');
+      delBtn.setAttribute('aria-label', I18n.t('删除文稿 ') + (doc.title || '未命名文稿'));
+      delBtn.title = I18n.t('删除此篇文稿');
+      delBtn.disabled = deleting.has(doc.task_id);
+      delBtn.onclick = e => {
+        e.stopPropagation();
+        confirmDocumentDelete(doc, {
+          effects: '原稿、整理稿、译文和转写过程文件将删除。视频和任务记录保留。',
+          remove: id => AppApi.deleteTexts([id]),
+          done: '文稿已删除',
+        });
+      };
+      cluster.append(previewBtn, delBtn, actions);
+      el.append(cluster);
+    } else {
+      el.append(actions);
+    }
   }
 
   /* ------------------------------------------------------------ 文本库多选编辑与悬浮批量条 */
@@ -1469,13 +1541,45 @@ window.Library = (() => {
     btn.textContent = I18n.t(state.selectMode ? '退出多选' : '多选编辑');
   }
 
+  function setSelectLayout(nextLayout) {
+    const normalized = nextLayout === 'cards' ? 'cards' : 'rows';
+    if (state.selectLayout === normalized) return;
+    state.selectLayout = normalized;
+    try { localStorage.setItem('foilpage.libSelectLayout.v1', normalized); } catch (_) {}
+    syncReaderWorkspaceVisibility();
+    renderSelectionBar();
+  }
+
+  function setSelectPreviewOpen(open) {
+    const next = Boolean(open);
+    if (state.selectPreviewOpen === next) return;
+    state.selectPreviewOpen = next;
+    if (next && !state.selectedId && state.docs.length) {
+      const firstSelected = selectedLibraryDocs()[0] || state.docs[0];
+      if (firstSelected) {
+        chooseDocument(firstSelected);
+        loadReader(firstSelected.task_id, true);
+      }
+    }
+    syncReaderWorkspaceVisibility();
+    renderDocs();
+    renderSelectionBar();
+  }
+
   function syncReaderWorkspaceVisibility() {
     const lib = document.querySelector('#page-library .lib');
     const toolbar = document.getElementById('readerToolbar');
     const body = document.getElementById('readerBody');
-    if (lib) lib.classList.toggle('is-selecting', state.selectMode);
+    const previewClose = document.getElementById('libPreviewClose');
+    if (lib) {
+      lib.classList.toggle('is-selecting', state.selectMode);
+      lib.classList.toggle('is-preview-open', state.selectMode && state.selectPreviewOpen);
+      if (state.selectMode) lib.dataset.selectLayout = state.selectLayout;
+      else delete lib.dataset.selectLayout;
+    }
     if (toolbar) toolbar.hidden = false;
     if (body) body.hidden = false;
+    if (previewClose) previewClose.hidden = !(state.selectMode && state.selectPreviewOpen);
     updateReaderActions();
     updateSelectToggleButton();
     renderBatchDock(true);
@@ -1506,12 +1610,31 @@ window.Library = (() => {
     const allBtn = document.getElementById('libSelAll');
     const invBtn = document.getElementById('libSelInvert');
     const clrBtn = document.getElementById('libSelClear');
+    const delBtn = document.getElementById('libSelDelete');
+    const previewBtn = document.getElementById('libSelPreviewToggle');
     if (allBtn) {
       allBtn.disabled = state.batchBusy || !totalVisible;
       allBtn.textContent = I18n.t(allChecked ? '取消全选' : '全选');
     }
     if (invBtn) invBtn.disabled = state.batchBusy || !totalVisible;
     if (clrBtn) clrBtn.disabled = state.batchBusy || totalSelected === 0;
+    if (delBtn) {
+      delBtn.disabled = state.batchBusy || totalSelected === 0;
+      const span = delBtn.querySelector('span');
+      if (span) span.textContent = totalSelected > 0 ? I18n.t(`删除 (${totalSelected})`) : I18n.t('删除');
+    }
+    if (previewBtn) {
+      previewBtn.classList.toggle('is-active', state.selectPreviewOpen);
+      previewBtn.setAttribute('aria-pressed', String(state.selectPreviewOpen));
+    }
+    const layoutToggle = document.getElementById('libSelectLayoutToggle');
+    if (layoutToggle) {
+      for (const btn of layoutToggle.querySelectorAll('[data-select-layout]')) {
+        const active = btn.dataset.selectLayout === state.selectLayout;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      }
+    }
     const qfHost = document.getElementById('libQuickFilters');
     if (qfHost) {
       for (const pill of qfHost.querySelectorAll('[data-quick-filter]')) {
@@ -1575,7 +1698,7 @@ window.Library = (() => {
         const popover = document.getElementById('libBatchPopover');
         const dock = document.getElementById('libBatchDock');
         if (popover?.contains(ev.target) || dock?.contains(ev.target)) return;
-        if (ev.target?.closest?.('.doc-check, .modal, .ctx-menu')) return;
+        if (ev.target?.closest?.('.doc-check, .modal, .ctx-menu, #libSelDelete')) return;
         setBatchPopover(null);
       }, { capture: true, signal });
       document.addEventListener('keydown', ev => {
@@ -1603,6 +1726,7 @@ window.Library = (() => {
     closeContextMenu();
     saveReadingPosition();
     state.selectMode = true;
+    state.selectPreviewOpen = false;
     state.selectQuickFilter = 'all';
     state.selectAnchorId = initialAnchor;
     state.selectRangeBaseline = null;
@@ -1626,6 +1750,7 @@ window.Library = (() => {
     abortDragSelect();
     closeBatchPopoverOutsideListener();
     state.selectMode = false;
+    state.selectPreviewOpen = false;
     state.selectQuickFilter = 'all';
     state.selectedIds.clear();
     state.selectAnchorId = null;
@@ -1756,7 +1881,8 @@ window.Library = (() => {
     if (event.key === 'Escape' && state.selectMode) {
       event.preventDefault();
       event.stopPropagation();
-      exitSelectMode(true);
+      if (state.selectPreviewOpen) setSelectPreviewOpen(false);
+      else exitSelectMode(true);
     } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a'
         && (event.target.closest('#docList') || state.selectMode)) {
       event.preventDefault();
@@ -1785,7 +1911,7 @@ window.Library = (() => {
           nextRow.querySelector(selector)?.focus();
           nextRow.scrollIntoView({ block: 'nearest' });
           const nextDoc = state.docs[nextIdx];
-          if (nextDoc) previewDocumentInSelectMode(nextDoc, nextRow, { openNarrowReader: false });
+          if (nextDoc && state.selectPreviewOpen) previewDocumentInSelectMode(nextDoc, nextRow, { openNarrowReader: false, ensureOpen: true });
         }
       }
     }
@@ -3683,7 +3809,7 @@ window.Library = (() => {
       const doc = state.docs[i];
       const isCurrent = !!doc && doc.task_id === state.selectedId;
       el.classList.toggle("selected", isCurrent && !state.selectMode);
-      el.classList.toggle("is-previewing", isCurrent && state.selectMode);
+      el.classList.toggle("is-previewing", isCurrent && state.selectMode && state.selectPreviewOpen);
       el.querySelector(".doc-open")?.setAttribute("aria-current", String(isCurrent));
     });
   }
@@ -4749,6 +4875,7 @@ window.Library = (() => {
     abortDragSelect();
     closeBatchPopoverOutsideListener();
     state.selectMode = false;
+    state.selectPreviewOpen = false;
     state.selectQuickFilter = 'all';
     state.selectedIds.clear();
     state.selectAnchorId = null;
@@ -4796,6 +4923,7 @@ window.Library = (() => {
           closeBatchPopoverOutsideListener();
           if (state.selectMode) {
             state.selectMode = false;
+            state.selectPreviewOpen = false;
             state.selectQuickFilter = 'all';
             state.selectedIds.clear();
             state.selectAnchorId = null;

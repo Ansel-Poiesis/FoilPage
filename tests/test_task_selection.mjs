@@ -311,3 +311,49 @@ test('checkbox interactions play tactile check sound and respect silent notifica
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
 });
+
+test('workbench task bar exposes direct delete, floating task dock, drag-select, and Delete key shortcut', async () => {
+  const page = await open();
+  try {
+    await page.evaluate(() => {
+      window.__deletedTaskBatches = [];
+      __MOCK__.delete_tasks = (ids) => {
+        window.__deletedTaskBatches.push([...ids]);
+        AppState.tasks = AppState.tasks.filter(t => !ids.includes(t.task_id));
+        __MOCK__.get_tasks = () => [...AppState.tasks];
+        return {ok: true, removed: ids};
+      };
+    });
+    assert.equal(await page.locator('#wbFilterDeleteBtn').isHidden(), true);
+    assert.equal(await page.locator('#wbBatchDock').isHidden(), true);
+
+    // Drag-select across first 3 task checkboxes
+    const box0 = await page.locator('.job').nth(0).locator('.job-check').boundingBox();
+    const box2 = await page.locator('.job').nth(2).locator('.job-check').boundingBox();
+    await page.mouse.move(box0.x + box0.width / 2, box0.y + box0.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box2.x + box2.width / 2, box2.y + box2.height / 2, {steps: 6});
+    await page.mouse.up();
+    assert.equal((await selected(page)).length, 3);
+    assert.equal(await page.locator('#wbFilterDeleteBtn').isVisible(), true);
+    assert.match(await page.locator('#wbFilterDeleteBtn').textContent(), /删除所选 \(3\)/);
+    assert.equal(await page.locator('#wbBatchDock').isVisible(), true);
+
+    // Click top task bar delete button -> confirms and removes all 3 selected tasks
+    await page.locator('#wbFilterDeleteBtn').click();
+    await page.locator('#dlgOk').click();
+    await page.waitForFunction(() => window.__deletedTaskBatches.length === 1);
+    assert.equal(await page.evaluate(() => window.__deletedTaskBatches[0].length), 3);
+    assert.equal(await page.locator('#wbFilterDeleteBtn').isHidden(), true);
+    assert.equal(await page.locator('#wbBatchDock').isHidden(), true);
+
+    // Select 1 task and press Delete key -> triggers delete confirmation directly
+    await page.locator('.job').first().locator('.job-open').click();
+    assert.equal((await selected(page)).length, 1);
+    await page.keyboard.press('Delete');
+    await page.locator('#dlgOk').click();
+    await page.waitForFunction(() => window.__deletedTaskBatches.length === 2);
+    assert.equal(await page.evaluate(() => window.__deletedTaskBatches[1].length), 1);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});

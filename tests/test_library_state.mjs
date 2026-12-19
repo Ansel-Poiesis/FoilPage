@@ -1191,23 +1191,39 @@ test('library multi-select keeps reader live, supports drag-select, cross-filter
     // Normal mode has no checkboxes
     assert.equal(await p.locator('.doc-check-input').count(), 0);
 
-    // Ctrl+Click enters multi-select, selects clicked doc, keeps reader visible, shows floating dock
+    // Ctrl+Click enters full-width multi-select manager (horizontal rows default, reader closed until requested)
     await p.locator('.doc[data-doc-id="job:3"]').click({modifiers: ['Control']});
     await p.waitForSelector('#libBatchDock:not([hidden])');
-    assert.equal(await p.locator('#readerBody').isVisible(), true);
-    assert.equal(await p.locator('#readerToolbar').isVisible(), true);
+    assert.equal(await p.locator('#page-library .lib').getAttribute('data-select-layout'), 'rows');
+    assert.equal(await p.locator('#readerBody').isHidden(), true);
     assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
+    assert.equal(await p.locator('#libSelDelete').isEnabled(), true);
 
-    // Compact row caps rendered tag chips cleanly in multi-select mode (1 + "+N" when verify badge is shown)
-    assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-tag:not(.doc-tag-more)').count(), 1);
-    assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-tag-more').textContent(), '+10');
+    // Multi-select collapses multi-line tag walls into one compact count chip
+    assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-tag').count(), 1);
+    assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-tag-summary').textContent(), '11 标签');
 
-    // Clicking row body previews that document in the right-hand reader WITHOUT toggling its checkbox
-    await p.locator('.doc[data-doc-id="job:2"] .doc-open').click();
+    // Switch to Card Grid layout and back to Rows cleanly
+    await p.locator('#libSelectLayoutToggle [data-select-layout="cards"]').click();
+    assert.equal(await p.locator('#page-library .lib').getAttribute('data-select-layout'), 'cards');
+    await p.locator('#libSelectLayoutToggle [data-select-layout="rows"]').click();
+    assert.equal(await p.locator('#page-library .lib').getAttribute('data-select-layout'), 'rows');
+
+    // Clicking row body when preview is closed toggles selection directly; clicking preview button opens right reader WITHOUT changing selection
+    await p.locator('.doc[data-doc-id="job:2"] .doc-preview-btn').click();
     await p.waitForFunction(() => document.querySelector('#readerBody')?.textContent?.includes('正文二内容'));
+    assert.equal(await p.locator('#readerBody').isVisible(), true);
     assert.equal(await p.locator('.doc[data-doc-id="job:2"]').evaluate(el => el.classList.contains('is-previewing')), true);
     assert.equal(await p.locator('.doc[data-doc-id="job:2"] .doc-check-input').isChecked(), false);
     assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
+
+    // Close preview returns to full-width manager; clicking row body now toggles check directly
+    await p.locator('#libPreviewClose').click();
+    assert.equal(await p.locator('#readerBody').isHidden(), true);
+    await p.locator('.doc[data-doc-id="job:4"] .doc-open').click();
+    assert.equal(await p.locator('.doc[data-doc-id="job:4"] .doc-check-input').isChecked(), true);
+    await p.locator('.doc[data-doc-id="job:4"] .doc-open').click();
+    assert.equal(await p.locator('.doc[data-doc-id="job:4"] .doc-check-input').isChecked(), false);
 
     // Pointer drag-select across checkboxes checks contiguous range smoothly
     const box4 = await p.locator('.doc[data-doc-id="job:4"] .doc-check').boundingBox();
@@ -1287,15 +1303,14 @@ test('library multi-select keeps reader live, supports drag-select, cross-filter
     await p.locator('#libBatchClearDoubtsBtn').click();
     await p.waitForFunction(() => window.__batchClearDoubtsCalls.length === 1);
 
-    // Delete key opens delete popover; partial deletion failure keeps ONLY the failed doc checked
+    // Top toolbar delete button opens delete popover; partial deletion failure keeps ONLY the failed doc checked
     await p.evaluate(() => {
       __MOCK__.delete_texts = (ids) => {
         __docs = __docs.filter(d => d.task_id !== 'job:2');
         return {ok: false, removed: ['job:2'], error: '部分文件被占用'};
       };
     });
-    await p.locator('.doc[data-doc-id="job:1"] .doc-open').focus();
-    await p.keyboard.press('Delete');
+    await p.locator('#libSelDelete').click();
     await p.waitForSelector('#libBatchPopover[data-popover="delete"]:not([hidden])');
     await p.locator('#libBatchDeleteBtn').click();
     await p.locator('#dlgOk').click();
@@ -1303,10 +1318,11 @@ test('library multi-select keeps reader live, supports drag-select, cross-filter
     assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-check-input').isChecked(), true);
     assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
 
-    // Escape exits multi-select cleanly and hides floating dock
+    // Escape exits multi-select cleanly and restores reader
     await p.locator('#docList .doc-open').first().focus();
     await p.keyboard.press('Escape');
     assert.equal(await p.locator('#libBatchDock').isHidden(), true);
+    assert.equal(await p.locator('#readerBody').isVisible(), true);
     assert.equal(await p.locator('.doc-check-input').count(), 0);
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }

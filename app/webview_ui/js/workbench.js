@@ -13,6 +13,7 @@ window.Workbench = (() => {
   const PROCESSING = ACTIVE.filter(status => !['retryable', 'awaiting_browser'].includes(status));
   const NEED = ["failed", "retryable", "awaiting_browser"];
   let rangeBaseline = null, rangeAnchor = null, visibleSelectionKey = "", tasksRequest = 0;
+  let jobDragState = null, jobDragAbort = null, suppressJobCheckClickId = null;
   let savedContext = null;
   let inspectorAction = null;
   const receiptStorageKey = 'foilpage.batchReceipt.v1';
@@ -154,6 +155,7 @@ window.Workbench = (() => {
             <button id="taskReason" type="button" hidden><span></span> ×</button>
           </div>
           <div class="job-list" id="jobList" role="list" aria-label="任务列表"></div>
+          <div class="wb-batch-dock" id="wbBatchDock" role="toolbar" aria-label="任务批量操作栏" hidden></div>
         </div>
         <aside class="wb-right" id="inspector" aria-label="任务详情"></aside>
       </div>`;
@@ -238,7 +240,16 @@ window.Workbench = (() => {
     cleanFailedBtn.setAttribute('aria-label', '清理失败与取消任务');
     cleanFailedBtn.title = "清理选中或当前列表中的失败和取消记录";
     cleanFailedBtn.onclick = cleanFailedTasks;
-    wrap.append(clearBtn, cleanFailedBtn);
+    const delSelBtn = document.createElement("button");
+    delSelBtn.id = "wbFilterDeleteBtn";
+    delSelBtn.type = "button";
+    delSelBtn.className = "btn danger tiny wb-filter-delete";
+    delSelBtn.innerHTML = `${AppIcons('trash')}<span>${I18n.t('删除所选')}</span>`;
+    delSelBtn.title = I18n.t("删除当前勾选的任务及相关文件（快捷键 Delete）");
+    delSelBtn.hidden = AppState.selected.size === 0;
+    delSelBtn.onclick = () => deleteSelectedTasks();
+    wrap.append(delSelBtn, clearBtn, cleanFailedBtn);
+    syncTaskSelectionControls();
   }
 
   // The confirmation owns a snapshot of visible IDs. A state push or a new
@@ -333,6 +344,112 @@ window.Workbench = (() => {
     });
   }
 
+  function deleteSelectedTasks() {
+    const ids = [...AppState.selected];
+    if (!ids.length) return;
+    if (ids.length === 1) {
+      const only = (AppState.tasks || []).find(t => t.task_id === ids[0]);
+      if (only) { deleteTask(only); return; }
+    }
+    ConfirmDelete.run({
+      message: `确定要删除选中的 ${ids.length} 个任务吗？相关文件将一并移除，删除后不可恢复。`,
+      onConfirm: () => {
+        AppApi.deleteTasks(ids).then((res) => {
+          const n = res && Array.isArray(res.removed) ? res.removed.length : 0;
+          if (!n) { toast(res?.error || '删除失败', 'error'); return; }
+          setReceipt({kind: 'request', title: '批量删除回执', taskIds: ids,
+            message: '已删除 ' + n + ' 项' + (n < ids.length ? '，其余 ' + (ids.length - n) + ' 项未确认。' : '。')});
+          refreshAll(); toast(`已删除 ${n} 项`);
+        }).catch(() => toast('删除失败，请重试', 'error'));
+      },
+    });
+  }
+
+  function deleteSelectedTextsOnly() {
+    const ids = selectedTasks().filter(t => t.kind === 'transcription' && t.status === 'done').map(t => t.task_id);
+    if (!ids.length) return;
+    ConfirmDelete.run({
+      message: `仅删除选中的 ${ids.length} 个任务生成的文稿？原视频与任务记录保留。`,
+      onConfirm: () => {
+        AppApi.deleteTexts(ids).then((res) => {
+          const n = Array.isArray(res?.removed) ? res.removed.length : 0;
+          if (!n) { toast(res?.error || '未能删除文稿', 'error'); return; }
+          setReceipt({kind: 'request', title: '批量删文稿回执', taskIds: ids, message: `已删除 ${n} 份文稿，原视频与任务记录保留。`});
+          refreshAll(); toast(`已删除 ${n} 份文稿`);
+        }).catch(() => toast('删除文稿失败，请重试', 'error'));
+      },
+    });
+  }
+
+  function syncTaskSelectionControls() {
+    const count = AppState.selected.size;
+    const topDel = document.getElementById('wbFilterDeleteBtn');
+    if (topDel) {
+      topDel.hidden = count === 0;
+      const span = topDel.querySelector('span');
+      if (span) span.textContent = count > 0 ? I18n.t(`删除所选 (${count})`) : I18n.t('删除所选');
+    }
+    const dock = document.getElementById('wbBatchDock');
+    if (!dock) return;
+    if (count === 0) {
+      dock.hidden = true;
+      dock.innerHTML = '';
+      return;
+    }
+    const rows = filtered(AppState.tasks || []);
+    const sel = selectedTasks();
+    const allChecked = rows.length > 0 && rows.every(t => AppState.selected.has(t.task_id));
+    const canDelVideos = sel.some(t => TERMINAL.includes(t.status));
+    const canDelTexts = sel.some(t => t.kind === 'transcription' && t.status === 'done');
+    dock.hidden = false;
+    dock.innerHTML = `
+      <div class="wb-batch-dock-bar">
+        <span class="lib-dock-count">${I18n.t(`已选 ${count} 项`)}</span>
+        <span class="lib-dock-sep" aria-hidden="true"></span>
+        <div class="lib-dock-actions">
+          <button class="dock-btn" id="wbDockSelectAll" type="button">${I18n.t(allChecked ? '取消全选' : '全选')}</button>
+          <button class="dock-btn" id="wbDockInvert" type="button">${I18n.t('反选')}</button>
+          <button class="dock-btn" id="wbDockDelVideos" type="button"${canDelVideos ? '' : ' disabled'} title="${I18n.t('仅删除所选任务对应的托管原视频，保留文稿')}">${AppIcons('video')}<span>${I18n.t('仅删视频')}</span></button>
+          <button class="dock-btn" id="wbDockDelTexts" type="button"${canDelTexts ? '' : ' disabled'} title="${I18n.t('仅删除所选任务生成的文稿，保留视频与记录')}">${AppIcons('document')}<span>${I18n.t('仅删文稿')}</span></button>
+        </div>
+        <span class="lib-dock-sep" aria-hidden="true"></span>
+        <div class="lib-dock-tail">
+          <button class="dock-btn is-danger" id="wbDockDelete" type="button" title="${I18n.t('删除所选任务及相关文件（快捷键 Delete）')}">${AppIcons('trash')}<span>${I18n.t(`删除所选 (${count})`)}</span></button>
+          <button class="dock-btn dock-icon-only" id="wbDockClear" type="button" aria-label="清空所选任务" title="${I18n.t('清空选择')}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg></button>
+        </div>
+      </div>`;
+    dock.querySelector('#wbDockSelectAll').onclick = () => {
+      const visibleRows = filtered(AppState.tasks || []);
+      document.getElementById('jobList').dataset.selectionInput = 'keyboard';
+      if (visibleRows.length > 0 && visibleRows.every(t => AppState.selected.has(t.task_id))) {
+        clearSelection(false);
+        return;
+      }
+      AppState.selected = new Set(visibleRows.map(t => t.task_id));
+      AppState.anchorId ||= visibleRows[0]?.task_id || null;
+      rangeBaseline = null; rangeAnchor = null;
+      render();
+    };
+    dock.querySelector('#wbDockInvert').onclick = () => {
+      const visibleRows = filtered(AppState.tasks || []);
+      document.getElementById('jobList').dataset.selectionInput = 'pointer';
+      const next = new Set();
+      for (const row of visibleRows) {
+        if (!AppState.selected.has(row.task_id)) next.add(row.task_id);
+      }
+      AppState.selected = next;
+      rangeBaseline = null; rangeAnchor = null;
+      render();
+    };
+    dock.querySelector('#wbDockDelVideos').onclick = () => {
+      const ids = selectedTasks().filter(t => TERMINAL.includes(t.status)).map(t => t.task_id);
+      deleteTaskVideosOnly(ids);
+    };
+    dock.querySelector('#wbDockDelTexts').onclick = () => deleteSelectedTextsOnly();
+    dock.querySelector('#wbDockDelete').onclick = () => deleteSelectedTasks();
+    dock.querySelector('#wbDockClear').onclick = () => clearSelection(false);
+  }
+
   /* 多选时的右栏批量面板（原左栏批量条已按先生裁决移除并入此处：
      多选时右栏原本空白，正好承载批量操作）。 */
   function renderMultiInspector(host) {
@@ -417,35 +534,8 @@ window.Workbench = (() => {
       const ids = selectedTasks().filter(t => TERMINAL.includes(t.status)).map(t => t.task_id);
       deleteTaskVideosOnly(ids);
     });
-    addBtn("仅删文稿", "ghost small", !canAgent, () => {
-      const ids = selectedTasks().filter(t => t.kind === 'transcription' && t.status === 'done').map(t => t.task_id);
-      ConfirmDelete.run({
-        message: `仅删除选中的 ${ids.length} 个任务生成的文稿？原视频与任务记录保留。`,
-        onConfirm: () => {
-          AppApi.deleteTexts(ids).then((res) => {
-            const n = Array.isArray(res?.removed) ? res.removed.length : 0;
-            if (!n) { toast(res?.error || '未能删除文稿', 'error'); return; }
-            setReceipt({kind: 'request', title: '批量删文稿回执', taskIds: ids, message: `已删除 ${n} 份文稿，原视频与任务记录保留。`});
-            refreshAll(); toast(`已删除 ${n} 份文稿`);
-          }).catch(() => toast('删除文稿失败，请重试', 'error'));
-        },
-      });
-    });
-    addBtn("删除", "danger small", false, () => {
-      const ids = [...AppState.selected];
-      ConfirmDelete.run({
-        message: `确定要删除选中的 ${ids.length} 个任务吗？相关文件将一并移除，删除后不可恢复。`,
-        onConfirm: () => {
-          AppApi.deleteTasks(ids).then((res) => {
-            const n = res && Array.isArray(res.removed) ? res.removed.length : 0;
-            if (!n) { toast(res?.error || '删除失败', 'error'); return; }
-            setReceipt({kind: 'request', title: '批量删除回执', taskIds: ids,
-              message: '已删除 ' + n + ' 项' + (n < ids.length ? '，其余 ' + (ids.length - n) + ' 项未确认。' : '。')});
-            refreshAll(); toast(`已删除 ${n} 项`);
-          }).catch(() => toast('删除失败，请重试', 'error'));
-        },
-      });
-    });
+    addBtn("仅删文稿", "ghost small", !canAgent, () => deleteSelectedTextsOnly());
+    addBtn("删除", "danger small", false, () => deleteSelectedTasks());
   }
 
   function setReceipt(receipt) {
@@ -601,9 +691,12 @@ window.Workbench = (() => {
   }
 
   function selectionKeydown(event) {
-    if (event.defaultPrevented || event.target.isContentEditable || event.target.closest('textarea,select,input:not([type="checkbox"])')) return;
+    if (event.defaultPrevented || document.querySelector('.modal') || event.target.isContentEditable || event.target.closest('textarea,select,input:not([type="checkbox"])')) return;
     if (event.key === 'Escape' && AppState.selected.size) {
       event.preventDefault(); event.stopPropagation(); clearSelection();
+    } else if ((event.key === 'Delete' || event.key === 'Backspace') && AppState.selected.size) {
+      event.preventDefault();
+      deleteSelectedTasks();
     } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'a' && event.target.closest('#jobList')) {
       event.preventDefault();
       const rows = filtered(AppState.tasks || []);
@@ -612,6 +705,74 @@ window.Workbench = (() => {
       AppState.anchorId ||= rows[0]?.task_id || null;
       rangeBaseline = null; rangeAnchor = null; render();
     }
+  }
+
+  function abortJobDragSelect() {
+    jobDragAbort?.abort();
+    jobDragAbort = null;
+    jobDragState = null;
+    document.getElementById('jobList')?.classList.remove('is-drag-selecting');
+  }
+
+  function startJobDragSelect(rows, taskId, event) {
+    if (event.button !== 0 || event.shiftKey || event.ctrlKey || event.metaKey) return;
+    abortJobDragSelect();
+    jobDragState = {
+      pointerId: event.pointerId,
+      startId: taskId,
+      lastId: taskId,
+      targetChecked: !AppState.selected.has(taskId),
+      moved: false,
+      startY: event.clientY,
+    };
+    jobDragAbort = new AbortController();
+    const signal = jobDragAbort.signal;
+    const applyRange = (fromId, toId, checked) => {
+      const a = rows.findIndex(t => t.task_id === fromId);
+      const b = rows.findIndex(t => t.task_id === toId);
+      if (a < 0 || b < 0) return;
+      for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+        const id = rows[i].task_id;
+        if (checked) AppState.selected.add(id);
+        else AppState.selected.delete(id);
+      }
+    };
+    window.addEventListener('pointermove', moveEvent => {
+      if (!jobDragState || moveEvent.pointerId !== jobDragState.pointerId) return;
+      const hitTarget = document.elementFromPoint(moveEvent.clientX, moveEvent.clientY) || moveEvent.target;
+      const hitId = hitTarget?.closest?.('#jobList .job')?.dataset?.taskId;
+      if (!jobDragState.moved) {
+        if (!hitId || (hitId === jobDragState.startId && Math.abs(moveEvent.clientY - jobDragState.startY) < 10)) return;
+        jobDragState.moved = true;
+        document.getElementById('jobList')?.classList.add('is-drag-selecting');
+        if (jobDragState.targetChecked) AppState.selected.add(jobDragState.startId);
+        else AppState.selected.delete(jobDragState.startId);
+      }
+      if (!hitId || hitId === jobDragState.lastId) {
+        syncSelection();
+        return;
+      }
+      applyRange(jobDragState.lastId, hitId, jobDragState.targetChecked);
+      jobDragState.lastId = hitId;
+      AppState.anchorId = hitId;
+      rangeBaseline = null; rangeAnchor = null;
+      syncSelection();
+    }, { signal });
+    const finish = endEvent => {
+      if (!jobDragState || (endEvent.pointerId !== undefined && endEvent.pointerId !== jobDragState.pointerId)) return;
+      const wasMoved = jobDragState.moved;
+      const startId = jobDragState.startId;
+      const targetChecked = jobDragState.targetChecked;
+      abortJobDragSelect();
+      if (wasMoved) {
+        suppressJobCheckClickId = startId;
+        setTimeout(() => { if (suppressJobCheckClickId === startId) suppressJobCheckClickId = null; }, 0);
+        window.AppSound?.playCheck(targetChecked);
+        render();
+      }
+    };
+    window.addEventListener('pointerup', finish, { signal });
+    window.addEventListener('pointercancel', finish, { signal });
   }
 
   /* 单个任务右侧的双阶段进度：每个百分比只属于当前阶段，完成后显示语义化状态。 */
@@ -722,10 +883,18 @@ window.Workbench = (() => {
         deleteTask(task);
       };
       el.appendChild(del);
+      const checkLabel = el.querySelector(".job-check");
+      checkLabel.onpointerdown = (e) => startJobDragSelect(rows, task.task_id, e);
       const checkbox = el.querySelector(".job-check input");
       checkbox.setAttribute("aria-label", "选择任务 " + (task.display_title || "未命名"));
       checkbox.onclick = (e) => {
         e.stopPropagation();
+        if (suppressJobCheckClickId && suppressJobCheckClickId === task.task_id) {
+          suppressJobCheckClickId = null;
+          e.preventDefault();
+          checkbox.checked = AppState.selected.has(task.task_id);
+          return;
+        }
         selectTask(rows, task.task_id, e, true);
       };
       el.onclick = (e) => {
@@ -1099,6 +1268,7 @@ window.Workbench = (() => {
       const cb = el.querySelector(".job-check-input");
       if (cb && cb.checked !== on) cb.checked = on;
     });
+    syncTaskSelectionControls();
   }
 
   function render(force) {
@@ -1166,6 +1336,7 @@ window.Workbench = (() => {
   }
 
   function enter(context = savedContext) {
+    abortJobDragSelect();
     clearTimeout(queryTimer);
     query = context?.query || '';
     reasonFilter = context?.reasonFilter || '';
