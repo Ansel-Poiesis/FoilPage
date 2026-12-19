@@ -3903,20 +3903,30 @@ test("douyin floating and page-floating controls stay inside video stage when co
   assert.equal(stage.right, 852, "stage rect must stop at comment drawer edge instead of wide player right");
   assert.equal(stage.bottom, 1369);
 
-  // 1) 播放器内浮动兜底：自动加上右侧评论抽屉宽度（1192 - 852 = 340px）偏移，绝不漂进评论区。
+  // 1) 播放器内浮动兜底：自动加上右侧评论抽屉宽度（1192 - 852 = 340px）偏移，纵向上停在控制栏顶边上方 10px。
   const dl = makeNode();
   const tr = makeNode();
   internals.applyFloatingPosition(widePlayer, dl, tr, stage);
   assert.equal(tr.style.props.right, "418px");
   assert.equal(dl.style.props.right, "472px");
+  assert.equal(tr.style.props.bottom, "54px");
 
-  // 2) 页面级固定兜底（document.body）：同样锚定视频画面区右边缘而非视口最右侧。
+  // 1b) 若外层宿主底边落在控制栏上方（1320 < controlsTop=1325），不再叠加 +52px 漂到半空。
+  const aboveBarHost = {
+    getBoundingClientRect: () => ({ left: 75, top: 56, right: 852, bottom: 1320, width: 777, height: 1264 }),
+  };
+  const dl2 = makeNode();
+  const tr2 = makeNode();
+  internals.applyFloatingPosition(aboveBarHost, dl2, tr2, stage);
+  assert.equal(tr2.style.props.bottom, "8px", "host ending above controls must not double-offset buttons 52px higher");
+
+  // 2) 页面级固定兜底（document.body）：同样锚定视频画面区右边缘与控制栏顶边上方 10px。
   const pageDl = makeNode();
   const pageTr = makeNode();
   internals.applyFloatingPosition(sandbox.document.body, pageDl, pageTr, stage);
   assert.equal(pageTr.style.props.right, "486px");
   assert.equal(pageDl.style.props.right, "540px");
-  assert.equal(pageTr.style.props.bottom, "65px");
+  assert.equal(pageTr.style.props.bottom, "67px");
 
   // 3) 即使 video-container 和 controlsBar 保持全宽，只要 #videoSideBar 覆盖右侧，依然收窄到 852。
   const overlayPlayer = {

@@ -374,26 +374,96 @@ async function verifyDouyinCommentDrawerCoords(browser) {
     assert.ok(docked.tr.r < docked.drawerLeft, `docked transcribe must stay strictly left of comment drawer: ${JSON.stringify(docked)}`);
     await page.screenshot({ path: path.join(output, 'douyin-drawer-docked.png') });
 
-    // 2) 当弹幕输入框真正展开并与按钮碰撞时：退至播放器内浮动位，仍必须锚定在视频画面区右侧（远离评论抽屉）。
-    await page.evaluate(() => document.querySelector('.danmu-input').classList.add('is-open'));
+    // 2) 实机半屏无抽屉态（1260px，宽 421px 弹幕输入框 + 连播/清屏/智能全展开，天然空隙仅 ~39px）：
+    //    收窄过宽的弹幕输入框保留完整占位词与「发送」，让「下载 / 转写」稳稳留在底栏内，不飘到画面上！
+    await page.evaluate(() => {
+      document.querySelector('#videoSideBar').style.display = 'none';
+      document.querySelector('xg-video-container').style.width = '1117px';
+      document.querySelector('xg-controls').style.width = '1117px';
+      document.querySelector('.xg-inner-controls').style.width = '1117px';
+      document.querySelector('.action-rail').style.left = '1055px';
+      const rightGrid = document.querySelector('.xg-right-grid');
+      for (const label of ['智能', '清屏', '连播']) {
+        const icon = document.createElement('xg-icon');
+        icon.className = label === '连播' ? 'xg-native-btn xgplayer-autoplay-setting' : 'xg-native-btn';
+        icon.style.minWidth = label === '智能' ? '42px' : '58px';
+        icon.textContent = label;
+        rightGrid.appendChild(icon);
+      }
+      const input = document.querySelector('.danmu-input');
+      input.classList.add('is-open');
+      // 模拟半屏下弹幕框撑满中段（仅留 ~35px 缝隙，必须触发可逆收窄才能把按钮留在底栏内）
+      input.style.cssText = 'display:flex;align-items:center;justify-content:space-between;flex:0 0 510px;width:510px;padding:0 10px 0 14px';
+      input.innerHTML = '<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">😊 发一条友好的弹幕吧</span><button type="button" style="flex:0 0 auto;border:0;border-radius:10px;background:#444;color:#fff;padding:2px 10px">发送</button>';
+      window.dispatchEvent(new Event('resize'));
+    });
+    await page.waitForTimeout(250);
+    await page.locator('.xg-right-grid .shengjian-player-control').first().waitFor();
+    const halfscreen = await page.evaluate(() => {
+      const dl = document.querySelector('.shengjian-download').getBoundingClientRect();
+      const tr = document.querySelector('.shengjian-transcribe').getBoundingClientRect();
+      const pill = document.querySelector('.danmu-input').getBoundingClientRect();
+      const sendBtn = document.querySelector('.danmu-input button').getBoundingClientRect();
+      const bar = document.querySelector('.xg-inner-controls').getBoundingClientRect();
+      const floatingCount = document.querySelectorAll('.shengjian-floating-control, .shengjian-page-floating').length;
+      return {
+        floatingCount,
+        dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom },
+        tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom },
+        pill: { l: pill.left, r: pill.right, w: pill.width },
+        sendRight: sendBtn.right,
+        barRight: bar.right,
+      };
+    });
+    assert.equal(halfscreen.floatingCount, 0, `half-screen with wide danmaku bar must stay docked in control bar: ${JSON.stringify(halfscreen)}`);
+    assert.ok(halfscreen.dl.l >= halfscreen.pill.r - 1, `docked download must not overlap compacted danmaku pill: ${JSON.stringify(halfscreen)}`);
+    assert.ok(halfscreen.pill.w < 500 && halfscreen.pill.w >= 180 && halfscreen.sendRight <= halfscreen.pill.r + 2, `danmaku pill must compact cleanly while keeping send button intact: ${JSON.stringify(halfscreen)}`);
+    assert.ok(halfscreen.tr.r <= halfscreen.barRight, `controls must stay inside control bar right edge: ${JSON.stringify(halfscreen)}`);
+    await page.screenshot({ path: path.join(output, 'douyin-halfscreen-danmaku-docked.png') });
+
+    // 3) 极窄画面区 + 评论抽屉展开（弹幕栏已不能再压到 180px 以下的真实碰撞）：退回播放器内浮动位，
+    //    锚定在视频画面区右侧、控制栏顶边上方 10px，绝不飘进评论抽屉也不上漂到半空。
+    await page.evaluate(() => {
+      document.querySelector('#videoSideBar').style.display = 'flex';
+      document.querySelector('xg-video-container').style.width = '777px';
+      document.querySelector('xg-controls').style.width = '777px';
+      document.querySelector('.xg-inner-controls').style.width = '777px';
+      document.querySelector('.action-rail').style.left = '715px';
+      const rightGrid = document.querySelector('.xg-right-grid');
+      for (const el of Array.from(rightGrid.querySelectorAll('.xg-native-btn')).slice(6)) el.remove();
+      const input = document.querySelector('.danmu-input');
+      input.style.cssText = 'display:flex;align-items:center;justify-content:space-between;flex:0 0 360px;width:360px;padding:0 10px';
+      input.textContent = '00:24 / 04:01'; // non-danmaku fixed obstacle so compaction cannot solve it
+      window.dispatchEvent(new Event('resize'));
+    });
     await page.locator('.shengjian-floating-control').first().waitFor();
     const floating = await page.evaluate(() => {
       const dl = document.querySelector('.shengjian-download').getBoundingClientRect();
       const tr = document.querySelector('.shengjian-transcribe').getBoundingClientRect();
       const drawer = document.querySelector('#videoSideBar').getBoundingClientRect();
       const stage = document.querySelector('xg-video-container').getBoundingClientRect();
-      return { dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom }, tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom }, drawerLeft: drawer.left, stageLeft: stage.left, stageRight: stage.right };
+      const bar = document.querySelector('.xg-inner-controls').getBoundingClientRect();
+      return {
+        dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom },
+        tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom },
+        drawerLeft: drawer.left, stageLeft: stage.left, stageRight: stage.right, barTop: bar.top,
+      };
     });
     assert.ok(floating.dl.l >= floating.stageLeft + 8, `floating download must stay inside video stage left: ${JSON.stringify(floating)}`);
     assert.ok(floating.tr.r <= floating.drawerLeft - 68, `floating transcribe must clear right action rail & stay completely out of comment drawer: ${JSON.stringify(floating)}`);
+    assert.ok(floating.barTop - floating.tr.b >= 6 && floating.barTop - floating.tr.b <= 20, `floating buttons must sit cleanly right above control bar: ${JSON.stringify(floating)}`);
     await page.screenshot({ path: path.join(output, 'douyin-drawer-floating.png') });
 
-    // 3) 弹幕输入框重新收起后：即使外层 .xgplayer 宽度未变，布局指纹变化必须让按钮自动回锚原生底栏。
-    await page.evaluate(() => document.querySelector('.danmu-input').classList.remove('is-open'));
+    // 4) 左侧障碍收起后：即使外层 .xgplayer 宽度未变，布局指纹变化必须让按钮自动回锚原生底栏。
+    await page.evaluate(() => {
+      const input = document.querySelector('.danmu-input');
+      input.classList.remove('is-open');
+      input.style.cssText = '';
+    });
     await page.locator('.xg-right-grid .shengjian-player-control').first().waitFor();
     assert.equal(await page.locator('.shengjian-floating-control').count(), 0, 'controls must auto-redock when left obstacle clears');
 
-    // 4) 极端退回 document.body 页面级浮动位时：也必须锚定视频画面区，绝不飘到评论抽屉上方。
+    // 5) 极端退回 document.body 页面级浮动位时：也必须锚定视频画面区与控制栏上方，绝不飘到评论抽屉上方。
     const pageFloating = await page.evaluate(() => {
       const internals = window.__shengjianContentInternals;
       const grid = document.querySelector('.xg-right-grid');
@@ -409,13 +479,15 @@ async function verifyDouyinCommentDrawerCoords(browser) {
       const dl = document.querySelector('.shengjian-download').getBoundingClientRect();
       const tr = document.querySelector('.shengjian-transcribe').getBoundingClientRect();
       const drawer = document.querySelector('#videoSideBar').getBoundingClientRect();
-      return { dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom }, tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom }, drawerLeft: drawer.left };
+      const bar = document.querySelector('.xg-inner-controls').getBoundingClientRect();
+      return { dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom }, tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom }, drawerLeft: drawer.left, barTop: bar.top };
     });
     assert.ok(pageFloatRects.tr.r <= pageFloatRects.drawerLeft - 68, `page-floating controls must anchor to video stage, never comment drawer: ${JSON.stringify(pageFloatRects)}`);
+    assert.ok(pageFloatRects.barTop - pageFloatRects.tr.b >= 6 && pageFloatRects.barTop - pageFloatRects.tr.b <= 20, `page-floating buttons must align cleanly above control bar: ${JSON.stringify(pageFloatRects)}`);
     await page.screenshot({ path: path.join(output, 'douyin-drawer-page-floating.png') });
 
     assert.deepEqual(errors, []);
-    results.push({ surface: 'douyin-comment-drawer-coords', docked, floating, pageFloatRects });
+    results.push({ surface: 'douyin-comment-drawer-coords', docked, halfscreen, floating, pageFloatRects });
   } finally {
     await page.close();
   }
