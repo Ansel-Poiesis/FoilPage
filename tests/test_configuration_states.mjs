@@ -65,14 +65,20 @@ for (const width of [1280, 560]) {
         await page.locator('[data-page=settings]').click();
         await page.locator('.sitem[data-section=startup]').click();
         await page.evaluate(scale => Settings.save({font_scale:scale}, false), scale);
-        const scaled = normal => Math.max(12, normal * scale / 1.15);
+        const scaled = (normal, floor) => Math.max(floor, normal * scale / 1.15);
         const heading = await font(pane.getByRole('heading', {name:'启动与托盘', exact:true}));
         const label = await font(pane.getByText('开机静默启动', {exact:true}));
-        near(heading, scaled(16), 'group heading');
-        near(label, scaled(14), 'field label');
-        near(await font(pane.locator('.set-hint:visible').first()), scaled(12), 'field hint');
-        near(await font(pane.getByRole('combobox', {name:'提示音', exact:true})), scaled(14), 'field value');
-        near(await font(pane.getByRole('button', {name:'测试通知', exact:true})), scaled(12.5), 'compact action');
+        const hint = await font(pane.locator('.set-hint:visible').first());
+        const actionBtn = await font(pane.getByRole('button', {name:'测试通知', exact:true}));
+        near(heading, scaled(16, 15), 'group heading');
+        near(label, scaled(14, 13.5), 'field label');
+        near(hint, scaled(13, 13), 'field hint');
+        near(await font(pane.getByRole('combobox', {name:'提示音', exact:true})), scaled(14, 13.5), 'field value');
+        near(actionBtn, scaled(13, 13), 'compact action');
+        assert.ok(
+          heading > label && label >= hint && hint >= 13 && actionBtn >= 13,
+          `monotonic settings scale at ${scale}: heading=${heading}, label=${label}, hint=${hint}, action=${actionBtn}`
+        );
 
         await page.locator('.sitem[data-section=data]').click();
         for (const title of ['目录', '下载', '视频读取', '队列节奏']) {
@@ -80,7 +86,7 @@ for (const width of [1280, 560]) {
           near(await font(header), heading, title);
         }
         const downloadRow = pane.locator('.set-row').filter({has:page.getByText('下载目录', {exact:true})});
-        near(await font(downloadRow.locator('.path-text')), scaled(14), 'directory value');
+        near(await font(downloadRow.locator('.path-text')), scaled(14, 13.5), 'directory value');
         if (scale === 1.15) {
           await page.locator('[data-page=faq]').click();
           near(await font(page.locator('#page-faq').getByRole('heading', {name:'下载与任务', exact:true})), heading, 'FAQ group');

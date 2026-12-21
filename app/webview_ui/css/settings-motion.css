@@ -57,10 +57,12 @@ button.btn:not(:disabled):not([aria-disabled="true"]):active {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  body :is(.btn, .icon-btn, .nav-row, .window-control, .state-pill, .job-check-input):not(:disabled):active,
+  body :is(.btn, .icon-btn, .nav-row, .window-control, .state-pill, .job-check-input, .doc-check-input, .dock-btn, input[type="checkbox"]):not(:disabled):active,
+  body .toast-item button:active,
   body .accent-swatch:hover,
   body .video-card .video-cover .video-play { transform: none; }
 }
-body[data-animations="off"] :is(.btn, .icon-btn, .nav-row, .window-control, .state-pill, .job-check-input):not(:disabled):active,
+body[data-animations="off"] :is(.btn, .icon-btn, .nav-row, .window-control, .state-pill, .job-check-input, .doc-check-input, .dock-btn, input[type="checkbox"]):not(:disabled):active,
+body[data-animations="off"] .toast-item button:active,
 body[data-animations="off"] .accent-swatch:hover,
 body[data-animations="off"] .video-card .video-play { transform: none; }

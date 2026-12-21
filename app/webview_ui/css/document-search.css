@@ -20,7 +20,9 @@
   box-shadow: none; background: transparent; border: none; color: var(--muted);
   width: 26px; height: 26px; padding: 4px; flex: none;
 }
-.lib-query .icon-btn:hover, .reader-matches .icon-btn:hover { color: var(--primary); background: var(--primary-dim); }
+@media (hover: hover) {
+  .lib-query .icon-btn:hover, .reader-matches .icon-btn:hover { color: var(--primary); background: var(--primary-dim); }
+}
 .lib-query .icon-btn[hidden], .reader-matches[hidden], .is-selecting .reader-matches { display: none; }
 .doc-hit {
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
@@ -35,6 +37,6 @@
   background: var(--primary-dim); border-bottom: 1px solid var(--border);
   padding: 5px 12px; color: var(--text); font-size: 12.5px;
 }
-.reader-hit-status { margin-inline-end: auto; font-weight: 550; }
+.reader-hit-status { margin-inline-end: auto; font-weight: 550; font-variant-numeric: tabular-nums; }
 .reader-matches .icon-btn { font-size: 19px; line-height: 1; }
 .reader-matches .btn { height: auto; min-height: 28px; padding: 3px 7px; font-size: 12px; }

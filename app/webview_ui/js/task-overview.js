@@ -131,7 +131,7 @@ window.TaskOverview = (() => {
       }
     }
     const bottom = element('div', 'overview-hints');
-    bottom.innerHTML = '<div>勾选多项，批量处理。</div><div><kbd>Ctrl+A</kbd> 全选当前列表 <span>·</span> <kbd>Esc</kbd> 清空</div>';
+    bottom.innerHTML = '<div>勾选多项，批量处理。</div><div class="overview-hint-keys"><span><kbd>Ctrl+A</kbd> 全选当前列表</span><span><kbd>Esc</kbd> 清空</span></div>';
     panel.append(bottom);
     host.replaceChildren(panel);
   }

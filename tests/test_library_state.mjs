@@ -347,7 +347,7 @@ test('same-title documents show identifying metadata and sorting preserves the o
     assert.equal(await p.evaluate(()=>Library.currentTaskId()),'a');assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
-test('a native catalog scrollbar fits inside the regular inset without resizing the rows',async()=>{
+test('catalog hides scrollbars in normal mode with stable row widths and reaches the last item by wheel and keyboard',async()=>{
   const runtime=await chromium.launch({headless:true,ignoreDefaultArgs:['--hide-scrollbars']});
   try {
     const p=await open({},runtime);
@@ -356,6 +356,7 @@ test('a native catalog scrollbar fits inside the regular inset without resizing 
       return {
         width:row.width, left:row.left-frame.left, right:frame.right-row.right,
         gutter:list.offsetWidth-list.clientWidth, horizontal:list.scrollWidth>list.clientWidth,
+        scrollbarWidth:getComputedStyle(list).scrollbarWidth,
       };
     });
     const short=await layout();
@@ -365,15 +366,26 @@ test('a native catalog scrollbar fits inside the regular inset without resizing 
     });
     const long=await layout();
     assert.equal(short.gutter,0);
-    assert(long.gutter>0 && long.gutter<=long.right);
+    assert.equal(long.gutter,0);
+    assert.equal(long.scrollbarWidth,'none');
     assert.deepEqual([long.width,long.left,long.right],[short.width,short.left,short.right]);
     assert.equal(long.horizontal,false);
-    const list=await p.locator('#docList').boundingBox(), x=list.x+list.width-long.gutter/2;
-    await p.mouse.move(x,list.y+18);
-    await p.mouse.down();
-    await p.mouse.move(x,list.y+132,{steps:8});
-    await p.mouse.up();
-    assert(await p.locator('#docList').evaluate(list=>list.scrollTop>0));
+    const box=await p.locator('#docList').boundingBox();
+    await p.mouse.move(box.x+box.width/2,box.y+box.height/2);
+    await p.mouse.wheel(0,360);
+    await p.waitForFunction(()=>document.getElementById('docList').scrollTop>0);
+    const afterWheel=await p.locator('#docList').evaluate(list=>list.scrollTop);
+    assert(afterWheel>0,'mouse wheel scrolls catalog smoothly');
+    await p.locator('#docList .doc-open').first().focus();
+    await p.keyboard.press('PageDown');
+    await p.keyboard.press('End');
+    await p.locator('#docList .doc').last().scrollIntoViewIfNeeded();
+    const reached=await p.locator('#docList').evaluate(list=>{
+      const last=list.querySelector('.doc:last-child');
+      const frame=list.getBoundingClientRect(), rect=last.getBoundingClientRect();
+      return list.scrollTop>0 && rect.bottom<=frame.bottom+2 && rect.top>=frame.top-2;
+    });
+    assert(reached,'last catalog item is reachable by wheel and keyboard');
     assert.deepEqual(p.errors,[]);
   }finally{await runtime.close();}
 });
@@ -917,7 +929,7 @@ test('library supports full-document expand, multi-version distill switcher, and
 
     // Verification pill & report panel
     const pill = p.locator('#readerVerifyTrigger');
-    assert.match(await pill.textContent(), /核验存疑 · 1 处/);
+    assert.match(await pill.textContent(), /核验存疑（1 处）/);
     await pill.click();
     await p.locator('#readerVerifyPanel').waitFor({state: 'visible'});
     assert.match(await p.locator('#readerVerifyPanel').textContent(), /同音错词/);
@@ -1058,7 +1070,7 @@ test('library verification panel supports apply replacement, dismiss, dismiss-al
     // 2) Dismiss remaining via dismiss-all
     await p.locator('#verifyDismissAllBtn').click();
     await p.waitForFunction(() => document.querySelectorAll('.verify-issue-item').length === 0);
-    assert.match(await p.locator('#readerVerifyTrigger').textContent(), /已核验 · 准确（95）/);
+    assert.match(await p.locator('#readerVerifyTrigger').textContent(), /已核验：准确（95）/);
 
     // 3) Strip trailing ## 存疑 section
     await p.locator('#readerStripDoubtBtn').click();

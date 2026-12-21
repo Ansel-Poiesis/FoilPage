@@ -46,7 +46,7 @@
   border-radius: 50%;
   background: var(--hover);
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -84,6 +84,7 @@
   font-weight: 650;
   letter-spacing: -0.02em;
   line-height: 1.35;
+  text-wrap: balance;
 }
 .setup-account-sub {
   margin: 8px auto 0;
@@ -208,7 +209,7 @@
   #page-setup .setup-wizard { padding: 0; gap: 12px; }
   .setup-steps { gap: 4px; padding: 4px 0; }
   .setup-step { gap: 6px; padding: 6px 10px; font-size: 12px; min-height: 38px; }
-  .setup-step-number { width: 20px; height: 20px; }
+  .setup-step-number { width: 22px; height: 22px; }
   .setup-stage { padding: 6px 10px 16px; }
   .setup-env-summary { gap: 8px; margin-bottom: 14px; }
   .setup-env-tile { padding: 12px; }

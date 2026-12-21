@@ -332,7 +332,7 @@ window.I18n = (() => {
     '按标签筛选':'Filter by tag','全部标签':'All tags','文本列表':'Documents','清空文本筛选':'Clear document filters',
     '当前文稿不在筛选结果中':'Current document is outside filtered results',
     '搜索全文、标题或标签':'Search text, titles or tags','清空搜索词':'Clear search',
-    '原声时间轴':'Transcript cues','字幕原句 · 只读':'Subtitle text · read only',
+    '原声时间轴':'Transcript cues','字幕原句（只读）':'Subtitle text (read only)',
     '复制时间轴原句':'Copy transcript text','已复制时间轴原句':'Transcript text copied',
     '正文未定位，请重新搜索':'Passage not found. Search again.',
     '上一匹配':'Previous hit','下一匹配':'Next hit','关闭定位':'Dismiss match',
@@ -346,7 +346,7 @@ window.I18n = (() => {
     '加入任务':'Add to queue','前往浏览器配对':'Pair browser','文稿排序':'Sort documents',
     '最近更新':'Newest first','最早更新':'Oldest first','仅原始转写':'Transcript only',
     '没有找到文本':'No matching documents','还没有文稿':'No documents yet','清除筛选':'Clear filters',
-    '重新读取':'Reload','正在查找文稿':'Searching documents','读取文本失败':'Unable to read documents',
+    '重新读取':'Reload','重新加载':'Reload','正在查找文稿':'Searching documents','读取文本失败':'Unable to read documents',
     '读取文本列表失败':'Unable to load the document list','读取失败，显示上次结果':'Load failed. Showing previous results.',
     '拖动调整宽度':'Drag to resize','返回文本列表':'Back to documents','整理稿':'Edited draft',
     '原稿':'Transcript','源文件':'Source file','标签':'Tags','标签：':'Tags: ',
@@ -377,7 +377,7 @@ window.I18n = (() => {
     '定位完整文稿':'Locate full document','已复制可见部分':'Visible text copied',
     '关闭通知':'Dismiss notification','查看文稿':'Open document','查看任务':'Open task','查看视频':'Open videos',
     'AI 提炼与改写':'AI Distill & Rewrite','提取精华':'Extract Essence','按字数重写':'Rewrite to Length','微调重跑':'Refine & Rerun','复制纯文本':'Copy plain text',
-    '核验转写':'Verify transcript','重新核验':'Re-verify','正在核验转写…':'Verifying transcript…','已核验 · 准确':'Verified · Accurate','核验存疑':'Needs review','核验异常 · 建议复核':'Issues found','建议复核':'Review needed','低置信度':'Low confidence','收起':'Hide',
+    '核验转写':'Verify transcript','重新核验':'Re-verify','正在核验转写…':'Verifying transcript…','已核验：准确':'Verified: Accurate','核验存疑':'Needs review','核验异常（建议复核）':'Issues found (review needed)','建议复核':'Review needed','低置信度':'Low confidence','收起':'Hide',
     '下载完成系统提醒':'Desktop alert on download','转写完成系统提醒':'Desktop alert on transcription','二次改写、翻译与核验提醒':'Desktop alert on rewrite/verify','启用转写二次核验':'Auto-verify transcriptions',
     '默认下载画质':'Default download quality','下载画质':'Download quality','原画最高（YouTube 开放 2K/4K）':'Best available (up to 2K/4K on YouTube)','1080p 优先（MP4 兼容）':'1080p preferred (MP4 compatible)','720p 省流':'720p data saver','480p 轻量':'480p compact','仅下载音频':'Audio only','去拉丝修复（导出副本）':'Deinterlace copy (fix combing)',
     '无法定位文稿文件':'Unable to locate the document file',
@@ -522,10 +522,30 @@ window.I18n = (() => {
     en.set(`${name}（已就绪）`, `${name} (ready)`);
     for (const [state, stateEn] of modelStates) {
       en.set(`${name}（约 ${size}，${state}）`, `${name} (about ${size}, ${stateEn})`);
-      en.set(`${label}（${state}）`, `${labelEn} · ${stateEn}`);
+      en.set(`${label}（${state}）`, `${labelEn} (${stateEn})`);
+      en.set(`${label.slice(0, -1)}，${state}）`, `${labelEn.slice(0, -1)}, ${stateEn})`);
       if (state === '未下载' || state === '缓存不完整，请重新下载') {
         en.set(`${description}（${state}）`, `${descriptionEn} (${stateEn})`);
       }
+    }
+  }
+  const setupTierModels = [
+    ['tiny', '极速档', 'turbo tier', '75 MB'],
+    ['base', '轻量档', 'lightweight tier', '145 MB'],
+    ['small', '均衡档', 'balanced tier', '488 MB'],
+    ['medium', '进阶档', 'advanced tier', '1.5 GB'],
+    ['large-v3-turbo', '高速旗舰档', 'turbo flagship', '1.6 GB'],
+    ['large-v3', '旗舰档', 'flagship tier', '3 GB'],
+  ];
+  const setupModelStates = [
+    ['下载中', 'downloading'],
+    ['缓存不完整', 'incomplete cache'],
+    ['未下载', 'not downloaded'],
+  ];
+  for (const [name, tierZh, tierEn, size] of setupTierModels) {
+    en.set(`${name}（${tierZh}，约 ${size}）`, `${name} (${tierEn}, about ${size})`);
+    for (const [state, stateEn] of setupModelStates) {
+      en.set(`${name}（${tierZh}，约 ${size}，${state}）`, `${name} (${tierEn}, about ${size}, ${stateEn})`);
     }
   }
   for (const [source, value] of Object.entries({
@@ -867,12 +887,16 @@ window.I18n = (() => {
     '已清除文末存疑清单':'Doubt checklist removed',
     '当前文稿不含存疑清单':'No doubt checklist found',
     '所有核验存疑项均已确认处理完毕。':'All flagged items have been reviewed and resolved.',
-    '尚未点开 · 点击打开操作菜单':'Not opened yet · Click for actions',
+    '尚未点开，点击打开操作菜单':'Not opened yet, click for actions',
+    '已打开扩展页，但路径未能自动复制，请点击「复制路径」':'Opened extensions page, but the path could not be copied automatically. Click "Copy path".',
+    '已打开扩展页':'Opened extensions page',
   }))en.set(source,value);
   const skip = 'script,style,[contenteditable],.reader-body > :not(.reader-heading,.reader-retry,.reader-edit-feedback),.doc-title,.job-title,.video-title,.video-card h3,.video-delete-title,.cleaner-row-title,#libTagFilter option:not([value=""]),[data-i18n-skip]';
   const textState = new WeakMap(), attrState = new WeakMap();
   const attributes = ['title','placeholder','aria-label','alt'];
-  let language='zh-CN', observer=null;
+  let language='zh-CN', observer=null, observing=false, hasTranslatedToEn=false;
+  let flushScheduled=false;
+  const pendingRoots=new Set(), pendingTexts=new Set(), pendingAttrs=new Set();
   function t(text) {
     if (language !== 'en' || typeof text !== 'string') return text;
     const trimmed=text.trim();
@@ -901,7 +925,7 @@ window.I18n = (() => {
       const parts = [queued ? `Added ${queued} transcription ${queued === '1' ? 'task' : 'tasks'}` : 'No new tasks were added'];
       if (skipped) parts.push(`${skipped} already present`);
       if (failed) parts.push(`${failed} failed to import`);
-      return parts.join(' · ');
+      return parts.join(', ');
     }
     const tags=trimmed.match(/^标签（(\d+)）$/);
     if(tags)return 'Tags: '+tags[1];
@@ -928,59 +952,174 @@ window.I18n = (() => {
     if(customMinutes)return `${customMinutes[1]} min`;
     const followQuality=trimmed.match(/^跟随默认（当前：(.+)）$/);
     if(followQuality)return `Use default (${t(followQuality[1])})`;
-    const verifyScore=trimmed.match(/^已核验 · 准确（(\d+)）$/);
-    if(verifyScore)return `Verified · Accurate (${verifyScore[1]})`;
-    const verifyWarn=trimmed.match(/^核验存疑 · (\d+) 处$/);
-    if(verifyWarn)return `Needs review · ${verifyWarn[1]}`;
-    const verifyFail=trimmed.match(/^核验异常 · (\d+) 处$/);
-    if(verifyFail)return `Issues found · ${verifyFail[1]}`;
+    const verifyScore=trimmed.match(/^已核验：准确（(\d+)）$/);
+    if(verifyScore)return `Verified: Accurate (${verifyScore[1]})`;
+    const verifyWarn=trimmed.match(/^核验存疑（(\d+) 处）$/);
+    if(verifyWarn)return `Needs review (${verifyWarn[1]})`;
+    const verifyFail=trimmed.match(/^核验异常（(\d+) 处）$/);
+    if(verifyFail)return `Issues found (${verifyFail[1]})`;
     const scorePts=trimmed.match(/^(\d+) 分$/);
     if(scorePts)return `${scorePts[1]} pts`;
     const remainVerify=trimmed.match(/^剩余 (\d+) 处待确认问题，建议重点抽查。$/);
     if(remainVerify)return `${remainVerify[1]} item(s) still need review.`;
     const replaceTip=trimmed.match(/^替换为「(.+)」$/);
     if(replaceTip)return `Replace with "${replaceTip[1]}"`;
-    const openedTip=trimmed.match(/^已点开 (\d+) 次 · 点击打开操作菜单$/);
-    if(openedTip)return `Opened ${openedTip[1]} ${openedTip[1]==='1'?'time':'times'} · Click for actions`;
+    const openedTip=trimmed.match(/^已点开 (\d+) 次，点击打开操作菜单$/);
+    if(openedTip)return `Opened ${openedTip[1]} ${openedTip[1]==='1'?'time':'times'}, click for actions`;
     return text;
+  }
+  function translateTextNode(node) {
+    if (!node || node.nodeType !== Node.TEXT_NODE) return;
+    if (node.parentElement?.closest(skip + ',textarea,input')) return;
+    let state = textState.get(node);
+    if (!state || node.nodeValue !== state.rendered) state = { source: node.nodeValue };
+    state.rendered = t(state.source);
+    if (node.nodeValue !== state.rendered) node.nodeValue = state.rendered;
+    textState.set(node, state);
+  }
+  function translateElementAttrs(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE || el.closest(skip)) return;
+    const states = attrState.get(el) || {};
+    let touched = false;
+    for (const attr of attributes) {
+      if (!el.hasAttribute(attr)) continue;
+      const value = el.getAttribute(attr);
+      let state = states[attr];
+      if (!state || value !== state.rendered) state = { source: value };
+      state.rendered = t(state.source);
+      if (value !== state.rendered) el.setAttribute(attr, state.rendered);
+      states[attr] = state;
+      touched = true;
+    }
+    if (touched) attrState.set(el, states);
+  }
+  function translateSubtree(root) {
+    if (!root) return;
+    if (root.nodeType === Node.TEXT_NODE) {
+      translateTextNode(root);
+      return;
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) translateTextNode(walker.currentNode);
+    if (root.nodeType === Node.ELEMENT_NODE) translateElementAttrs(root);
+    if (typeof root.querySelectorAll === 'function') {
+      for (const el of root.querySelectorAll('[title],[placeholder],[aria-label],[alt]')) {
+        translateElementAttrs(el);
+      }
+    }
+  }
+  function collectRecords(records) {
+    for (const record of records) {
+      if (record.type === 'characterData') {
+        if (record.target) pendingTexts.add(record.target);
+      } else if (record.type === 'attributes') {
+        if (record.target) pendingAttrs.add(record.target);
+      } else if (record.type === 'childList') {
+        for (const node of record.addedNodes) {
+          if (node.nodeType === Node.TEXT_NODE) pendingTexts.add(node);
+          else if (node.nodeType === Node.ELEMENT_NODE) pendingRoots.add(node);
+        }
+      }
+    }
+  }
+  function stopObserving() {
+    if (observer && observing) {
+      observer.takeRecords();
+      observer.disconnect();
+    }
+    observing = false;
+    pendingRoots.clear();
+    pendingTexts.clear();
+    pendingAttrs.clear();
+    flushScheduled = false;
+  }
+  function flushPending() {
+    flushScheduled = false;
+    if (language !== 'en' || !document.body) {
+      pendingRoots.clear();
+      pendingTexts.clear();
+      pendingAttrs.clear();
+      return;
+    }
+    if (observer && observing) {
+      collectRecords(observer.takeRecords());
+      observer.disconnect();
+      observing = false;
+    }
+    const roots = [...pendingRoots];
+    const texts = [...pendingTexts];
+    const attrs = [...pendingAttrs];
+    pendingRoots.clear();
+    pendingTexts.clear();
+    pendingAttrs.clear();
+    if (roots.length || texts.length || attrs.length) {
+      for (const el of roots) { if (el.isConnected) translateSubtree(el); }
+      for (const node of texts) { if (node.isConnected) translateTextNode(node); }
+      for (const el of attrs) { if (el.isConnected) translateElementAttrs(el); }
+    }
+    startObserving();
+  }
+  function handleMutations(records) {
+    if (language !== 'en') return;
+    collectRecords(records);
+    if (!flushScheduled && (pendingRoots.size || pendingTexts.size || pendingAttrs.size)) {
+      flushScheduled = true;
+      queueMicrotask(flushPending);
+    }
+  }
+  function startObserving() {
+    if (language !== 'en' || !document.body || observing) return;
+    if (!observer) observer = new MutationObserver(handleMutations);
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: attributes });
+    observing = true;
   }
   function translate(root=document.body) {
     if (!root) return;
-    observer?.disconnect();
-    const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
-    while(walker.nextNode()) {
-      const node=walker.currentNode;
-      if(node.parentElement?.closest(skip+',textarea,input'))continue;
-      let state=textState.get(node);
-      if(!state || node.nodeValue!==state.rendered)state={source:node.nodeValue};
-      state.rendered=t(state.source);
-      if(node.nodeValue!==state.rendered)node.nodeValue=state.rendered;
-      textState.set(node,state);
+    if (language !== 'en' && !hasTranslatedToEn) return;
+    if (observer && observing) {
+      const queued = observer.takeRecords();
+      if (language === 'en' && root !== document.body && queued.length) collectRecords(queued);
+      observer.disconnect();
+      observing = false;
     }
-    for(const el of [root,...root.querySelectorAll('[title],[placeholder],[aria-label],[alt]')]) {
-      if(el.closest(skip))continue;
-      const states=attrState.get(el)||{};
-      for(const attr of attributes) {
-        if(!el.hasAttribute(attr))continue;
-        const value=el.getAttribute(attr);
-        let state=states[attr];
-        if(!state || value!==state.rendered)state={source:value};
-        state.rendered=t(state.source);
-        if(value!==state.rendered)el.setAttribute(attr,state.rendered);
-        states[attr]=state;
+    if (root === document.body) {
+      pendingRoots.clear();
+      pendingTexts.clear();
+      pendingAttrs.clear();
+    }
+    translateSubtree(root);
+    if (language === 'en') {
+      startObserving();
+      if (!flushScheduled && (pendingRoots.size || pendingTexts.size || pendingAttrs.size)) {
+        flushScheduled = true;
+        queueMicrotask(flushPending);
       }
-      attrState.set(el,states);
     }
-    observer?.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:attributes});
   }
   function setLanguage(value) {
-    language=value==='en'?'en':'zh-CN';
-    document.documentElement.lang=language;
-    translate();
+    const next = value === 'en' ? 'en' : 'zh-CN';
+    if (next === language && (next !== 'en' || observing)) {
+      document.documentElement.lang = language;
+      return;
+    }
+    language = next;
+    document.documentElement.lang = language;
+    if (next === 'en') {
+      hasTranslatedToEn = true;
+      translate(document.body);
+    } else {
+      stopObserving();
+      if (hasTranslatedToEn && document.body) {
+        translateSubtree(document.body);
+        hasTranslatedToEn = false;
+      }
+    }
   }
   document.addEventListener('DOMContentLoaded',()=>{
-    observer=new MutationObserver(()=>translate());
-    translate();
+    if (language === 'en') {
+      hasTranslatedToEn = true;
+      translate(document.body);
+    }
   });
-  return {t,setLanguage,translate,get language(){return language;}};
+  return {t,setLanguage,translate,get language(){return language;},get observing(){return observing;}};
 })();

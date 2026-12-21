@@ -197,7 +197,7 @@ window.TranscriptReplay = (() => {
         span.className = 'replay-cue';
         span.dataset.replayIndex = idx;
         span.textContent = node.data.slice(from, to);
-        span.title = tr('回听标注片段') + ' · ' + bounds(cue);
+        span.title = tr('回听标注片段') + '（' + bounds(cue) + '）';
         span.setAttribute('role', 'button');
         span.tabIndex = idx === 0 && !cue.nodes.length ? 0 : -1;
         if (!cue.nodes.length && (s.info.timeline || cue.start - lastTime >= 20)) {

@@ -140,26 +140,49 @@ fs.mkdirSync(output, {recursive:true});
       assert.doesNotMatch(css.font,/^"LXGW WenKai Screen"/,'Operate UI chrome uses clean sans-serif');
       assert.match(css.font,/Noto Sans SC|Microsoft YaHei UI|Segoe UI|sans-serif/,'Operate UI chrome resolves modern sans-serif stack');
       const navigationFonts = ['dark','paper'].includes(theme) ? await page.locator('.nav-row[data-page="library"]').evaluate(n=>getComputedStyle(n).fontFamily) : undefined;
-      const scrollbarContrast=await page.locator('#nav').evaluate(node=>{
-        const canvas=document.createElement('canvas'); canvas.width=canvas.height=1;
-        const context=canvas.getContext('2d',{willReadFrequently:true});
-        const luminance=color=>{
-          context.fillStyle=color; context.fillRect(0,0,1,1);
-          const channels=[...context.getImageData(0,0,1,1).data].slice(0,3).map(value=>{
-            const channel=value/255;
-            return channel<=.04045 ? channel/12.92 : ((channel+.055)/1.055)**2.4;
-          });
-          return channels[0]*.2126+channels[1]*.7152+channels[2]*.0722;
+      const scrollbarState = await page.evaluate(() => {
+        const nav = document.querySelector('#nav');
+        const list = document.querySelector('#jobList');
+        const inspect = (node) => {
+          if (!node) return null;
+          const cs = getComputedStyle(node);
+          const borderX = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0);
+          return {
+            gutter: node.offsetWidth - node.clientWidth - borderX,
+            scrollbarWidth: cs.scrollbarWidth,
+          };
         };
-        const thumb=luminance(getComputedStyle(node,'::-webkit-scrollbar-thumb').backgroundColor);
-        const surface=luminance(getComputedStyle(node.closest('.sidebar')).backgroundColor);
-        return (Math.max(thumb,surface)+.05)/(Math.min(thumb,surface)+.05);
+        return { nav: inspect(nav), list: inspect(list) };
       });
-      assert(scrollbarContrast>=3,`scrollbar remains visible in ${theme}, contrast ${scrollbarContrast.toFixed(2)}`);
+      assert.equal(scrollbarState.nav.gutter, 0, `nav hides scrollbar gutter in ${theme}`);
+      assert.equal(scrollbarState.nav.scrollbarWidth, 'none', `nav hides scrollbar in ${theme}`);
+      assert.equal(scrollbarState.list.gutter, 0, `jobList hides scrollbar gutter in ${theme}`);
+      assert.equal(scrollbarState.list.scrollbarWidth, 'none', `jobList hides scrollbar in ${theme}`);
       await page.mouse.move(0,0);
       await page.screenshot({animations:'disabled',path:path.join(output,`theme-${theme}.png`)});
-      themeEvidence.push({theme,...css,scrollbarContrast,navigationFonts});
+      themeEvidence.push({theme,...css,scrollbarState,navigationFonts});
     }
+    await page.evaluate(() => {
+      const list = document.getElementById('jobList');
+      list.scrollTop = 0;
+    });
+    const navLastVisible = await page.locator('#nav .nav-row').last().evaluate(node => {
+      node.scrollIntoView({block: 'nearest'});
+      const nav = node.closest('#nav');
+      const nr = nav.getBoundingClientRect(), r = node.getBoundingClientRect();
+      return r.bottom <= nr.bottom + 2 && r.top >= nr.top - 2;
+    });
+    assert(navLastVisible, 'nav last item remains reachable with hidden scrollbars');
+    const jobBox = await page.locator('#jobList').boundingBox();
+    await page.mouse.move(jobBox.x + jobBox.width / 2, jobBox.y + jobBox.height / 2);
+    await page.mouse.wheel(0, 600);
+    await page.locator('#jobList .job-open').last().focus();
+    const lastJobReachable = await page.locator('#jobList .job').last().evaluate(node => {
+      const list = node.closest('#jobList');
+      const lr = list.getBoundingClientRect(), r = node.getBoundingClientRect();
+      return r.bottom <= lr.bottom + 2 && r.top >= lr.top - 2;
+    });
+    assert(lastJobReachable, 'last task row remains reachable via wheel and keyboard');
     await page.evaluate(()=>{AppState.settings.theme='dark';applyTheme();});
     for(const width of [1280,960,640,560]) {
       await page.setViewportSize({width,height:800});

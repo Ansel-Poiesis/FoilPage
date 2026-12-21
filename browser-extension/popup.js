@@ -108,6 +108,7 @@ async function noteVersion(health) {
   const el = $("#versionNote");
   const textEl = $("#versionNoteText");
   const reloadBtn = $("#reloadExtension");
+  unlockPopupBtnWidth(reloadBtn);
   el.hidden = true;
   reloadBtn.hidden = true;
   pendingReloadMeta = null;
@@ -370,6 +371,18 @@ function createJobRow(id) {
   return row;
 }
 
+function lockPopupBtnWidth(btn) {
+  if (!btn || !btn.getBoundingClientRect) return;
+  const w = Math.ceil(btn.getBoundingClientRect().width);
+  if (w > 0) {
+    const prev = parseFloat(btn.style.minWidth) || 0;
+    btn.style.minWidth = Math.max(prev, w) + "px";
+  }
+}
+function unlockPopupBtnWidth(btn) {
+  if (btn && btn.style) btn.style.minWidth = "";
+}
+
 function paintJob(row, job) {
   const title = row.querySelector(".job-title");
   const name = job.title || job.url || "未命名视频";
@@ -384,10 +397,13 @@ function paintJob(row, job) {
   row.querySelector(".job-track").hidden = Boolean(recovery) || !measurable.has(job.status) || job.progress == null;
   row.querySelector(".job-fill").style.width = `${Math.round(progressFor(job) * 100)}%`;
   const cancel = row.querySelector(".job-cancel");
+  const isCancelling = cancelling.has(job.id);
   cancel.hidden = terminal.has(job.status);
-  cancel.setAttribute("aria-disabled", String(cancelling.has(job.id) || Boolean(job.cancel_requested)));
+  cancel.setAttribute("aria-disabled", String(isCancelling || Boolean(job.cancel_requested)));
   cancel.setAttribute("aria-label", `取消任务：${name}`);
-  setText(cancel, cancelling.has(job.id) ? "取消中…" : "取消");
+  if (isCancelling) lockPopupBtnWidth(cancel);
+  else unlockPopupBtnWidth(cancel);
+  setText(cancel, isCancelling ? "取消中…" : "取消");
   const issue = job.status === "failed" || job.transcription_error
     ? "打开 FoilPage 查看原因，回到视频页后可以重试。" : "";
   setText(row.querySelector(".job-error"), cancelErrors.get(job.id) || issue);
@@ -412,7 +428,7 @@ function renderJobs(jobs) {
     const canOpen = connectionMode === "online";
     overflow.dataset.clickable = String(canOpen);
     overflow.textContent = canOpen
-      ? `还有 ${hiddenCount} 项 · 在 FoilPage 查看全部 ↗`
+      ? `还有 ${hiddenCount} 项，在 FoilPage 查看全部 ↗`
       : `仅显示最近 ${MAX_VISIBLE_JOBS} 条（另有 ${hiddenCount} 项）`;
     overflow.hidden = false;
   } else {
@@ -455,7 +471,7 @@ async function cancelJob(id) {
     }
     await loadJobs();
   } catch (error) {
-    cancelErrors.set(id, `取消未完成 · ${error.message || "请重试"}`);
+    cancelErrors.set(id, `取消未完成：${error.message || "请重试"}`);
   } finally {
     cancelling.delete(id);
     renderJobs(lastJobs);
@@ -484,7 +500,7 @@ function loadJobs({ fresh = false } = {}) {
         // 如果本次状态读取发起于刚连通之前，绝不能用过期的 offline 回执把刚连通的界面打回未连接。
         if (epochAtStart !== connectionEpoch) return;
         if (connectionMode === "online") showConnectionRecovery("打开 FoilPage，连接恢复后可查看桌面任务。", false);
-        showJobsStatus("离线 · 仅显示此浏览器保存的任务", false, true);
+        showJobsStatus("离线：仅显示此浏览器保存的任务", false, true);
       } else {
         showJobsStatus(lastJobs.length ? "" : "还没有任务");
         if (data.connection === "online" && connectionMode === "offline" && !checking) void checkConnection();
@@ -590,9 +606,11 @@ $("#jobsOverflow").addEventListener("click", ({ currentTarget }) => {
 });
 
 function resetReloadButton(message) {
+  const btn = $("#reloadExtension");
   $("#versionNoteText").textContent = message;
-  $("#reloadExtension").textContent = "立即重载";
-  $("#reloadExtension").removeAttribute("aria-disabled");
+  btn.textContent = "立即重载";
+  unlockPopupBtnWidth(btn);
+  btn.removeAttribute("aria-disabled");
 }
 
 chrome.runtime.onMessage?.addListener(message => {
@@ -606,6 +624,7 @@ $("#reloadExtension").addEventListener("click", async () => {
   const button = $("#reloadExtension");
   const textEl = $("#versionNoteText");
   if (button.getAttribute("aria-disabled") === "true" || !pendingReloadMeta) return;
+  lockPopupBtnWidth(button);
   button.setAttribute("aria-disabled", "true");
   button.textContent = "重载中…";
   try {

@@ -55,7 +55,7 @@ window.Subscription = (() => {
     input.id = field;
     input.setAttribute('aria-label', label);
     input.oninput = () => connectionDrafts.set(field, input.value);
-    input.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); input.onchange(); } };
+    input.onkeydown = event => { if (window.isImeEnter?.(event)) return; if (event.key === 'Enter') { event.preventDefault(); input.onchange(); } };
     return input;
   }
   function leave() {
@@ -1201,7 +1201,7 @@ window.Subscription = (() => {
           actionBusy.delete('redeem'); refreshActions();
         }
       };
-      input.onkeydown = (e) => { if (e.key === 'Enter') btn.click(); };
+      input.onkeydown = (e) => { if (window.isImeEnter?.(e)) return; if (e.key === 'Enter') btn.click(); };
     }
     refreshActions = () => {
       refreshBetaCard();

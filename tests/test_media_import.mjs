@@ -124,7 +124,7 @@ test('English import receipt translates the action and counts for partial result
   });try{
     await page.locator('#pickFiles').click();await waitIdle(page);
     await page.getByRole('button',{name:'View imported tasks'}).waitFor();
-    assert.equal(await page.locator('#importState').textContent(),'Added 2 transcription tasks · 1 already present · 1 failed to import');
+    assert.equal(await page.locator('#importState').textContent(),'Added 2 transcription tasks, 1 already present, 1 failed to import');
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });

@@ -18,9 +18,20 @@ window.Tools = (() => {
     return fallback;
   }
   let browserPollTimer = null, browserCountdownTimer = null, browserPairingDeadline = 0;
+  let browserVisibilityHandler = null, browserPollGeneration = 0;
   function stopBrowserTimers() {
+    ++browserPollGeneration;
     clearTimeout(browserPollTimer); browserPollTimer = null;
     clearInterval(browserCountdownTimer); browserCountdownTimer = null;
+    browserPairingDeadline = 0;
+    if (browserVisibilityHandler) {
+      document.removeEventListener('visibilitychange', browserVisibilityHandler);
+      browserVisibilityHandler = null;
+    }
+  }
+  function leave() {
+    dropEvents?.abort(); dropEvents = null;
+    stopBrowserTimers();
   }
   function paintLinks() {
     const form = document.getElementById('linkForm'); if (!form) return;
@@ -127,8 +138,11 @@ window.Tools = (() => {
         <div class="tool-footer"><p id="linkState" role="status" aria-live="polite"></p><button id="viewQueuedLink" class="btn ghost small" type="button" hidden>查看或取消任务</button><button class="btn primary" type="submit">开始下载</button></div></form>
         <p class="tool-note">抖音建议从浏览器视频页添加，识别更稳定；默认画质可在「设置 → 数据」调整。</p></div>`;
       const form = host.querySelector('form');
-      form.querySelector('#viewQueuedLink').onclick = async () => {
+      const viewQueuedBtn = form.querySelector('#viewQueuedLink');
+      viewQueuedBtn.onclick = async () => {
+        if (viewQueuedBtn.disabled) return;
         const id = queuedLinkId, before = AppState.tasks;
+        viewQueuedBtn.disabled = true;
         try {
           const tasks = await AppApi.tasks();
           if (id !== queuedLinkId || !id || !form.isConnected) return;
@@ -136,13 +150,16 @@ window.Tools = (() => {
           MaterialNavigation.go('workbench', {taskIds: [id]});
         } catch {
           if (id === queuedLinkId) { linkError = true; linkMessage = '无法查看本次任务，请重试'; paintLinks(); }
+        } finally {
+          if (form.isConnected) viewQueuedBtn.disabled = linkBusy;
         }
       };
       const syncDrafts = () => { drafts.url = host.querySelector('#linkUrl').value; drafts.title = host.querySelector('#linkTitle').value; drafts.quality = host.querySelector('#linkQuality').value; drafts.transcribe = host.querySelector('#linkTranscribe').checked; linkMessage = ''; linkError = false; paintLinks(); };
       form.oninput = syncDrafts;
       form.onchange = syncDrafts;
       host.querySelector('#linkUrl').addEventListener('keydown', e => {
-        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
+        if (window.isImeEnter?.(e)) return;
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); form.requestSubmit(); }
       });
       paintLinks();
       form.onsubmit = async e => {
@@ -310,28 +327,65 @@ window.Tools = (() => {
       };
       const startPairingWatch = (seconds = 300) => {
         stopBrowserTimers();
+        const generation = browserPollGeneration;
+        let pollInFlight = false;
         browserPairingDeadline = Date.now() + Math.max(15, Number(seconds) || 300) * 1000;
-        updatePairingHint();
-        browserCountdownTimer = setInterval(updatePairingHint, 1000);
         const poll = async () => {
+          clearTimeout(browserPollTimer); browserPollTimer = null;
+          if (pollInFlight || generation !== browserPollGeneration) return;
           if (AppState.currentView !== 'browser' || !panel.isConnected || Date.now() >= browserPairingDeadline) {
             stopBrowserTimers();
             return;
           }
+          if (document.hidden) return;
+          pollInFlight = true;
           try {
-            const res = await AppApi.browserStatus();
-            if (AppState.currentView !== 'browser' || !panel.isConnected) { stopBrowserTimers(); return; }
-            if (res?.ok && res.running && res.configured) {
-              stopBrowserTimers();
-              browserPairingDeadline = 0;
-              await check();
-              toast('浏览器已配对完成');
-              return;
+            try {
+              const res = await AppApi.browserStatus();
+              if (generation !== browserPollGeneration || AppState.currentView !== 'browser' || !panel.isConnected) {
+                if (generation === browserPollGeneration) stopBrowserTimers();
+                return;
+              }
+              if (res?.ok && res.running && res.configured) {
+                stopBrowserTimers();
+                await check();
+                toast('浏览器已配对完成');
+                return;
+              }
+            } catch (_) { /* Keep polling while window is open. */ }
+            if (generation === browserPollGeneration && !document.hidden && browserPairingDeadline && Date.now() < browserPairingDeadline) {
+              clearTimeout(browserPollTimer);
+              browserPollTimer = setTimeout(poll, 2500);
             }
-          } catch (_) { /* Keep polling while window is open. */ }
+          } finally {
+            pollInFlight = false;
+          }
+        };
+        const scheduleActiveTimers = () => {
+          clearInterval(browserCountdownTimer); browserCountdownTimer = null;
+          clearTimeout(browserPollTimer); browserPollTimer = null;
+          if (document.hidden || AppState.currentView !== 'browser' || !panel.isConnected || !browserPairingDeadline) return;
+          updatePairingHint();
+          if (!browserPairingDeadline) return;
+          browserCountdownTimer = setInterval(updatePairingHint, 1000);
           browserPollTimer = setTimeout(poll, 2500);
         };
-        browserPollTimer = setTimeout(poll, 2500);
+        browserVisibilityHandler = () => {
+          if (generation !== browserPollGeneration) return;
+          if (document.hidden) {
+            clearInterval(browserCountdownTimer); browserCountdownTimer = null;
+            clearTimeout(browserPollTimer); browserPollTimer = null;
+          } else if (AppState.currentView === 'browser' && panel.isConnected && browserPairingDeadline) {
+            updatePairingHint();
+            if (browserPairingDeadline) {
+              clearInterval(browserCountdownTimer);
+              browserCountdownTimer = setInterval(updatePairingHint, 1000);
+              if (!pollInFlight) poll();
+            }
+          }
+        };
+        document.addEventListener('visibilitychange', browserVisibilityHandler);
+        scheduleActiveTimers();
       };
 
       const check = async () => {
@@ -390,15 +444,33 @@ window.Tools = (() => {
           if (panel.isConnected && AppState.currentView === 'browser') toast('扩展目录无法打开，请重试', 'error');
         }
       };
-      host.querySelector('#openExtPage').onclick = async () => {
-        if (status?.extension_dir) {
-          try { await navigator.clipboard?.writeText?.(status.extension_dir); } catch (_) { /* Clipboard optional. */ }
-        }
+      const openExtBtn = host.querySelector('#openExtPage');
+      openExtBtn.onclick = async () => {
+        if (openExtBtn.disabled) return;
+        openExtBtn.disabled = true;
+        let copied = false;
         try {
+          if (status?.extension_dir && navigator.clipboard?.writeText) {
+            try {
+              await navigator.clipboard.writeText(status.extension_dir);
+              copied = true;
+            } catch (_) { copied = false; }
+          }
           const res = await AppApi.openChromeExtensions();
-          if (!res || !res.ok) toast((res && res.error) || '未能打开浏览器扩展页', 'error');
-          else if (status?.extension_dir) toast('已打开扩展页并复制路径（也可直接拖入扩展目录）');
-        } catch { toast('未能打开浏览器扩展页', 'error'); }
+          if (!res || !res.ok) {
+            toast((res && res.error) || '未能打开浏览器扩展页', 'error');
+          } else if (status?.extension_dir && copied) {
+            toast('已打开扩展页并复制路径（也可直接拖入扩展目录）');
+          } else if (status?.extension_dir) {
+            toast('已打开扩展页，但路径未能自动复制，请点击「复制路径」');
+          } else {
+            toast('已打开扩展页');
+          }
+        } catch {
+          toast('未能打开浏览器扩展页', 'error');
+        } finally {
+          if (openExtBtn.isConnected) openExtBtn.disabled = false;
+        }
       };
       pairBtn.onclick = async () => {
         if (pairingBusy) return;
@@ -422,5 +494,5 @@ window.Tools = (() => {
       await check();
     }
   }
-  return { render, beginNativeDrop, finishNativeDrop, linkReceipt, showBrowserStep: () => {} };
+  return { render, leave, beginNativeDrop, finishNativeDrop, linkReceipt, showBrowserStep: () => {} };
 })();

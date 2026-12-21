@@ -5,9 +5,10 @@
 window.Videos = (() => {
   let request = 0, playRequest = 0, lastTaskKey = "", lastItemsKey = "";
   let contextMenu = null, menuAnchor = null, menuEvents = null, pageObserver = null, activePlayer = null;
-  let scanTimer = null, scanGeneration = 0;
+  let scanTimer = null, scanGeneration = 0, scanVisibilityHandler = null;
   const deleting = new Set();
   const deinterlacing = new Set();
+  const transcribing = new Set();
   let cleaningMissing = false;
   let currentItems = new Map();
   let savedScroll = 0, pendingContext = null;
@@ -49,12 +50,21 @@ window.Videos = (() => {
     if (node) { node.textContent = message; node.setAttribute("role",error ? "alert" : "status"); }
     if (toolbar) toolbar.hidden = !message;
   }
-  function stopScanPoll() { ++scanGeneration; clearTimeout(scanTimer); scanTimer = null; }
+  function stopScanPoll() {
+    ++scanGeneration;
+    clearTimeout(scanTimer); scanTimer = null;
+    if (scanVisibilityHandler) {
+      document.removeEventListener('visibilitychange', scanVisibilityHandler);
+      scanVisibilityHandler = null;
+    }
+  }
   function updateCancelButton(scan) {
     const button = document.getElementById('cancelVideoScan');
     if (!button) return;
     const running = scan?.running === true;
     const cancelling = running && scan?.state === 'cancelling';
+    if (cancelling) window.lockButtonWidth?.(button);
+    else window.unlockButtonWidth?.(button);
     button.hidden = !running;
     button.disabled = cancelling;
     button.textContent = cancelling ? '正在取消…' : '取消扫描';
@@ -79,6 +89,7 @@ window.Videos = (() => {
     if (scan?.running !== true || typeof AppApi.videoScanStatus !== 'function') return;
     const generation = scanGeneration;
     let pollAttempts = 0;
+    let pollInFlight = false;
     const pollDelays = [250, 400, 750, 1000];
     function failed() {
       if (currentItems.size) {
@@ -87,16 +98,23 @@ window.Videos = (() => {
       } else listState('扫描暂时中断', true);
     }
     async function poll() {
-      if (generation !== scanGeneration || AppState.currentView !== 'videos') return;
+      clearTimeout(scanTimer); scanTimer = null;
+      if (pollInFlight || generation !== scanGeneration || AppState.currentView !== 'videos') return;
+      if (document.hidden) return;
+      pollInFlight = true;
       try {
         const result = await AppApi.videoScanStatus();
         if (generation !== scanGeneration || AppState.currentView !== 'videos') return;
         if (!result?.ok) { failed(); return; }
         if (result.scan?.running === true) {
           scanStatus(result.scan);
-          const delay = pollDelays[Math.min(pollAttempts++, pollDelays.length - 1)];
-          scanTimer = setTimeout(poll, delay);
+          if (!document.hidden && generation === scanGeneration && AppState.currentView === 'videos') {
+            const delay = pollDelays[Math.min(pollAttempts++, pollDelays.length - 1)];
+            clearTimeout(scanTimer);
+            scanTimer = setTimeout(poll, delay);
+          }
         } else {
+          stopScanPoll();
           updateCancelButton(result.scan);
           // Discovery completion may add records without changing task progress.
           // Skip the redundant second catalog fetch when backend confirms no changes.
@@ -112,13 +130,32 @@ window.Videos = (() => {
         }
       } catch (_) {
         if (generation === scanGeneration && AppState.currentView === 'videos') failed();
+      } finally {
+        pollInFlight = false;
       }
     }
-    scanTimer = setTimeout(poll, pollDelays[pollAttempts++]);
+    scanVisibilityHandler = () => {
+      if (generation !== scanGeneration || AppState.currentView !== 'videos') {
+        stopScanPoll();
+        return;
+      }
+      if (document.hidden) {
+        clearTimeout(scanTimer); scanTimer = null;
+      } else {
+        clearTimeout(scanTimer); scanTimer = null;
+        if (!pollInFlight) poll();
+      }
+    };
+    document.addEventListener('visibilitychange', scanVisibilityHandler);
+    if (!document.hidden) {
+      clearTimeout(scanTimer);
+      scanTimer = setTimeout(poll, pollDelays[pollAttempts++]);
+    }
   }
   async function cancelScan() {
     const button = document.getElementById('cancelVideoScan');
     if (!button || button.disabled || typeof AppApi.cancelVideoScan !== 'function') return;
+    window.lockButtonWidth?.(button);
     button.disabled = true;
     button.textContent = '正在取消…';
     setStatus('正在停止扫描，已登记的视频会保留');
@@ -182,6 +219,8 @@ window.Videos = (() => {
     }
   }
   async function startTranscribe(item) {
+    if (!item?.id || transcribing.has(item.id)) return;
+    transcribing.add(item.id);
     try {
       const result = await AppApi.transcribeVideo(item.id);
       if (result?.ok) {
@@ -194,8 +233,12 @@ window.Videos = (() => {
         toast(result?.error || "无法开始转写，请重试", "error");
       }
     } catch (_) { toast("无法开始转写，请重试", "error"); }
+    finally { transcribing.delete(item.id); }
   }
   async function retranscribeVideo(item, jobIds) {
+    const key = item?.id || (Array.isArray(jobIds) ? jobIds.join(",") : String(jobIds || ""));
+    if (!key || transcribing.has(key)) return;
+    transcribing.add(key);
     try {
       const result = await AppApi.retranscribe(jobIds);
       if (result?.ok && result.created?.length) {
@@ -205,6 +248,7 @@ window.Videos = (() => {
         toast(result?.error || "未能重新转写，请在任务页查看状态", "error");
       }
     } catch (_) { toast("重新转写失败，请重试", "error"); }
+    finally { transcribing.delete(key); }
   }
   async function relinkMissingVideo(item) {
     try {
@@ -329,7 +373,7 @@ window.Videos = (() => {
       cleanMissingBtn.disabled = busy || missingBanner.hidden;
       const modeHint = recycleBin ? "（移入回收站）" : "（永久删除）";
       selInfo.textContent = count > 0
-        ? `已选 ${count} 项 · ${formatSize(bytes)}${modeHint}`
+        ? `已选 ${count} 项，${formatSize(bytes)}${modeHint}`
         : `已选 0 项${modeHint}`;
     }
 
@@ -390,7 +434,7 @@ window.Videos = (() => {
         badge.className = "cleaner-badge" + (item.transcribed ? " is-done" : "");
         badge.textContent = item.transcribed ? "已转写" : "未转写";
         const detail = document.createElement("span");
-        detail.textContent = `${item.source || "下载"} · ${item.modified_at || ""} · ${formatAgeDays(item.age_days)}`;
+        detail.textContent = [item.source || "下载", item.modified_at, formatAgeDays(item.age_days)].filter(Boolean).join("，");
         meta.append(badge, detail);
         info.append(title, meta);
         const size = document.createElement("span");
@@ -403,7 +447,18 @@ window.Videos = (() => {
       syncSelection();
     }
 
+    let armedConfirmKey = "";
+    const resetArm = () => {
+      if (!armedConfirmKey) return;
+      armedConfirmKey = "";
+      if (delBtn.isConnected && !busy) {
+        delBtn.textContent = I18n.t("删除所选");
+        window.unlockButtonWidth?.(delBtn);
+      }
+    };
+
     async function load(preserveSelection = false) {
+      resetArm();
       const seq = ++loadSeq;
       summaryEl.textContent = "正在扫描托管下载视频…";
       const keptSelection = preserveSelection ? new Set(selected) : new Set();
@@ -443,7 +498,7 @@ window.Videos = (() => {
       };
     });
     sortEl.onchange = () => { sortBy = sortEl.value; load(true); };
-    searchEl.oninput = () => { searchQuery = searchEl.value; renderList(); };
+    searchEl.oninput = () => { searchQuery = searchEl.value; resetArm(); renderList(); };
     selAllBtn.onclick = () => {
       visibleItems.forEach(item => selected.add(item.id));
       listEl.querySelectorAll('input[type="checkbox"]').forEach(cb => { cb.checked = true; });
@@ -482,12 +537,6 @@ window.Videos = (() => {
         syncSelection();
       }
     };
-    let armedConfirmKey = "";
-    const resetArm = () => {
-      if (!armedConfirmKey) return;
-      armedConfirmKey = "";
-      if (delBtn.isConnected && !busy) delBtn.textContent = I18n.t("删除所选");
-    };
     delBtn.onclick = async () => {
       if (busy || !selected.size) return;
       const ids = [...selected];
@@ -495,10 +544,12 @@ window.Videos = (() => {
       const confirmKey = `${ids.length}:${ids[0]}:${ids[ids.length - 1]}`;
       if (needPermanentConfirm && armedConfirmKey !== confirmKey) {
         armedConfirmKey = confirmKey;
+        window.lockButtonWidth?.(delBtn);
         delBtn.textContent = `确认永久删除 ${ids.length} 个`;
         return;
       }
       armedConfirmKey = "";
+      window.lockButtonWidth?.(delBtn);
       busy = true; delBtn.textContent = I18n.t("正在清理…"); syncSelection();
       try {
         let removed = 0;
@@ -545,7 +596,10 @@ window.Videos = (() => {
         toast(err?.message || "批量删除失败，请重试", "error");
       } finally {
         busy = false;
-        if (delBtn.isConnected) delBtn.textContent = I18n.t("删除所选");
+        if (delBtn.isConnected) {
+          delBtn.textContent = I18n.t("删除所选");
+          window.unlockButtonWidth?.(delBtn);
+        }
         syncSelection();
       }
     };
@@ -1274,6 +1328,7 @@ window.Videos = (() => {
     return (AppState.tasks || []).map(task => [task.task_id, task.status, task.display_title, task.downloaded_path].join("|")).join(";");
   }
   function leave() {
+    ++request; closeMenu(); stopPlayer(); stopScanPoll(); stopLocating();
     if (document.getElementById("refreshVideos")?.closest("#viewActions"))
       document.getElementById("viewActions")?.replaceChildren();
     if (gridObserver) { gridObserver.disconnect(); gridObserver = null; }
@@ -1288,5 +1343,5 @@ window.Videos = (() => {
     const key = taskListKey();
     if (key !== lastTaskKey) { lastTaskKey = key; refresh(); }
   }
-  return {render,refreshLight,snapshot,openSpaceCleaner};
+  return {render,leave,refreshLight,snapshot,openSpaceCleaner};
 })();

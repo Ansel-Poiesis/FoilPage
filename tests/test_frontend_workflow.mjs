@@ -421,7 +421,7 @@ test('batch retry is single flight and an interrupted submission is recorded as 
     await page.getByRole('button', {name: '重试/重新转写', exact: true}).evaluate(button => { button.click(); button.click(); });
     assert.equal(await page.evaluate(() => __retryCalls), 1);
     await page.evaluate(() => __failRetry(new Error('请求中断')));
-    await page.getByText('已提交 0 · 跳过 0 · 等待浏览器 0 · 未确认 2', {exact: true}).waitFor();
+    await page.getByText('已提交 0，跳过 0，等待浏览器 0，未确认 2', {exact: true}).waitFor();
     await page.locator('.batch-receipt summary').click();
     assert(await page.getByText('应用操作未完成，请重试', {exact: true}).isVisible());
     assert.deepEqual(page.errors, []);

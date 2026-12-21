@@ -5,6 +5,18 @@
 
 window.APP_VERSION = "0.1.12";
 window.BASE_FONT_SIZE = 15;
+window.isImeEnter = (e) => Boolean(e && (e.isComposing || e.keyCode === 229));
+window.lockButtonWidth = (btn) => {
+  if (!btn || !btn.getBoundingClientRect) return;
+  const w = Math.ceil(btn.getBoundingClientRect().width);
+  if (w > 0) {
+    const prev = parseFloat(btn.style.minWidth) || 0;
+    btn.style.minWidth = Math.max(prev, w) + "px";
+  }
+};
+window.unlockButtonWidth = (btn) => {
+  if (btn && btn.style) btn.style.minWidth = "";
+};
 
 window.AppState = {
   settings: null,
@@ -381,7 +393,7 @@ function openModal(title, bodyHtml, footHtml) {
   dialog.addEventListener("keydown", (e) => {
     if (e.key === "Escape") { e.preventDefault(); closeModal(); return; }
     if (e.key !== "Tab") return;
-    const focusable = [...dialog.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]')]
+    const focusable = [...dialog.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], summary, [tabindex]:not([tabindex="-1"])')]
       .filter(el => !el.hidden && el.getClientRects().length);
     const first = focusable[0], last = focusable[focusable.length - 1];
     if (!first) { e.preventDefault(); dialog.focus(); }
@@ -501,6 +513,8 @@ const KNOWN_THEMES = new Set([
   "gruvbox", "rose-pine", "latte", "nord-light",
 ]);
 
+let themeSwitchSeq = 0;
+
 function applyTheme() {
   window.I18n?.setLanguage(AppState.settings?.ui_language || "zh-CN");
   const s = AppState.settings || {};
@@ -515,18 +529,25 @@ function applyTheme() {
   const prevAccent = document.body.dataset.accent;
   const visualChanged = Boolean(prevTheme && (prevTheme !== theme || prevAccent !== accent));
   const root = document.documentElement;
+  const scheme = LIGHT_THEMES.has(theme) ? "light" : "dark";
   if (visualChanged) root.classList.add("theme-switching");
+  root.style.colorScheme = scheme;
   document.body.dataset.theme = theme;
   document.body.dataset.accent = accent;
   document.body.dataset.backgroundStyle = ['plain','glow','texture'].includes(s.background_style) ? s.background_style : 'glow';
   if (visualChanged) {
+    const seq = ++themeSwitchSeq;
     void root.offsetWidth;
-    root.classList.remove("theme-switching");
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (seq === themeSwitchSeq) root.classList.remove("theme-switching");
+      });
+    });
   }
   /* 通知原生标题栏随主题变色（浏览器 mock 下静默忽略） */
   try {
     if (window.AppApi && window.AppApi.inWebview) {
-      AppApi.setNativeTheme(LIGHT_THEMES.has(theme) ? "light" : "dark").catch(() => {});
+      AppApi.setNativeTheme(scheme).catch(() => {});
     }
   } catch (e) { /* ignore */ }
 }
@@ -574,6 +595,12 @@ function switchView(key, navigation = null) {
       && !window.Library.canLeave(() => switchView(key, navigation))) return false;
   if (AppState.currentView === "subscription" && key !== "subscription") window.Subscription.leave();
   if (AppState.currentView === "setup" && key !== "setup") window.Setup.leave();
+  if (AppState.currentView === "workbench" && key !== "workbench") window.Workbench?.leave?.();
+  if (AppState.currentView === "settings" && key !== "settings") window.Settings?.leave?.();
+  if (AppState.currentView === "videos" && key !== "videos") window.Videos?.leave?.();
+  if (["browser", "import", "links"].includes(AppState.currentView) && AppState.currentView !== key) {
+    window.Tools?.leave?.();
+  }
   window.MaterialNavigation.entered(key, navigation);
   AppState.currentView = key;
   document.querySelectorAll(".page").forEach((el) => el.classList.remove("active"));

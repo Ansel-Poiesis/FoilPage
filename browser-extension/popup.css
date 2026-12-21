@@ -77,7 +77,7 @@
 html {
   width: 448px;
   max-block-size: 600px;
-  scrollbar-width: thin;
+  overscroll-behavior: contain;
 }
 body {
   margin: 0;
@@ -85,6 +85,18 @@ body {
   min-inline-size: 0;
   background: var(--desk-daylight);
   color: var(--ink);
+  overscroll-behavior: contain;
+}
+@media (forced-colors: none) {
+  html, body, body * {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  ::-webkit-scrollbar {
+    width: 0;
+    height: 0;
+    display: none;
+  }
 }
 /* 仅普通网页视口（测试夹具）弹性适配；真实 Chrome/Edge 扩展弹窗 (chrome-extension://)
    严禁对 html/body 使用 100vw，否则 Chromium AutoSize 会坍缩为 ~180px 窄条。 */
@@ -140,7 +152,7 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   border-radius: var(--radius-badge);
   background: color-mix(in srgb, var(--line) 42%, transparent);
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
   line-height: 1.45;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
@@ -162,7 +174,7 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   border-radius: 999px;
   background: var(--surface);
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -257,7 +269,7 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   border-radius: var(--radius-badge);
   background: var(--surface);
   color: var(--ink);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
   transition: background-color 110ms var(--ease-out), border-color 110ms var(--ease-out);
@@ -292,13 +304,17 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   background: #b4ebce;
   border-color: #b4ebce;
 }
-.page-panel .page-btn:hover:not(:disabled):not([aria-disabled="true"]) {
-  background: #315f50;
-  border-color: #b4ebce;
+@media (hover: hover) {
+  .page-panel .page-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: #315f50;
+    border-color: #b4ebce;
+  }
+  .page-panel .action-primary:hover:not(:disabled):not([aria-disabled="true"]) { background: #cdf7de; }
 }
-.page-panel .action-primary:hover:not(:disabled):not([aria-disabled="true"]) { background: #cdf7de; }
 .page-panel .page-btn:focus-visible { outline-color: #edfff5; }
-.page-panel .page-btn:active { transform: scale(.97); }
+@media (prefers-reduced-motion: no-preference) {
+  .page-panel .page-btn:active:not(:disabled):not([aria-disabled="true"]) { transform: translateY(1px); }
+}
 .page-panel .page-state:not(.err) {
   background: #14362d;
   color: #c4f5da;
@@ -325,7 +341,7 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
   background: var(--success-bg);
   color: var(--accent);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1.4;
   font-weight: 650;
 }
@@ -345,7 +361,7 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   font-weight: 600;
   color: var(--ink);
 }
-#pageHint { margin-block-start: 2px; font-size: 11.5px; }
+#pageHint { margin-block-start: 2px; font-size: 12px; }
 .page-actions {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.38fr);
@@ -383,7 +399,7 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   border-radius: var(--radius-badge);
   background: color-mix(in srgb, var(--line) 42%, transparent);
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -458,7 +474,7 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   gap: 6px;
   margin-block-start: 2px;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12.5px;
   line-height: 1.38;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
@@ -480,7 +496,7 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   background: var(--accent);
   transition: width 220ms var(--ease-out);
 }
-.job-error { grid-column: 1 / -1; margin-block-start: 4px; font-size: 11.5px; overflow-wrap: anywhere; }
+.job-error { grid-column: 1 / -1; margin-block-start: 4px; font-size: 12px; overflow-wrap: anywhere; }
 .job-error:empty { margin: 0; }
 .jobs-overflow {
   display: flex;
@@ -493,7 +509,7 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   transition: background-color 110ms var(--ease-out), border-color 110ms var(--ease-out), color 110ms var(--ease-out);
 }
@@ -536,6 +552,7 @@ button svg { inline-size: 15px; block-size: 15px; flex: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }
+  .page-panel .page-btn:active { transform: none !important; }
 }
 @media (forced-colors: active) {
   :where(button, a, .job-row):focus-visible { outline-color: Highlight; }

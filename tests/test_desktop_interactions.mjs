@@ -442,7 +442,7 @@ test('task file actions report moved files in the inspector and allow retry on t
       const action = inspector.getByRole('button', {name: label, exact: true});
       await action.focus();
       await page.keyboard.press('Enter');
-      await feedback.getByText(`${label} · ${reason}`, {exact: true}).waitFor();
+      await feedback.getByText(`${label}：${reason}`, {exact: true}).waitFor();
       assert.deepEqual(await page.evaluate(() => [...AppState.selected]), ['job:0']);
       assert(await action.evaluate(button => button === document.activeElement));
     }

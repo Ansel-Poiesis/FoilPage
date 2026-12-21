@@ -30,6 +30,8 @@ window.Settings = (() => {
   let section = "ui";
   const modelBusy = new Set();
   let modelTimer = null;
+  let modelVisibilityHandler = null;
+  let startupPollCleanup = null;
   let saveQueue = Promise.resolve(), saveRevision = 0, rebuilding = false;
   const fieldRevisions = new Map(), pendingControls = new Set(), editingDrafts = new Map();
   const sectionLayout = new Map();
@@ -204,14 +206,13 @@ window.Settings = (() => {
     ok.textContent = switching ? "确认并切换" : "确认并开启";
     ack.onchange = () => { ok.disabled = !ack.checked; };
     return new Promise(resolve => {
-      let settled = false, watch = 0;
-      const finish = accepted => { if (settled) return; settled = true; clearInterval(watch); resolve(accepted); };
-      const cancel = () => { closeModal(); finish(false); };
+      let settled = false;
+      const finish = accepted => { if (settled) return; settled = true; resolve(accepted); };
+      mask._onClose = () => finish(false);
+      const cancel = () => { mask._onClose = null; finish(false); closeModal(); };
       mask.querySelector("#dlgCancel").onclick = cancel;
       mask.querySelector(".modal-x").onclick = cancel;
-      ok.onclick = () => { if (!ack.checked) return; closeModal(); finish(true); };
-      // 点遮罩或按 Esc 由 openModal 自己收尾，这里只需发现弹窗已经不在。
-      watch = setInterval(() => { if (!mask.isConnected) finish(false); }, 150);
+      ok.onclick = () => { if (!ack.checked) return; mask._onClose = null; finish(true); closeModal(); };
     });
   }
 
@@ -276,7 +277,7 @@ window.Settings = (() => {
       if (el.value === el.dataset.initialValue && !el.hasAttribute("aria-invalid")) return;
       return runControl(el, () => onChange(el.value));
     };
-    el.onkeydown = event => { if (event.key === "Enter" && el.closest("#settingsPane")) {event.preventDefault(); el.onchange();} };
+    el.onkeydown = event => { if (window.isImeEnter?.(event)) return; if (event.key === "Enter" && el.closest("#settingsPane")) {event.preventDefault(); el.onchange();} };
     return el;
   }
 
@@ -967,9 +968,12 @@ window.Settings = (() => {
       if (!option) return;
       const item = readable ? data.models.find(item => item.name === model.value) : null;
       const state = readable ? modelAvailability(item, data) : {ready:false, reason:message || "正在检查"};
+      const stateText = state.ready ? "已就绪" : state.reason;
       option.disabled = !state.ready;
-      option.textContent = `${model.value}（${(model.label.split("（")[1] || "").split("，")[0]}，${state.ready ? "已就绪" : state.reason}）`;
-      option.title = `${model.label}（${state.ready ? "已就绪" : state.reason}）`;
+      option.textContent = `${model.value}（${(model.label.split("（")[1] || "").split("，")[0]}，${stateText}）`;
+      option.title = model.label.endsWith("）")
+        ? `${model.label.slice(0, -1)}，${stateText}）`
+        : `${model.label}（${stateText}）`;
       available ||= state.ready;
     });
     select.value = selected;
@@ -1216,11 +1220,12 @@ window.Settings = (() => {
   }
 
   function startModelProgress(box) {
-    if (modelTimer) return;
+    if (modelTimer || modelVisibilityHandler) return;
     let reading = false;
-    modelTimer = setInterval(async () => {
-      if (!box.isConnected || !inSection("model")) {stopModelProgress(); return;}
-      if (reading) return;
+    const poll = async () => {
+      modelTimer = null;
+      if (!box.isConnected || !inSection("model")) { stopModelProgress(); return; }
+      if (document.hidden || reading) return;
       reading = true;
       const ticket = modelReadTickets.get(box);
       const valid = () => box.isConnected && inSection("model") && modelReadTickets.get(box) === ticket;
@@ -1229,12 +1234,17 @@ window.Settings = (() => {
         data = await AppApi.models();
       } catch (e) {
         if (valid()) syncDefaultModel(box, null, "检查失败");
+        if (valid() && !document.hidden) modelTimer = setTimeout(poll, 1200);
         return;
       } finally {
         reading = false;
       }
       if (!valid()) return;
-      if (data?.ok !== true || !Array.isArray(data.models)) {syncDefaultModel(box, null, "检查失败"); return;}
+      if (data?.ok !== true || !Array.isArray(data.models)) {
+        syncDefaultModel(box, null, "检查失败");
+        if (!document.hidden) modelTimer = setTimeout(poll, 1200);
+        return;
+      }
       syncDefaultModel(box, data);
       if (!data.download?.name && !modelBusy.size) {
         const failure = data && data.download && data.download.error;
@@ -1243,25 +1253,45 @@ window.Settings = (() => {
         renderModelLibrary(box);
         return;
       }
-      if (!data.download?.name) return;
-      const dl = data.download;
-      const item = box.querySelector('.model-item[data-model="' + dl.name + '"]');
-      if (!item) return;
-      const pct = (dl.progress === null || dl.progress === undefined)
-        ? null : Math.round(dl.progress * 100);
-      const label = item.querySelector(".model-act .state-pill .label");
-      if (label) label.textContent = pct === null ? "下载中…" : "下载中 " + pct + "%";
-      const fill = item.querySelector(".model-bar-fill");
-      if (fill) fill.style.width = (pct || 0) + "%";
-      const msg = item.querySelector(".model-msg");
-      if (msg) msg.textContent = dl.message || "";
-    }, 1200);
+      if (data.download?.name) {
+        const dl = data.download;
+        const item = box.querySelector('.model-item[data-model="' + dl.name + '"]');
+        if (item) {
+          const pct = (dl.progress === null || dl.progress === undefined)
+            ? null : Math.round(dl.progress * 100);
+          const label = item.querySelector(".model-act .state-pill .label");
+          if (label) label.textContent = pct === null ? "下载中…" : "下载中 " + pct + "%";
+          const fill = item.querySelector(".model-bar-fill");
+          if (fill) fill.style.width = (pct || 0) + "%";
+          const msg = item.querySelector(".model-msg");
+          if (msg) msg.textContent = dl.message || "";
+        }
+      }
+      if (valid() && !document.hidden) {
+        modelTimer = setTimeout(poll, 1200);
+      }
+    };
+    modelVisibilityHandler = () => {
+      if (!box.isConnected || !inSection("model")) { stopModelProgress(); return; }
+      if (document.hidden) {
+        if (modelTimer) { clearTimeout(modelTimer); modelTimer = null; }
+      } else {
+        if (modelTimer) { clearTimeout(modelTimer); modelTimer = null; }
+        poll();
+      }
+    };
+    document.addEventListener("visibilitychange", modelVisibilityHandler);
+    if (!document.hidden) modelTimer = setTimeout(poll, 1200);
   }
 
   function stopModelProgress() {
     if (modelTimer) {
-      clearInterval(modelTimer);
+      clearTimeout(modelTimer);
       modelTimer = null;
+    }
+    if (modelVisibilityHandler) {
+      document.removeEventListener("visibilitychange", modelVisibilityHandler);
+      modelVisibilityHandler = null;
     }
   }
 
@@ -1335,7 +1365,7 @@ window.Settings = (() => {
     stats.className = "storage-hero-stats";
     const main = document.createElement("div");
     main.className = "storage-hero-main";
-    main.textContent = `数据总占用 ${fmtSize(totalAppData)} · 可安全瘦身 ${fmtSize(reclaimable)}`;
+    main.textContent = `数据总占用 ${fmtSize(totalAppData)}，可安全瘦身 ${fmtSize(reclaimable)}`;
     const sub = document.createElement("div");
     sub.className = "storage-hero-sub";
     const subParts = [
@@ -1344,7 +1374,7 @@ window.Settings = (() => {
     ];
     const lastRan = fmtCleanupStamp(data.last_auto_cleanup?.ran_at);
     if (lastRan) subParts.push(`上次定时清理 ${lastRan}`);
-    sub.textContent = subParts.join(" · ");
+    sub.textContent = subParts.join("，");
     stats.append(main, sub);
 
     const actions = document.createElement("div");
@@ -1372,6 +1402,7 @@ window.Settings = (() => {
     slimAllBtn.onclick = async () => {
       if (slimAllBtn.disabled || slimInFlight) return;
       slimInFlight = true;
+      window.lockButtonWidth?.(slimAllBtn);
       const unlock = lockSlimButtons(slimAllBtn);
       slimAllBtn.textContent = "正在瘦身…";
       try {
@@ -1402,6 +1433,7 @@ window.Settings = (() => {
         unlock();
         if (slimAllBtn.isConnected) {
           slimAllBtn.textContent = "一键瘦身";
+          window.unlockButtonWidth?.(slimAllBtn);
         }
       }
     };
@@ -1463,6 +1495,7 @@ window.Settings = (() => {
       if (btn.disabled || slimInFlight) return;
       slimInFlight = true;
       const prev = btn.textContent;
+      window.lockButtonWidth?.(btn);
       const unlock = lockSlimButtons(btn);
       btn.textContent = "处理中…";
       try {
@@ -1484,13 +1517,14 @@ window.Settings = (() => {
         unlock();
         if (btn.isConnected) {
           btn.textContent = prev;
+          window.unlockButtonWidth?.(btn);
         }
       }
     };
 
     addItemRow(
       "托管下载视频与音频",
-      `${dl.managed_count || 0} 个文件 · ${fmtSize(dl.managed_bytes || 0)}（已转写 ${dl.transcribed_count || 0} 个 / ${fmtSize(dl.transcribed_bytes || 0)}）`,
+      `${dl.managed_count || 0} 个文件，${fmtSize(dl.managed_bytes || 0)}（已转写 ${dl.transcribed_count || 0} 个 / ${fmtSize(dl.transcribed_bytes || 0)}）`,
       "空间清理…",
       true,
       () => {
@@ -1506,7 +1540,7 @@ window.Settings = (() => {
     const mediaCacheBytes = (compat.bytes || 0) + (covers.bytes || 0);
     addItemRow(
       "预览转码与封面缓存",
-      `可随时再生 · 转码 ${fmtSize(compat.bytes || 0)} / 封面 ${fmtSize(covers.bytes || 0)}`,
+      `可随时再生，转码 ${fmtSize(compat.bytes || 0)} / 封面 ${fmtSize(covers.bytes || 0)}`,
       "清理",
       mediaCacheBytes > 0,
       (ev) => runPartialSlim(ev.currentTarget, { clean_video_compat: true, clean_video_covers: true }, "预览与封面缓存已清理"),
@@ -1515,7 +1549,7 @@ window.Settings = (() => {
 
     addItemRow(
       "内置浏览器缓存",
-      `WebView2 网页与渲染缓存（保留登录态与设置）· ${fmtSize(wv.bytes || 0)}`,
+      `WebView2 网页与渲染缓存（保留登录态与设置）：${fmtSize(wv.bytes || 0)}`,
       "清理",
       (wv.bytes || 0) > 0,
       (ev) => runPartialSlim(ev.currentTarget, { clean_webview_cache: true }, "内置浏览器缓存已清理"),
@@ -1533,7 +1567,7 @@ window.Settings = (() => {
 
     addItemRow(
       "失效视频索引",
-      `源文件已不存在的记录 · ${missingCount} 条`,
+      `源文件已不存在的记录：${missingCount} 条`,
       "清理索引",
       missingCount > 0,
       (ev) => runPartialSlim(ev.currentTarget, { clean_missing_videos: true }, "失效视频索引已清理"),
@@ -1543,7 +1577,7 @@ window.Settings = (() => {
     const recordsTotal = failedCount + emptyShellCount;
     addItemRow(
       "失败任务与空壳记录",
-      `失败/取消 ${failedCount} 条 · 无正文空壳 ${emptyShellCount} 条`,
+      `失败/取消 ${failedCount} 条，无正文空壳 ${emptyShellCount} 条`,
       "清理记录",
       recordsTotal > 0,
       (ev) => {
@@ -1708,6 +1742,7 @@ window.Settings = (() => {
         onConfirm: async () => {
           if (checkBtn.disabled || !box.isConnected || !inSection("data")) return;
           checkBtn.disabled = true;
+          window.lockButtonWidth?.(clean);
           all.disabled = none.disabled = clean.disabled = true;
           clean.textContent = "正在清理…";
           checks.forEach(({input}) => { input.disabled = true; });
@@ -1732,6 +1767,7 @@ window.Settings = (() => {
             checkBtn.disabled = false;
             if (clean.isConnected) {
               clean.textContent = "清理所选";
+              window.unlockButtonWidth?.(clean);
               checks.forEach(({input}) => { input.disabled = false; });
               updateSelection();
             }
@@ -2103,6 +2139,7 @@ window.Settings = (() => {
     previewBtn.textContent = "预览本次将清理";
     previewBtn.onclick = async () => {
       if (previewBtn.disabled) return;
+      window.lockButtonWidth?.(previewBtn);
       previewBtn.disabled = true;
       previewBtn.textContent = "正在计算…";
       try {
@@ -2118,6 +2155,7 @@ window.Settings = (() => {
         if (previewBtn.isConnected) {
           previewBtn.disabled = false;
           previewBtn.textContent = "预览本次将清理";
+          window.unlockButtonWidth?.(previewBtn);
         }
       }
     };
@@ -2132,6 +2170,7 @@ window.Settings = (() => {
         message: "确定立即按当前规则执行一次定时清理？托管视频与文稿将遵循回收站设置，外部导入文件不会被触碰。",
         onConfirm: async () => {
           if (runNowBtn.disabled) return;
+          window.lockButtonWidth?.(runNowBtn);
           runNowBtn.disabled = true;
           runNowBtn.textContent = "正在清理…";
           try {
@@ -2177,6 +2216,7 @@ window.Settings = (() => {
             if (runNowBtn.isConnected) {
               runNowBtn.disabled = false;
               runNowBtn.textContent = "立即执行一次";
+              window.unlockButtonWidth?.(runNowBtn);
             }
           }
         },
@@ -2285,6 +2325,8 @@ window.Settings = (() => {
       checkBtn.className = "btn small";
       checkBtn.textContent = "运行数据自检";
       checkBtn.onclick = () => {
+        if (checkBtn.disabled) return;
+        window.lockButtonWidth?.(checkBtn);
         checkBtn.disabled = true;
         resultBox.hidden = true;
         checkBtn.textContent = "自检中…";
@@ -2297,7 +2339,13 @@ window.Settings = (() => {
           renderReconcile(resultBox, {ok: false}, checkBtn);
           toast("自检失败：" + (e && e.message || e), "error");
         })
-          .finally(() => { checkBtn.disabled = false; checkBtn.textContent = "运行数据自检"; });
+          .finally(() => {
+            if (checkBtn.isConnected) {
+              checkBtn.disabled = false;
+              checkBtn.textContent = "运行数据自检";
+              window.unlockButtonWidth?.(checkBtn);
+            }
+          });
       };
       const checkWrap = document.createElement("div");
       checkWrap.className = "settings-data-check";
@@ -2305,33 +2353,56 @@ window.Settings = (() => {
       g.append(checkWrap, resultBox);
 
       const backupBtn = document.createElement("button");
+      backupBtn.type = "button";
       backupBtn.className = "btn small";
       backupBtn.textContent = "导出文稿备份";
-      backupBtn.onclick = () => {
-        const stamp = new Date().toISOString().slice(0, 10);
-        AppApi.pickSaveFile("FoilPage-Documents-" + stamp + ".zip").then((r) => {
-          if (!r || !r.ok || r.cancelled) return;
-          return AppApi.exportBackup(r.path);
-        }).then((r) => {
+      backupBtn.onclick = async () => {
+        if (backupBtn.disabled) return;
+        backupBtn.disabled = true;
+        try {
+          const stamp = new Date().toISOString().slice(0, 10);
+          const picked = await AppApi.pickSaveFile("FoilPage-Documents-" + stamp + ".zip");
+          if (!picked || !picked.ok || picked.cancelled) return;
+          const r = await AppApi.exportBackup(picked.path);
           if (!r) return;
           toast(r.ok ? "文稿备份已导出：" + r.path : r.error || "导出失败", r.ok ? "success" : "error");
-        }).catch((e) => toast("导出失败：" + (e && e.message || e), "error"));
+        } catch (e) {
+          toast("导出失败：" + (e && e.message || e), "error");
+        } finally {
+          if (backupBtn.isConnected) backupBtn.disabled = false;
+        }
       };
 
       const importBtn = document.createElement("button");
+      importBtn.type = "button";
       importBtn.className = "btn small";
       importBtn.textContent = "导入文稿备份";
-      importBtn.onclick = () => {
-        AppApi.pickOpenFile().then((r) => {
+      importBtn.onclick = async () => {
+        if (importBtn.disabled) return;
+        importBtn.disabled = true;
+        try {
+          const r = await AppApi.pickOpenFile();
           if (!r || !r.ok || r.cancelled) return;
           ConfirmDelete.run({
             message: "导入文稿备份会覆盖当前文稿、设置与任务库，导入前会自动备份现状。备份不包含视频文件。确定继续？",
-            onConfirm: () => AppApi.importBackup(r.path).then((res) => {
-              if (res && res.ok) toast(res.message || "导入完成，请重启 FoilPage", "success");
-              else toast(res && res.error || "导入失败", "error");
-            }),
+            onConfirm: async () => {
+              if (importBtn.isConnected) importBtn.disabled = true;
+              try {
+                const res = await AppApi.importBackup(r.path);
+                if (res && res.ok) toast(res.message || "导入完成，请重启 FoilPage", "success");
+                else toast((res && res.error) || "导入失败", "error");
+              } catch (e) {
+                toast("导入失败：" + (e && e.message || e), "error");
+              } finally {
+                if (importBtn.isConnected) importBtn.disabled = false;
+              }
+            },
           });
-        }).catch((e) => toast("导入失败：" + (e && e.message || e), "error"));
+        } catch (e) {
+          toast("导入失败：" + (e && e.message || e), "error");
+        } finally {
+          if (importBtn.isConnected) importBtn.disabled = false;
+        }
       };
 
       const diagBtn = document.createElement("button");
@@ -2340,6 +2411,7 @@ window.Settings = (() => {
       diagBtn.type="button";
       diagBtn.onclick = async () => {
         if(diagBtn.disabled)return;
+        window.lockButtonWidth?.(diagBtn);
         diagBtn.disabled=true;diagBtn.textContent="正在导出…";
         const owner=section;
         try {
@@ -2349,7 +2421,13 @@ window.Settings = (() => {
           const result=await AppApi.exportDiagnostics(picked.path);
           if(inSection(owner) && diagBtn.isConnected)toast(result?.ok?"诊断包已导出":result?.error||"导出失败",result?.ok?"success":"error");
         }catch(_){if(inSection(owner) && diagBtn.isConnected)toast("诊断包导出失败，请重试","error");}
-        finally {diagBtn.disabled=false;diagBtn.textContent="导出诊断包";}
+        finally {
+          if (diagBtn.isConnected) {
+            diagBtn.disabled=false;
+            diagBtn.textContent="导出诊断包";
+            window.unlockButtonWidth?.(diagBtn);
+          }
+        }
       };
 
       const actions = document.createElement("div");
@@ -2603,11 +2681,13 @@ window.Settings = (() => {
     const older = document.createElement("ol");
     earlier.append(earlierTitle, older);
     history.append(recent, earlier);
-    let requestId = 0, pollTimer, historyPending = false;
+    startupPollCleanup?.();
+    startupPollCleanup = null;
+    let requestId = 0, pollTimer = null, historyPending = false;
     const active = () => inSection("startup") && pane.isConnected;
     const refreshLiveResourceStatus = async (includeHistory = true) => {
       if (typeof AppApi.resourceStatus !== "function" || !active()) return;
-      clearTimeout(pollTimer);
+      clearTimeout(pollTimer); pollTimer = null;
       const ticket = ++requestId, previous = AppState.resources;
       try {
         if (!includeHistory && document.hidden) return;
@@ -2639,10 +2719,28 @@ window.Settings = (() => {
           showLocalApiStatus(apiStatus, "unavailable");
         }
       } finally {
-        if (ticket === requestId && active()) {
+        if (ticket === requestId && active() && !document.hidden) {
           pollTimer = setTimeout(() => refreshLiveResourceStatus(false), 5000);
         }
       }
+    };
+    const onStartupVisibility = () => {
+      if (!active()) {
+        startupPollCleanup?.();
+        return;
+      }
+      if (document.hidden) {
+        clearTimeout(pollTimer); pollTimer = null;
+      } else {
+        refreshLiveResourceStatus(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onStartupVisibility);
+    startupPollCleanup = () => {
+      ++requestId;
+      clearTimeout(pollTimer); pollTimer = null;
+      document.removeEventListener("visibilitychange", onStartupVisibility);
+      startupPollCleanup = null;
     };
     const idleMinutesSelect = selectEl(String(currentIdleMinutes), idleOptions, async (v) => {
       const saved = await save({ idle_curb_minutes: Number(v) });
@@ -2944,6 +3042,8 @@ window.Settings = (() => {
       const updateWrap = document.createElement("div");
       updateWrap.className = "settings-update-actions";
       updateBtn.onclick = () => {
+        if (updateBtn.disabled) return;
+        window.lockButtonWidth?.(updateBtn);
         updateBtn.disabled = true;
         updateBtn.textContent = "检查中…";
         AppApi.checkUpdate().then((r) => {
@@ -2962,6 +3062,8 @@ window.Settings = (() => {
               dlBtn.className = "btn primary small";
               dlBtn.textContent = "下载并安装";
               dlBtn.onclick = async () => {
+                if (dlBtn.disabled) return;
+                window.lockButtonWidth?.(dlBtn);
                 dlBtn.disabled = true;
                 dlBtn.textContent = "正在下载安装包…";
                 try {
@@ -2972,6 +3074,7 @@ window.Settings = (() => {
                 } catch (err) {
                   dlBtn.disabled = false;
                   dlBtn.textContent = "下载并安装";
+                  window.unlockButtonWidth?.(dlBtn);
                   toast(err.message || "下载失败，请前往发行页手动下载", "error");
                 }
               };
@@ -2986,7 +3089,13 @@ window.Settings = (() => {
             updateStatus.appendChild(go);
           }
         }).catch((e) => { updateStatus.textContent = "检查失败：" + (e && e.message || e); })
-          .finally(() => { updateBtn.disabled = false; updateBtn.textContent = "检查更新"; });
+          .finally(() => {
+            if (updateBtn.isConnected) {
+              updateBtn.disabled = false;
+              updateBtn.textContent = "检查更新";
+              window.unlockButtonWidth?.(updateBtn);
+            }
+          });
       };
       updateWrap.appendChild(updateBtn);
       updateWrap.appendChild(updateStatus);
@@ -3092,6 +3201,7 @@ window.Settings = (() => {
 
   function render(returnFocus) {
     stopModelProgress();
+    startupPollCleanup?.();
     const previousPane = document.getElementById("settingsPane"), previousSection = previousPane?.dataset.section;
     const focused = document.activeElement;
     const focusKey = returnFocus?.section === section ? returnFocus.key : previousSection === section && focused?.closest?.("#settingsPane") ? controlKey(focused) : null;
@@ -3136,6 +3246,11 @@ window.Settings = (() => {
     rebuilding = false;
   }
 
+  function leave() {
+    stopModelProgress();
+    startupPollCleanup?.();
+  }
+
   /* 供新手引导等外部入口直达指定分区（无效分区保持当前选择） */
   function show(sectionKey) {
     if (sectionKey === "subscription") { switchView("subscription"); return; }
@@ -3143,5 +3258,5 @@ window.Settings = (() => {
     render();
   }
 
-  return { render, show, save, observeRevision, syncRuntimeState, controls: { inputEl, row, valueEl, group } };
+  return { render, leave, show, save, observeRevision, syncRuntimeState, controls: { inputEl, row, valueEl, group } };
 })();
