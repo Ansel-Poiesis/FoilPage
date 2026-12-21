@@ -491,7 +491,8 @@ class AccountBridgeMixin:
                     base + "/v1/auth/logout", data=body,
                     headers=payment_service_headers(), method="POST",
                 )
-                urllib.request.urlopen(request, timeout=10).read()
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    response.read()
             except Exception:
                 pass
         return {"ok": True}

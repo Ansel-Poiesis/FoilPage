@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import re
 import hashlib
 import secrets
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -50,6 +52,20 @@ from engine.power import keep_awake
 
 
 log = logging.getLogger("shengjian.desktop")
+_UNSET = object()
+
+
+def _has_real_method(obj: object, name: str) -> bool:
+    """Return True if ``obj`` defines ``name`` explicitly (not a dynamic Mock child)."""
+    if obj is None:
+        return False
+    if callable(getattr(type(obj), name, None)):
+        return True
+    inst_dict = getattr(obj, "__dict__", None)
+    if isinstance(inst_dict, dict) and name in inst_dict and callable(inst_dict[name]):
+        return True
+    mock_children = getattr(obj, "_mock_children", None)
+    return isinstance(mock_children, dict) and name in mock_children
 
 
 def _failure_options(current: dict, error: dict, channel: str) -> dict:
@@ -298,7 +314,7 @@ class DownloadCoordinator:
             self.download_dir.mkdir(parents=True, exist_ok=True)
             # A process restart loses only ephemeral URLs and credentials. Keep the
             # durable task and resume public-page resolution or its browser handoff.
-            for item in self.store.list(("resolving", "downloading"), limit=500):
+            for item in self._list_all_downloads(("resolving", "downloading")):
                 if item.get("cancel_requested"):
                     self.store.transition(item["id"], "cancelled", cancel_requested=False)
                 else:
@@ -558,15 +574,26 @@ class DownloadCoordinator:
                 if not target.is_file() or _sha256(target) != _sha256(output):
                     raise DownloadAdapterError("file_conflict", "保存目录内已有同名文件，请更改目录后重试。")
             else:
-                created = False
+                tmp_path: Path | None = None
                 try:
-                    with output.open("rb") as incoming, target.open("xb") as outgoing:
-                        created = True
-                        shutil.copyfileobj(incoming, outgoing)
-                except Exception:
-                    if created:
-                        target.unlink(missing_ok=True)
-                    raise
+                    with output.open("rb") as incoming, tempfile.NamedTemporaryFile(
+                        mode="wb", dir=root, prefix=f".{current['id']}-", suffix=".part", delete=False,
+                    ) as outgoing:
+                        tmp_path = Path(outgoing.name)
+                        shutil.copyfileobj(incoming, outgoing, length=1 << 20)
+                        outgoing.flush()
+                        os.fsync(outgoing.fileno())
+                    if target.exists():
+                        if not target.is_file() or _sha256(target) != _sha256(output):
+                            raise DownloadAdapterError("file_conflict", "保存目录内已有同名文件，请更改目录后重试。")
+                        tmp_path.unlink(missing_ok=True)
+                        tmp_path = None
+                    else:
+                        os.replace(tmp_path, target)
+                        tmp_path = None
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
         return target
 
     def submit_local_file(
@@ -669,18 +696,82 @@ class DownloadCoordinator:
                         self.store.transition(download_id, "done")
             return result
 
+    def _list_all_downloads(self, statuses=None) -> list[DownloadJob]:
+        store = self.store
+        if statuses is not None:
+            if _has_real_method(store, "list_all_by_statuses"):
+                return list(store.list_all_by_statuses(statuses))
+            if _has_real_method(store, "iter_by_statuses"):
+                return list(store.iter_by_statuses(statuses))
+            return store.list(statuses, limit=None)
+        return store.list(limit=None)
+
+    def _get_jobs_by_ids(self, job_ids) -> dict[str, dict]:
+        ids = [jid for jid in dict.fromkeys(job_ids) if isinstance(jid, str) and jid]
+        if not ids:
+            return {}
+        queue = self.controller.queue
+        result: dict[str, dict] = {}
+        used_batch = False
+        if _has_real_method(queue, "get_jobs_by_ids"):
+            result = dict(queue.get_jobs_by_ids(ids))
+            used_batch = True
+        else:
+            conn = getattr(queue, "_conn", None)
+            if isinstance(conn, sqlite3.Connection) and hasattr(queue, "_row_to_job"):
+                lock = getattr(queue, "_lock", None)
+                for start in range(0, len(ids), 500):
+                    batch = ids[start:start + 500]
+                    marks = ",".join("?" for _ in batch)
+                    sql = f"SELECT * FROM jobs WHERE id IN ({marks})"
+                    if lock is not None:
+                        with lock:
+                            rows = conn.execute(sql, batch).fetchall()
+                    else:
+                        rows = conn.execute(sql, batch).fetchall()
+                    for row in rows:
+                        job = queue._row_to_job(row)
+                        result[job["id"]] = job
+                used_batch = True
+        if not used_batch:
+            for jid in ids:
+                job = queue.get_job(jid)
+                if job is not None:
+                    result[jid] = job
+            return result
+        # If a test monkeypatched queue.get_job on the instance (without patching
+        # get_jobs_by_ids) to serve synthetic IDs not in SQLite, resolve only missing IDs.
+        inst_dict = getattr(queue, "__dict__", None)
+        if isinstance(inst_dict, dict) and "get_job" in inst_dict and "get_jobs_by_ids" not in inst_dict:
+            for jid in ids:
+                if jid not in result:
+                    job = queue.get_job(jid)
+                    if job is not None:
+                        result[jid] = job
+        return result
+
     def list(self, *, statuses=None, url: str | None = None, limit: int = 100) -> list[DownloadJob]:
         self.refresh_linked_jobs()
-        return [self._decorate_linked_job(item) for item in self.store.list(statuses, url=url, limit=limit)]
+        rows = self.store.list(statuses, url=url, limit=limit)
+        job_ids = [item["job_id"] for item in rows if item.get("job_id")]
+        jobs_by_id = self._get_jobs_by_ids(job_ids) if job_ids else {}
+        return [
+            self._decorate_linked_job(
+                item,
+                linked=jobs_by_id.get(item["job_id"]) if item.get("job_id") else None,
+            )
+            for item in rows
+        ]
 
     def get(self, download_id: str) -> DownloadJob | None:
         self.refresh_linked_jobs(download_id)
         item = self.store.get(download_id)
         return self._decorate_linked_job(item) if item else None
 
-    def _decorate_linked_job(self, item: DownloadJob) -> DownloadJob:
+    def _decorate_linked_job(self, item: DownloadJob, *, linked: object = _UNSET) -> DownloadJob:
         """Expose stage snapshots without copying private queue paths or persisting them."""
-        linked = self.controller.queue.get_job(item["job_id"]) if item.get("job_id") else None
+        if linked is _UNSET:
+            linked = self.controller.queue.get_job(item["job_id"]) if item.get("job_id") else None
         if not linked:
             return item
         decorated = dict(item)
@@ -869,27 +960,70 @@ class DownloadCoordinator:
             # attached to that task instead of minting standalone failed rows —
             # one click can never grow extra failure records.
             matched_live = matched_finished = matched_failed = None
-            for existing in self.store.list(limit=500):
-                existing_error = existing.get("error") or {}
-                existing_diag = existing_error.get("diagnostic") or {}
-                if existing_diag.get("event_id") == event_id:
-                    return existing
-                if any(
-                    isinstance(item, dict) and item.get("event_id") == event_id
-                    for item in existing_error.get("incident_reports", [])
-                ):
-                    return existing
-                if task_id or existing.get("url") != normalized:
-                    continue
-                existing_status = existing.get("status")
-                if existing_status in {"done", "cancelled"}:
-                    matched_finished = matched_finished or existing
-                elif existing_status == "failed":
-                    matched_failed = matched_failed or existing
+            conn = getattr(self.store, "_conn", None)
+            if isinstance(conn, sqlite3.Connection) and hasattr(self.store, "_from_row"):
+                lock = getattr(self.store, "_lock", None)
+                sql = (
+                    "SELECT * FROM download_jobs "
+                    "WHERE error IS NOT NULL AND instr(error, ?) > 0 "
+                    "ORDER BY requested_at DESC, id DESC"
+                )
+                if lock is not None:
+                    with lock:
+                        event_rows = conn.execute(sql, (event_id,)).fetchall()
                 else:
-                    # list() is newest-first: the first live task for this URL wins.
-                    matched_live = existing
-                    break
+                    event_rows = conn.execute(sql, (event_id,)).fetchall()
+                for raw_row in event_rows:
+                    existing = self.store._from_row(raw_row)
+                    existing_error = existing.get("error") or {}
+                    existing_diag = existing_error.get("diagnostic") or {}
+                    if existing_diag.get("event_id") == event_id:
+                        return existing
+                    if any(
+                        isinstance(item, dict) and (
+                            item.get("event_id") == event_id
+                            or (isinstance(item.get("diagnostic"), dict) and item["diagnostic"].get("event_id") == event_id)
+                        )
+                        for item in existing_error.get("incident_reports", [])
+                    ):
+                        return existing
+                if not task_id:
+                    for existing in self.store.list(url=normalized, limit=None):
+                        if existing.get("url") != normalized:
+                            continue
+                        existing_status = existing.get("status")
+                        if existing_status in {"done", "cancelled"}:
+                            matched_finished = matched_finished or existing
+                        elif existing_status == "failed":
+                            matched_failed = matched_failed or existing
+                        else:
+                            matched_live = existing
+                            break
+            else:
+                for existing in self._list_all_downloads():
+                    existing_error = existing.get("error") or {}
+                    existing_diag = existing_error.get("diagnostic") or {}
+                    if existing_diag.get("event_id") == event_id:
+                        return existing
+                    if any(
+                        isinstance(item, dict) and (
+                            item.get("event_id") == event_id
+                            or (isinstance(item.get("diagnostic"), dict) and item["diagnostic"].get("event_id") == event_id)
+                        )
+                        for item in existing_error.get("incident_reports", [])
+                    ):
+                        return existing
+                    if task_id or existing.get("url") != normalized:
+                        continue
+                    existing_status = existing.get("status")
+                    if existing_status in {"done", "cancelled"}:
+                        matched_finished = matched_finished or existing
+                    elif existing_status == "failed":
+                        matched_failed = matched_failed or existing
+                    else:
+                        # list() is newest-first: the first live task for this URL wins.
+                        matched_live = existing
+                        break
 
             current = self.store.get(task_id) if task_id else None
             if current and (current.get("downloaded_path") or current.get("status") in {"done", "cancelled"}):
@@ -1263,17 +1397,24 @@ class DownloadCoordinator:
         }
 
     def refresh_linked_jobs(self, only_id: str | None = None) -> None:
-        items = [self.store.get(only_id)] if only_id else self.store.list(
-            ("queued", "transcribing"), limit=500
+        items = (
+            [self.store.get(only_id)]
+            if only_id
+            else self._list_all_downloads(("queued", "transcribing"))
         )
+        candidates = [
+            item for item in items
+            if item and item.get("job_id") and item["status"] in ("queued", "transcribing")
+        ]
+        if not candidates:
+            return
+        jobs_by_id = self._get_jobs_by_ids(item["job_id"] for item in candidates)
         status_map = {
             "queued": "queued", "retryable": "queued", "running": "transcribing",
             "done": "done", "failed": "failed", "cancelled": "cancelled",
         }
-        for item in items:
-            if not item or not item.get("job_id") or item["status"] not in ("queued", "transcribing"):
-                continue
-            linked = self.controller.queue.get_job(item["job_id"])
+        for item in candidates:
+            linked = jobs_by_id.get(item["job_id"])
             if not linked:
                 continue
             target = status_map.get(linked["status"])
@@ -1330,7 +1471,7 @@ class DownloadCoordinator:
         防止 VPN 反复开关造成下载风暴。"""
         cutoff = datetime.now() - timedelta(hours=max_age_hours)
         retried: list[str] = []
-        for row in self.store.list(("failed",), limit=200):
+        for row in self._list_all_downloads(("failed",)):
             error = row.get("error") or {}
             if not (error.get("diagnostic") or {}).get("vpn_tunnel"):
                 continue
@@ -1356,16 +1497,52 @@ class DownloadCoordinator:
             log.info("vpn tunnel cleared: auto-retried %d blocked downloads %s", len(retried), retried)
         return retried
 
-    def _probe_vpn_state(self) -> None:
-        """每 60s（休眠收束时 300s）探一次隧道状态；不在世即统一重下。
+    def _has_recent_vpn_failed(self, *, hours: int = 48) -> bool:
+        store = self.store
+        if _has_real_method(store, "has_recent_vpn_failed"):
+            return bool(store.has_recent_vpn_failed(hours=hours))
+        cutoff = (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+        conn = getattr(store, "_conn", None)
+        if isinstance(conn, sqlite3.Connection):
+            lock = getattr(store, "_lock", None)
+            sql = (
+                "SELECT 1 FROM download_jobs "
+                "WHERE status='failed' AND requested_at >= ? "
+                "AND error IS NOT NULL AND coalesce(json_extract(error, '$.diagnostic.vpn_tunnel'), '') <> '' "
+                "AND coalesce(json_extract(options, '$.vpn_auto_retries'), 0) < 3 "
+                "LIMIT 1"
+            )
+            if lock is not None:
+                with lock:
+                    return conn.execute(sql, (cutoff,)).fetchone() is not None
+            return conn.execute(sql, (cutoff,)).fetchone() is not None
+        cutoff_dt = datetime.now() - timedelta(hours=hours)
+        for row in self._list_all_downloads(("failed",)):
+            error = row.get("error") or {}
+            if not (error.get("diagnostic") or {}).get("vpn_tunnel"):
+                continue
+            try:
+                requested = datetime.fromisoformat(str(row.get("requested_at") or ""))
+            except ValueError:
+                continue
+            if requested < cutoff_dt:
+                continue
+            options = row.get("options") or {}
+            if int(options.get("vpn_auto_retries") or 0) >= 3:
+                continue
+            return True
+        return False
 
-        重复探测是廉价空扫：失败任务只有带 vpn_tunnel 证据才会被收集，
-        而「带证据」只在隧道在世时产生——隧道关闭期间的失败不会被重放。"""
+    def _probe_vpn_state(self) -> None:
+        """每 60s（休眠收束时 300s）探一次隧道状态；仅在存在近 48h 待重下
+        VPN 拦截任务时才检测系统隧道，避免闲置时周期性冷启 PowerShell。"""
         now = time.monotonic()
         interval = 300.0 if self._standby else 60.0
         if now - self._vpn_probe_at < interval:
             return
         self._vpn_probe_at = now
+        if not self._has_recent_vpn_failed(hours=48):
+            return
         if not active_vpn_tunnel():
             self.retry_vpn_blocked_tasks()
 

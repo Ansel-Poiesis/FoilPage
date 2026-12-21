@@ -22,9 +22,12 @@ from datetime import datetime, timezone
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 import uuid
@@ -47,6 +50,19 @@ from engine.service_http import payment_service_headers
 from engine.subscription import activate_local, checkout, plans, status as subscription_status
 
 log = logging.getLogger(__name__)
+
+
+def _has_real_method(obj: object, name: str) -> bool:
+    """Return True if ``obj`` defines ``name`` explicitly (not a dynamic Mock child)."""
+    if obj is None:
+        return False
+    if callable(getattr(type(obj), name, None)):
+        return True
+    inst_dict = getattr(obj, "__dict__", None)
+    if isinstance(inst_dict, dict) and name in inst_dict and callable(inst_dict[name]):
+        return True
+    mock_children = getattr(obj, "_mock_children", None)
+    return isinstance(mock_children, dict) and name in mock_children
 
 
 ACTIVE_STATUSES = {"queued", "running", "retryable", "received", "resolving", "awaiting_browser", "downloading", "imported", "transcribing"}
@@ -472,6 +488,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         self._announcement_sync_at = 0.0
         self._push_lock = threading.Lock()
         self._last_push_digest: str | None = None
+        self._last_push_fast_key: tuple | None = None
         self._cached_tasks_token: tuple[int, int, int] | None = None
         self._cached_tasks_view: tuple[list[dict], dict] | None = None
         self._cached_notification_token: tuple[int, int, int] | None = None
@@ -569,17 +586,36 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
     def reclaim_postprocess_memory(self) -> None:
         store = getattr(self, "_postprocess", None)
         conn = getattr(store, "_conn", None)
-        if conn is None:
-            return
-        lock = getattr(store, "_lock", None)
-        try:
-            if lock is not None:
-                with lock:
+        if conn is not None:
+            lock = getattr(store, "_lock", None)
+            try:
+                if lock is not None:
+                    with lock:
+                        conn.execute("PRAGMA shrink_memory")
+                else:
                     conn.execute("PRAGMA shrink_memory")
-            else:
-                conn.execute("PRAGMA shrink_memory")
-        except Exception:
-            pass
+            except Exception:
+                pass
+        with self._lock:
+            if hasattr(self, "_doc_preview_cache") and isinstance(self._doc_preview_cache, dict):
+                self._doc_preview_cache.clear()
+            self._cached_tasks_token = None
+            self._cached_tasks_view = None
+            self._cached_notification_token = None
+            self._cached_notification_rows = None
+            self._cached_all_tasks_token = None
+            self._cached_all_tasks_rows = None
+            self._cached_manifests_token = None
+            self._cached_manifests_map = None
+            if hasattr(self, "_postprocess_threads") and isinstance(self._postprocess_threads, list):
+                self._postprocess_threads = [t for t in self._postprocess_threads if t.is_alive()]
+
+    def reclaim_memory(self) -> None:
+        """Clear Bridge in-memory caches and reclaim postprocess/search memory."""
+        self.reclaim_postprocess_memory()
+        doc_index = getattr(self.controller, "__dict__", {}).get("_document_index")
+        if doc_index is not None and callable(getattr(doc_index, "clear", None)):
+            doc_index.clear()
 
     def _fallback_resource_status(self) -> dict:
         settings = self.controller.settings
@@ -631,8 +667,11 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         return self._fallback_resource_status()
 
     def get_bootstrap(self) -> dict:
+        worker_state = self._worker_state()
+        resources_state = self._resource_push_snapshot()
         with self._lock:
             self._last_push_digest = None
+            self._last_push_fast_key = None
             self._cached_tasks_token = None
             self._cached_tasks_view = None
             self._cached_all_tasks_token = None
@@ -644,8 +683,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 "settings": self._frontend_settings_view(),
                 "tasks": self._tasks(rows),
                 "summary": self._summary(rows),
-                "worker": self._worker_state(),
-                "resources": self._resource_push_snapshot(),
+                "worker": worker_state,
+                "resources": resources_state,
                 "version": APP_VERSION,
                 "release_channel": RELEASE_CHANNEL,
                 "window_chrome": self.get_window_chrome(),
@@ -1291,7 +1330,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
 
         thread = threading.Thread(target=_worker, name=f"foilpage-deint-{item_key[:8]}", daemon=True)
         with self._lock:
-            self._postprocess_threads.append(thread)
+            self._register_postprocess_thread(thread)
             thread.start()
         return {
             "ok": True,
@@ -1572,15 +1611,48 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             except (OSError, ValueError, MediaStoreError):
                 return {"ok": False, "error": "视频文件已移走或无法播放，请在任务中重新下载。"}
 
+    def _download_by_job_id(self, job_id: str):
+        downloads = self.controller.downloads
+        if _has_real_method(downloads, "get_by_job_id"):
+            return downloads.get_by_job_id(job_id)
+        conn = getattr(downloads, "_conn", None)
+        if isinstance(conn, sqlite3.Connection) and hasattr(downloads, "_from_row"):
+            lock = getattr(downloads, "_lock", None)
+            sql = "SELECT * FROM download_jobs WHERE job_id=? ORDER BY requested_at DESC, id DESC LIMIT 1"
+            if lock is not None:
+                with lock:
+                    row = conn.execute(sql, (job_id,)).fetchone()
+            else:
+                row = conn.execute(sql, (job_id,)).fetchone()
+            return downloads._from_row(row) if row else None
+        for item in downloads.list(limit=None):
+            if item.get("job_id") == job_id:
+                return item
+        return None
+
+    def _downloads_by_job_id(self, job_id: str) -> list[dict]:
+        downloads = self.controller.downloads
+        if _has_real_method(downloads, "get_by_job_id"):
+            row = downloads.get_by_job_id(job_id)
+            return [row] if row is not None else []
+        conn = getattr(downloads, "_conn", None)
+        if isinstance(conn, sqlite3.Connection) and hasattr(downloads, "_from_row"):
+            lock = getattr(downloads, "_lock", None)
+            sql = "SELECT * FROM download_jobs WHERE job_id=? ORDER BY requested_at DESC, id DESC"
+            if lock is not None:
+                with lock:
+                    rows = conn.execute(sql, (job_id,)).fetchall()
+            else:
+                rows = conn.execute(sql, (job_id,)).fetchall()
+            return [downloads._from_row(row) for row in rows]
+        return [item for item in downloads.list(limit=None) if item.get("job_id") == job_id]
+
     def _gallery_source_row(self, task_id: str):
         raw = str(task_id or "")
         if raw.startswith("dl:"):
             return self.controller.downloads.get(raw[3:])
         if raw.startswith("job:"):
-            job_id = raw[4:]
-            for item in self.controller.downloads.list(limit=500):
-                if item.get("job_id") == job_id:
-                    return item
+            return self._download_by_job_id(raw[4:])
         return None
 
     def get_task_cover(self, task_id: str) -> dict:
@@ -1949,15 +2021,17 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             return inbox.snapshot(context[-1], 'test' if RELEASE_CHANNEL == 'test' else 'stable', APP_VERSION) if inbox else {'ok': True, 'events': [], 'updates': []}
 
     def sync_product_notifications_in_background(self) -> None:
-        import time
         with self._lock:
-            context = self._notice_context()
-            if not context[0] or self._product_sync_busy or time.monotonic() - self._product_sync_at < 60:
+            now = time.monotonic()
+            if self._product_sync_busy or (self._product_sync_at > 0 and now - self._product_sync_at < 60):
                 return
-            self._product_sync_busy, self._product_sync_at = True, time.monotonic()
-            fetch_announcements = self._announcement_sync_at == 0 or time.monotonic() - self._announcement_sync_at >= 21600
+            context = self._notice_context()
+            if not context[0]:
+                return
+            self._product_sync_busy, self._product_sync_at = True, now
+            fetch_announcements = self._announcement_sync_at == 0 or now - self._announcement_sync_at >= 21600
             if fetch_announcements:
-                self._announcement_sync_at = time.monotonic()
+                self._announcement_sync_at = now
         def run():
             fresh = []
             try:
@@ -2156,9 +2230,6 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
 
     def download_and_launch_update(self, installer_url: str, expected_sha256: str = "") -> dict:
         """Download a verified official installer into TEMP, check SHA-256 if given, and launch it."""
-        import hashlib
-        import tempfile
-
         url = str(installer_url or "").strip()
         allowed_prefixes = (
             "https://github.com/Ansel-Poiesis/FoilPage/releases/download/",
@@ -2178,14 +2249,17 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             return {"ok": False, "error": "安装包文件名无效"}
         target_dir = Path(tempfile.gettempdir()) / "FoilPage-Update"
         target_dir.mkdir(parents=True, exist_ok=True)
-        part_path = target_dir / f"{filename}.part"
         final_path = target_dir / filename
+        part_path: Path | None = None
         digest = hashlib.sha256()
         total = 0
         max_bytes = 512 * 1024 * 1024
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "FoilPage-Desktop"})
-            with urllib.request.urlopen(req, timeout=45) as response, open(part_path, "wb") as handle:
+            with urllib.request.urlopen(req, timeout=45) as response, tempfile.NamedTemporaryFile(
+                mode="wb", dir=target_dir, prefix=f".{filename}-", suffix=".part", delete=False,
+            ) as handle:
+                part_path = Path(handle.name)
                 while True:
                     chunk = response.read(256 * 1024)
                     if not chunk:
@@ -2195,17 +2269,54 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                         raise ValueError("安装包体积超出预期上限")
                     digest.update(chunk)
                     handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
             actual = digest.hexdigest()
             if expected and actual != expected:
-                part_path.unlink(missing_ok=True)
                 return {"ok": False, "error": "安装包完整性校验失败（SHA-256 不匹配），已取消启动，请前往发行页手动下载"}
             os.replace(part_path, final_path)
+            part_path = None
             if os.name == "nt":
                 os.startfile(str(final_path))
             return {"ok": True, "path": str(final_path), "sha256": actual, "verified": bool(expected)}
         except Exception as exc:
-            part_path.unlink(missing_ok=True)
             return {"ok": False, "error": f"安装包下载或启动未完成（{str(exc)[:120]}），可点击发行页链接手动下载"}
+        finally:
+            if part_path is not None:
+                part_path.unlink(missing_ok=True)
+
+    def _get_jobs_by_ids(self, job_ids: list[str]) -> dict[str, dict]:
+        ids = [jid for jid in dict.fromkeys(job_ids) if isinstance(jid, str) and jid]
+        if not ids:
+            return {}
+        queue = getattr(self.controller, "queue", None)
+        if queue is None:
+            return {}
+        if _has_real_method(queue, "get_jobs_by_ids"):
+            return queue.get_jobs_by_ids(ids)
+        conn = getattr(queue, "_conn", None)
+        if isinstance(conn, sqlite3.Connection) and hasattr(queue, "_row_to_job"):
+            lock = getattr(queue, "_lock", None)
+            result: dict[str, dict] = {}
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                sql = f"SELECT * FROM jobs WHERE id IN ({marks})"
+                if lock is not None:
+                    with lock:
+                        rows = conn.execute(sql, batch).fetchall()
+                else:
+                    rows = conn.execute(sql, batch).fetchall()
+                for row in rows:
+                    job = queue._row_to_job(row)
+                    result[job["id"]] = job
+            return result
+        result = {}
+        for jid in ids:
+            job = queue.get_job(jid)
+            if job is not None:
+                result[jid] = job
+        return result
 
     def export_documents_zip(self, task_ids: list[str], dest_path: str, plain_text: bool = False) -> dict:
         """Export completed library documents into a single UTF-8 ZIP archive (.md or stripped .txt)."""
@@ -2220,16 +2331,29 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         with self._lock:
             if not ids:
                 ids = [str(d["task_id"]).removeprefix("job:") for d in self.get_documents()]
-            entries: list[tuple[str, str]] = []
-            used_names: set[str] = set()
+            manifests_map = self._all_manifests_map()
+            resolved_manifests: list[tuple[str, dict]] = []
+            missing_title_ids: list[str] = []
             for bare_id in ids:
-                manifest = self.controller.queue.get_manifest(bare_id)
+                if manifests_map is not None:
+                    raw_manifest = manifests_map.get(bare_id)
+                    manifest = raw_manifest if isinstance(raw_manifest, dict) else None
+                else:
+                    manifest = self._get_manifest_safe(bare_id) or None
                 if not manifest:
                     continue
-                job = self.controller.queue.get_job(bare_id)
+                resolved_manifests.append((bare_id, manifest))
+                if not manifest.get("source_title"):
+                    missing_title_ids.append(bare_id)
+            jobs_by_id = self._get_jobs_by_ids(missing_title_ids) if missing_title_ids else {}
+            plan: list[tuple[str, Path]] = []
+            used_names: set[str] = set()
+            ext = ".txt" if plain_text else ".md"
+            for bare_id, manifest in resolved_manifests:
+                job = jobs_by_id.get(bare_id)
                 title = str(manifest.get("source_title") or (job or {}).get("source_title") or bare_id).strip()
                 safe_base = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", title).strip(" .")[:80] or bare_id
-                sources = []
+                sources: list[tuple[str, Path]] = []
                 primary = manifest.get("final_path") or manifest.get("raw_path") or ""
                 if primary and Path(primary).is_file():
                     sources.append(("", Path(primary)))
@@ -2237,34 +2361,48 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 if distill_p and Path(distill_p).is_file():
                     sources.append(("_精简稿", Path(distill_p)))
                 for suffix, path_obj in sources:
-                    try:
-                        text = path_obj.read_text(encoding="utf-8")
-                    except OSError:
-                        continue
-                    if plain_text:
-                        text = _strip_markdown_plain(text)
-                    ext = ".txt" if plain_text else ".md"
                     candidate = f"{safe_base}{suffix}{ext}"
                     counter = 2
                     while candidate.lower() in used_names:
                         candidate = f"{safe_base}{suffix}_{counter}{ext}"
                         counter += 1
                     used_names.add(candidate.lower())
-                    entries.append((candidate, text))
-        if not entries:
+                    plan.append((candidate, path_obj))
+        if not plan:
             return {"ok": False, "error": "没有找到可导出的文稿文件"}
         target = Path(dest)
         target.parent.mkdir(parents=True, exist_ok=True)
-        part = target.with_suffix(target.suffix + ".part")
+        tmp_path: Path | None = None
+        written = 0
         try:
-            with zipfile.ZipFile(part, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for arcname, content in entries:
-                    zf.writestr(arcname, content.encode("utf-8"))
-            os.replace(part, target)
-            return {"ok": True, "path": str(target), "count": len(entries)}
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=target.parent, prefix=f".{target.stem}-", suffix=".zip.tmp", delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                with zipfile.ZipFile(handle, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for arcname, path_obj in plan:
+                        try:
+                            text = path_obj.read_text(encoding="utf-8")
+                        except OSError:
+                            continue
+                        if plain_text:
+                            text = _strip_markdown_plain(text)
+                        zf.writestr(arcname, text.encode("utf-8"))
+                        written += 1
+                if written == 0:
+                    raise ValueError("empty")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, target)
+            tmp_path = None
+            return {"ok": True, "path": str(target), "count": written}
+        except ValueError:
+            return {"ok": False, "error": "没有找到可导出的文稿文件"}
         except OSError as exc:
-            part.unlink(missing_ok=True)
             return {"ok": False, "error": f"无法写入导出压缩包：{exc}"}
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     # ------------------------------------------------------- 数据自检
     def data_reconcile(self) -> dict:
@@ -2312,7 +2450,15 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             return {"ok": False, "cancelled": True}
         return {"ok": True, "path": str(result[0])}
 
+    def _is_worker_running_unlocked(self) -> bool:
+        try:
+            worker = getattr(self, "worker", None)
+            return bool(worker is not None and worker.running)
+        except Exception:
+            return False
+
     def export_backup(self, dest_path: str) -> dict:
+        worker_running = bool(self._worker_state().get("running"))
         with self._lock:
             if self._translation.get("running"):
                 return {"ok": False, "error": "请先等待翻译结束，再导出备份"}
@@ -2320,13 +2466,14 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 return {"ok": False, "error": "请先等待提炼或改写结束，再导出备份"}
             if self._verify.get("running"):
                 return {"ok": False, "error": "请先等待转写核验结束，再导出备份"}
-            if self._worker_state()["running"]:
+            if worker_running or self._is_worker_running_unlocked():
                 return {"ok": False, "error": "请先在设置 → 模型停止 Worker，再导出备份"}
             if self._batch_agent.get("running"):
                 return {"ok": False, "error": "请先等待批量整理结束，再导出备份"}
             return _export_backup(self.controller, self.settings_store, dest_path)
 
     def import_backup(self, zip_path: str) -> dict:
+        worker_running = bool(self._worker_state().get("running"))
         with self._lock:
             if self._translation.get("running"):
                 return {"ok": False, "error": "请先等待翻译结束，再导入备份"}
@@ -2334,7 +2481,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 return {"ok": False, "error": "请先等待提炼或改写结束，再导入备份"}
             if self._verify.get("running"):
                 return {"ok": False, "error": "请先等待转写核验结束，再导入备份"}
-            if self._worker_state()["running"]:
+            if worker_running or self._is_worker_running_unlocked():
                 return {"ok": False, "error": "请先在设置 → 模型停止 Worker，再导入备份"}
             if self._batch_agent.get("running"):
                 return {"ok": False, "error": "请先等待批量整理结束，再导入备份"}
@@ -2371,10 +2518,20 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     self._distill_failures.clear()
                     self._verify_failures.clear()
                     self._cached_tasks_token = None
+                    self._cached_tasks_view = None
+                    self._cached_notification_token = None
+                    self._cached_notification_rows = None
                     self._cached_all_tasks_token = None
+                    self._cached_all_tasks_rows = None
                     self._cached_manifests_token = None
+                    self._cached_manifests_map = None
+                    self._last_push_digest = None
+                    self._last_push_fast_key = None
                     if hasattr(self, "_doc_preview_cache") and isinstance(self._doc_preview_cache, dict):
                         self._doc_preview_cache.clear()
+                    doc_index = getattr(self.controller, "__dict__", {}).get("_document_index")
+                    if doc_index is not None and callable(getattr(doc_index, "clear", None)):
+                        doc_index.clear()
                 elif result.get("recovery_required"):
                     self._postprocess.freeze()
                 return result
@@ -2389,8 +2546,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             )
 
     def get_worker(self) -> dict:
-        with self._lock:
-            return self._worker_state()
+        return self._worker_state()
 
     # -------------------------------------------------------------- tasks
     def _tasks(self, rows: list[dict] | None = None) -> list[dict]:
@@ -2643,8 +2799,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             # Missing local file: resolve the original page on demand. Do not
             # send a signed URL to the renderer or replay a retired download.
             with self._lock:
-                linked = [row for row in self.controller.downloads.list(limit=None)
-                          if row.get("job_id") and row["job_id"] == task_id[4:]]
+                linked = self._downloads_by_job_id(task_id[4:])
             for row in linked:
                 try:
                     page = _safe_failure_page_url(row.get("url"))
@@ -2832,6 +2987,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             enqueued: list[str] = []
             seen = set()
             media_ids = set()
+            ordered_media_ids: list[str] = []
             for path in paths:
                 if not isinstance(path, str) or not path or "\x00" in path:
                     errors.append("无效文件路径")
@@ -2849,12 +3005,14 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                             skipped += 1
                             continue
                         media_ids.add(item["id"])
+                        ordered_media_ids.append(item["id"])
                         imported += 1
-                        result = self.controller.enqueue_media([item["id"]])
-                        enqueued.extend(result.created)
-                        skipped += len(result.skipped)
                 except (OSError, ValueError, MediaStoreError):
                     errors.append(f"{Path(path).name[:160]}：文件不可用或格式不支持")
+            if ordered_media_ids:
+                result = self.controller.enqueue_media(ordered_media_ids)
+                enqueued.extend(result.created)
+                skipped += len(result.skipped)
             if enqueued:
                 self._notify_work_enqueued("transcription")
             return {"ok": bool(imported), "imported": imported, "enqueued": enqueued,
@@ -3018,8 +3176,39 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         return {"ok": True, "total": len(rows), "offset": offset, "has_more": offset + limit < len(rows),
                 "items": [{key: row[key] for key in keys} for row in rows[offset:offset + limit]]}
 
+    @classmethod
+    def _count_distill_versions(
+        cls,
+        manifest: dict,
+        *,
+        dir_cache: dict[str, bool] | None = None,
+    ) -> int:
+        from app.distill_service import MAX_DISTILL_VERSIONS
+
+        raw_list = manifest.get("distill_versions")
+        seen_runs: set[str] = set()
+        if isinstance(raw_list, list):
+            for entry in raw_list:
+                if not isinstance(entry, dict):
+                    continue
+                run_id = str(entry.get("run_id") or "").strip()
+                path_str = str(entry.get("path") or "").strip()
+                if not run_id or not path_str or run_id in seen_runs:
+                    continue
+                if cls._stat_regular_file(path_str, dir_cache=dir_cache) is None:
+                    continue
+                seen_runs.add(run_id)
+                if len(seen_runs) >= MAX_DISTILL_VERSIONS:
+                    break
+        if seen_runs:
+            return len(seen_runs)
+        if manifest.get("distill_status") == "done":
+            legacy_path = str(manifest.get("distill_path") or "").strip()
+            if legacy_path and cls._stat_regular_file(legacy_path, dir_cache=dir_cache) is not None:
+                return 1
+        return 0
+
     def get_documents(self, query: str = "", filter_name: str = "全部") -> list[dict]:
-        from app.distill_service import normalize_distill_versions
         from app.transcript_replay import timeline_path
         from app.ui.markdown_render import strip_markdown
 
@@ -3085,7 +3274,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 else:
                     manifest = self._get_manifest_safe(task_id)
                 source_path = task.get("source_path") or ""
-                distill_versions = normalize_distill_versions(manifest)
+                distill_count = self._count_distill_versions(manifest, dir_cache=dir_cache)
                 raw_score = manifest.get("verify_score")
                 verify_score = raw_score if isinstance(raw_score, int) and not isinstance(raw_score, bool) else 0
                 raw_issues = manifest.get("verify_issues")
@@ -3119,11 +3308,11 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "has_translation": self._translation_exists(manifest),
                     "translation_lang": str(manifest.get("translation_lang") or ""),
                     "translation_source_tab": str(manifest.get("translation_source_tab") or ""),
-                    "has_distill": self._distill_exists(manifest) or bool(distill_versions),
+                    "has_distill": self._distill_exists(manifest) or distill_count > 0,
                     "distill_mode": str(manifest.get("distill_mode") or ""),
                     "distill_target_chars": str(manifest.get("distill_target_chars") or ""),
                     "distill_profile": str(manifest.get("distill_profile") or ""),
-                    "distill_count": len(distill_versions),
+                    "distill_count": distill_count,
                     "verify_status": str(manifest.get("verify_status") or ""),
                     "verify_verdict": str(manifest.get("verify_verdict") or ""),
                     "verify_score": verify_score,
@@ -3267,18 +3456,73 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         raw = queue.get_manifest(str(task_id))
         return raw if isinstance(raw, dict) else {}
 
+    def _get_task_row(self, bare_id: object, *, is_download: bool = False) -> dict | None:
+        if not isinstance(bare_id, str) or not bare_id:
+            return None
+        if _has_real_method(self.controller, "get_task_row"):
+            row = self.controller.get_task_row(bare_id)
+            if row is not None or not is_download:
+                return row
+        if isinstance(self.controller, AppController):
+            if not is_download:
+                job = self.controller.queue.get_job(bare_id)
+                if job is not None:
+                    linked = self._download_by_job_id(bare_id)
+                    media_title = ""
+                    if not job.get("source_title") and not (linked and linked.get("title")):
+                        media = self._find_media_by_source(job["source_path"])
+                        if media and media.get("filename"):
+                            media_title = Path(media["filename"]).stem
+                    row = dict(job)
+                    row["display_title"] = (
+                        job.get("source_title")
+                        or (linked.get("title") if linked else "")
+                        or media_title
+                        or Path(job["source_path"]).stem
+                    )
+                    if linked:
+                        row["platform_hint"] = linked.get("platform_hint", "")
+                        if linked.get("downloaded_path") == job["source_path"]:
+                            row["downloaded_path"] = linked["downloaded_path"]
+                    row.update({
+                        "kind": "transcription",
+                        "task_id": job["id"],
+                        "source": "本地转写",
+                        "progress": float(job.get("progress", 0.0)),
+                        "result_category": job.get("result_category", "未分类"),
+                        "cover_path": linked.get("cover_path") if linked else None,
+                    })
+                    return row
+            dl = self.controller.downloads.get(bare_id)
+            if dl is not None:
+                row = dict(dl)
+                row.update({
+                    "kind": "download",
+                    "task_id": dl["id"],
+                    "source": "浏览器下载",
+                    "display_title": dl.get("title") or dl["url"],
+                    "result_category": "浏览器下载",
+                    "final_path": None,
+                    "raw_path": None,
+                })
+                return row
+            return None
+        return next(
+            (t for t in self.controller.task_rows(include_archived=True) if t.get("task_id") == bare_id),
+            None,
+        )
+
     def get_reader(self, task_id: str, tab: str = "final", full: bool = False, version_id: str = "") -> dict:
         with self._lock, self.controller.media_action_lock:
+            is_download = False
             if isinstance(task_id, str) and task_id.startswith("job:"):
                 bare_id = task_id[4:]
             elif isinstance(task_id, str) and task_id.startswith("dl:"):
                 bare_id = task_id[3:]
+                is_download = True
             else:
                 bare_id = task_id
-            task = next(
-                (t for t in self.controller.task_rows(include_archived=True) if t.get("task_id") == bare_id),
-                None,
-            )
+            task = self._get_task_row(bare_id, is_download=is_download)
             if task is None:
                 return {"ok": False, "error": "任务不存在"}
             if tab == "translation":
@@ -3354,18 +3598,35 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "size": path.stat().st_size if path.is_file() else 0,
                     "tab": tab,
                 }
-            try:
-                raw_bytes = path.read_bytes()
-                text = raw_bytes.decode("utf-8", errors="replace")
-            except (OSError, UnicodeError):
-                return {"ok": False, "error": "读取失败", "task_id": task_id}
-            if tab == "distill" and not distill_meta.get("distill_actual_chars"):
-                distill_meta["distill_actual_chars"] = count_effective_chars(text)
-            encoded = text.encode("utf-8")
             max_bytes = 20_000_000 if full else 2_000_000
-            truncated = len(encoded) > max_bytes
-            visible_text = encoded[:max_bytes].decode("utf-8", errors="ignore") if truncated else text
-            editable_limit = len(encoded) <= 2_000_000
+            try:
+                file_size = path.stat().st_size
+                with path.open("rb") as handle:
+                    raw_chunk = handle.read(max_bytes + 1)
+            except OSError:
+                return {"ok": False, "error": "读取失败", "task_id": task_id}
+            truncated = len(raw_chunk) > max_bytes
+            if truncated:
+                head = raw_chunk[:max_bytes]
+                cut = len(head)
+                while cut > 0 and len(head) - cut < 3 and (head[cut - 1] & 0xC0) == 0x80:
+                    cut -= 1
+                if cut > 0 and head[cut - 1] >= 0xC0:
+                    lead = head[cut - 1]
+                    expected = (
+                        2 if (lead & 0xE0) == 0xC0
+                        else 3 if (lead & 0xF0) == 0xE0
+                        else 4 if (lead & 0xF8) == 0xF0
+                        else 1
+                    )
+                    if len(head) - (cut - 1) < expected:
+                        head = head[:cut - 1]
+                visible_text = head.decode("utf-8", errors="replace")
+            else:
+                visible_text = raw_chunk.decode("utf-8", errors="replace")
+            if tab == "distill" and not distill_meta.get("distill_actual_chars"):
+                distill_meta["distill_actual_chars"] = count_effective_chars(visible_text)
+            editable_limit = (not truncated) and len(raw_chunk) <= 2_000_000
             rev_tab = f"distill:{version_id}" if (tab == "distill" and version_id) else tab
             raw_vscore = manifest.get("verify_score")
             verify_score = raw_vscore if isinstance(raw_vscore, int) and not isinstance(raw_vscore, bool) else 0
@@ -3384,12 +3645,12 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 "has_subtitle_timeline": timeline is not None,
                 "replay": replay_info(task, manifest, visible_text if tab == "raw" and not truncated else None,
                                       replay_timeline) if tab == "raw" or verify_issues else None,
-                "has_doubt_section": _has_doubt_section(text) if tab == "final" else False,
-                "size": path.stat().st_size,
+                "has_doubt_section": _has_doubt_section(visible_text) if tab == "final" else False,
+                "size": file_size,
                 "tab": tab,
                 "truncated": truncated,
                 "full_loaded": bool(full and not truncated),
-                "revision": document_revision(str(bare_id), rev_tab, raw_bytes) if editable_limit else None,
+                "revision": document_revision(str(bare_id), rev_tab, raw_chunk) if editable_limit else None,
                 "verify_status": str(manifest.get("verify_status") or ""),
                 "verify_verdict": str(manifest.get("verify_verdict") or ""),
                 "verify_score": verify_score,
@@ -3467,6 +3728,41 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "title": job.get("source_title") or Path(job["source_path"]).stem,
                     "revision": None, "readonly": True, "replay": info}
 
+    def _find_media_by_source(self, source: str) -> dict | None:
+        media_store = self.controller.media
+        raw_norm = os.path.normcase(source)
+        if _has_real_method(media_store, "get_by_source_path"):
+            found = media_store.get_by_source_path(source)
+            if found is not None and os.path.normcase(found["source_path"]) == raw_norm:
+                return found
+        if _has_real_method(media_store, "get_by_canonical_path"):
+            found = media_store.get_by_canonical_path(source)
+            if found is not None and os.path.normcase(found["source_path"]) == raw_norm:
+                return found
+        conn = getattr(media_store, "_conn", None)
+        if isinstance(conn, sqlite3.Connection) and hasattr(media_store, "_row_to_item"):
+            candidates = [raw_norm]
+            try:
+                resolved_norm = os.path.normcase(str(Path(source).expanduser().resolve()))
+                if resolved_norm not in candidates:
+                    candidates.append(resolved_norm)
+            except OSError:
+                pass
+            lock = getattr(media_store, "_lock", None)
+            for candidate in candidates:
+                if lock is not None:
+                    with lock:
+                        row = conn.execute("SELECT * FROM media WHERE canonical_path=?", (candidate,)).fetchone()
+                else:
+                    row = conn.execute("SELECT * FROM media WHERE canonical_path=?", (candidate,)).fetchone()
+                if row is not None and os.path.normcase(row["source_path"]) == raw_norm:
+                    return media_store._row_to_item(row)
+        return next(
+            (row for row in media_store.list_media(query=source)
+             if os.path.normcase(row["source_path"]) == raw_norm),
+            None,
+        )
+
     def get_transcript_clip(self, task_id: str, start: float, end: float) -> dict:
         """Desktop-only clip from a registered source belonging to the given job."""
         import subprocess
@@ -3483,8 +3779,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 source = str((job or {}).get("source_path") or "")
                 if not source or not (job.get("raw_path") or job.get("final_path")):
                     return {"ok": False, "code": "missing_source"}
-                media = next((row for row in self.controller.media.list_media(query=source)
-                              if os.path.normcase(row["source_path"]) == os.path.normcase(source)), None)
+                media = self._find_media_by_source(source)
                 manifest = self._get_manifest_safe(task_id[4:])
                 if not media and (manifest.get("job_id") != job["id"]
                                   or Path(manifest.get("source_path") or "") != Path(source)):
@@ -3511,20 +3806,15 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         if fmt not in ("srt", "vtt"):
             return {"ok": False, "code": "bad_format", "error": "只支持 SRT 或 VTT"}
         with self._lock:
+            is_download = False
             if isinstance(task_id, str) and task_id.startswith("job:"):
                 bare_id = task_id[4:]
             elif isinstance(task_id, str) and task_id.startswith("dl:"):
                 bare_id = task_id[3:]
+                is_download = True
             else:
                 bare_id = task_id
-            task = next(
-                (
-                    t
-                    for t in self.controller.task_rows(include_archived=True)
-                    if t.get("task_id") == bare_id
-                ),
-                None,
-            )
+            task = self._get_task_row(bare_id, is_download=is_download)
             if task is None:
                 return {"ok": False, "code": "no_task", "error": "任务不存在"}
             raw_value = task.get("raw_path") or ""
@@ -3554,8 +3844,22 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 if dest.suffix.lower() not in (".srt", ".vtt"):
                     dest = dest.with_suffix("." + ext)
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                # BOM 提升 Windows 播放器/剪辑软件对中文 SRT 的兼容性。
-                dest.write_text(content, encoding="utf-8-sig")
+                # BOM 提升 Windows 播放器/剪辑软件对中文 SRT 的兼容性；原子落盘防中断损坏。
+                tmp_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", encoding="utf-8-sig", dir=dest.parent,
+                        prefix=f".{dest.stem}-", suffix=".tmp", delete=False,
+                    ) as handle:
+                        tmp_path = Path(handle.name)
+                        handle.write(content)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp_path, dest)
+                    tmp_path = None
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 return {
                     "ok": False,
@@ -4219,8 +4523,16 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 preview_server=self._media_preview,
             )
             self._cached_tasks_token = None
+            self._cached_tasks_view = None
+            self._cached_notification_token = None
+            self._cached_notification_rows = None
             self._cached_all_tasks_token = None
+            self._cached_all_tasks_rows = None
             self._cached_manifests_token = None
+            self._cached_manifests_map = None
+            self._last_push_fast_key = None
+            self._last_push_digest = None
+            self._invalidate_preview_cache()
             return result
 
     def get_auto_cleanup_preview(self) -> dict:
@@ -4247,8 +4559,16 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         )
         with self._lock:
             self._cached_tasks_token = None
+            self._cached_tasks_view = None
+            self._cached_notification_token = None
+            self._cached_notification_rows = None
             self._cached_all_tasks_token = None
+            self._cached_all_tasks_rows = None
             self._cached_manifests_token = None
+            self._cached_manifests_map = None
+            self._last_push_fast_key = None
+            self._last_push_digest = None
+            self._invalidate_preview_cache()
         return result
 
     def set_native_theme(self, theme: str) -> dict:
@@ -4315,9 +4635,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
 
     # ------------------------------------------------------- resource curb
     def _service_resource_status(self) -> dict:
+        guard = getattr(self, "_resource_guard", None)
+        guard_status = guard.status() if guard is not None else None
         with self._lock:
-            guard = getattr(self, "_resource_guard", None)
-            status = guard.status() if guard is not None else self._fallback_resource_status()
+            status = guard_status if guard_status is not None else self._fallback_resource_status()
             api = self._local_api()
             if not self.controller.settings.get("local_api_enabled", True):
                 # A saved switch does not close an existing listener.
@@ -4751,6 +5072,61 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         with self._push_lock:
             self._push_state(notifications)
 
+    @staticmethod
+    def _hashable_value(value: object) -> object:
+        if isinstance(value, (str, int, float, bool, type(None))):
+            return value
+        if isinstance(value, (list, tuple)):
+            return tuple(Bridge._hashable_value(item) for item in value)
+        if isinstance(value, dict):
+            return tuple(sorted((str(k), Bridge._hashable_value(v)) for k, v in value.items()))
+        return repr(value)
+
+    def _product_notifications_stamp(self) -> tuple[bool, object]:
+        """Return (cacheable, cheap_stamp) for product notifications without JSON parsing."""
+        if "get_product_notifications" in self.__dict__:
+            return False, None
+        inbox = getattr(self.controller, "product_events", None)
+        if inbox is None:
+            return True, None
+        path_val = getattr(inbox, "path", None)
+        if not isinstance(path_val, (str, Path)):
+            return False, None
+        try:
+            st = Path(path_val).stat()
+            return True, (st.st_size, st.st_mtime_ns, st.st_ino, int(time.monotonic() // 60))
+        except OSError:
+            return True, None
+
+    def _push_fast_key(
+        self,
+        token: tuple[int, int, int] | None,
+        worker_state: dict,
+        resources_state: dict,
+        chrome_state: dict,
+        launch_state: dict,
+    ) -> tuple | None:
+        if token is None or "_frontend_settings_view" in self.__dict__:
+            return None
+        notice_ok, notice_stamp = self._product_notifications_stamp()
+        if not notice_ok:
+            return None
+        settings = self.controller.settings
+        has_account = bool(settings.get("account_login_token"))
+        return (
+            token,
+            self._hashable_value(worker_state),
+            self._hashable_value(resources_state),
+            self._hashable_value(chrome_state),
+            self._hashable_value(launch_state),
+            self._hashable_value(settings),
+            getattr(self, "_account_revision", 0),
+            int(time.time() // 60) if has_account else 0,
+            notice_stamp,
+            bool(getattr(self.controller, "_backup_restore_blocked", False)),
+            str(getattr(self.settings_store, "base_dir", "")),
+        )
+
     def _push_state(self, notifications: list[dict] | None) -> None:
         # Keep undelivered events until WebView has accepted a push, including
         # events posted while the window is still starting.
@@ -4761,8 +5137,24 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         if window is None:
             return
         try:
+            # Read resource_guard snapshots BEFORE acquiring self._lock so
+            # Bridge._lock never nests ResourceGuard._lock.
+            worker_state = self._worker_state()
+            resources_state = self._resource_push_snapshot()
             with self._lock:
+                pending_notifications = list(getattr(self, "_pending_notifications", ()))
                 token = self._db_change_token()
+                chrome_state = self.get_window_chrome()
+                launch_state = dict(self._launch_context())
+                fast_key = self._push_fast_key(
+                    token, worker_state, resources_state, chrome_state, launch_state,
+                )
+                if (
+                    not pending_notifications
+                    and fast_key is not None
+                    and fast_key == getattr(self, "_last_push_fast_key", None)
+                ):
+                    return
                 if (
                     token is not None
                     and token == self._cached_tasks_token
@@ -4776,31 +5168,33 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     if token is not None:
                         self._cached_tasks_token = token
                         self._cached_tasks_view = (tasks_out, summary_out)
+                settings_view = self._frontend_settings_view()
                 state_payload = {
                     "tasks": tasks_out,
                     "summary": summary_out,
-                    "worker": self._worker_state(),
-                    "resources": self._resource_push_snapshot(),
+                    "worker": worker_state,
+                    "resources": resources_state,
                     "product_notifications": self.get_product_notifications(),
-                    "window_chrome": self.get_window_chrome(),
-                    "launch_context": dict(self._launch_context()),
-                    "account_access": self._frontend_settings_view()["account_access"],
-                    "agent_settings_revision": self._settings_revision(),
+                    "window_chrome": chrome_state,
+                    "launch_context": launch_state,
+                    "account_access": settings_view["account_access"],
+                    "agent_settings_revision": settings_view["agent_settings_revision"],
                 }
                 digest = hashlib.sha256(
                     json.dumps(state_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 ).hexdigest()
-                pending_notifications = list(getattr(self, "_pending_notifications", ()))
                 if not pending_notifications and digest == getattr(self, "_last_push_digest", None):
+                    self._last_push_fast_key = fast_key
                     return
                 payload = {
                     **state_payload,
                     "notifications": pending_notifications,
-                    "ts": int(__import__("time").time() * 1000),
+                    "ts": int(time.time() * 1000),
                 }
                 js = "window.__onState(" + json.dumps(payload, ensure_ascii=False) + ");"
                 # Bootstrap may invalidate the digest while WebView delivers this push.
                 self._last_push_digest = digest
+                self._last_push_fast_key = fast_key
             window.evaluate_js(js)
             if pending_notifications:
                 delivered = {id(event) for event in pending_notifications}
@@ -4812,3 +5206,4 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             # Window may be tearing down; ignore transient pushes and force fresh push next time.
             with self._lock:
                 self._last_push_digest = None
+                self._last_push_fast_key = None

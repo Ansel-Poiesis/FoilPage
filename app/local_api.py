@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 import logging
+import os
 import re
 import select
 import secrets
@@ -107,7 +108,7 @@ def _bundled_extension_latest() -> str:
     return version
 
 
-_EXTENSION_REVISION_CACHE: dict[str, object] = {"revision": "", "signature": None, "at": 0.0}
+_EXTENSION_REVISION_CACHE: dict[str, object] = {"root": None, "revision": "", "signature": None, "at": 0.0}
 
 
 def _extension_dir() -> Path:
@@ -117,27 +118,42 @@ def _extension_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "browser-extension"
 
 
+def _scan_extension_signature(root: Path) -> tuple[tuple[str, int, int], ...] | None:
+    """Walk the extension tree with os.scandir (reusing Win32 FindNextFile stat)."""
+    entries: list[tuple[str, int, int]] = []
+    stack: list[tuple[Path, str]] = [(root, "")]
+    try:
+        while stack:
+            current, prefix = stack.pop()
+            with os.scandir(current) as it:
+                for item in it:
+                    rel = f"{prefix}/{item.name}" if prefix else item.name
+                    if item.is_dir(follow_symlinks=False):
+                        stack.append((Path(item.path), rel))
+                    elif item.is_file(follow_symlinks=False):
+                        st = item.stat(follow_symlinks=False)
+                        entries.append((rel, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+    if not entries:
+        return None
+    entries.sort()
+    return tuple(entries)
+
+
 def _bundled_extension_revision() -> str:
-    """安装目录扩展内容指纹（30s+目录签名缓存）：同版本号热修（先生
-    2026-11-18）不升版本号也能驱动扩展自重载——指纹=相对路径与文件内容
-    的 SHA256 前 16 位；目录不可读时返回空串，扩展按无指纹处理。"""
+    """安装目录扩展内容指纹（os.scandir 零额外 stat 签名缓存）：同版本号热修
+    （先生 2026-11-18）不升版本号也能立即驱动扩展自重载；目录签名未变时永久
+    复用上次内容摘要，零磁盘读取、零双层 SHA-256；目录不可读时返回空串。"""
     now = time.time()
     root = _extension_dir()
-    try:
-        signature = tuple(
-            (item.relative_to(root).as_posix(), item.stat().st_mtime_ns, item.stat().st_size)
-            for item in sorted(root.rglob("*")) if item.is_file()
-        )
-    except OSError:
-        signature = None
-    if signature == ():
-        # 目录缺失或为空（rglob 对不存在目录返回空迭代而非报错）：按无指纹处理。
-        signature = None
+    signature = _scan_extension_signature(root)
     if (
-        signature is not None
+        _EXTENSION_REVISION_CACHE.get("root") == root
+        and signature is not None
         and _EXTENSION_REVISION_CACHE["signature"] == signature
-        and now - float(_EXTENSION_REVISION_CACHE["at"]) < 30
     ):
+        _EXTENSION_REVISION_CACHE["at"] = now
         return str(_EXTENSION_REVISION_CACHE["revision"])
     revision = ""
     if signature is not None:
@@ -149,6 +165,7 @@ def _bundled_extension_revision() -> str:
             except OSError:
                 digest.update(b"unreadable")
         revision = digest.hexdigest()[:16]
+    _EXTENSION_REVISION_CACHE["root"] = root
     _EXTENSION_REVISION_CACHE["signature"] = signature
     _EXTENSION_REVISION_CACHE["revision"] = revision
     _EXTENSION_REVISION_CACHE["at"] = now
@@ -530,7 +547,7 @@ class _LoopbackHttpServer(ThreadingHTTPServer):
         self.probe_status = "checking"
         super().__init__(*args, **kwargs)
 
-    def serve_forever(self, poll_interval: float = 0.25) -> None:
+    def serve_forever(self, poll_interval: float = 1.0) -> None:
         # BaseServer.shutdown() waits for the accept loop. An unresponsive
         # loop must never block desktop exit or its own replacement.
         self.timeout = poll_interval
@@ -1946,11 +1963,35 @@ class LocalApiServer:
                     owner._remove_extension_client(client)
 
             def _body(self) -> dict[str, Any]:
-                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_all("Transfer-Encoding") is not None:
+                    self.close_connection = True
+                    raise ValueError("不支持分块传输请求体")
+                lengths = self.headers.get_all("Content-Length") or []
+                if len(lengths) > 1:
+                    self.close_connection = True
+                    raise ValueError("请求体长度头无效")
+                raw_length = lengths[0] if lengths else "0"
+                length = int(raw_length)
                 if length < 0 or length > MAX_BODY_BYTES:
                     raise ValueError("请求体过大")
                 self._body_read = True
-                raw = self.rfile.read(length)
+                if length == 0:
+                    return {}
+                previous_timeout = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(5.0)
+                    raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        self.close_connection = True
+                        raise ValueError("请求体不完整")
+                except (OSError, TimeoutError) as exc:
+                    self.close_connection = True
+                    raise ValueError("读取请求体超时或中断") from exc
+                finally:
+                    try:
+                        self.connection.settimeout(previous_timeout)
+                    except OSError:
+                        pass
                 data = json.loads(raw.decode("utf-8") or "{}")
                 if not isinstance(data, dict):
                     raise ValueError("请求体必须是 JSON object")

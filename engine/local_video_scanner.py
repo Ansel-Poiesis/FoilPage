@@ -14,6 +14,7 @@ from .media_store import VIDEO_EXTS
 
 ScanProgress = Callable[[int, int, str], None]
 _scandir = os.scandir
+_VIDEO_EXT_SUFFIXES = tuple(sorted(VIDEO_EXTS))
 
 SKIPPED_DIRECTORY_NAMES = frozenset({
     "$recycle.bin",
@@ -109,7 +110,7 @@ def scan_local_videos(
                         stack.append(entry.path)
                     continue
                 if (
-                    entry.name.casefold().endswith(tuple(VIDEO_EXTS))
+                    entry.name.casefold().endswith(_VIDEO_EXT_SUFFIXES)
                     and entry.is_file(follow_symlinks=False)
                 ):
                     path = os.path.abspath(entry.path)

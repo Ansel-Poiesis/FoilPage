@@ -19,6 +19,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -40,16 +41,72 @@ from engine.contracts import EngineError, Manifest, TranscriptionResult
 from engine import validate
 
 
+_model_cache_lock = threading.RLock()
+_loaded_models: list[object] = []
+
+
+def _unload_model_instance(model_obj: object) -> None:
+    """Best-effort unload of CTranslate2 / faster-whisper weights from VRAM/RAM."""
+    for target in (model_obj, getattr(model_obj, "model", None)):
+        if target is None:
+            continue
+        unload = getattr(target, "unload_model", None)
+        if callable(unload):
+            try:
+                unload(to_cpu=False)
+                return
+            except TypeError:
+                try:
+                    unload()
+                    return
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+
 @functools.lru_cache(maxsize=1)
+def _load_model_cached_inner(model: str, device: str, model_dir: str):
+    loaded = asr.load_whisper_model(model, device, model_dir or None)
+    if isinstance(loaded, tuple) and loaded:
+        _loaded_models.append(loaded[0])
+    else:
+        _loaded_models.append(loaded)
+    return loaded
+
+
 def _load_model_cached(model: str, device: str, model_dir: str):
     """Keep only the single active Whisper model in memory inside a worker."""
-    return asr.load_whisper_model(model, device, model_dir or None)
+    with _model_cache_lock:
+        before_misses = _load_model_cached_inner.cache_info().misses
+        loaded = _load_model_cached_inner(model, device, model_dir)
+        if _load_model_cached_inner.cache_info().misses > before_misses and len(_loaded_models) > 1:
+            stale = _loaded_models[:-1]
+            del _loaded_models[:-1]
+            for old_model in stale:
+                _unload_model_instance(old_model)
+        return loaded
+
+
+_load_model_cached.cache_info = _load_model_cached_inner.cache_info  # type: ignore[attr-defined]
+_load_model_cached.cache_clear = _load_model_cached_inner.cache_clear  # type: ignore[attr-defined]
+
+
+def has_loaded_model() -> bool:
+    """Return True if a Whisper model is currently retained in the process cache."""
+    with _model_cache_lock:
+        return _load_model_cached_inner.cache_info().currsize > 0 or bool(_loaded_models)
 
 
 def clear_model_cache() -> None:
-    """Release cached model references and reclaim memory."""
-    _load_model_cached.cache_clear()
-    gc.collect()
+    """Release cached model references, unload CTranslate2 weights, and reclaim memory."""
+    with _model_cache_lock:
+        models = list(_loaded_models)
+        _loaded_models.clear()
+        for model_obj in models:
+            _unload_model_instance(model_obj)
+        _load_model_cached_inner.cache_clear()
+        gc.collect()
 
 
 def _transcribe_with_device_fallback(
@@ -143,6 +200,7 @@ def run(
     initial_prompt: str = "",
     hotwords: str = "",
     use_batched: bool = False,
+    pre_commit_check: Callable[[], None] | None = None,
 ) -> Manifest:
     if device not in ("cpu", "cuda"):
         raise ValueError("device 必须是 cpu 或 cuda")
@@ -182,7 +240,7 @@ def run(
         else:
             temp_dir = tempfile.mkdtemp(prefix="v2a_")
             wav = os.path.join(temp_dir, f"{in_p.stem}.wav")
-            audio.extract_audio(str(in_p), wav)
+            audio.extract_audio(str(in_p), wav, cancel_check=cancel_check)
         report(0.12)
 
         # ---- 转写 ----
@@ -246,18 +304,21 @@ def run(
         # Write a complete job directory before making it visible.
         staging_dir = tempfile.mkdtemp(prefix=f".{job_id}-", dir=str(out_p))
         staging = Path(staging_dir)
-        (staging / raw_path.name).write_text(simplified, encoding="utf-8")
-        (staging / final_path.name).write_text(simplified, encoding="utf-8")
+        _write_text_durable(staging / raw_path.name, simplified)
+        _write_text_durable(staging / final_path.name, simplified)
         if segments:
-            (staging / segments_path.name).write_text(
+            _write_text_durable(
+                staging / segments_path.name,
                 json.dumps(segments, ensure_ascii=False, indent=2),
-                encoding="utf-8",
             )
-        (staging / f"{stem}_manifest.json").write_text(
-            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        _write_text_durable(
+            staging / f"{stem}_manifest.json",
+            json.dumps(manifest, ensure_ascii=False, indent=2),
         )
         report(0.98)
         check_cancelled()
+        if pre_commit_check is not None:
+            pre_commit_check()
         _commit_output_dir(staging, job_out)
         staging_dir = None
         report(1.0)
@@ -270,8 +331,37 @@ def run(
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+def _write_text_durable(path: Path, content: str) -> None:
+    """Write UTF-8 text and flush/fsync before atomic directory commit."""
+    with path.open("w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+
+
+def _fsync_directory(path: Path) -> None:
+    """Best-effort directory fsync on platforms supporting directory descriptors."""
+    if os.name == "nt":
+        return
+    flags = getattr(os, "O_DIRECTORY", 0) | os.O_RDONLY
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _commit_output_dir(staging: Path, destination: Path) -> None:
     """Atomically replace one job's output directory, restoring on failure."""
+    _fsync_directory(staging)
     backup: Path | None = None
     if destination.exists():
         backup = destination.parent / f".{destination.name}-old-{uuid.uuid4().hex}"
@@ -282,6 +372,7 @@ def _commit_output_dir(staging: Path, destination: Path) -> None:
         if backup is not None and backup.exists() and not destination.exists():
             os.replace(backup, destination)
         raise
+    _fsync_directory(destination.parent)
     if backup is not None:
         shutil.rmtree(backup, ignore_errors=True)
 

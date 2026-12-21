@@ -11,12 +11,12 @@ import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, ContextManager, Iterator, Optional
+from typing import Callable, ContextManager, Iterable, Iterator, Optional
 
 from . import validate
 from .contracts import Job, Manifest
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -41,12 +41,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     heartbeat_at     TEXT,
     attempts         INTEGER NOT NULL DEFAULT 0,
     max_attempts     INTEGER NOT NULL DEFAULT 3,
-    cancel_requested INTEGER NOT NULL DEFAULT 0
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    epoch            INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created
     ON jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_created_id
     ON jobs(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_source_status
+    ON jobs(source_path, status);
+CREATE INDEX IF NOT EXISTS idx_jobs_active_status
+    ON jobs(status, created_at) WHERE status IN ('queued', 'running', 'retryable');
 
 CREATE TABLE IF NOT EXISTS manifests (
     job_id         TEXT PRIMARY KEY,
@@ -83,6 +88,8 @@ _MIGRATION_COLUMNS = {
     "body_enabled_override": "INTEGER",
     # 2026-11-02：重新转写可按单任务覆盖整理力度（None=沿用全局设置）。
     "agent_level_override": "TEXT",
+    # BE-09：单调租约代次，防止假死旧 Worker 覆盖新接管任务的状态与产物。
+    "epoch": "INTEGER NOT NULL DEFAULT 0",
 }
 
 
@@ -266,6 +273,15 @@ class CancellationRequestedError(QueueStateError):
     pass
 
 
+class LeaseLostError(QueueStoreError):
+    pass
+
+
+def _is_memory_db(db_path: str) -> bool:
+    raw = str(db_path or "").strip()
+    return raw in ("", ":memory:") or ":memory:" in raw or "mode=memory" in raw
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -303,6 +319,9 @@ class QueueStore:
             # application cannot safely migrate it back to its own version.
             self._supported_schema_version()
             self._conn.execute("PRAGMA foreign_keys=ON")
+            fk_row = self._conn.execute("PRAGMA foreign_keys").fetchone()
+            if fk_row is None or int(fk_row[0]) != 1:
+                raise QueueStoreError("SQLite 外键约束未启用")
             self._enable_wal(max(0, int(busy_timeout_ms)))
             # Complete databases are common to desktop/worker/Agent connections.
             # Opening one must not contend with real queue writers just to stamp
@@ -326,7 +345,11 @@ class QueueStore:
                 remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
                 self._conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
                 try:
-                    self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    row = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if not _is_memory_db(self.db_path):
+                        mode = str(row[0]).lower() if row is not None else ""
+                        if mode != "wal":
+                            raise QueueStoreError(f"SQLite WAL 模式未生效: {mode!r}")
                     return
                 except sqlite3.OperationalError as exc:
                     code = getattr(exc, "sqlite_errorcode", None)
@@ -395,12 +418,19 @@ class QueueStore:
                 return False
             indexes = {row["name"]: row for row in self._conn.execute("PRAGMA index_list(jobs)")}
             expected_indexes = (
-                ("idx_jobs_status_created", [("status", 0, "BINARY", True), ("created_at", 0, "BINARY", True)]),
-                ("idx_jobs_created_id", [("created_at", 0, "BINARY", True), ("id", 0, "BINARY", True)]),
+                ("idx_jobs_status_created", 0, [("status", 0, "BINARY", True), ("created_at", 0, "BINARY", True)]),
+                ("idx_jobs_created_id", 0, [("created_at", 0, "BINARY", True), ("id", 0, "BINARY", True)]),
+                ("idx_jobs_source_status", 0, [("source_path", 0, "BINARY", True), ("status", 0, "BINARY", True)]),
+                ("idx_jobs_active_status", 1, [("status", 0, "BINARY", True), ("created_at", 0, "BINARY", True)]),
             )
-            for index_name, expected_columns in expected_indexes:
+            for index_name, expected_partial, expected_columns in expected_indexes:
                 index = indexes.get(index_name)
-                if index is None or index["unique"] != 0 or index["partial"] != 0 or index["origin"] != "c":
+                if (
+                    index is None
+                    or index["unique"] != 0
+                    or index["partial"] != expected_partial
+                    or index["origin"] != "c"
+                ):
                     return False
                 index_columns = [(row["name"], row["desc"], row["coll"], row["cid"] >= 0)
                                  for row in self._conn.execute(f"PRAGMA index_xinfo({index_name})")
@@ -480,12 +510,47 @@ class QueueStore:
         error: Optional[dict] = None,
         *,
         worker_id: Optional[str] = None,
+        epoch: int | None = None,
     ) -> Job:
         if status not in validate._JOB_STATUSES:
             raise validate.ContractValidationError(f"Job.status 非法: {status!r}")
         with self._write_transaction():
             row = self._require_job_row(job_id)
             current = row["status"]
+            if epoch is not None:
+                expected_epoch = int(epoch)
+                if (
+                    current != "running"
+                    or row["epoch"] != expected_epoch
+                    or (worker_id is not None and row["worker_id"] != worker_id)
+                ):
+                    raise LeaseLostError(f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}")
+                if status not in _UPDATE_TRANSITIONS[current]:
+                    raise QueueStateError(f"非法状态转换: {current} -> {status}")
+                where = "WHERE id=:id AND status='running' AND epoch=:epoch"
+                params = {
+                    "id": job_id,
+                    "status": status,
+                    "error": _error_json(error),
+                    "updated_at": _now(),
+                    "epoch": expected_epoch,
+                }
+                if worker_id is not None:
+                    where += " AND worker_id=:worker_id"
+                    params["worker_id"] = worker_id
+                cursor = self._conn.execute(
+                    f"""
+                    UPDATE jobs
+                       SET status=:status, error=:error, updated_at=:updated_at,
+                           worker_id=NULL, claimed_at=NULL, heartbeat_at=NULL,
+                           cancel_requested=0
+                     {where}
+                    """,
+                    params,
+                )
+                if cursor.rowcount == 0:
+                    raise LeaseLostError(f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}")
+                return self._row_to_job(self._require_job_row(job_id))
             if status not in _UPDATE_TRANSITIONS[current]:
                 raise QueueStateError(f"非法状态转换: {current} -> {status}")
             self._assert_owner(row, worker_id)
@@ -511,15 +576,27 @@ class QueueStore:
         manifest: Manifest,
         *,
         worker_id: Optional[str] = None,
+        epoch: int | None = None,
     ) -> None:
         validate.validate_manifest(manifest)
         with self._write_transaction():
             row = self._require_job_row(manifest["job_id"])
-            if row["status"] != "running":
-                raise QueueStateError(
-                    f"manifest 只能完成 running 作业，当前为 {row['status']}"
-                )
-            self._assert_owner(row, worker_id)
+            if epoch is not None:
+                expected_epoch = int(epoch)
+                if (
+                    row["status"] != "running"
+                    or row["epoch"] != expected_epoch
+                    or (worker_id is not None and row["worker_id"] != worker_id)
+                ):
+                    raise LeaseLostError(
+                        f"Worker 租约代次已失效: job_id={manifest['job_id']}, epoch={expected_epoch}"
+                    )
+            else:
+                if row["status"] != "running":
+                    raise QueueStateError(
+                        f"manifest 只能完成 running 作业，当前为 {row['status']}"
+                    )
+                self._assert_owner(row, worker_id)
             if row["cancel_requested"]:
                 raise CancellationRequestedError("作业已请求取消，拒绝保存 manifest")
             if not _source_paths_equivalent(manifest["source_path"], row["source_path"]):
@@ -565,24 +642,36 @@ class QueueStore:
                 """,
                 self._manifest_row(manifest_to_save),
             )
+            update_params = {
+                "job_id": manifest["job_id"],
+                "raw_path": manifest["raw_path"],
+                "final_path": manifest["final_path"],
+                "content_mode": manifest["content_mode"],
+                "updated_at": _now(),
+                "tags": completed_tags,
+            }
+            where_clause = "WHERE id=:job_id AND status='running'"
+            if epoch is not None:
+                where_clause += " AND epoch=:epoch"
+                update_params["epoch"] = int(epoch)
+                if worker_id is not None:
+                    where_clause += " AND worker_id=:worker_id"
+                    update_params["worker_id"] = worker_id
             cursor = self._conn.execute(
-                """
+                f"""
                 UPDATE jobs
                    SET status='done', progress=1.0, raw_path=:raw_path, final_path=:final_path,
                        content_mode=:content_mode, error=NULL, updated_at=:updated_at, worker_id=NULL,
                        claimed_at=NULL, heartbeat_at=NULL, cancel_requested=0, tags=:tags
-                 WHERE id=:job_id AND status='running'
+                 {where_clause}
                 """,
-                {
-                    "job_id": manifest["job_id"],
-                    "raw_path": manifest["raw_path"],
-                    "final_path": manifest["final_path"],
-                    "content_mode": manifest["content_mode"],
-                    "updated_at": _now(),
-                    "tags": completed_tags,
-                },
+                update_params,
             )
             if cursor.rowcount != 1:
+                if epoch is not None:
+                    raise LeaseLostError(
+                        f"Worker 租约代次已失效: job_id={manifest['job_id']}, epoch={int(epoch)}"
+                    )
                 raise QueueStateError("完成作业失败：running 行未更新")
             self._write_stage_metadata(manifest["job_id"], manifest)
 
@@ -649,7 +738,14 @@ class QueueStore:
             )
             return next_count
 
-    def _write_stage_metadata(self, job_id: str, changes: dict) -> None:
+    def _write_stage_metadata(
+        self,
+        job_id: str,
+        changes: dict,
+        *,
+        worker_id: Optional[str] = None,
+        epoch: int | None = None,
+    ) -> None:
         row = self._require_job_row(job_id)
         try:
             current = json.loads(row["stage_metadata_json"])
@@ -657,15 +753,36 @@ class QueueStore:
             current = {}
         current = _stage_metadata(current if isinstance(current, dict) else {})
         current.update(_stage_metadata(changes, strict=True))
-        self._conn.execute("UPDATE jobs SET stage_metadata_json=?, updated_at=? WHERE id=?",
-                           (json.dumps(current, ensure_ascii=False), _now(), job_id))
+        where = "WHERE id=?"
+        params: list[object] = [json.dumps(current, ensure_ascii=False), _now(), job_id]
+        if epoch is not None:
+            where += " AND status='running' AND epoch=?"
+            params.append(int(epoch))
+            if worker_id is not None:
+                where += " AND worker_id=?"
+                params.append(worker_id)
+        cursor = self._conn.execute(
+            f"UPDATE jobs SET stage_metadata_json=?, updated_at=? {where}",
+            params,
+        )
+        if epoch is not None and cursor.rowcount == 0:
+            raise LeaseLostError(
+                f"Worker 租约代次已失效: job_id={job_id}, epoch={int(epoch)}"
+            )
 
-    def set_stage_metadata(self, job_id: str, changes: dict, *, worker_id: Optional[str] = None) -> None:
+    def set_stage_metadata(
+        self,
+        job_id: str,
+        changes: dict,
+        *,
+        worker_id: Optional[str] = None,
+        epoch: int | None = None,
+    ) -> None:
         """Persist execution snapshots even when ASR/AI is cancelled before a manifest exists."""
         with self._write_transaction():
             row = self._require_job_row(job_id)
-            self._assert_owner(row, worker_id)
-            self._write_stage_metadata(job_id, changes)
+            self._assert_owner(row, worker_id, epoch=epoch)
+            self._write_stage_metadata(job_id, changes, worker_id=worker_id, epoch=epoch)
 
     def get_job(self, job_id: str) -> Optional[Job]:
         with self._lock:
@@ -674,13 +791,110 @@ class QueueStore:
             ).fetchone()
             return self._row_to_job(row) if row else None
 
-    def set_source_title(self, job_id: str, title: str) -> None:
+    def get_jobs_by_ids(self, job_ids: Iterable[str]) -> dict[str, dict]:
+        """Batch fetch jobs by ID, chunked at <=500 parameters per SQLite query."""
+        unique = list(dict.fromkeys(jid for jid in job_ids if isinstance(jid, str) and jid))
+        if not unique:
+            return {}
+        found: dict[str, dict] = {}
+        with self._lock:
+            for start in range(0, len(unique), 500):
+                batch = unique[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"SELECT * FROM jobs WHERE id IN ({marks})",
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    found[row["id"]] = self._row_to_job(row)
+        return found
+
+    def archive_completed_jobs(self, job_ids: Iterable[str] | None = None) -> int:
+        """Archive unarchived done jobs in a single write transaction."""
+        now = _now()
+        if job_ids is None:
+            with self._write_transaction():
+                cursor = self._conn.execute(
+                    "UPDATE jobs SET archived=1, updated_at=? WHERE status='done' AND archived=0",
+                    (now,),
+                )
+                return cursor.rowcount
+        unique = list(dict.fromkeys(jid for jid in job_ids if isinstance(jid, str) and jid))
+        if not unique:
+            return 0
+        total = 0
+        with self._write_transaction():
+            for start in range(0, len(unique), 500):
+                batch = unique[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                cursor = self._conn.execute(
+                    f"UPDATE jobs SET archived=1, updated_at=? WHERE status='done' AND archived=0 AND id IN ({marks})",
+                    (now, *batch),
+                )
+                total += cursor.rowcount
+        return total
+
+    def _set_result_categories_returning(self, job_ids: Iterable[str], category: str) -> list[str]:
+        clean = " ".join(str(category or "").replace("\x00", "").split()).strip()[:40]
+        if not clean:
+            raise ValueError("文本分类不能为空")
+        unique = list(dict.fromkeys(jid for jid in job_ids if isinstance(jid, str) and jid))
+        if not unique:
+            return []
+        now = _now()
+        updated_set: set[str] = set()
+        with self._write_transaction():
+            for start in range(0, len(unique), 500):
+                batch = unique[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"UPDATE jobs SET result_category=?, updated_at=? WHERE status='done' AND id IN ({marks}) RETURNING id",
+                    (clean, now, *batch),
+                ).fetchall()
+                updated_set.update(row[0] for row in rows)
+        return [jid for jid in unique if jid in updated_set]
+
+    def set_result_categories_batch(self, job_ids: Iterable[str], category: str) -> int:
+        """Batch update result_category for done jobs in a single write transaction."""
+        return len(self._set_result_categories_returning(job_ids, category))
+
+    def set_source_title(
+        self,
+        job_id: str,
+        title: str,
+        *,
+        worker_id: Optional[str] = None,
+        epoch: int | None = None,
+    ) -> None:
         """Persist a human title without changing the media file path."""
         clean = " ".join(str(title or "").replace("\x00", "").split()).strip()[:240]
         if not clean:
             return
         with self._write_transaction():
-            self._require_job_row(job_id)
+            row = self._require_job_row(job_id)
+            if epoch is not None:
+                self._assert_owner(row, worker_id, epoch=epoch, allow_completed_epoch=True)
+                expected_epoch = int(epoch)
+                where = "WHERE id=? AND epoch=?"
+                params: list[object] = [clean, _now(), job_id, expected_epoch]
+                if row["status"] == "running":
+                    where += " AND status='running'"
+                    if worker_id is not None:
+                        where += " AND worker_id=?"
+                        params.append(worker_id)
+                else:
+                    where += " AND status='done'"
+                cursor = self._conn.execute(
+                    f"UPDATE jobs SET source_title=?, updated_at=? {where}",
+                    params,
+                )
+                if cursor.rowcount == 0:
+                    raise LeaseLostError(
+                        f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}"
+                    )
+                return
+            if worker_id is not None:
+                self._assert_owner(row, worker_id)
             self._conn.execute(
                 "UPDATE jobs SET source_title=?, updated_at=? WHERE id=?",
                 (clean, _now(), job_id),
@@ -967,6 +1181,11 @@ class QueueStore:
         if not worker_id.strip():
             raise ValueError("worker_id 不得为空")
         with self._lock:
+            # Read-only fast-check avoids taking an idle BEGIN IMMEDIATE write lock.
+            if self._conn.execute(
+                "SELECT 1 FROM jobs WHERE status='queued' AND cancel_requested=0 LIMIT 1"
+            ).fetchone() is None:
+                return None
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
                 row = self._conn.execute(
@@ -997,7 +1216,7 @@ class QueueStore:
                        SET status='running', worker_id=:worker_id,
                            claimed_at=:now, heartbeat_at=:now,
                            attempts=:attempts, updated_at=:now, error=NULL,
-                           progress=0
+                           progress=0, epoch=epoch+1
                      WHERE id=:id AND status='queued'
                     """,
                     {"worker_id": worker_id, "now": now, "id": row["id"],
@@ -1014,8 +1233,20 @@ class QueueStore:
                     self._conn.execute("ROLLBACK")
                 raise
 
-    def heartbeat(self, job_id: str, worker_id: str) -> bool:
+    def heartbeat(self, job_id: str, worker_id: str, *, epoch: int | None = None) -> bool:
         with self._lock, self._conn:
+            if epoch is not None:
+                expected_epoch = int(epoch)
+                cursor = self._conn.execute(
+                    """
+                    UPDATE jobs SET heartbeat_at=:now, updated_at=:now
+                     WHERE id=:id AND status='running' AND worker_id=:worker_id AND epoch=:epoch
+                    """,
+                    {"now": _now(), "id": job_id, "worker_id": worker_id, "epoch": expected_epoch},
+                )
+                if cursor.rowcount == 0:
+                    raise LeaseLostError(f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}")
+                return True
             cursor = self._conn.execute(
                 """
                 UPDATE jobs SET heartbeat_at=:now, updated_at=:now
@@ -1025,13 +1256,31 @@ class QueueStore:
             )
             return cursor.rowcount == 1
 
-    def update_progress(self, job_id: str, progress: float, worker_id: str) -> Job:
+    def update_progress(
+        self,
+        job_id: str,
+        progress: float,
+        worker_id: str,
+        *,
+        epoch: int | None = None,
+    ) -> Job:
         """Persist determinate progress for the worker that owns a running job."""
         value = float(progress)
         if not 0.0 <= value <= 1.0:
             raise validate.ContractValidationError("Job.progress 必须在 [0,1]")
         with self._write_transaction():
             row = self._require_job_row(job_id)
+            if epoch is not None:
+                expected_epoch = int(epoch)
+                if row["status"] != "running" or row["worker_id"] != worker_id or row["epoch"] != expected_epoch:
+                    raise LeaseLostError(f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}")
+                cursor = self._conn.execute(
+                    "UPDATE jobs SET progress=?, updated_at=? WHERE id=? AND status='running' AND worker_id=? AND epoch=?",
+                    (value, _now(), job_id, worker_id, expected_epoch),
+                )
+                if cursor.rowcount == 0:
+                    raise LeaseLostError(f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}")
+                return self._row_to_job(self._require_job_row(job_id))
             if row["status"] != "running":
                 raise QueueStateError("只能更新 running 作业的进度")
             self._assert_owner(row, worker_id)
@@ -1095,6 +1344,16 @@ class QueueStore:
     def recover_stale_jobs(self, lease_timeout_sec: float = 300.0) -> list[str]:
         if lease_timeout_sec < 0:
             raise ValueError("lease_timeout_sec 必须 >= 0")
+        # Cheap read-only existence check avoids acquiring BEGIN IMMEDIATE when
+        # no running job exists. Whenever any running row exists, lease expiry
+        # validation still happens strictly inside BEGIN IMMEDIATE below.
+        with self._lock:
+            has_running = self._conn.execute(
+                "WITH _running_probe AS (SELECT 1 FROM jobs WHERE status='running' LIMIT 1) "
+                "SELECT 1 FROM _running_probe"
+            ).fetchone()
+        if has_running is None:
+            return []
         cutoff = (datetime.now() - timedelta(seconds=lease_timeout_sec)).isoformat(
             timespec="seconds"
         )
@@ -1145,7 +1404,13 @@ class QueueStore:
                 recovered.append(row["id"])
         return recovered
 
-    def requeue_interrupted(self, job_id: str, *, worker_id: str | None = None) -> bool:
+    def requeue_interrupted(
+        self,
+        job_id: str,
+        *,
+        worker_id: str | None = None,
+        epoch: int | None = None,
+    ) -> bool:
         """Return an interrupted claim and restore its retry allowance.
 
         Lease ownership and user-cancel flags guard the state transition.
@@ -1160,6 +1425,7 @@ class QueueStore:
                        worker_id=NULL, claimed_at=NULL, heartbeat_at=NULL
                  WHERE id=:id AND status='running' AND cancel_requested=0
                    AND (:worker_id IS NULL OR worker_id=:worker_id)
+                   AND (:epoch IS NULL OR epoch=:epoch)
                 """,
                 {
                     "error": _error_json({
@@ -1170,6 +1436,7 @@ class QueueStore:
                     "now": _now(),
                     "id": job_id,
                     "worker_id": worker_id,
+                    "epoch": None if epoch is None else int(epoch),
                 },
             )
             return cursor.rowcount > 0
@@ -1188,7 +1455,30 @@ class QueueStore:
         return row
 
     @staticmethod
-    def _assert_owner(row: sqlite3.Row, worker_id: Optional[str]) -> None:
+    def _assert_owner(
+        row: sqlite3.Row,
+        worker_id: Optional[str],
+        *,
+        epoch: int | None = None,
+        allow_completed_epoch: bool = False,
+    ) -> None:
+        if epoch is not None:
+            expected_epoch = int(epoch)
+            if allow_completed_epoch and row["status"] == "done":
+                if row["epoch"] != expected_epoch:
+                    raise LeaseLostError(
+                        f"Worker 租约代次已失效: job_id={row['id']}, epoch={expected_epoch}"
+                    )
+                return
+            if (
+                row["status"] != "running"
+                or row["epoch"] != expected_epoch
+                or (worker_id is not None and row["worker_id"] != worker_id)
+            ):
+                raise LeaseLostError(
+                    f"Worker 租约代次已失效: job_id={row['id']}, epoch={expected_epoch}"
+                )
+            return
         if worker_id is not None and row["worker_id"] != worker_id:
             raise QueueStateError(
                 f"Worker 租约不匹配: expected={row['worker_id']!r}, got={worker_id!r}"
@@ -1259,6 +1549,7 @@ class QueueStore:
             "agent_level_override": row["agent_level_override"],
             "archived": bool(row["archived"]),
             "tags": json.loads(row["tags"]) if row["tags"] else [],
+            "epoch": int(row["epoch"]),
         }
         try:
             metadata = json.loads(row["stage_metadata_json"])

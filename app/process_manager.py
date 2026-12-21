@@ -57,6 +57,25 @@ def _close_windows_stop_event(handle: int | None) -> None:
     kernel.CloseHandle(wintypes.HANDLE(handle))
 
 
+def _kill_windows_process_tree(pid: int) -> bool:
+    """Force-terminate a timed-out Worker and its child process tree (e.g. ffmpeg.exe)."""
+    if os.name != "nt" or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        result = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _send_windows_stop_signal(process: subprocess.Popen[str]) -> None:
     """Deliver CTRL_BREAK from a windowed parent without showing a console.
 
@@ -194,10 +213,14 @@ class WorkerProcessManager:
                 process.send_signal(signal.SIGTERM)
             process.wait(timeout=timeout)
         except (OSError, SystemError, subprocess.TimeoutExpired):
-            try:
-                process.terminate()
-            except (OSError, SystemError):
-                pass
+            # Windows: kill the entire process tree BEFORE single-PID terminate() so
+            # orphaned children like ffmpeg.exe cannot escape once the parent exits.
+            tree_killed = _kill_windows_process_tree(getattr(process, "pid", None))
+            if not tree_killed or process.poll() is None:
+                try:
+                    process.terminate()
+                except (OSError, SystemError):
+                    pass
             try:
                 process.wait(timeout=3)
             except (OSError, SystemError, subprocess.TimeoutExpired):

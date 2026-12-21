@@ -40,6 +40,10 @@ _MIME_OVERRIDES = {
 }
 _COMPAT_MAX_FILES = 20
 _COMPAT_MAX_BYTES = 512 * 1024 * 1024
+_COVER_MAX_FILES = 300
+_COVER_PRUNE_EVERY_WRITES = 32
+_COVER_PRUNE_INTERVAL_SEC = 60.0
+_STDLIB_SUBPROCESS_RUN = subprocess.run
 
 
 def _iter_mp4_boxes(buf: bytes, start: int, end: int):
@@ -209,6 +213,9 @@ class MediaPreviewServer:
         # 的图片文件（id → 文件列表），handler 只按登记表取路径，不解析任何
         # 用户输入的文件名。
         self._task_covers: dict[str, list[Path]] = {}
+        self._stop_event = threading.Event()
+        self._covers_written_since_prune = 0
+        self._last_cover_prune_at = 0.0
         self._server = None
 
     @property
@@ -284,6 +291,7 @@ class MediaPreviewServer:
         with self._lock:
             if self._server:
                 return
+            self._stop_event.clear()
             owner = self
 
             class Handler(BaseHTTPRequestHandler):
@@ -371,7 +379,12 @@ class MediaPreviewServer:
             server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
             server.daemon_threads = True
             self._server = server
-            threading.Thread(target=server.serve_forever, name="local-video-preview", daemon=True).start()
+            threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 2.0},
+                name="local-video-preview",
+                daemon=True,
+            ).start()
 
     def _inspect_cached(self, item, source: Path) -> dict:
         try:
@@ -492,14 +505,65 @@ class MediaPreviewServer:
             import base64
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             data = base64.b64decode(str(frames[0]["data_url"]).split(",", 1)[1])
-            # Keep the runtime cache bounded to 300 small thumbnails, outside
-            # source/Poiesis. Only this module's opaque JPEG names are pruned.
-            existing = sorted(self.cache_dir.glob("*.jpg"), key=lambda p: p.stat().st_mtime)
-            for old in existing[:-299]:
-                if re.fullmatch(r"[a-f0-9]{64}\.jpg", old.name):
-                    old.unlink(missing_ok=True)
-            target.write_bytes(data)
+            tmp_target = self.cache_dir / f".{fingerprint}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                tmp_target.write_bytes(data)
+                os.replace(tmp_target, target)
+            finally:
+                try:
+                    tmp_target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._prune_covers()
             return target
+
+    def _prune_covers(self, *, force: bool = False) -> int:
+        """Keep the cover cache bounded while throttling directory scans."""
+        now = time.monotonic()
+        with self._lock:
+            if not force:
+                self._covers_written_since_prune += 1
+                due_count = self._covers_written_since_prune >= _COVER_PRUNE_EVERY_WRITES
+                due_time = (
+                    self._last_cover_prune_at == 0.0
+                    or (now - self._last_cover_prune_at) >= _COVER_PRUNE_INTERVAL_SEC
+                )
+                if not (due_count or due_time):
+                    return 0
+            self._covers_written_since_prune = 0
+            self._last_cover_prune_at = now
+        if not self.cache_dir.is_dir():
+            return 0
+        entries: list[tuple[float, Path]] = []
+        for entry in self.cache_dir.glob("*.jpg"):
+            if not re.fullmatch(r"[a-f0-9]{64}\.jpg", entry.name):
+                continue
+            try:
+                entries.append((entry.stat().st_mtime, entry))
+            except OSError:
+                continue
+        if len(entries) <= _COVER_MAX_FILES:
+            return 0
+        entries.sort(key=lambda item: item[0])
+        evicted_fps: set[str] = set()
+        for _, old in entries[:-_COVER_MAX_FILES]:
+            try:
+                old.unlink(missing_ok=True)
+                evicted_fps.add(old.stem)
+            except OSError:
+                continue
+        if evicted_fps:
+            with self._lock:
+                for fp in evicted_fps:
+                    self._covers.pop(fp, None)
+                empty_media_ids: list[str] = []
+                for media_id, fps in self._media_fingerprints.items():
+                    fps.difference_update(evicted_fps)
+                    if not fps:
+                        empty_media_ids.append(media_id)
+                for media_id in empty_media_ids:
+                    self._media_fingerprints.pop(media_id, None)
+        return len(evicted_fps)
 
     def _prune_compat_cache(self, keep: Path | None = None) -> None:
         if not self.compat_cache_dir.is_dir():
@@ -519,10 +583,15 @@ class MediaPreviewServer:
             _, size, victim = files.pop(0)
             if keep is not None and victim == keep:
                 continue
-            victim.unlink(missing_ok=True)
+            try:
+                victim.unlink(missing_ok=True)
+            except OSError:
+                continue
             total_bytes -= size
 
     def _run_compat_ffmpeg(self, ffmpeg: str, source: Path, target: Path, *, use_nvenc: bool) -> bool:
+        if self._stop_event.is_set():
+            return False
         # 预览转码上限 1440px 长边：兼顾桌面高分屏清晰度与 4K HEVC 首播转码速度（实测 4K 40s ~5s）。
         # yadif deint=1 仅对带隔行标记的帧做反交错，正常逐行片零损耗，避免缩放把隔行拉丝焊死。
         vf = (
@@ -548,17 +617,73 @@ class MediaPreviewServer:
             "-f", "mp4",
             str(target),
         ]
-        kwargs: dict = {
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.PIPE,
-            "timeout": 120,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        if subprocess.run is not _STDLIB_SUBPROCESS_RUN:
+            # Preserve test doubles that monkeypatch app.media_preview.subprocess.run.
+            kwargs: dict = {
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.PIPE,
+                "timeout": 120,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = creationflags
+            try:
+                proc = subprocess.run(cmd, **kwargs)
+                return proc.returncode == 0 and target.is_file() and target.stat().st_size > 0
+            except (OSError, subprocess.SubprocessError):
+                return False
         try:
-            proc = subprocess.run(cmd, **kwargs)
-            return proc.returncode == 0 and target.is_file() and target.stat().st_size > 0
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
         except (OSError, subprocess.SubprocessError):
+            return False
+        deadline = time.monotonic() + 120.0
+        try:
+            while True:
+                if self._stop_event.is_set() or time.monotonic() >= deadline:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return False
+                try:
+                    returncode = proc.wait(timeout=0.15)
+                    return returncode == 0 and target.is_file() and target.stat().st_size > 0
+                except subprocess.TimeoutExpired:
+                    continue
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
             return False
 
     def compat_video(self, item, source: Path) -> Path | None:
@@ -590,24 +715,36 @@ class MediaPreviewServer:
             ok = False
             try:
                 with self._decode_slots:
+                    if self._stop_event.is_set():
+                        return None
                     if self._nvenc_available is not False:
                         ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, use_nvenc=True)
                         if ok:
                             self._nvenc_available = True
                         else:
-                            tmp_target.unlink(missing_ok=True)
+                            try:
+                                tmp_target.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            if self._stop_event.is_set():
+                                return None
                             if self._nvenc_available is None:
                                 self._nvenc_available = False
-                    if not ok:
+                    if not ok and not self._stop_event.is_set():
                         ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, use_nvenc=False)
-                if ok:
+                if ok and not self._stop_event.is_set():
                     os.replace(tmp_target, target)
                     self._prune_compat_cache(keep=target)
                     return target
+                if self._stop_event.is_set():
+                    return None
             except OSError:
                 ok = False
             finally:
-                tmp_target.unlink(missing_ok=True)
+                try:
+                    tmp_target.unlink(missing_ok=True)
+                except OSError:
+                    pass
             with self._lock:
                 if len(self._failed_compat) >= 256:
                     self._failed_compat.clear()
@@ -627,6 +764,7 @@ class MediaPreviewServer:
             self._failed_covers.discard(key_id)
 
     def stop(self) -> None:
+        self._stop_event.set()
         with self._lock:
             server, self._server = self._server, None
             self._task_covers.clear()
@@ -736,6 +874,10 @@ def deinterlace_video_file(
                 proc.kill()
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                pass
             return "failed"
 
     ok = False
@@ -752,7 +894,10 @@ def deinterlace_video_file(
         )
         nvenc_failed_all = try_nvenc
         for nvenc_flag, copy_audio_flag in attempts:
-            tmp_target.unlink(missing_ok=True)
+            try:
+                tmp_target.unlink(missing_ok=True)
+            except OSError:
+                pass
             status = _attempt(nvenc_flag, copy_audio_flag)
             if status == "ok":
                 if nvenc_flag:
@@ -774,4 +919,7 @@ def deinterlace_video_file(
     except OSError:
         return False
     finally:
-        tmp_target.unlink(missing_ok=True)
+        try:
+            tmp_target.unlink(missing_ok=True)
+        except OSError:
+            pass

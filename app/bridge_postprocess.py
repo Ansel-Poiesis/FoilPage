@@ -54,6 +54,49 @@ class _DualLock:
 
 
 class PostprocessBridgeMixin:
+    def _get_busy_docs_lock(self) -> threading.Lock:
+        lock = self.__dict__.get("_busy_docs_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self.__dict__["_busy_docs_lock"] = lock
+        return lock
+
+    @property
+    def _batch_agent(self) -> dict:
+        return self.__dict__.get("_batch_agent_state", {})
+
+    @_batch_agent.setter
+    def _batch_agent(self, value: dict) -> None:
+        with self._get_busy_docs_lock():
+            self.__dict__["_batch_agent_state"] = value
+
+    @property
+    def _translation(self) -> dict:
+        return self.__dict__.get("_translation_state", {})
+
+    @_translation.setter
+    def _translation(self, value: dict) -> None:
+        with self._get_busy_docs_lock():
+            self.__dict__["_translation_state"] = value
+
+    @property
+    def _distill(self) -> dict:
+        return self.__dict__.get("_distill_state", {})
+
+    @_distill.setter
+    def _distill(self, value: dict) -> None:
+        with self._get_busy_docs_lock():
+            self.__dict__["_distill_state"] = value
+
+    @property
+    def _verify(self) -> dict:
+        return self.__dict__.get("_verify_state", {})
+
+    @_verify.setter
+    def _verify(self, value: dict) -> None:
+        with self._get_busy_docs_lock():
+            self.__dict__["_verify_state"] = value
+
     def _publish_result(self, updated: dict, prefix: str) -> None:
         # Caller holds both publication locks. Model work runs outside those
         # locks, so another tab may already have published a newer result.
@@ -69,6 +112,7 @@ class PostprocessBridgeMixin:
         from engine.postprocess_store import PostprocessStore
 
         self._postprocess = postprocess_store if postprocess_store is not None else PostprocessStore()
+        self._busy_docs_lock = threading.Lock()
         self._recover_postprocess()
         self._postprocess_stop = threading.Event()
         self._postprocess_threads: list[threading.Thread] = []
@@ -124,6 +168,10 @@ class PostprocessBridgeMixin:
         if self._restore_entry_error() is None:
             self._postprocess.interrupt_running()
 
+
+    def _register_postprocess_thread(self, thread: threading.Thread) -> None:
+        self._postprocess_threads = [t for t in self._postprocess_threads if t.is_alive()]
+        self._postprocess_threads.append(thread)
 
     def close_postprocessing(self) -> None:
         with self._lock:
@@ -197,7 +245,7 @@ class PostprocessBridgeMixin:
                 self._postprocess.interrupt_running()
                 return {"ok": False, "error": "应用正在退出，请重新打开后再翻译"}
             thread.start()
-            self._postprocess_threads.append(thread)
+            self._register_postprocess_thread(thread)
         return {"ok": True, "started": True, "run_id": run_id}
 
 
@@ -399,7 +447,7 @@ class PostprocessBridgeMixin:
                 self._postprocess.interrupt_running()
                 return {"ok": False, "error": "应用正在退出，请重新打开后再执行"}
             thread.start()
-            self._postprocess_threads.append(thread)
+            self._register_postprocess_thread(thread)
         return {"ok": True, "started": True, "run_id": run_id}
 
     def get_distill_status(self, task_id: str) -> dict:
@@ -572,7 +620,7 @@ class PostprocessBridgeMixin:
                 self._postprocess.interrupt_running()
                 return {"ok": False, "error": "应用正在退出，请重新打开后再核验"}
             thread.start()
-            self._postprocess_threads.append(thread)
+            self._register_postprocess_thread(thread)
         return {"ok": True, "started": True, "run_id": run_id}
 
     def get_verify_status(self, task_id: str) -> dict:
@@ -990,7 +1038,7 @@ class PostprocessBridgeMixin:
                 self._postprocess.interrupt_running()
                 return {"ok": False, "error": "应用正在退出，请重新打开后再整理"}
             thread.start()
-            self._postprocess_threads.append(thread)
+            self._register_postprocess_thread(thread)
         return {"ok": True, "started": True, "count": len(jobs), "run_id": run_id}
 
 
@@ -1065,9 +1113,24 @@ class PostprocessBridgeMixin:
         return None
 
     def is_document_busy_for_deletion(self, job_id: str) -> bool:
+        """Check postprocess activity under the leaf ``_busy_docs_lock`` without ``self._lock``.
+
+        Safe to call while holding ``controller.media_action_lock`` (e.g. from
+        ``StorageRetentionScheduler``) without risking an AB-BA lock cycle
+        against ``_DualLock(bridge._lock, controller.media_action_lock)``.
+        """
         bare = str(job_id or "").removeprefix("job:")
         if not bare:
             return False
-        with self._lock:
-            return self._library_deletion_busy([bare]) is not None
+        with self._get_busy_docs_lock():
+            batch = self.__dict__.get("_batch_agent_state")
+            translation = self.__dict__.get("_translation_state")
+            distill = self.__dict__.get("_distill_state")
+            verify = self.__dict__.get("_verify_state")
+        if isinstance(batch, dict) and batch.get("running"):
+            return True
+        for state in (translation, distill, verify):
+            if isinstance(state, dict) and state.get("running") and state.get("task_id") == bare:
+                return True
+        return False
 

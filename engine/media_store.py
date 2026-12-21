@@ -7,6 +7,7 @@ import hashlib
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -102,6 +103,7 @@ CREATE TABLE IF NOT EXISTS media (
 );
 CREATE INDEX IF NOT EXISTS idx_media_filename ON media(filename COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_media_type_missing ON media(media_type, missing);
+CREATE INDEX IF NOT EXISTS idx_media_created_filename ON media(created_at DESC, filename);
 """
 
 
@@ -182,26 +184,100 @@ def _duration_sec(path: Path) -> Optional[float]:
         return None
 
 
+def _is_memory_db(db_path: str) -> bool:
+    raw = str(db_path or "").strip()
+    return raw in ("", ":memory:") or ":memory:" in raw or "mode=memory" in raw
+
+
+_REQUIRED_MEDIA_COLUMNS = frozenset({
+    "id", "canonical_path", "source_path", "filename", "extension",
+    "media_type", "size_bytes", "modified_ns", "content_sha256",
+    "original_content_sha256", "duration_sec", "missing", "created_at", "updated_at",
+})
+_REQUIRED_MEDIA_INDEXES = frozenset({
+    "idx_media_filename",
+    "idx_media_type_missing",
+    "idx_media_created_filename",
+})
+
+
 class MediaStore:
     def __init__(self, db_path: str, *, busy_timeout_ms: int = 5000):
-        self.db_path = str(Path(db_path).resolve())
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        if _is_memory_db(db_path):
+            self.db_path = str(db_path)
+        else:
+            self.db_path = str(Path(db_path).resolve())
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        timeout_ms = max(0, int(busy_timeout_ms))
         self._conn = sqlite3.connect(
             self.db_path,
             check_same_thread=False,
-            timeout=max(busy_timeout_ms, 0) / 1000,
+            timeout=timeout_ms / 1000,
         )
         try:
             self._conn.row_factory = sqlite3.Row
             self._supported_schema_version()
             self._conn.execute("PRAGMA foreign_keys=ON")
-            self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._migrate()
+            fk_row = self._conn.execute("PRAGMA foreign_keys").fetchone()
+            if fk_row is None or int(fk_row[0]) != 1:
+                raise MediaStoreError("SQLite 外键约束未启用")
+            self._enable_wal(timeout_ms)
+            if not self._schema_is_current():
+                self._migrate()
         except BaseException:
             self._conn.close()
             raise
+
+    def _enable_wal(self, busy_timeout_ms: int) -> None:
+        deadline = time.monotonic() + busy_timeout_ms / 1000
+        try:
+            while True:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                self._conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+                try:
+                    row = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if not _is_memory_db(self.db_path):
+                        mode = str(row[0]).lower() if row is not None else ""
+                        if mode != "wal":
+                            raise MediaStoreError(f"SQLite WAL 模式未生效: {mode!r}")
+                    return
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    if not isinstance(code, int) or (code & 0xFF) not in (
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                    ):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(0.01, remaining))
+        finally:
+            self._conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+
+    def _schema_is_current(self) -> bool:
+        self._conn.execute("BEGIN")
+        try:
+            if self._supported_schema_version() != SCHEMA_VERSION:
+                return False
+            tables = {
+                row[0] for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('app_schema', 'media')"
+                )
+            }
+            if tables != {"app_schema", "media"}:
+                return False
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(media)")}
+            if not (_REQUIRED_MEDIA_COLUMNS <= columns):
+                return False
+            indexes = {
+                row[0] for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            return _REQUIRED_MEDIA_INDEXES <= indexes
+        finally:
+            self._conn.rollback()
 
     def _supported_schema_version(self) -> int:
         registered = self._conn.execute(
@@ -391,6 +467,30 @@ class MediaStore:
             if row is None:
                 raise MediaNotFoundError(f"媒体不存在: {media_id}")
             return self._row_to_item(row)
+
+    def get_by_source_path(self, source_path: str) -> Optional[MediaItem]:
+        """Indexed point lookup by canonical_path (with fallback on exact source_path)."""
+        if not source_path:
+            return None
+        try:
+            canonical = os.path.normcase(str(Path(source_path).expanduser().resolve()))
+        except (OSError, RuntimeError, ValueError):
+            canonical = os.path.normcase(os.path.abspath(os.path.expanduser(source_path)))
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM media WHERE canonical_path=?", (canonical,)
+            ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    "SELECT * FROM media WHERE canonical_path=?",
+                    (os.path.normcase(source_path),),
+                ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    "SELECT * FROM media WHERE source_path=? LIMIT 1",
+                    (source_path,),
+                ).fetchone()
+            return self._row_to_item(row) if row is not None else None
 
     def list_media(
         self,

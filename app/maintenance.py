@@ -3,7 +3,6 @@
 """配置备份/迁移与诊断包导出（底二层）。"""
 from __future__ import annotations
 
-import io
 import hashlib
 import json
 import os
@@ -21,8 +20,10 @@ from pathlib import Path
 
 from engine.settings import SECRET_FIELDS as _SETTINGS_SECRET_FIELDS, default_logs_dir
 from engine.resource_settings import RESOURCE_FIELDS
-from engine.queue_store import SCHEMA_VERSION
+from engine.queue_store import QueueStore, SCHEMA_VERSION
 from engine.download_store import DownloadStore
+from engine.media_store import MediaStore
+from engine.postprocess_store import PostprocessStore
 from app.backup_restore import (
     BackupRestoreError, RECOVERY_DIRECTORY, apply_backup_import,
 )
@@ -322,31 +323,29 @@ def _sanitize_settings(settings: dict) -> dict:
     return data
 
 
-def _sqlite_backup_bytes(db_path: str) -> bytes:
-    """用 SQLite backup API 生成一致副本（运行中也可安全备份）。"""
-    src = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
-    buffer = io.BytesIO()
-    dst = sqlite3.connect(":memory:")
-    try:
+def _sqlite_backup_to_file(db_path: str, dest_file: Path) -> None:
+    """用 SQLite backup API 直接流式导出一致快照到磁盘，避免内存翻倍。"""
+    with (
+        closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as src,
+        closing(sqlite3.connect(str(dest_file), timeout=5)) as dst,
+    ):
+        src.execute("PRAGMA busy_timeout=5000")
+        dst.execute("PRAGMA busy_timeout=5000")
         src.backup(dst)
-        dst.commit()
-        # 从内存库转储为二进制：使用临时文件再读回
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
-            tmp_path = tmp.name
-        tmp_conn = sqlite3.connect(tmp_path)
-        try:
-            dst.backup(tmp_conn)
-        finally:
-            tmp_conn.close()
-        buffer.write(Path(tmp_path).read_bytes())
-        return buffer.getvalue()
-    finally:
-        src.close()
-        dst.close()
-        try:
-            Path(tmp_path).unlink(missing_ok=True)
-        except (NameError, OSError):
-            pass
+
+
+def _verify_sqlite_integrity(db_path: Path, *, check_foreign_keys: bool = True, label: str = "备份数据库") -> None:
+    """Open an independent read-only connection to verify quick_check and foreign keys."""
+    with closing(
+        sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    ) as conn:
+        conn.execute("PRAGMA busy_timeout=5000")
+        if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise ValueError(f"{label}损坏")
+        if check_foreign_keys:
+            fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_rows:
+                raise ValueError(f"{label}外键完整性校验失败（{len(fk_rows)} 处引用损坏）")
 
 
 def _model_inventory(controller) -> dict:
@@ -359,7 +358,7 @@ def _model_inventory(controller) -> dict:
             settings.get("model_dir", "") or None,
             endpoint=settings.get("hf_endpoint", ""),
         )
-        states = manager.list_models()
+        states = manager.list_models(verify=False)
         return {
             "cache_root": str(getattr(manager, "cache_root", "") or ""),
             "installed": [
@@ -389,7 +388,10 @@ def _library_stats(controller) -> dict:
     from collections import Counter
 
     counts: dict[str, object] = {"jobs": dict(Counter(j["status"] for j in controller.queue.list_jobs()))}
-    counts["downloads"] = dict(Counter(d["status"] for d in controller.downloads.list(limit=1000)))
+    if hasattr(controller.downloads, "count_by_status"):
+        counts["downloads"] = controller.downloads.count_by_status()
+    else:
+        counts["downloads"] = dict(Counter(d["status"] for d in controller.downloads.list(limit=None)))
     counts["media"] = len(controller.media.list_media())
     return counts
 
@@ -410,6 +412,7 @@ def _safe_extract(zip_file: zipfile.ZipFile, target: Path) -> None:
 def export_backup(controller, settings_store, dest_path: str) -> dict:
     """Export a verified document backup; media/model files are inventory only."""
     temporary = None
+    db_snapshot: Path | None = None
     try:
         from engine.library_location import read_library_identity, validate_storage_path
 
@@ -424,6 +427,10 @@ def export_backup(controller, settings_store, dest_path: str) -> dict:
             fd, name = tempfile.mkstemp(prefix=".foilpage-backup-", suffix=".tmp", dir=dest.parent)
             os.close(fd)
             temporary = Path(name)
+            db_fd, db_name = tempfile.mkstemp(prefix=".foilpage-backup-db-", suffix=".tmp", dir=dest.parent)
+            os.close(db_fd)
+            db_snapshot = Path(db_name)
+            _sqlite_backup_to_file(str(controller.settings["database_path"]), db_snapshot)
             manifest = {
                 "format_version": BACKUP_FORMAT_VERSION, "kind": "document_backup",
                 "complete": True, "includes_media": False,
@@ -444,7 +451,10 @@ def export_backup(controller, settings_store, dest_path: str) -> dict:
                 snapshot_settings = dict(controller.settings)
                 snapshot_settings.update({key: saved[key] for key in RESOURCE_FIELDS})
                 write_bytes("settings.json", _sanitize_settings(snapshot_settings))
-                write_bytes("library.db", _sqlite_backup_bytes(str(controller.settings["database_path"])))
+                db_digest = _file_hash(db_snapshot)
+                db_size = db_snapshot.stat().st_size
+                zf.write(db_snapshot, "library.db")
+                manifest["files"]["library.db"] = {"size_bytes": db_size, "sha256": db_digest}
                 for member, path in sorted(files.items()):
                     before = path.stat()
                     digest = _file_hash(path)
@@ -467,6 +477,8 @@ def export_backup(controller, settings_store, dest_path: str) -> dict:
         return {"ok": False, "complete": False, "error": f"备份导出失败: {exc}",
                 "missing_files": exc.paths if isinstance(exc, _MissingBackupFiles) else []}
     finally:
+        if db_snapshot is not None:
+            db_snapshot.unlink(missing_ok=True)
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
@@ -497,6 +509,7 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
         return {"ok": False, "complete": False, "missing_files": pre.get("missing_files", []),
                 "error": f"导入前备份失败，已中止: {pre.get('error')}"}
     temp_dir = Path(tempfile.mkdtemp(prefix="shengjian-import-"))
+    published = False
     try:
         with zipfile.ZipFile(source) as zf:
             names = set(zf.namelist())
@@ -518,27 +531,29 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
         for key in ("residue_cleanup_default", "confirm_residue_cleanup"):
             settings_raw.setdefault(key, defaults[key])
         settings_store.validate(settings_raw)
-        with closing(sqlite3.connect(str(temp_dir / "library.db"))) as incoming:
-            if incoming.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                raise ValueError("备份数据库损坏")
-            version = incoming.execute("PRAGMA user_version").fetchone()[0]
+        incoming_db = temp_dir / "library.db"
+        # Step 1: Read-only quick_check and schema/version preflight before any writes.
+        _verify_sqlite_integrity(incoming_db, check_foreign_keys=False, label="备份数据库")
+        with closing(sqlite3.connect(incoming_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as ro:
+            version = ro.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise ValueError(f"备份数据库版本 {version} 高于当前支持版本 {SCHEMA_VERSION}，请升级FoilPage后再导入")
             from app.controller import AppController
-            AppController._check_database_versions(str(temp_dir / "library.db"))
-            from engine.postprocess_store import PostprocessStore
-            PostprocessStore.validate_database(incoming)
-            tables = {row[0] for row in incoming.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            AppController._check_database_versions(str(incoming_db))
+            PostprocessStore.validate_database(ro)
+            tables = {row[0] for row in ro.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if not {"jobs", "manifests", "media", "download_jobs"} <= tables:
                 raise ValueError("备份数据库缺少必要数据表")
+            for table in ("jobs", "download_jobs"):
+                if any(row[0] in active for row in ro.execute(f"SELECT status FROM {table}")):
+                    raise ValueError("备份含未完成任务，请先在原设备完成或取消后重新导出")
+        # Step 2: Rebind library identity and rebase text references in isolated copy.
+        with closing(sqlite3.connect(str(incoming_db), timeout=5)) as incoming:
             from engine.library_location import bind_library_identity
             settings_raw["library_id"] = bind_library_identity(incoming)
             if manifest and manifest["library_id"] != settings_raw["library_id"]:
                 raise ValueError("备份资料库身份与数据库不符")
             settings_store.validate(settings_raw)
-            for table in ("jobs", "download_jobs"):
-                if any(row[0] in active for row in incoming.execute(f"SELECT status FROM {table}")):
-                    raise ValueError("备份含未完成任务，请先在原设备完成或取消后重新导出")
             # Text files travel with the archive; their database references must
             # follow this installation's output root as well.
             if manifest:
@@ -575,15 +590,21 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
                                 (json.dumps(metadata, ensure_ascii=False), rowid),
                             )
             incoming.commit()
-        # The running desktop can accept browser requests as soon as import
-        # returns. Migrate legacy receipts before publishing the staged database.
-        DownloadStore(str(temp_dir / "library.db")).close()
+        # Step 3: Migrate all four store schemas on the isolated temporary DB before publishing.
+        for store_cls in (QueueStore, DownloadStore, MediaStore, PostprocessStore):
+            with closing(store_cls(str(incoming_db))):
+                pass
+        # Step 4: Independent integrity + foreign-key verification after full migration.
+        _verify_sqlite_integrity(incoming_db, check_foreign_keys=True, label="迁移后备份数据库")
         db_target = Path(str(controller.settings["database_path"])).expanduser()
         db_target.parent.mkdir(parents=True, exist_ok=True)
         out_root = Path(str(controller.settings["output_dir"])).expanduser()
         out_root.mkdir(parents=True, exist_ok=True)
-        apply_backup_import(settings_store, db_target, out_root, temp_dir / "library.db",
+        apply_backup_import(settings_store, db_target, out_root, incoming_db,
                             temp_dir / "output", settings_raw)
+        published = True
+        # Step 5: Independent read-only readback verification on the published target DB.
+        _verify_sqlite_integrity(db_target, check_foreign_keys=True, label="替换后数据库")
         # The import transaction can still roll back after publishing settings.
         # Record the replacement only after all three stores have committed.
         settings_store.resource_history.observe(settings_raw, "restore", before=before)
@@ -597,14 +618,25 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
     except Exception as exc:
         recovery_required = isinstance(exc, BackupRestoreError) and (
             settings_store.base_dir / RECOVERY_DIRECTORY).exists()
-        if recovery_required:
+        must_freeze = recovery_required or published
+        if must_freeze:
             controller._backup_restore_blocked = True
             # Existing background coordinators share these connections. Keep
             # reads available, but prevent direct store writes until restart.
             for store in (controller.media, controller.queue, controller.downloads):
-                store._conn.execute("PRAGMA query_only=ON")
-        return {"ok": False, "error": f"导入失败: {exc}", "pre_backup": str(pre_path),
-                "recovery_required": recovery_required}
+                try:
+                    store._conn.execute("PRAGMA query_only=ON")
+                except sqlite3.Error:
+                    pass
+        result: dict[str, object] = {
+            "ok": False,
+            "error": f"导入失败: {exc}",
+            "pre_backup": str(pre_path),
+            "recovery_required": must_freeze,
+        }
+        if must_freeze:
+            result["restart_required"] = True
+        return result
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -618,12 +650,17 @@ def _tail_lines(path: Path, limit: int = LOG_TAIL_LINES) -> str:
 
 
 def export_diagnostics(controller, settings_store, dest_path: str, *, app_version: str = "") -> dict:
-    """导出诊断包：版本/平台/脱敏设置/日志尾部/库统计/模型清单。"""
+    """导出诊断包：版本/平台/脱敏设置/日志尾部/库统计/模型清单（原子落盘）。"""
     dest = Path(dest_path)
+    temporary: Path | None = None
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        log_root = default_logs_dir()
-        with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
+        base_dir = getattr(settings_store, "base_dir", None)
+        log_root = (Path(base_dir) / "logs") if base_dir else default_logs_dir()
+        fd, name = tempfile.mkstemp(prefix=".foilpage-diag-", suffix=".tmp", dir=dest.parent)
+        os.close(fd)
+        temporary = Path(name)
+        with zipfile.ZipFile(temporary, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(
                 "diagnostic_manifest.json",
                 json.dumps(
@@ -650,9 +687,17 @@ def export_diagnostics(controller, settings_store, dest_path: str, *, app_versio
                 content = _tail_lines(log_root / log_name)
                 if content:
                     zf.writestr(f"logs/{log_name}", content)
+        with temporary.open("r+b") as stream:
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, dest)
+        temporary = None
         return {"ok": True, "path": str(dest), "size_bytes": dest.stat().st_size}
     except Exception as exc:
         return {"ok": False, "error": f"诊断包导出失败: {exc}"}
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def sys_version() -> str:

@@ -290,6 +290,9 @@ class ResourceGuard:
     def curb_now(self, mode: str = "") -> dict[str, Any]:
         """Curb local services and memory now, or arm graceful curb when busy."""
         chosen = mode if mode in IDLE_CURB_MODES else self._configured_mode()
+        deferred_snapshot: dict[str, Any] | None = None
+        curb_actions: list[str] = []
+        curb_seq = 0
         with self._lock:
             busy, reasons = self._safe_busy_probe()
             self._window_deadline = None
@@ -298,26 +301,29 @@ class ResourceGuard:
             if busy:
                 self._pending_curb = True
                 self._pending_curb_mode = chosen
-                snapshot = self.status()
-                snapshot["ok"] = True
-                snapshot["curbed"] = False
-                snapshot["deferred"] = True
-                snapshot["message"] = "当前有进行中的任务，将在完成后自动收束本地服务与占用"
-                self._emit_state(snapshot)
-                return snapshot
-            actions = self._apply_curb_locked(chosen)
-            snapshot = self.status()
-            snapshot["ok"] = True
-            snapshot["curbed"] = True
-            snapshot["deferred"] = False
-            snapshot["actions"] = actions
-            snapshot["message"] = (
-                "已深度收束：Worker 与本地 API 已暂停并释放内存，打开窗口或点击恢复即可重新启用"
-                if chosen == "deep"
-                else "已收束占用：Worker 与预览服务已休眠并回收内存，有新转写时会自动唤醒"
-            )
-            self._emit_state(snapshot)
-            return snapshot
+                deferred_snapshot = self.status()
+                deferred_snapshot["ok"] = True
+                deferred_snapshot["curbed"] = False
+                deferred_snapshot["deferred"] = True
+                deferred_snapshot["message"] = "当前有进行中的任务，将在完成后自动收束本地服务与占用"
+            else:
+                curb_actions, curb_seq = self._apply_curb_locked(chosen)
+        if deferred_snapshot is not None:
+            self._emit_state(deferred_snapshot)
+            return deferred_snapshot
+        actions = self._finish_curb_unlocked(chosen, curb_actions, curb_seq)
+        snapshot = self.status()
+        snapshot["ok"] = True
+        snapshot["curbed"] = True
+        snapshot["deferred"] = False
+        snapshot["actions"] = actions
+        snapshot["message"] = (
+            "已深度收束：Worker 与本地 API 已暂停并释放内存，打开窗口或点击恢复即可重新启用"
+            if chosen == "deep"
+            else "已收束占用：Worker 与预览服务已休眠并回收内存，有新转写时会自动唤醒"
+        )
+        self._emit_state(snapshot)
+        return snapshot
 
     def wake(self, *, start_worker: bool = True, reason: str = "manual") -> dict[str, Any]:
         """Wake suspended local services and cancel any pending curb or active timer."""
@@ -413,6 +419,8 @@ class ResourceGuard:
         """Evaluate wake, timed window, pending curb, and idle auto-curb."""
         changed = False
         action = "noop"
+        pending_curb_cleanup: tuple[str, list[str], int] | None = None
+        snapshot: dict[str, Any] | None = None
         with self._lock:
             now = float(self._clock())
             # 1. Auto-wake suspended Worker whenever pending ASR work appears
@@ -450,7 +458,8 @@ class ResourceGuard:
                 else:
                     if self._pending_curb:
                         target_mode = self._pending_curb_mode or self._configured_mode()
-                        self._apply_curb_locked(target_mode)
+                        curb_actions, curb_seq = self._apply_curb_locked(target_mode)
+                        pending_curb_cleanup = (target_mode, curb_actions, curb_seq)
                         changed = True
                         action = f"curbed:{target_mode}"
                     elif self._window_deadline is not None:
@@ -459,7 +468,8 @@ class ResourceGuard:
                             self._window_deadline = None
                             self._window_minutes = 0
                             self._window_mode = ""
-                            self._apply_curb_locked(target_mode)
+                            curb_actions, curb_seq = self._apply_curb_locked(target_mode)
+                            pending_curb_cleanup = (target_mode, curb_actions, curb_seq)
                             changed = True
                             action = f"window_curbed:{target_mode}"
                     else:
@@ -470,7 +480,8 @@ class ResourceGuard:
                             and (now - self._last_active_at) >= limit_minutes * 60.0
                         ):
                             target_mode = self._configured_mode()
-                            self._apply_curb_locked(target_mode)
+                            curb_actions, curb_seq = self._apply_curb_locked(target_mode)
+                            pending_curb_cleanup = (target_mode, curb_actions, curb_seq)
                             changed = True
                             action = f"idle_curbed:{target_mode}"
                 if action == "noop" and self._curb_idle_worker_locked(now):
@@ -480,7 +491,13 @@ class ResourceGuard:
                 changed = True
                 if action == "noop":
                     action = "recovered_local_api"
-            snapshot = self.status() if changed else None
+            if changed and pending_curb_cleanup is None:
+                snapshot = self.status()
+        if pending_curb_cleanup is not None:
+            mode, curb_actions, curb_seq = pending_curb_cleanup
+            self._finish_curb_unlocked(mode, curb_actions, curb_seq)
+            if changed:
+                snapshot = self.status()
         if changed and snapshot is not None:
             self._emit_state(snapshot)
         return action
@@ -605,7 +622,7 @@ class ResourceGuard:
             log.exception("resource guard failed to stop Worker")
             return False
 
-    def _apply_curb_locked(self, mode: str) -> list[str]:
+    def _apply_curb_locked(self, mode: str) -> tuple[list[str], int]:
         actions: list[str] = []
         self._pending_curb = False
         self._pending_curb_mode = ""
@@ -631,6 +648,21 @@ class ResourceGuard:
                 actions.append("polling_throttled")
             except Exception:
                 log.exception("resource guard failed to enable download standby")
+        self._curbed = True
+        self._curb_level = mode
+        self._last_curbed_at = float(self._wall_clock())
+        self._last_curb_actions = list(actions)
+        self._curb_count += 1
+        return actions, self._curb_count
+
+    def _finish_curb_unlocked(self, mode: str, actions: list[str], curb_seq: int) -> list[str]:
+        """Run external memory reclamation and OS cleanup outside ``self._lock``.
+
+        Never hold ``self._lock`` while invoking ``_reclaim_memory()`` (which
+        acquires ``Bridge._lock`` and ``DocumentIndex.lock``) or UI callbacks,
+        breaking any AB-BA lock cycle with Bridge status/push paths.
+        """
+        extra: list[str] = []
         try:
             from app.native_notifications import shutdown_notifier
             shutdown_notifier()
@@ -638,23 +670,22 @@ class ResourceGuard:
             pass
         try:
             self._reclaim_memory()
-            actions.append("db_memory_reclaimed")
+            extra.append("db_memory_reclaimed")
         except Exception:
             log.exception("resource guard failed to reclaim DB memory")
         try:
             if self._suspend_hidden_webview():
-                actions.append("webview_suspended")
+                extra.append("webview_suspended")
         except Exception:
             log.exception("resource guard failed to suspend hidden WebView")
         if trim_process_working_set():
-            actions.append("working_set_trimmed")
-        self._curbed = True
-        self._curb_level = mode
-        self._last_curbed_at = float(self._wall_clock())
-        self._last_curb_actions = list(actions)
-        self._curb_count += 1
-        log.info("resource guard curbed (%s): %s", mode, ", ".join(actions) or "idle_standby")
-        return actions
+            extra.append("working_set_trimmed")
+        combined = [*actions, *extra]
+        with self._lock:
+            if self._curb_count == curb_seq:
+                self._last_curb_actions = list(combined)
+        log.info("resource guard curbed (%s): %s", mode, ", ".join(combined) or "idle_standby")
+        return combined
 
     def _emit_state(self, snapshot: dict[str, Any] | None = None) -> None:
         callback = self._on_state_change

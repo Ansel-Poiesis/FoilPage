@@ -12,6 +12,8 @@ import stat
 import sys
 import threading
 import time
+import zlib
+from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import islice, zip_longest
 from pathlib import Path
@@ -76,32 +78,56 @@ def _positions(text: str, folded: str, needle: str):
         start = folded.find(needle, max(end, offset))
 
 
-@dataclass
+@dataclass(slots=True)
 class _Text:
     stamp: tuple
-    source: str
-    display: str
     folded: str
     signature: int
     cost: int
+    has_decoration: bool
+    source_data: str | bytes | None
 
     @classmethod
     def build(cls, stamp, source):
         display = _DECORATION.sub("", source)
+        has_decoration = display != source
         folded = display.casefold()
-        if folded == display:
-            folded = display
-        cost = sum({id(s): sys.getsizeof(s) for s in (source, display, folded)}.values()) + 1024
-        return cls(stamp, source, display, folded, _signature(folded), cost)
+        if not has_decoration and folded == source:
+            folded = source
+            source_data: str | bytes | None = None
+        else:
+            if folded == display:
+                folded = display
+            raw_utf8 = source.encode("utf-8", errors="surrogatepass")
+            compressed = zlib.compress(raw_utf8, level=1)
+            source_data = compressed if sys.getsizeof(compressed) < sys.getsizeof(source) else source
+        if source_data is None:
+            cost = sys.getsizeof(folded) + 1024
+        else:
+            cost = sum({id(item): sys.getsizeof(item) for item in (folded, source_data)}.values()) + 1024
+        return cls(stamp, folded, _signature(folded), cost, has_decoration, source_data)
+
+    def _materialize(self) -> tuple[str, str]:
+        if self.source_data is None:
+            return self.folded, self.folded
+        if isinstance(self.source_data, bytes):
+            source = zlib.decompress(self.source_data).decode("utf-8", errors="surrogatepass")
+        else:
+            source = self.source_data
+        display = _DECORATION.sub("", source) if self.has_decoration else source
+        return source, display
 
     def hits(self, needle, signature):
         if self.signature & signature != signature:
             return
+        if self.folded.find(needle) < 0:
+            return
+        source, display = self._materialize()
         # Retain exact source coordinates across hidden Markdown delimiters.
-        marks = iter(_DECORATION.finditer(self.source)) if self.source is not self.display else iter(())
+        marks = iter(_DECORATION.finditer(source)) if self.has_decoration else iter(())
         mark = next(marks, None)
         removed = previous = units = 0
-        for start, end in _positions(self.display, self.folded, needle):
+        for start, end in _positions(display, self.folded, needle):
             while mark and mark.start() <= start + removed:
                 removed += mark.end() - mark.start()
                 mark = next(marks, None)
@@ -110,11 +136,11 @@ class _Text:
                 removed += mark.end() - mark.start()
                 mark = next(marks, None)
             right = end + removed
-            units += _utf16(self.source[previous:left])
-            stop = units + _utf16(self.source[left:right])
-            before = self.display[max(0, start - 36):start]
-            matched = self.display[start:end]
-            snippet = before + matched + self.display[end:end + 42]
+            units += _utf16(source[previous:left])
+            stop = units + _utf16(source[left:right])
+            before = display[max(0, start - 36):start]
+            matched = display[start:end]
+            snippet = before + matched + display[end:end + 42]
             yield {"snippet": snippet, "start": units, "end": stop,
                    "match_start": _utf16(before), "match_end": _utf16(before + matched)}
             previous, units = right, stop
@@ -148,14 +174,28 @@ def _assets(row, manifest):
 
 
 class DocumentIndex:
-    def __init__(self):
+    def __init__(self, *, max_bytes: int | None = None):
         self.lock = threading.Lock()
-        self.files = {}
+        self.files: OrderedDict[tuple, _Text] = OrderedDict()
+        self.max_bytes = max_bytes
         self.cost = 0
         self.page_key = None
         self.stamps = {}
         self.results = []
         self.expires = 0
+
+    def clear(self) -> None:
+        """Drop cached document entries and search snapshots to reclaim memory."""
+        with self.lock:
+            self.files.clear()
+            self.cost = 0
+            self.page_key = None
+            self.stamps.clear()
+            self.results = []
+            self.expires = 0
+
+    def _budget(self) -> int:
+        return INDEX_BYTES if self.max_bytes is None else self.max_bytes
 
     def _read(self, row, path_value, root, live, *, timeline=None):
         if not path_value or not root:
@@ -171,6 +211,7 @@ class DocumentIndex:
                    None if timeline is None else str(timeline.get("duration_sec")))
             cached = self.files.get(key)
             if cached and cached.stamp == stamp:
+                self.files.move_to_end(key)
                 live.add(key)
                 return cached
             if timeline is not None:
@@ -186,7 +227,12 @@ class DocumentIndex:
             return None
         if cached:
             self.cost -= self.files.pop(key).cost
-        if self.cost + text.cost <= INDEX_BYTES:
+        budget = self._budget()
+        if text.cost <= budget:
+            while self.files and self.cost + text.cost > budget:
+                _, evicted = self.files.popitem(last=False)
+                self.cost -= evicted.cost
+            self.cost = max(0, self.cost)
             self.files[key] = text
             live.add(key)
             self.cost += text.cost
@@ -202,23 +248,42 @@ class DocumentIndex:
         if not needle:
             return []
         signature = _signature(needle)
+        # Fast-path continuation check without ever acquiring controller.media_action_lock
+        # inside self.lock (prevents AB-BA deadlock with controller lock -> doc_index.clear()).
+        if continuation:
+            pre_token = self._token(controller)
+            if pre_token[-1] is not None:
+                with self.lock:
+                    if (
+                        self.page_key == (pre_token, needle)
+                        and time.monotonic() < self.expires
+                        and all(_file_stamp(path) == saved for path, saved in self.stamps.items())
+                    ):
+                        return self.results
+        # pywebview runs RPCs on worker threads. Snapshot the database under
+        # controller.media_action_lock BEFORE acquiring self.lock so self.lock
+        # never nests controller.media_action_lock.
+        with controller.media_action_lock:
+            token = self._token(controller)
+            rows = controller.task_rows(include_archived=True)
+            manifests = controller.queue.list_manifests()
         with self.lock:
             # File-only edits need not advance the SQLite generation. Recheck
             # file identities on pagination without re-reading a single body.
-            token = self._token(controller)
-            if (continuation and token[-1] is not None and self.page_key == (token, needle)
-                    and time.monotonic() < self.expires
-                    and all(_file_stamp(path) == saved for path, saved in self.stamps.items())):
+            if (
+                continuation
+                and token[-1] is not None
+                and self.page_key == (token, needle)
+                and time.monotonic() < self.expires
+                and all(_file_stamp(path) == saved for path, saved in self.stamps.items())
+            ):
                 return self.results
             self.page_key = None
             self.stamps.clear()
-            # pywebview runs RPCs on worker threads. Only snapshot the database
-            # under the controller lock; never hold it for body reads/indexing.
-            with controller.media_action_lock:
-                token = self._token(controller)
-                rows = controller.task_rows(include_archived=True)
-                manifests = controller.queue.list_manifests()
             items, live = [], set()
+            if self.files:
+                cached_ids = {key[0] for key in self.files}
+                rows = sorted(rows, key=lambda r: r.get("task_id") not in cached_ids)
             for row in rows:
                 if row.get("kind") != "transcription" or row.get("status") != "done":
                     continue
@@ -251,8 +316,9 @@ class DocumentIndex:
                               "updated_at": str(row.get("updated_at") or ""), "archived": bool(row.get("archived")),
                               "metadata_match": meta_hit, "matches": hits[:MAX_MATCHES],
                               "has_more_matches": len(hits) > MAX_MATCHES})
-            for orphan in self.files.keys() - live:
+            for orphan in tuple(self.files.keys() - live):
                 self.cost -= self.files.pop(orphan).cost
+            self.cost = max(0, self.cost)
             items.sort(key=lambda item: (item["updated_at"], item["task_id"]), reverse=True)
             self.page_key, self.results = (token, needle), items
             self.expires = time.monotonic() + 10

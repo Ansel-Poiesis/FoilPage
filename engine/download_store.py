@@ -6,9 +6,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 import uuid
-from datetime import datetime
-from typing import Any, Iterable
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from typing import Any, Iterable, Iterator
 
 from .contracts import DownloadJob, DownloadOptions
 
@@ -69,6 +71,10 @@ CREATE INDEX IF NOT EXISTS idx_download_jobs_media_id
     ON download_jobs(media_id);
 CREATE INDEX IF NOT EXISTS idx_download_jobs_job_id
     ON download_jobs(job_id);
+CREATE INDEX IF NOT EXISTS idx_download_jobs_url
+    ON download_jobs(url);
+CREATE INDEX IF NOT EXISTS idx_download_jobs_status_updated
+    ON download_jobs(status, updated_at);
 CREATE TABLE IF NOT EXISTS download_requests (
     client_request_id TEXT PRIMARY KEY,
     download_id TEXT NOT NULL REFERENCES download_jobs(id) ON DELETE CASCADE
@@ -125,23 +131,123 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _is_memory_db(db_path: str) -> bool:
+    raw = str(db_path or "").strip()
+    return raw in ("", ":memory:") or ":memory:" in raw or "mode=memory" in raw
+
+
+_REQUIRED_TABLES = frozenset({
+    "app_schema",
+    "download_jobs",
+    "download_requests",
+    "download_request_intents",
+    "download_request_variants",
+    "cancelled_download_requests",
+})
+_REQUIRED_INDEXES = frozenset({
+    "idx_download_jobs_status_requested",
+    "idx_download_jobs_requested_id",
+    "idx_download_jobs_media_id",
+    "idx_download_jobs_job_id",
+    "idx_download_jobs_url",
+    "idx_download_jobs_status_updated",
+    "idx_download_requests_download",
+})
+_REQUIRED_DOWNLOAD_COLUMNS = frozenset({
+    "id", "url", "title", "source", "platform_hint", "requested_at", "updated_at",
+    "options", "status", "progress", "bytes_total", "bytes_done", "downloaded_path",
+    "media_id", "job_id", "error", "cancel_requested", "attempts", "cover_path",
+})
+
+
 class DownloadStore:
     def __init__(self, db_path: str = ":memory:", *, busy_timeout_ms: int = 5000) -> None:
         self.db_path = db_path
         self._lock = threading.RLock()
+        timeout_ms = max(0, int(busy_timeout_ms))
         self._conn = sqlite3.connect(
-            db_path, check_same_thread=False, timeout=max(busy_timeout_ms, 0) / 1000,
+            db_path, check_same_thread=False, timeout=timeout_ms / 1000,
         )
         try:
             self._conn.row_factory = sqlite3.Row
             self._supported_schema_version()
             self._conn.execute("PRAGMA foreign_keys=ON")
-            self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._migrate()
+            fk_row = self._conn.execute("PRAGMA foreign_keys").fetchone()
+            if fk_row is None or int(fk_row[0]) != 1:
+                raise DownloadStoreError("SQLite 外键约束未启用")
+            self._enable_wal(timeout_ms)
+            if not self._schema_is_current():
+                self._migrate()
         except BaseException:
             self._conn.close()
             raise
+
+    def _enable_wal(self, busy_timeout_ms: int) -> None:
+        deadline = time.monotonic() + busy_timeout_ms / 1000
+        try:
+            while True:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                self._conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+                try:
+                    row = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if not _is_memory_db(self.db_path):
+                        mode = str(row[0]).lower() if row is not None else ""
+                        if mode != "wal":
+                            raise DownloadStoreError(f"SQLite WAL 模式未生效: {mode!r}")
+                    return
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    if not isinstance(code, int) or (code & 0xFF) not in (
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                    ):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(0.01, remaining))
+        finally:
+            self._conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+
+    def _schema_is_current(self) -> bool:
+        self._conn.execute("BEGIN")
+        try:
+            if self._supported_schema_version() != SCHEMA_VERSION:
+                return False
+            tables = {
+                row[0] for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if not (_REQUIRED_TABLES <= tables):
+                return False
+            columns = {
+                row["name"] for row in self._conn.execute("PRAGMA table_info(download_jobs)")
+            }
+            if not (_REQUIRED_DOWNLOAD_COLUMNS <= columns):
+                return False
+            indexes = {
+                row[0] for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            if not (_REQUIRED_INDEXES <= indexes):
+                return False
+            trigger = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='tombstone_deleted_download'"
+            ).fetchone()
+            return trigger is not None
+        finally:
+            self._conn.rollback()
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        with self._lock:
+            if self._conn.in_transaction:
+                yield
+                return
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                yield
 
     def _supported_schema_version(self) -> int:
         registered = self._conn.execute(
@@ -166,14 +272,13 @@ class DownloadStore:
             for statement in _SCHEMA.split(";"):
                 if statement.strip():
                     self._conn.execute(statement)
-            if current < 2:
-                # 新库（executescript 建表）已含 cover_path，旧库补列。
-                columns = {
-                    row["name"]
-                    for row in self._conn.execute("PRAGMA table_info(download_jobs)").fetchall()
-                }
-                if "cover_path" not in columns:
-                    self._conn.execute("ALTER TABLE download_jobs ADD COLUMN cover_path TEXT")
+            # 新库（executescript 建表）已含 cover_path，旧库或缺失列库均补列。
+            columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(download_jobs)").fetchall()
+            }
+            if "cover_path" not in columns:
+                self._conn.execute("ALTER TABLE download_jobs ADD COLUMN cover_path TEXT")
             if current < 3:
                 # Old download connections left receipts behind after deleting a
                 # job. A surviving intent alone is also evidence of an accepted key.
@@ -204,6 +309,14 @@ class DownloadStore:
                     "INSERT INTO app_schema(component, version) VALUES ('downloads', ?) "
                     "ON CONFLICT(component) DO UPDATE SET version=excluded.version", (SCHEMA_VERSION,),
                 )
+            else:
+                self._conn.execute("""
+                    CREATE TRIGGER IF NOT EXISTS tombstone_deleted_download BEFORE DELETE ON download_jobs
+                    BEGIN
+                        INSERT OR IGNORE INTO cancelled_download_requests(client_request_id)
+                        SELECT client_request_id FROM download_requests WHERE download_id=OLD.id;
+                    END
+                """)
 
     def create(
         self,
@@ -287,7 +400,7 @@ class DownloadStore:
 
     def dispatch_desktop_link(self, download_id: str, page: str) -> DownloadJob:
         """Replace a share URL with its public detail page, retaining the original receipt."""
-        with self._lock, self._conn:
+        with self._write_transaction():
             item = self._from_row(self._require(download_id))
             error = item.get("error") or {}
             if (item["status"] != "awaiting_browser" or item.get("cancel_requested")
@@ -306,6 +419,96 @@ class DownloadStore:
                 "SELECT * FROM download_jobs WHERE id=?", (download_id,)
             ).fetchone()
             return self._from_row(row) if row else None
+
+    def get_by_job_id(self, job_id: str) -> DownloadJob | None:
+        """Indexed point lookup by linked transcription job_id."""
+        if not job_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM download_jobs WHERE job_id=? ORDER BY requested_at DESC, id DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+            return self._from_row(row) if row else None
+
+    def iter_by_statuses(
+        self,
+        statuses: Iterable[str],
+        *,
+        batch_size: int = 200,
+    ) -> Iterator[DownloadJob]:
+        """Keyset-paginated scan across all matching rows without a 500-row cap."""
+        selected = tuple(dict.fromkeys(statuses))
+        if any(status not in DOWNLOAD_STATUSES for status in selected):
+            raise DownloadStateError("下载状态非法")
+        if not selected:
+            return
+        size = max(1, int(batch_size))
+        marks = ",".join("?" for _ in selected)
+        last_key: tuple[str, str] | None = None
+        while True:
+            if last_key is None:
+                sql = (
+                    f"SELECT * FROM download_jobs WHERE status IN ({marks}) "
+                    "ORDER BY requested_at DESC, id DESC LIMIT ?"
+                )
+                params: tuple[Any, ...] = (*selected, size)
+            else:
+                sql = (
+                    f"SELECT * FROM download_jobs WHERE status IN ({marks}) "
+                    "AND (requested_at < ? OR (requested_at = ? AND id < ?)) "
+                    "ORDER BY requested_at DESC, id DESC LIMIT ?"
+                )
+                params = (*selected, last_key[0], last_key[0], last_key[1], size)
+            with self._lock:
+                rows = self._conn.execute(sql, params).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                yield self._from_row(row)
+            if len(rows) < size:
+                break
+            last_key = (rows[-1]["requested_at"], rows[-1]["id"])
+
+    def list_all_by_statuses(self, statuses: Iterable[str]) -> list[DownloadJob]:
+        """Return every row matching ``statuses`` without truncation."""
+        return list(self.iter_by_statuses(statuses))
+
+    def has_recent_vpn_failed(self, *, hours: int = 48) -> bool:
+        """Lightweight indexed SQL check aligned with DownloadCoordinator.retry_vpn_blocked_tasks()."""
+        cutoff_dt = datetime.now() - timedelta(hours=max(0.0, float(hours)))
+        cutoff_iso = cutoff_dt.isoformat(timespec="seconds")
+        # Space (' ') sorts before 'T' so cutoff with space is a safe index lower bound
+        # for both space- and 'T'-separated timestamps; julianday() refines exact boundary.
+        cutoff_bound = cutoff_iso.replace("T", " ")
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM download_jobs
+                 WHERE status='failed'
+                   AND requested_at >= ?
+                   AND julianday(requested_at) >= julianday(?)
+                   AND error IS NOT NULL
+                   AND error LIKE '%vpn_tunnel%'
+                   AND json_valid(error)
+                   AND COALESCE(json_extract(error, '$.diagnostic.vpn_tunnel'), '') <> ''
+                   AND (
+                       NOT json_valid(options)
+                       OR COALESCE(json_extract(options, '$.vpn_auto_retries'), 0) < 3
+                   )
+                 LIMIT 1
+                """,
+                (cutoff_bound, cutoff_iso),
+            ).fetchone()
+            return row is not None
+
+    def count_by_status(self) -> dict[str, int]:
+        """Exact per-status row counts without any UI row cap."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM download_jobs GROUP BY status"
+            ).fetchall()
+        return {row["status"]: int(row["cnt"]) for row in rows}
 
     def client_request_cancelled(self, request_id: str) -> bool:
         with self._lock:
@@ -345,7 +548,8 @@ class DownloadStore:
     def _begin_request(self, request_id: str, transcribe: bool) -> DownloadJob | None:
         # Serialize against cancellation, deletion and other submitters, including
         # those using a different connection to the shared library.
-        self._conn.execute("BEGIN IMMEDIATE")
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
         if self.client_request_cancelled(request_id):
             raise DownloadReceiptError("cancelled", "任务已取消")
         existing = self.find_by_client_request_id(request_id)
@@ -422,21 +626,40 @@ class DownloadStore:
         # because Chrome may have resumed the transfer on another connection.
         # Before the first handoff an offline desktop link is a queued intent.
         # Existing browser transfers still use the configured wait deadline.
-        eligible = ("status='awaiting_browser' AND julianday(updated_at) < julianday(?) "
-                    "AND NOT (coalesce(json_extract(error,'$.code'),'')='desktop_pending' "
-                    "AND coalesce(json_extract(error,'$.diagnostic.dispatch_attempts'),0)=0)")
-        with self._lock, self._conn:
+        range_upper: str | None = None
+        if isinstance(cutoff, str):
+            try:
+                parsed = datetime.fromisoformat(cutoff.strip())
+                if parsed.tzinfo is None:
+                    # 'T' sorts after ' ', so updated_at < iso_t covers both 'T' and space formats
+                    # while enabling idx_download_jobs_status_updated range pruning.
+                    range_upper = parsed.isoformat()
+            except ValueError:
+                range_upper = None
+        if range_upper is not None:
+            eligible = ("status='awaiting_browser' AND updated_at < ? AND julianday(updated_at) < julianday(?) "
+                        "AND NOT (coalesce(json_extract(error,'$.code'),'')='desktop_pending' "
+                        "AND coalesce(json_extract(error,'$.diagnostic.dispatch_attempts'),0)=0)")
+            cutoff_params: tuple[Any, ...] = (range_upper, cutoff)
+        else:
+            eligible = ("status='awaiting_browser' AND julianday(updated_at) < julianday(?) "
+                        "AND NOT (coalesce(json_extract(error,'$.code'),'')='desktop_pending' "
+                        "AND coalesce(json_extract(error,'$.diagnostic.dispatch_attempts'),0)=0)")
+            cutoff_params = (cutoff,)
+        with self._lock:
             ids = [row[0] for row in self._conn.execute(
-                f"SELECT id FROM download_jobs WHERE {eligible} ORDER BY updated_at,id LIMIT 500", (cutoff,),
+                f"SELECT id FROM download_jobs WHERE {eligible} ORDER BY updated_at,id LIMIT 500",
+                cutoff_params,
             )]
             if not ids:
                 return []
             marks = ",".join("?" for _ in ids)
-            return [row[0] for row in self._conn.execute(
-                "UPDATE download_jobs SET status='failed', cancel_requested=0, updated_at=?, error=? "
-                f"WHERE {eligible} AND id IN ({marks}) RETURNING id",
-                (_now(), json.dumps(error, ensure_ascii=False), cutoff, *ids),
-            )]
+            with self._conn:
+                return [row[0] for row in self._conn.execute(
+                    "UPDATE download_jobs SET status='failed', cancel_requested=0, updated_at=?, error=? "
+                    f"WHERE {eligible} AND id IN ({marks}) RETURNING id",
+                    (_now(), json.dumps(error, ensure_ascii=False), *cutoff_params, *ids),
+                )]
 
     def recovery_candidates(self) -> list[DownloadJob]:
         """Find missing ASR links in the controller's shared database, without a UI limit."""
@@ -454,6 +677,11 @@ class DownloadStore:
 
     def claim_next(self) -> DownloadJob | None:
         with self._lock:
+            # Read-only fast-check avoids acquiring an idle BEGIN IMMEDIATE write lock.
+            if self._conn.execute(
+                "SELECT 1 FROM download_jobs WHERE status='received' AND cancel_requested=0 LIMIT 1"
+            ).fetchone() is None:
+                return None
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
                 row = self._conn.execute(
@@ -490,27 +718,31 @@ class DownloadStore:
         unknown = set(changes) - allowed_fields
         if unknown:
             raise DownloadStoreError(f"下载更新字段非法: {sorted(unknown)}")
-        with self._lock, self._conn:
+        with self._write_transaction():
             current = self._from_row(self._require(download_id))
-            if expected_status is not None and current["status"] != expected_status:
+            previous_status = current["status"]
+            if expected_status is not None and previous_status != expected_status:
                 raise DownloadStateError("下载状态已改变")
-            if status != current["status"] and status not in _TRANSITIONS[current["status"]]:
-                raise DownloadStateError(f"非法下载状态转换: {current['status']} -> {status}")
+            if status != previous_status and status not in _TRANSITIONS[previous_status]:
+                raise DownloadStateError(f"非法下载状态转换: {previous_status} -> {status}")
             current.update(changes)
             current["status"] = status
             current["updated_at"] = _now()
             self._validate(current)
             row = self._to_row(current)
-            self._conn.execute(
+            row["previous_status"] = previous_status
+            cursor = self._conn.execute(
                 """
                 UPDATE download_jobs SET status=:status,updated_at=:updated_at,options=:options,
                   progress=:progress,bytes_total=:bytes_total,bytes_done=:bytes_done,
                   downloaded_path=:downloaded_path,media_id=:media_id,job_id=:job_id,
                   error=:error,cancel_requested=:cancel_requested,cover_path=:cover_path
-                  WHERE id=:id
+                  WHERE id=:id AND status=:previous_status
                 """,
                 row,
             )
+            if cursor.rowcount != 1:
+                raise DownloadStateError("下载状态已改变")
             return current
 
     def resolve_failed_transcription(self, download_id: str, job_id: str, source: str,
@@ -557,7 +789,7 @@ class DownloadStore:
 
     def promote_transcription(self, download_id: str, *, request_id: str = "", variant: str = "") -> DownloadJob:
         """Keep worker progress when a second click upgrades a live task."""
-        with self._lock, self._conn:
+        with self._write_transaction():
             if request_id:
                 self._bind_request(request_id, download_id, True, variant)
             current = self._from_row(self._require(download_id))
@@ -567,37 +799,42 @@ class DownloadStore:
                 "SELECT client_request_id,? FROM download_requests WHERE download_id=?",
                 (bool(current["options"].get("transcribe_after_download")), download_id),
             )
-            return self.transition(download_id, current["status"], options={
-                **current["options"], "transcribe_after_download": True,
-            })
+            return self.transition(
+                download_id,
+                current["status"],
+                expected_status=current["status"],
+                options={**current["options"], "transcribe_after_download": True},
+            )
 
     def request_cancel(self, download_id: str) -> DownloadJob:
-        current = self.get(download_id)
-        if current is None:
-            raise DownloadNotFoundError(download_id)
-        if current["status"] in ("done", "failed", "cancelled"):
-            return current
-        # Browser handoff has no worker loop left to observe cancel_requested;
-        # transition it immediately so an interrupted Chrome download cannot
-        # leave the task permanently stuck in awaiting_browser.
-        if current["status"] in ("received", "imported", "queued", "awaiting_browser"):
-            return self.transition(download_id, "cancelled", cancel_requested=False)
-        return self.transition(download_id, current["status"], cancel_requested=True)
+        with self._write_transaction():
+            current = self._from_row(self._require(download_id))
+            if current["status"] in ("done", "failed", "cancelled"):
+                return current
+            # Browser handoff has no worker loop left to observe cancel_requested;
+            # transition it immediately so an interrupted Chrome download cannot
+            # leave the task permanently stuck in awaiting_browser.
+            if current["status"] in ("received", "imported", "queued", "awaiting_browser"):
+                return self.transition(
+                    download_id, "cancelled", expected_status=current["status"], cancel_requested=False,
+                )
+            return self.transition(
+                download_id, current["status"], expected_status=current["status"], cancel_requested=True,
+            )
 
     def retry(self, download_id: str) -> DownloadJob:
-        current = self.get(download_id)
-        if current is None:
-            raise DownloadNotFoundError(download_id)
-        error = current.get("error") or {}
-        if current.get("job_id") and current.get("downloaded_path"):
-            raise DownloadStateError("下载已完成，请从原文件重试转写")
-        if current["status"] != "failed" or not error.get("retryable"):
-            raise DownloadStateError("只有可重试的失败下载才能重试")
-        return self.transition(
-            download_id, "received", progress=0.0, bytes_total=None,
-            bytes_done=0, downloaded_path=None, media_id=None, job_id=None,
-            error=None, cancel_requested=False, cover_path=None,
-        )
+        with self._write_transaction():
+            current = self._from_row(self._require(download_id))
+            error = current.get("error") or {}
+            if current.get("job_id") and current.get("downloaded_path"):
+                raise DownloadStateError("下载已完成，请从原文件重试转写")
+            if current["status"] != "failed" or not error.get("retryable"):
+                raise DownloadStateError("只有可重试的失败下载才能重试")
+            return self.transition(
+                download_id, "received", expected_status="failed", progress=0.0, bytes_total=None,
+                bytes_done=0, downloaded_path=None, media_id=None, job_id=None,
+                error=None, cancel_requested=False, cover_path=None,
+            )
 
     def delete(self, download_id: str, *, force: bool = False) -> bool:
         """Remove a browser task record; never deletes a downloaded file.
@@ -606,7 +843,7 @@ class DownloadStore:
         row is removed immediately; the download coordinator sees the missing
         row as a cancellation and stops the active download at its next check.
         """
-        with self._lock, self._conn:
+        with self._write_transaction():
             current = self._from_row(self._require(download_id))
             if not force and current["status"] not in ("done", "failed", "cancelled"):
                 raise DownloadStateError("运行中的下载请先取消后再删除")

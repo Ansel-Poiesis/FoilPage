@@ -347,14 +347,34 @@ class AppController:
         return repaired
 
     def _backfill_download_titles(self) -> None:
-        for item in self.downloads.list(limit=None):
-            job_id = item.get("job_id")
-            title = item.get("title", "")
-            if not job_id or not title:
-                continue
-            job = self.queue.get_job(job_id)
-            if job and not job.get("source_title"):
-                self.queue.set_source_title(job_id, title)
+        with self.queue._lock:
+            rows = self.queue._conn.execute(
+                """
+                SELECT d.job_id, d.title
+                  FROM download_jobs AS d
+                  JOIN jobs AS j ON j.id = d.job_id
+                 WHERE d.job_id IS NOT NULL AND d.job_id <> ''
+                   AND d.title IS NOT NULL AND d.title <> ''
+                   AND (j.source_title IS NULL OR j.source_title = '')
+                 ORDER BY d.requested_at ASC, d.id ASC
+                """
+            ).fetchall()
+        if not rows:
+            return
+        updates: dict[str, str] = {}
+        for row in rows:
+            clean = " ".join(str(row["title"] or "").replace("\x00", "").split()).strip()[:240]
+            if clean:
+                updates[row["job_id"]] = clean
+        if not updates:
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.queue._write_transaction():
+            self.queue._conn.executemany(
+                "UPDATE jobs SET source_title=?, updated_at=? "
+                "WHERE id=? AND (source_title IS NULL OR source_title='')",
+                [(title, now, job_id) for job_id, title in updates.items()],
+            )
 
     def _recover_browser_downloads(self) -> None:
         """Re-link completed browser downloads whose media or ASR rows were lost."""
@@ -591,6 +611,89 @@ class AppController:
             rows.append(row)
         return rows
 
+    def get_task_row(self, bare_job_id: str) -> dict | None:
+        """Indexed single-task lookup matching the exact row shape of ``task_rows(include_archived=True)``."""
+        if not isinstance(bare_job_id, str) or not bare_job_id:
+            return None
+        job = self.queue.get_job(bare_job_id)
+        if job is not None:
+            if hasattr(self.downloads, "get_by_job_id"):
+                linked = self.downloads.get_by_job_id(job["id"])
+            else:
+                linked = next(
+                    (d for d in self.downloads.list(limit=None) if d.get("job_id") == job["id"]),
+                    None,
+                )
+            display_title = job.get("source_title") or (linked.get("title") if linked else "") or ""
+            if not display_title:
+                media_item = None
+                if hasattr(self.media, "get_by_source_path"):
+                    media_item = self.media.get_by_source_path(job["source_path"])
+                else:
+                    media_item = next(
+                        (m for m in self.media.list_media() if m["source_path"] == job["source_path"]),
+                        None,
+                    )
+                display_title = (
+                    Path(media_item["filename"]).stem if media_item else Path(job["source_path"]).stem
+                )
+            row = dict(job)
+            row["display_title"] = display_title
+            if linked:
+                row["platform_hint"] = linked.get("platform_hint", "")
+                matched = linked.get("downloaded_path") == job["source_path"]
+                if matched:
+                    row["downloaded_path"] = linked["downloaded_path"]
+                if job.get("status") == "failed" and not (job.get("raw_path") or job.get("final_path")):
+                    present = Path(job["source_path"]).is_file()
+                    if matched or not present:
+                        row["download_saved"] = present
+                    linked_media_path = None
+                    linked_media_id = linked.get("media_id")
+                    if linked_media_id:
+                        try:
+                            linked_media_path = self.media.get_media(linked_media_id)["source_path"]
+                        except MediaStoreError:
+                            linked_media_path = None
+                    row["can_keep_download"] = bool(
+                        matched and present and linked_media_path == job["source_path"]
+                    )
+                    row["local_asr_only"] = present and not row["can_keep_download"]
+            row.update({
+                "kind": "transcription",
+                "task_id": job["id"],
+                "source": "本地转写",
+                "progress": float(job.get("progress", 0.0)),
+                "result_category": job.get("result_category", "未分类"),
+                "cover_path": linked.get("cover_path") if linked and linked.get("cover_path") else None,
+            })
+            return row
+
+        download = self.downloads.get(bare_job_id)
+        if download is None:
+            return None
+        linked_job_id = download.get("job_id")
+        if linked_job_id and self.queue.get_job(linked_job_id) is not None:
+            return None
+        error = download.get("error") or {}
+        retry_in_progress = (
+            download["status"] in {"received", "resolving", "downloading"}
+            or (download["status"] == "awaiting_browser"
+                and (error.get("diagnostic") or {}).get("fallback_pending"))
+        )
+        row = dict(download)
+        row.update({
+            "kind": "download",
+            "task_id": download["id"],
+            "source": "浏览器下载",
+            "display_title": download.get("title") or download["url"],
+            "result_category": "浏览器下载",
+            "error": None if retry_in_progress or download["status"] == "done" else download.get("error"),
+            "final_path": None,
+            "raw_path": None,
+        })
+        return row
+
     def clear_completed(self, job_ids: set[str] | None = None) -> int:
         """Archive finished (done) jobs: hidden from the workbench, library keeps results.
 
@@ -598,24 +701,13 @@ class AppController:
         left untouched, so library results and future re-transcription survive.
         """
         with self._writable_action():
-            cleared = 0
-            for job in self.queue.list_jobs():
-                if ((job_ids is None or job["id"] in job_ids)
-                        and job.get("status") == "done" and not job.get("archived")):
-                    self.queue.set_archived(job["id"], True)
-                    cleared += 1
-            return cleared
+            return self.queue.archive_completed_jobs(job_ids)
 
     def set_result_categories(self, job_ids: list[str], category: str) -> list[str]:
-        updated: list[str] = []
         with self._writable_action():
-            for job_id in job_ids:
-                try:
-                    self.queue.set_result_category(job_id, category)
-                    updated.append(job_id)
-                except QueueStateError:
-                    continue
-        return updated
+            if not job_ids:
+                return []
+            return self.queue._set_result_categories_returning(job_ids, category)
 
     def set_job_tags(self, job_id: str, tags: list[str]) -> list[str]:
         """Set the tag list for a single completed job; returns normalized tags."""
@@ -756,6 +848,8 @@ class AppController:
             dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp",
         ) as stream:
             stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
             temp_path = Path(stream.name)
         try:
             temp_path.replace(path)
@@ -961,7 +1055,7 @@ class AppController:
                 self.settings.get("model_dir", "") or None,
                 endpoint=self.settings.get("hf_endpoint", ""),
             )
-            model_bytes = sum(state.bytes_on_disk for state in manager.list_models())
+            model_bytes = sum(state.bytes_on_disk for state in manager.list_models(verify=False))
         except Exception:
             pass
         return {
@@ -1328,37 +1422,73 @@ class AppController:
 
     def _library_media_to_remove(self, db, job: dict):
         from engine.media_store import media_file_matches_record
+        from engine.trash import is_reparse_or_symlink
 
         source = Path(job["source_path"]).expanduser().absolute()
-        rows = [DownloadStore._from_row(row) for row in db.execute("SELECT * FROM download_jobs")]
-        related = [row for row in rows if row.get("job_id") == job["id"]]
-        registrations = [
-            row for row in rows if row.get("downloaded_path") and
-            _source_paths_equivalent(row["downloaded_path"], str(source))
+        try:
+            resolved_source = source.resolve()
+        except (OSError, RuntimeError, ValueError):
+            resolved_source = source
+        source_str = str(source)
+        related = [
+            DownloadStore._from_row(row)
+            for row in db.execute("SELECT * FROM download_jobs WHERE job_id=?", (job["id"],))
         ]
         terminal = {"done", "failed", "cancelled"}
         if any(row["status"] not in terminal for row in related):
             raise QueueStateError("视频仍在处理，请稍后再删除")
-        shared_job = next((
-            row["id"] for row in db.execute("SELECT id, source_path FROM jobs WHERE id<>? ORDER BY created_at DESC, id DESC",
-                                           (job["id"],))
-            if _source_paths_equivalent(row["source_path"], str(source))
-        ), None)
-        if shared_job or any(row["status"] not in terminal for row in registrations):
+
+        # Indexed sibling-job check via idx_jobs_source_status instead of scanning all jobs.
+        source_candidates = list(dict.fromkeys((job["source_path"], source_str, str(resolved_source))))
+        s_marks = ",".join("?" for _ in source_candidates)
+        shared_row = db.execute(
+            f"SELECT id FROM jobs WHERE source_path IN ({s_marks}) AND id<>? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1",
+            (*source_candidates, job["id"]),
+        ).fetchone()
+        shared_job = shared_row["id"] if shared_row is not None else None
+        if shared_job is not None:
             return related, None, set(), shared_job
+
+        # Collect candidate download rows via indexed lookups only:
+        # 1) job_id-linked downloads, 2) media_id-linked downloads, 3) active downloads.
+        candidate_by_id: dict[str, dict] = {row["id"]: row for row in related}
+        canonical = os.path.normcase(str(resolved_source))
+        media_by_path = db.execute(
+            "SELECT * FROM media WHERE canonical_path=?", (canonical,)
+        ).fetchone()
+        if media_by_path is not None:
+            for row in db.execute("SELECT * FROM download_jobs WHERE media_id=?", (media_by_path["id"],)):
+                item = DownloadStore._from_row(row)
+                candidate_by_id.setdefault(item["id"], item)
+        for row in db.execute(
+            "SELECT * FROM download_jobs WHERE downloaded_path IS NOT NULL "
+            "AND status NOT IN ('done', 'failed', 'cancelled')"
+        ):
+            item = DownloadStore._from_row(row)
+            candidate_by_id.setdefault(item["id"], item)
+
+        registrations = [
+            row for row in candidate_by_id.values()
+            if row.get("downloaded_path") and _source_paths_equivalent(row["downloaded_path"], source_str)
+        ]
+        if any(row["status"] not in terminal for row in registrations):
+            return related, None, set(), None
         for row in registrations:
             if not row.get("media_id"):
                 continue
-            media = db.execute("SELECT * FROM media WHERE id=?", (row["media_id"],)).fetchone()
+            if media_by_path is not None and media_by_path["id"] == row["media_id"]:
+                media = media_by_path
+            else:
+                media = db.execute("SELECT * FROM media WHERE id=?", (row["media_id"],)).fetchone()
             media_dict = dict(media) if media is not None else None
-            if (media_dict is None or not _source_paths_equivalent(media_dict["source_path"], str(source))
+            if (media_dict is None or not _source_paths_equivalent(media_dict["source_path"], source_str)
                     or not self.is_managed_download(source, media_dict, row)):
                 continue
             if source.exists() and (not source.is_file() or not media_file_matches_record(source, media_dict)):
                 continue
             cover = source.with_suffix(".jpg")
             owned_files = {source} if source.is_file() else set()
-            from engine.trash import is_reparse_or_symlink
             if (row.get("cover_path") and _source_paths_equivalent(row["cover_path"], str(cover))
                     and cover.is_file() and not is_reparse_or_symlink(cover)):
                 owned_files.add(cover)
@@ -1633,43 +1763,46 @@ class AppController:
         None is the legacy whole-library operation. An explicit empty selection
         must never fall back to it, even when every confirmed row has changed.
         """
-        with self._writable_action():
-            all_jobs = self.queue.list_jobs()
-            failed_job_ids = [
-                j["id"] for j in all_jobs if j.get("status") in ("failed", "cancelled")
-                and (task_ids is None or (not j.get("archived") and f"job:{j['id']}" in task_ids))
+        # Both stores share one library. Take the SQLite writer before reading
+        # candidates so a worker finishing a retry cannot lose its result.
+        with self._writable_action(), self.queue._write_transaction():
+            db = self.queue._conn
+            removed_jobs = {
+                row["id"] for row in db.execute(
+                    "SELECT id, archived FROM jobs WHERE status IN ('failed', 'cancelled')"
+                )
+                if task_ids is None or (not row["archived"] and "job:" + row["id"] in task_ids)
+            }
+            # Only records are in scope. Keep source files and generated text.
+            if removed_jobs:
+                db.executemany("DELETE FROM manifests WHERE job_id=?", ((jid,) for jid in removed_jobs))
+                deleted = db.executemany(
+                    "DELETE FROM jobs WHERE id=? AND status IN ('failed', 'cancelled')",
+                    ((jid,) for jid in removed_jobs),
+                )
+                if deleted.rowcount != len(removed_jobs):
+                    raise QueueStateError("任务状态已变化，请刷新后重试")
+
+            # Check surviving links in this transaction. Deleting download rows
+            # fires the browser receipt trigger and cascades in the same commit.
+            removed_dls = [
+                (row["id"], row["job_id"]) for row in db.execute(
+                    "SELECT id, job_id FROM download_jobs AS d WHERE status IN ('failed', 'cancelled') "
+                    "AND NOT EXISTS (SELECT 1 FROM jobs WHERE id=d.job_id)"
+                )
+                if task_ids is None or "dl:" + row["id"] in task_ids or row["job_id"] in removed_jobs
             ]
-            # Settings promises a records-only cleanup. Never invoke the task
-            # purge path, even if the source happens to be in the downloads folder.
-            removed_jobs: list[str] = []
-            for jid in failed_job_ids:
-                try:
-                    if self.queue.delete_job(jid, force=False):
-                        removed_jobs.append(jid)
-                except QueueStoreError:
-                    continue
-            # Recompute surviving job IDs AFTER removing failed jobs so downloads linked
-            # only to just-deleted failed jobs are cleaned in the same pass instead of resurrecting.
-            surviving_jobs = {j["id"] for j in all_jobs} - set(removed_jobs)
-            all_dls = self.downloads.list(limit=None)
-            removed_links = set(removed_jobs)
-            failed_dl_ids = [
-                d["id"] for d in all_dls
-                if d.get("job_id") not in surviving_jobs and d.get("status") in ("failed", "cancelled")
-                and (task_ids is None or f"dl:{d['id']}" in task_ids or d.get("job_id") in removed_links)
-            ]
-            linked_ids = {d["id"] for d in all_dls if d.get("job_id") in removed_links}
-            removed_dls: list[str] = []
-            for did in failed_dl_ids:
-                try:
-                    if self.downloads.delete(did, force=False):
-                        removed_dls.append(did)
-                except DownloadStoreError:
-                    continue
+            if removed_dls:
+                deleted = db.executemany(
+                    "DELETE FROM download_jobs WHERE id=? AND status IN ('failed', 'cancelled')",
+                    ((did,) for did, _ in removed_dls),
+                )
+                if deleted.rowcount != len(removed_dls):
+                    raise DownloadStoreError("下载状态已变化，请刷新后重试")
             return {
                 "ok": True,
                 "removed": len(removed_jobs) + len(removed_dls),
-                "removed_visible": len(removed_jobs) + len(set(removed_dls) - linked_ids),
+                "removed_visible": len(removed_jobs) + sum(jid not in removed_jobs for _, jid in removed_dls),
                 "removed_jobs": len(removed_jobs),
                 "removed_downloads": len(removed_dls),
             }
@@ -1681,13 +1814,13 @@ class AppController:
             # Never wipe library records when an external/removable output_dir is offline.
             if not configured_out.is_dir():
                 return 0
-            jobs = self.queue.list_jobs()
+            jobs = self.queue.list_jobs("done")
+            if not jobs:
+                return 0
             manifests = self.queue.list_manifests()
             dir_cache: dict[str, bool] = {}
-            removed = 0
+            doomed_ids: list[str] = []
             for job in jobs:
-                if job.get("status") != "done":
-                    continue
                 job_out = str(job.get("output_dir") or "").strip()
                 if job_out:
                     out_root_ok = dir_cache.get(job_out)
@@ -1708,17 +1841,38 @@ class AppController:
                         candidate_paths.append(entry["path"])
                 if any(Path(p).expanduser().is_file() for p in candidate_paths):
                     continue
-                try:
-                    if self.queue.delete_job(job["id"], force=False):
-                        removed += 1
-                except QueueStoreError:
-                    continue
+                doomed_ids.append(job["id"])
+            if not doomed_ids:
+                return 0
+            removed = 0
+            with self.queue._write_transaction():
+                db = self.queue._conn
+                for start in range(0, len(doomed_ids), 500):
+                    batch = doomed_ids[start:start + 500]
+                    marks = ",".join("?" for _ in batch)
+                    confirmed = [
+                        row[0]
+                        for row in db.execute(
+                            f"SELECT id FROM jobs WHERE status='done' AND id IN ({marks})",
+                            batch,
+                        )
+                    ]
+                    if not confirmed:
+                        continue
+                    c_marks = ",".join("?" for _ in confirmed)
+                    db.execute(f"DELETE FROM manifests WHERE job_id IN ({c_marks})", confirmed)
+                    cursor = db.execute(
+                        f"DELETE FROM jobs WHERE status='done' AND id IN ({c_marks})",
+                        confirmed,
+                    )
+                    removed += cursor.rowcount
             return removed
 
     def resolve_failed_transcription(self, job_id: str, *, retry: bool) -> str:
         """Acknowledge the saved media or retry local ASR without any AI stages."""
         from engine.media_store import media_file_matches_record
 
+        enqueued = False
         with self._writable_action():
             previous = self.queue.get_job(job_id)
             if not previous or previous.get("status") != "failed" or previous.get("archived"):
@@ -1738,13 +1892,20 @@ class AppController:
             replacement = self._new_transcription_job(previous, "raw", "") if retry else None
             self.downloads.resolve_failed_transcription(item["id"], job_id, source, media["id"], replacement, expected_hash=expected)
             if replacement:
-                self._emit_work_enqueued("transcription")
-                return "job:" + replacement["id"]
-            return "dl:" + item["id"]
+                enqueued = True
+                selected = "job:" + replacement["id"]
+            else:
+                selected = "dl:" + item["id"]
+        if enqueued:
+            self._emit_work_enqueued("transcription")
+        return selected
 
     def queue_download_for_transcription(self, download_id: str) -> QueueResult:
         with self._writable_action():
-            return self._queue_download_for_transcription_locked(download_id)
+            result = self._queue_download_for_transcription_locked(download_id)
+        if result.created:
+            self._emit_work_enqueued("transcription")
+        return result
 
     def _queue_download_for_transcription_locked(self, download_id: str) -> QueueResult:
         """Promote a completed browser download without downloading it again."""
@@ -1764,7 +1925,7 @@ class AppController:
             result.skipped.append(download_id)
             return result
 
-        result = self.enqueue_media([download["media_id"]])
+        result = self._enqueue_media_locked([download["media_id"]])
         linked_id = result.created[0] if result.created else None
         if not linked_id:
             source_path = media["source_path"]
@@ -1786,7 +1947,10 @@ class AppController:
 
     def enqueue_media(self, media_ids: list[str]) -> QueueResult:
         with self._writable_action():
-            return self._enqueue_media_locked(media_ids)
+            result = self._enqueue_media_locked(media_ids)
+        if result.created:
+            self._emit_work_enqueued("transcription")
+        return result
 
     def _enqueue_media_locked(self, media_ids: list[str]) -> QueueResult:
         result = QueueResult()
@@ -1818,8 +1982,6 @@ class AppController:
             })
             active_sources.add(item["source_path"])
             result.created.append(job_id)
-        if result.created:
-            self._emit_work_enqueued("transcription")
         return result
 
     def cancel_jobs(self, job_ids: list[str]) -> None:
@@ -1853,7 +2015,10 @@ class AppController:
 
     def requeue_jobs(self, job_ids: list[str]) -> list[str]:
         with self._writable_action():
-            return self._requeue_jobs_locked(job_ids)
+            requeued = self._requeue_jobs_locked(job_ids)
+        if requeued:
+            self._emit_work_enqueued("transcription")
+        return requeued
 
     def _requeue_jobs_locked(self, job_ids: list[str]) -> list[str]:
         requeued = []
@@ -1863,8 +2028,6 @@ class AppController:
                 requeued.append(job_id)
             except QueueStateError:
                 continue
-        if requeued:
-            self._emit_work_enqueued("transcription")
         return requeued
 
     RETRANSCRIBE_MODES = ("default", "raw", "article")
@@ -1876,7 +2039,10 @@ class AppController:
         if editing_level and editing_level not in ("auto", "light", "balanced", "structured", "rewrite"):
             raise ValueError(f"未知的整理力度: {editing_level}")
         with self._writable_action():
-            return self._retranscribe_jobs_locked(job_ids, mode=mode, editing_level=editing_level)
+            result = self._retranscribe_jobs_locked(job_ids, mode=mode, editing_level=editing_level)
+        if result.created:
+            self._emit_work_enqueued("transcription")
+        return result
 
     def _retranscribe_jobs_locked(self, job_ids: list[str], *, mode: str = "default",
                                    editing_level: str = "") -> QueueResult:
@@ -1907,8 +2073,6 @@ class AppController:
             self.queue.enqueue(replacement)
             active_sources.add(source)
             result.created.append(replacement["id"])
-        if result.created:
-            self._emit_work_enqueued("transcription")
         return result
 
     def _new_transcription_job(self, previous: dict, mode: str, editing_level: str) -> dict:
@@ -1981,10 +2145,19 @@ class AppController:
         return bool(self.downloads.list(active, limit=1))
 
     def reclaim_memory(self) -> dict[str, int]:
-        """Non-blocking SQLite WAL checkpoint and page-cache shrink across stores."""
+        """Clear in-memory document index, run one WAL checkpoint, and shrink SQLite caches."""
+        doc_index = getattr(self, "_document_index", None)
+        clear_index = getattr(doc_index, "clear", None)
+        if callable(clear_index):
+            try:
+                clear_index()
+            except Exception:
+                pass
         reclaimed = 0
         checkpointed = 0
         seen: set[int] = set()
+        shared = bool(getattr(self, "_shared_db_connections", False))
+        checkpoint_store = None
         for store in (self.queue, self.downloads, self.media):
             conn = getattr(store, "_conn", None)
             if not isinstance(conn, sqlite3.Connection) or id(conn) in seen:
@@ -1994,25 +2167,62 @@ class AppController:
             try:
                 if lock is not None:
                     with lock:
-                        if getattr(self, "_shared_db_connections", False):
+                        if shared and checkpointed == 0:
                             conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                            checkpointed += 1
+                            checkpointed = 1
+                            checkpoint_store = store
                         conn.execute("PRAGMA shrink_memory")
                         reclaimed += 1
                 else:
-                    if getattr(self, "_shared_db_connections", False):
+                    if shared and checkpointed == 0:
                         conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                        checkpointed += 1
+                        checkpointed = 1
+                        checkpoint_store = store
                     conn.execute("PRAGMA shrink_memory")
                     reclaimed += 1
             except sqlite3.Error:
                 continue
+        if shared and checkpoint_store is not None:
+            db_setting = str(self.settings.get("database_path") or "").strip()
+            if db_setting:
+                wal_path = Path(str(Path(db_setting).expanduser()) + "-wal")
+                try:
+                    wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
+                except OSError:
+                    wal_size = 0
+                if (
+                    wal_size > 4 * 1024 * 1024
+                    and not self.has_pending_transcription()
+                    and not self.has_active_downloads()
+                ):
+                    conn = getattr(checkpoint_store, "_conn", None)
+                    lock = getattr(checkpoint_store, "_lock", None)
+                    try:
+                        if isinstance(conn, sqlite3.Connection):
+                            if lock is not None:
+                                with lock:
+                                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                            else:
+                                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except sqlite3.Error:
+                        pass
         return {"connections_reclaimed": reclaimed, "wal_checkpointed": checkpointed}
 
-    def close(self) -> None:
+    def close(self, *, lock_timeout: float = 2.0) -> None:
         if not self.video_catalog.close(timeout=5):
             _LOG.warning("Video index is still stopping; leave its owned stores open until process shutdown")
             return
-        self.downloads.close()
-        self.queue.close()
-        self.media.close()
+        lock = getattr(self, "media_action_lock", None)
+        acquired = False
+        if lock is not None:
+            acquired = lock.acquire(timeout=max(0.0, float(lock_timeout)))
+            if not acquired:
+                _LOG.warning("Media action is still running; leave shared stores open until process shutdown")
+                return
+        try:
+            self.downloads.close()
+            self.queue.close()
+            self.media.close()
+        finally:
+            if acquired and lock is not None:
+                lock.release()

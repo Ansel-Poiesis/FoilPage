@@ -19,12 +19,16 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
+import inspect
 import json
 import logging
 import os
+import secrets
 import signal
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Mapping
@@ -64,6 +68,22 @@ def classify_error(code: str) -> str:
     return "retryable" if code in _RETRYABLE_CODES else "failed"
 
 
+def _lease_lost_errors() -> tuple[type[BaseException], ...]:
+    """Return QueueStore.LeaseLostError when available (compatible across upgrades)."""
+    err = getattr(queue_store, "LeaseLostError", None)
+    return (err,) if isinstance(err, type) and issubclass(err, BaseException) else ()
+
+
+def _loaded_run_engine_modules() -> list[object]:
+    """Return already-imported run_engine module aliases without triggering heavy imports."""
+    modules: list[object] = []
+    for name in ("run_engine", "app.run_engine"):
+        mod = sys.modules.get(name)
+        if mod is not None and mod not in modules:
+            modules.append(mod)
+    return modules
+
+
 def _require_restore_ready(database, settings_store=None) -> None:
     if settings_store is not None:
         directory = settings_store.base_dir / RECOVERY_DIRECTORY
@@ -95,6 +115,7 @@ class Worker:
         settings_store: SettingsStore | None = None,
         concurrency: int = 1,
         network_policy: service_http.NetworkPolicy | None = None,
+        idle_model_unload_seconds: float = 300.0,
     ) -> None:
         self.store = store
         self.model = model
@@ -108,6 +129,7 @@ class Worker:
         self.agent_settings = dict(agent_settings or {})
         self.settings_store = settings_store
         self.network_policy = network_policy
+        self.idle_model_unload_seconds = max(0.0, float(idle_model_unload_seconds))
         if settings_store is not None:
             _require_restore_ready("", settings_store)
         # 并发档位（免费 1 / 标准 2 / 高级 4）：>1 时用线程池同时处理
@@ -115,20 +137,48 @@ class Worker:
         self.concurrency = max(1, int(concurrency))
         self._stop = False
         self._stop_event = threading.Event()
+        self._slot_cond = threading.Condition()
+        self._clock = time.monotonic
+        self._last_job_finished_at: float | None = None
+        self._settings_stat_cache: tuple[int, int, int] | None = None
+        self._settings_valid_cache = False
         self.account_waiting = False
 
     def _account_ready(self) -> bool:
         _require_restore_ready(self.store.db_path, self.settings_store)
-        if self.settings_store is not None and self.settings_store.path.exists():
+        if self.settings_store is not None:
+            path = self.settings_store.path
             try:
-                raw = json.loads(self.settings_store.path.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict):
-                    raise ValueError("settings document must be a JSON object")
-            except (OSError, ValueError):
+                st = path.stat()
+            except FileNotFoundError:
+                sig: tuple[int, int, int] | None = None
+            except OSError:
+                self._settings_stat_cache = None
+                self._settings_valid_cache = False
                 if not self.account_waiting:
                     self.account_waiting = True
                     print("[worker] 设置文件不可读，已暂停领取队列（不改写原设置与任务）", flush=True)
                 return False
+            else:
+                sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+            if not (sig is not None and self._settings_stat_cache == sig and self._settings_valid_cache):
+                try:
+                    self.settings_store.load()
+                except (OSError, SettingsError, LibraryLocationError, ValueError):
+                    # Never cache failed/transient reads; pause claiming until settings validate cleanly.
+                    self._settings_stat_cache = None
+                    self._settings_valid_cache = False
+                    if not self.account_waiting:
+                        self.account_waiting = True
+                        print("[worker] 设置文件不可读，已暂停领取队列（不改写原设置与任务）", flush=True)
+                    return False
+                try:
+                    after = path.stat()
+                    self._settings_stat_cache = (after.st_mtime_ns, after.st_size, after.st_ino)
+                    self._settings_valid_cache = True
+                except OSError:
+                    self._settings_stat_cache = None
+                    self._settings_valid_cache = False
         # 2026-11-29：本地 Whisper 语音转写与 BYOK 整理向游客模式开放，不再因未登录阻塞队列；
         # 云端托管 AI 阶段仍由 AgentStage 在服务端核验登录会话与积分，未登录时自动保留本地原稿。
         if self.account_waiting:
@@ -136,15 +186,56 @@ class Worker:
             print("[worker] 队列已就绪（支持游客本地转写）", flush=True)
         return True
 
-    def _run_job(self, job: Job) -> None:
+    def _maybe_unload_idle_model(self) -> bool:
+        """Unload cached Whisper weights after prolonged queue idleness to free RAM/VRAM."""
+        if self.idle_model_unload_seconds <= 0 or self._last_job_finished_at is None:
+            return False
+        if (float(self._clock()) - self._last_job_finished_at) < self.idle_model_unload_seconds:
+            return False
+        modules = _loaded_run_engine_modules()
+        loaded_modules: list[object] = []
+        for mod in modules:
+            has_model = getattr(mod, "has_loaded_model", None)
+            if callable(has_model):
+                if has_model():
+                    loaded_modules.append(mod)
+                continue
+            cached = getattr(mod, "_load_model_cached", None)
+            if cached is not None and hasattr(cached, "cache_info") and cached.cache_info().currsize > 0:
+                loaded_modules.append(mod)
+        if not loaded_modules:
+            self._last_job_finished_at = None
+            return False
+        for mod in loaded_modules:
+            clear_fn = getattr(mod, "clear_model_cache", None)
+            if callable(clear_fn):
+                clear_fn()
+        gc.collect()
+        try:
+            from app.resource_guard import trim_process_working_set
+
+            trim_process_working_set()
+        except Exception:
+            pass
+        self._last_job_finished_at = None
+        print("[worker] 队列持续空闲，已自动卸载模型并回收内存", flush=True)
+        return True
+
+    def _run_job(self, job: Job, *, worker_id: str | None = None) -> None:
         _require_restore_ready(self.store.db_path, self.settings_store)
         # 延迟 import，避免 worker 仅做 --help / 单元测试时也拉起重型引擎依赖。
         from run_engine import run as run_engine_run
 
+        effective_worker_id = worker_id or self.worker_id
+        raw_epoch = job.get("epoch")
+        epoch: int | None = (
+            raw_epoch if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) else None
+        )
+        lease_lost = threading.Event()
         heartbeat_stop = threading.Event()
         heartbeat = threading.Thread(
             target=self._heartbeat_loop,
-            args=(job["id"], heartbeat_stop),
+            args=(job["id"], heartbeat_stop, effective_worker_id, epoch, lease_lost),
             name=f"heartbeat-{job['id']}",
             daemon=True,
         )
@@ -184,44 +275,113 @@ class Worker:
 
         def persist_stages(changes):
             stage_state.update(queue_store._stage_metadata(changes, strict=True))
-            self.store.set_stage_metadata(job["id"], stage_state, worker_id=self.worker_id)
+            try:
+                if epoch is not None:
+                    self.store.set_stage_metadata(
+                        job["id"], stage_state, worker_id=effective_worker_id, epoch=epoch,
+                    )
+                else:
+                    self.store.set_stage_metadata(
+                        job["id"], stage_state, worker_id=effective_worker_id,
+                    )
+            except _lease_lost_errors():
+                lease_lost.set()
+                raise
+
+        def verify_lease() -> None:
+            """Re-verify SQLite lease ownership before committing outputs or sidecars."""
+            if lease_lost.is_set():
+                raise queue_store.LeaseLostError(
+                    f"Worker 租约代次已失效: job_id={job['id']}, epoch={epoch}"
+                )
+            if epoch is None:
+                return
+            hb = getattr(self.store, "heartbeat", None)
+            if not callable(hb):
+                return
+            try:
+                alive = hb(job["id"], effective_worker_id, epoch=epoch)
+            except _lease_lost_errors():
+                lease_lost.set()
+                raise
+            if not alive:
+                lease_lost.set()
+                raise queue_store.LeaseLostError(
+                    f"Worker 租约代次已失效: job_id={job['id']}, epoch={epoch}"
+                )
 
         # 先生 2026-11-16：退出排干。停止信号与用户取消同样触发引擎的协作
         # 取消检查点（ASR 在段边界快速退出），但结果分流：用户取消=终态
         # cancelled；退出中断=置回 queued（不吃尝试次数，见
         # QueueStore.requeue_interrupted），下次启动继续处理。
         def interrupt_check() -> bool:
-            return self._stop or self.store.is_cancel_requested(job["id"])
+            return self._stop or lease_lost.is_set() or self.store.is_cancel_requested(job["id"])
 
         def persist_progress(value: float) -> None:
             nonlocal last_progress
             value = min(1.0, max(last_progress, float(value)))
             if value < 1.0 and value - last_progress < 0.01:
                 return
-            self.store.update_progress(job["id"], value, self.worker_id)
+            try:
+                if epoch is not None:
+                    self.store.update_progress(job["id"], value, effective_worker_id, epoch=epoch)
+                else:
+                    self.store.update_progress(job["id"], value, effective_worker_id)
+            except _lease_lost_errors():
+                lease_lost.set()
+                raise
             last_progress = value
 
         def mark_terminal(status: str, error: dict) -> None:
-            """写终态；若行已被强制删除则静默跳过（删除即终态）。"""
+            """写终态；若行已被强制删除或租约换代则静默跳过。"""
+            if lease_lost.is_set():
+                return
             try:
                 pending = {stage + "_status": "cancelled" if status == "cancelled" else "skipped"
                            for stage in ("body", "title")
                            if stage_state[stage + "_status"] in ("running", "pending")}
                 persist_stages(pending)
-                self.store.update_status(
-                    job["id"], status, error, worker_id=self.worker_id
-                )
-            except queue_store.JobNotFoundError:
+                if epoch is not None:
+                    self.store.update_status(
+                        job["id"], status, error, worker_id=effective_worker_id, epoch=epoch,
+                    )
+                else:
+                    self.store.update_status(
+                        job["id"], status, error, worker_id=effective_worker_id,
+                    )
+            except (queue_store.JobNotFoundError, *_lease_lost_errors()):
                 pass
 
         try:
             persist_stages({})
+            if lease_lost.is_set():
+                print(f"[worker] 租约已失效，干净中止 {job['id']}", flush=True)
+                return
             if self.store.is_cancel_requested(job["id"]):
                 raise EngineError("cancelled", "作业已取消")
             engine_progress = (
                 (lambda value: persist_progress(float(value) * 0.9))
                 if agent_settings.get("agent_enabled") or agent_settings.get("title_optimization_enabled") else persist_progress
             )
+            run_kwargs: dict[str, object] = {
+                "source_title": job.get("source_title", ""),
+                "cancel_check": interrupt_check,
+                "progress": engine_progress,
+                "initial_prompt": str(agent_settings.get("asr_initial_prompt") or ""),
+                "hotwords": str(agent_settings.get("asr_hotwords") or ""),
+                "use_batched": (
+                    bool(agent_settings.get("asr_batched_enabled", True))
+                    and (self.device or job["device"]) == "cuda"
+                ),
+            }
+            try:
+                sig = inspect.signature(run_engine_run)
+                if "pre_commit_check" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    run_kwargs["pre_commit_check"] = verify_lease
+            except (TypeError, ValueError):
+                pass
             manifest = run_engine_run(
                 job["source_path"],
                 job["output_dir"],
@@ -230,15 +390,7 @@ class Worker:
                 self.language or job["language"],
                 self.model_dir or "",
                 job["id"],  # 队列拥有 job_id，回写时与 jobs 行对齐
-                source_title=job.get("source_title", ""),
-                cancel_check=interrupt_check,
-                progress=engine_progress,
-                initial_prompt=str(agent_settings.get("asr_initial_prompt") or ""),
-                hotwords=str(agent_settings.get("asr_hotwords") or ""),
-                use_batched=(
-                    bool(agent_settings.get("asr_batched_enabled", True))
-                    and (self.device or job["device"]) == "cuda"
-                ),
+                **run_kwargs,
             )
             manifest.update(stage_state)
             if original_title:
@@ -256,6 +408,9 @@ class Worker:
                     persist_progress(0.98)
                     print(f"[agent] 完成 {job['id']} ({manifest.get('agent_profile', '')})", flush=True)
                 except Exception as exc:  # Agent failure must not discard usable ASR output.
+                    if lease_lost.is_set() or isinstance(exc, _lease_lost_errors()):
+                        lease_lost.set()
+                        raise
                     from engine.agent_client import agent_failure_metadata
                     failure = agent_failure_metadata(exc, "body")
                     persist_stages({"body_status": "cancelled" if self.store.is_cancel_requested(job["id"]) else "skipped",
@@ -294,18 +449,36 @@ class Worker:
                         raise
                     manifest["verify_status"] = "skipped"
                     manifest["verify_error"] = "转写核验未完成"
-                except Exception:
+                except Exception as exc:
+                    if lease_lost.is_set() or isinstance(exc, _lease_lost_errors()):
+                        lease_lost.set()
+                        raise
                     if interrupt_check():
                         raise EngineError("cancelled", "作业已取消") from None
                     manifest["verify_status"] = "skipped"
                     manifest["verify_error"] = "转写核验未完成"
+            if lease_lost.is_set():
+                print(f"[worker] 租约已失效，干净中止 {job['id']}", flush=True)
+                return
+            verify_lease()
+            if self.store.is_cancel_requested(job["id"]):
+                raise queue_store.CancellationRequestedError("作业已请求取消，拒绝保存 manifest")
             manifest.update(stage_state)
-            if (manifest.get("title_status") == "done" and agent_settings.get("update_title_after_transcribe", True)
-                    and manifest.get("source_title")):
-                self.store.set_source_title(job["id"], str(manifest["source_title"]))
             from app.agent_service import _write_manifest_file
             _write_manifest_file(manifest)
-            self.store.save_manifest(manifest, worker_id=self.worker_id)
+            if epoch is not None:
+                self.store.save_manifest(manifest, worker_id=effective_worker_id, epoch=epoch)
+            else:
+                self.store.save_manifest(manifest, worker_id=effective_worker_id)
+            if (manifest.get("title_status") == "done" and agent_settings.get("update_title_after_transcribe", True)
+                    and manifest.get("source_title")):
+                if epoch is not None:
+                    self.store.set_source_title(
+                        job["id"], str(manifest["source_title"]),
+                        worker_id=effective_worker_id, epoch=epoch,
+                    )
+                else:
+                    self.store.set_source_title(job["id"], str(manifest["source_title"]))
             from engine.agent_client import settle_agent_stages
             billing_metadata = settle_agent_stages(settlements, success=True)
             if billing_metadata:
@@ -329,23 +502,36 @@ class Worker:
             ):
                 self._delete_downloaded_source(job["source_path"], agent_settings)
             print(f"[worker] 完成 {job['id']}", flush=True)
+        except _lease_lost_errors() as exc:
+            lease_lost.set()
+            print(f"[worker] 租约已失效，干净中止 {job['id']}: {exc}", flush=True)
         except queue_store.JobNotFoundError:
             # 用户已强制删除该任务：无需再写任何状态，直接静默收尾。
             print(f"[worker] {job['id']} 已从队列删除，停止处理", flush=True)
         except queue_store.CancellationRequestedError:
+            if lease_lost.is_set():
+                print(f"[worker] 租约已失效，干净中止 {job['id']}", flush=True)
+                return
             mark_terminal(
                 "cancelled",
                 {"code": "cancelled", "message": "作业已取消"},
             )
             print(f"[worker] 已取消 {job['id']}", flush=True)
         except EngineError as e:
+            if lease_lost.is_set():
+                print(f"[worker] 租约已失效，干净中止 {job['id']}", flush=True)
+                return
             # 先生 2026-11-16：停止信号触发的协作取消不是用户取消——任务
             # 置回 queued（不吃尝试次数），本次退出即排干、下次启动续跑。
             if (
                 e.code == "cancelled"
                 and self._stop
                 and not self.store.is_cancel_requested(job["id"])
-                and self.store.requeue_interrupted(job["id"], worker_id=self.worker_id)
+                and (
+                    self.store.requeue_interrupted(job["id"], worker_id=effective_worker_id, epoch=epoch)
+                    if epoch is not None
+                    else self.store.requeue_interrupted(job["id"], worker_id=effective_worker_id)
+                )
             ):
                 print(f"[worker] 退出中断，任务返回队列 {job['id']}", flush=True)
                 return
@@ -358,6 +544,9 @@ class Worker:
             )
             print(f"[worker] {status} {job['id']}: {e.code}: {e.message}", flush=True)
         except Exception as e:  # noqa: BLE001
+            if lease_lost.is_set():
+                print(f"[worker] 租约已失效，干净中止 {job['id']}", flush=True)
+                return
             mark_terminal(
                 "failed",
                 {"code": "unexpected", "message": f"{type(e).__name__}: {e}"},
@@ -367,17 +556,45 @@ class Worker:
             if settlements:
                 from engine.agent_client import settle_agent_stages
                 billing_metadata = settle_agent_stages(settlements, success=False)
-                try:
-                    self.store.set_stage_metadata(job["id"], billing_metadata)
-                except queue_store.JobNotFoundError:
-                    pass
+                if billing_metadata and not lease_lost.is_set():
+                    try:
+                        if epoch is not None:
+                            self.store.set_stage_metadata(
+                                job["id"], billing_metadata, worker_id=effective_worker_id, epoch=epoch,
+                            )
+                        else:
+                            self.store.set_stage_metadata(
+                                job["id"], billing_metadata, worker_id=effective_worker_id,
+                            )
+                    except (queue_store.JobNotFoundError, queue_store.QueueStateError, *_lease_lost_errors()):
+                        pass
             heartbeat_stop.set()
             heartbeat.join(timeout=max(self.heartbeat_interval * 2, 0.2))
+            self._last_job_finished_at = float(self._clock())
 
-    def _heartbeat_loop(self, job_id: str, stop: threading.Event) -> None:
+    def _heartbeat_loop(
+        self,
+        job_id: str,
+        stop: threading.Event,
+        worker_id: str | None = None,
+        epoch: int | None = None,
+        lease_lost: threading.Event | None = None,
+    ) -> None:
+        effective_worker_id = worker_id or self.worker_id
         interval = max(self.heartbeat_interval, 0.05)
         while not stop.wait(interval):
-            if not self.store.heartbeat(job_id, self.worker_id):
+            try:
+                if epoch is not None:
+                    alive = self.store.heartbeat(job_id, effective_worker_id, epoch=epoch)
+                else:
+                    alive = self.store.heartbeat(job_id, effective_worker_id)
+            except _lease_lost_errors():
+                if lease_lost is not None:
+                    lease_lost.set()
+                return
+            if not alive:
+                if lease_lost is not None:
+                    lease_lost.set()
                 return
 
     @staticmethod
@@ -497,57 +714,90 @@ class Worker:
         if self.concurrency > 1:
             self._run_forever_concurrent()
             return
+        max_poll = max(self.poll, min(self.poll * 4.0, 8.0))
+        current_poll = self.poll
         while not self._stop:
-            if not self.step():
-                self._stop_event.wait(self.poll)
+            if self.step():
+                current_poll = self.poll
+            else:
+                self._maybe_unload_idle_model()
+                self._stop_event.wait(current_poll)
+                current_poll = min(max_poll, current_poll * 1.5)
         print("[worker] 已停止", flush=True)
 
     def _run_forever_concurrent(self) -> None:
-        """线程池并发：信号量限流领取，避免池队列里堆积被抢占的空租约。"""
+        """线程池并发：Condition 事件阻塞等待空闲槽位，为每个槽位分配独立 worker_id。"""
         from concurrent.futures import ThreadPoolExecutor
 
-        semaphore = threading.BoundedSemaphore(self.concurrency)
+        free_slots = list(range(self.concurrency))
+        active_jobs = 0
+        max_poll = max(self.poll, min(self.poll * 4.0, 8.0))
+        current_poll = self.poll
 
-        def release() -> None:
-            try:
-                semaphore.release()
-            except ValueError:
-                pass
+        def release_slot(slot_idx: int) -> None:
+            nonlocal active_jobs
+            with self._slot_cond:
+                active_jobs = max(0, active_jobs - 1)
+                free_slots.append(slot_idx)
+                self._slot_cond.notify_all()
 
-        def run_and_release(job: Job) -> None:
+        def run_and_release(job: Job, slot_idx: int, slot_worker_id: str) -> None:
             try:
-                print(f"[worker] 领取 {job['id']} <- {job['source_path']}", flush=True)
+                print(f"[worker] 领取 {job['id']} ({slot_worker_id}) <- {job['source_path']}", flush=True)
                 # 与 step() 同款防休眠；并发池里各线程各持各的线程级状态。
                 with keep_awake(f"asr:{job['id']}"):
-                    self._run_job(job)
+                    self._run_job(job, worker_id=slot_worker_id)
             except Exception:
                 import traceback
 
                 traceback.print_exc()
             finally:
-                release()
+                release_slot(slot_idx)
 
         with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
             while not self._stop:
-                if not semaphore.acquire(timeout=0.2):
-                    continue
-                _require_restore_ready(self.store.db_path, self.settings_store)
-                self.store.recover_stale_jobs(self.lease_timeout)
-                if not self._account_ready():
-                    release()
-                    self._stop_event.wait(self.poll)
-                    continue
-                job = self.store.claim_next(self.worker_id)
+                with self._slot_cond:
+                    while not self._stop and not free_slots:
+                        self._slot_cond.wait()
+                    if self._stop:
+                        break
+                    slot_idx = free_slots.pop(0)
+                    active_jobs += 1
+                try:
+                    _require_restore_ready(self.store.db_path, self.settings_store)
+                    self.store.recover_stale_jobs(self.lease_timeout)
+                    if not self._account_ready():
+                        release_slot(slot_idx)
+                        with self._slot_cond:
+                            is_idle = active_jobs == 0
+                        if is_idle:
+                            self._maybe_unload_idle_model()
+                        self._stop_event.wait(current_poll)
+                        current_poll = min(max_poll, current_poll * 1.5)
+                        continue
+                    slot_worker_id = f"{self.worker_id}-s{slot_idx}-{secrets.token_hex(3)}"
+                    job = self.store.claim_next(slot_worker_id)
+                except BaseException:
+                    release_slot(slot_idx)
+                    raise
                 if job is None:
-                    release()
-                    self._stop_event.wait(self.poll)
+                    release_slot(slot_idx)
+                    with self._slot_cond:
+                        is_idle = active_jobs == 0
+                    if is_idle:
+                        self._maybe_unload_idle_model()
+                    self._stop_event.wait(current_poll)
+                    current_poll = min(max_poll, current_poll * 1.5)
                     continue
-                pool.submit(run_and_release, job)
+                current_poll = self.poll
+                pool.submit(run_and_release, job, slot_idx, slot_worker_id)
         print("[worker] 已停止", flush=True)
 
     def _request_stop(self) -> None:
         self._stop = True
         self._stop_event.set()
+        with self._slot_cond:
+            self._slot_cond.notify_all()
 
     def _start_stop_watchers(self) -> None:
         """Listen for parent-managed stop signals without needing a console window."""
