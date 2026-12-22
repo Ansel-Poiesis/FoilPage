@@ -327,6 +327,7 @@ class WebDesktopApp:
             heartbeat=settings["heartbeat_seconds"],
             lease_timeout=settings["lease_timeout_seconds"],
             concurrency=self._effective_concurrency(),
+            asr_concurrency=self._effective_asr_concurrency(),
         )
         self.worker = WorkerProcessManager(
             command,
@@ -1066,18 +1067,36 @@ class WebDesktopApp:
         return service_http.worker_environment(os.environ, policy)
 
     def _effective_concurrency(self) -> int:
-        """云端套餐并发独立；已验签的本地试用与解锁使用三任务并发。"""
+        """BYOK 本地/自带密钥模式默认 8 路流水线高并发（可由 worker_concurrency 调优）；托管模式走订阅档位。"""
+        try:
+            current_settings = self.settings_store.load()
+        except Exception:
+            current_settings = {}
+        billing_mode = str(current_settings.get("agent_billing_mode") or "byok").strip().lower()
+        if billing_mode != "hosted":
+            try:
+                configured = int(current_settings.get("worker_concurrency") or 0)
+            except (TypeError, ValueError):
+                configured = 0
+            return max(1, min(16, configured)) if configured >= 1 else 8
         try:
             from engine.subscription import FREE_CONCURRENCY, status as subscription_status
             from engine.device import device_id
 
-            st = subscription_status(self.settings_store.load(), device_id=device_id(self.settings_store.base_dir))
+            st = subscription_status(current_settings, device_id=device_id(self.settings_store.base_dir))
             if st.get("active"):
                 return int(st.get("max_concurrency") or FREE_CONCURRENCY)
         except Exception:
             pass
         # TASK-8.29：解锁门槛下线——登录用户沿用原解锁档的 3 并发。
         return 3
+
+    def _effective_asr_concurrency(self) -> int:
+        try:
+            val = int(self.settings_store.load().get("asr_concurrency") or 0)
+            return max(0, min(4, val))
+        except Exception:
+            return 0
 
     def _notify_bubble(self, title: str, message: str) -> bool:
         """Notification-area bubble for task completion / failure.

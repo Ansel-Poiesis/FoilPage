@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -18,11 +20,14 @@ from engine.agent_client import (
     VERIFY_PROMPT_VERSION,
     _bounded_verify_excerpt,
     agent_failure_metadata,
+    apply_safe_verify_fixes,
     rewrite_transcript,
     settle_agent_stages,
     verify_transcript,
 )
 from engine.contracts import Manifest, EngineError
+
+_logger = logging.getLogger("shengjian.agent")
 
 
 def _fidelity_fallback_reason(result: object) -> str:
@@ -210,8 +215,9 @@ def apply_agent_verification(
     *,
     cancel_check: Callable[[], bool] | None = None,
     write_manifest_file: bool = True,
+    auto_apply_fixes: bool = False,
 ) -> Manifest:
-    """Run an independent secondary verification pass without mutating article text."""
+    """Run secondary verification; when ``auto_apply_fixes`` is True, apply high-confidence fixes atomically."""
     updated: Manifest = dict(manifest)
     segments = _load_segments(manifest)
     raw_text = ""
@@ -220,20 +226,20 @@ def apply_agent_verification(
     except OSError:
         raw_text = ""
     final_path_str = str(manifest.get("final_path") or "").strip()
+    final_file = Path(final_path_str).expanduser() if final_path_str else None
     final_text = ""
-    if final_path_str:
-        final_file = Path(final_path_str).expanduser()
-        if final_file.is_file():
-            try:
-                final_text = final_file.read_text(encoding="utf-8")
-            except OSError:
-                final_text = ""
+    if final_file is not None and final_file.is_file():
+        try:
+            final_text = final_file.read_text(encoding="utf-8")
+        except OSError:
+            final_text = ""
     source_for_billing = raw_text or final_text
     if not source_for_billing.strip():
         updated.update({
             "verify_status": "skipped",
             "verify_error": "未找到可供核验的转写文本",
             "verify_prompt_version": VERIFY_PROMPT_VERSION,
+            "verify_auto_fixed_count": 0,
         })
         if write_manifest_file:
             _write_manifest_file(updated)
@@ -242,6 +248,7 @@ def apply_agent_verification(
     title = str(manifest.get("source_title") or manifest.get("original_source_title") or "").strip()
     operation_id = str(settings.get("_verify_operation_id") or f"verify:{uuid.uuid4().hex}")
     verify_run_id = str(settings.get("_verify_run_id") or "")
+    is_hosted = str(settings.get("agent_billing_mode") or "byok") == "hosted"
     # Bill strictly against the bounded excerpt actually submitted to the LLM.
     billing_text = _bounded_verify_excerpt(source_for_billing, 7500 if (raw_text and final_text) else 9000)
     try:
@@ -261,20 +268,57 @@ def apply_agent_verification(
                     "asr_low_confidence": manifest.get("asr_low_confidence"),
                 },
                 cancel_check=cancel_check,
+                full_coverage=(not is_hosted),
             )
+            verdict = result.verdict
+            score = result.score
+            summary = result.summary
+            issues = [dict(item) for item in result.issues]
+            auto_fixed = 0
+            if (
+                auto_apply_fixes
+                and final_file is not None
+                and final_file.is_file()
+                and final_text
+                and issues
+                and not (cancel_check and cancel_check())
+            ):
+                patched_text, remaining_issues, auto_fixed = apply_safe_verify_fixes(
+                    raw_text, final_text, issues,
+                )
+                if auto_fixed > 0 and patched_text != final_text:
+                    _atomic_write(final_file, patched_text)
+                    issues = remaining_issues
+                    if not issues and verdict in ("warning", "fail") and not manifest.get("asr_low_confidence"):
+                        verdict = "pass"
+                        score = max(score, 92)
+                        summary = f"复核已自动修正 {auto_fixed} 处同音错词/幻听，当前文稿校验通过。"
+                    else:
+                        if verdict == "fail" and not any(it.get("severity") == "high" for it in issues):
+                            verdict = "warning"
+                            score = max(score, 78)
+                        if issues:
+                            summary = f"复核已自动修正 {auto_fixed} 处问题，余 {len(issues)} 处待确认。"
+                        else:
+                            summary = f"复核已自动修正 {auto_fixed} 处问题，当前文稿已更新。"
             checked_at = datetime.now().isoformat(timespec="seconds")
             updated.update({
                 "verify_status": "done",
-                "verify_verdict": result.verdict,
-                "verify_score": result.score,
-                "verify_summary": result.summary,
-                "verify_issues": [dict(item) for item in result.issues],
+                "verify_verdict": verdict,
+                "verify_score": score,
+                "verify_auto_fixed_count": auto_fixed,
+                "verify_summary": summary,
+                "verify_issues": issues,
                 "verify_model": stage.model if stage.mode == "hosted" else result.model,
                 "verify_checked_at": checked_at,
                 "verify_prompt_version": result.prompt_version,
                 "verify_run_id": verify_run_id,
                 "verify_error": "",
             })
+            _logger.info(
+                "[verify] 完成 job=%s verdict=%s score=%d auto_fixed=%d remaining=%d",
+                manifest.get("job_id", ""), verdict, score, auto_fixed, len(issues),
+            )
             if write_manifest_file:
                 _write_manifest_file(updated)
     except Exception as exc:
@@ -285,6 +329,7 @@ def apply_agent_verification(
         updated.update({
             "verify_status": "skipped",
             "verify_prompt_version": VERIFY_PROMPT_VERSION,
+            "verify_auto_fixed_count": 0,
             "verify_error_code": failure.get("verify_error_code", ""),
             "verify_error": failure.get("verify_error") or "转写核验未完成",
         })
@@ -303,8 +348,9 @@ def batch_apply_agent_translation(
     cancel_check: Callable[[], bool] | None = None,
     progress: Callable[[dict], None] | None = None,
     publication_lock=None,
+    max_workers: int = 0,
 ) -> dict[str, object]:
-    """批量对已完成任务执行 Agent 整理，逐条回写 manifest 与标题。
+    """批量对已完成任务并发执行 Agent 整理与自动复核，按原序回写 manifest 与标题。
 
     返回统计而不是抛出整体异常：单条失败只计入 failed，不影响其余任务。
     """
@@ -325,51 +371,37 @@ def batch_apply_agent_translation(
                       "errors": errors[:10], "failed_ids": [f"job:{value}" for value in failed_ids],
                       "processed_ids": list(processed_ids)})
 
-    for index, job_id in enumerate(job_ids):
-        if cancel_check is not None and cancel_check():
-            failed_ids.extend(job_ids[index:])
-            failed += len(job_ids) - index
-            errors.append("处理已中断，可重新执行未完成项")
-            break
-        settlements = []
+    def _compute_item(job_id: str, job: dict | None, manifest: dict | None) -> dict[str, object]:
+        settlements: list = []
         outputs: set[Path] = set()
-        published = counted = False
+        if cancel_check is not None and cancel_check():
+            return {"kind": "cancelled", "job_id": job_id, "settlements": settlements, "outputs": outputs}
+        if not job or job.get("status") != "done" or not manifest:
+            return {"kind": "skip", "job_id": job_id, "settlements": settlements, "outputs": outputs}
+        effective = dict(settings)
+        retry_stage = effective.pop("_retry_refinement_stage", "")
+        if retry_stage and (retry_stage not in ("body", "title") or len(job_ids) != 1
+                            or manifest.get(f"{retry_stage}_status") not in ("failed", "skipped")
+                            or not manifest.get(f"{retry_stage}_enabled_snapshot")):
+            return {"kind": "skip_unlocked", "job_id": job_id, "settlements": settlements, "outputs": outputs}
+        run_body = retry_stage != "title"
+        run_title = bool(settings.get("title_optimization_enabled")) and retry_stage != "body"
+        run_id = uuid.uuid4().hex
+        effective["_agent_operation_id"] = run_id
+        effective["_agent_stage_settlements"] = settlements
+        stage_manifest = dict(manifest)
+        for stage, enabled in (("body", run_body), ("title", run_title)):
+            if retry_stage and stage != retry_stage:
+                continue
+            stage_manifest.update({
+                f"{stage}_enabled_snapshot": enabled, f"{stage}_status": "pending" if enabled else "disabled",
+                f"{stage}_quota_exceeded": False, f"{stage}_error_code": "", f"{stage}_error": "",
+                f"{stage}_usage_units": 0, f"{stage}_request_count": 0,
+                f"{stage}_billing_mode": str(settings.get("agent_billing_mode") or "byok") if enabled else "none",
+            })
+        body_failed = None
+        updated = stage_manifest
         try:
-            job = queue.get_job(job_id)
-            manifest = queue.get_manifest(job_id)
-            if not job or job.get("status") != "done" or not manifest:
-                with guard:
-                    check_cancelled()
-                    skipped += 1
-                    counted = True
-                    record_progress(job_id)
-                continue
-            effective = dict(settings)
-            retry_stage = effective.pop("_retry_refinement_stage", "")
-            if retry_stage and (retry_stage not in ("body", "title") or len(job_ids) != 1
-                                or manifest.get(f"{retry_stage}_status") not in ("failed", "skipped")
-                                or not manifest.get(f"{retry_stage}_enabled_snapshot")):
-                skipped += 1
-                counted = True
-                record_progress(job_id)
-                continue
-            run_body = retry_stage != "title"
-            run_title = bool(settings.get("title_optimization_enabled")) and retry_stage != "body"
-            run_id = uuid.uuid4().hex
-            effective["_agent_operation_id"] = run_id
-            effective["_agent_stage_settlements"] = settlements
-            stage_manifest = dict(manifest)
-            for stage, enabled in (("body", run_body), ("title", run_title)):
-                if retry_stage and stage != retry_stage:
-                    continue
-                stage_manifest.update({
-                    f"{stage}_enabled_snapshot": enabled, f"{stage}_status": "pending" if enabled else "disabled",
-                    f"{stage}_quota_exceeded": False, f"{stage}_error_code": "", f"{stage}_error": "",
-                    f"{stage}_usage_units": 0, f"{stage}_request_count": 0,
-                    f"{stage}_billing_mode": str(settings.get("agent_billing_mode") or "byok") if enabled else "none",
-                })
-            body_failed = None
-            updated = stage_manifest
             if run_body:
                 try:
                     updated = apply_agent_translation(
@@ -392,7 +424,57 @@ def batch_apply_agent_translation(
             if not retry_stage and settings.get("agent_verify_enabled") and not body_failed and not updated.get("body_quota_exceeded"):
                 updated = apply_agent_verification(
                     updated, effective, cancel_check=cancel_check, write_manifest_file=False,
+                    auto_apply_fixes=True,
                 )
+            return {
+                "kind": "ready", "job_id": job_id, "job": job, "updated": updated,
+                "run_body": run_body, "run_title": run_title, "body_failed": body_failed,
+                "settlements": settlements, "outputs": outputs,
+            }
+        except Exception as exc:
+            return {
+                "kind": "error", "job_id": job_id, "error_name": type(exc).__name__,
+                "settlements": settlements, "outputs": outputs,
+            }
+
+    def _publish_outcome(outcome: dict[str, object]) -> None:
+        nonlocal done, skipped, failed
+        job_id = str(outcome["job_id"])
+        settlements: list = outcome["settlements"]  # type: ignore[assignment]
+        outputs: set[Path] = outcome["outputs"]  # type: ignore[assignment]
+        kind = outcome["kind"]
+        published = counted = False
+        try:
+            if kind == "skip":
+                with guard:
+                    check_cancelled()
+                    skipped += 1
+                    counted = True
+                    record_progress(job_id)
+                return
+            if kind == "skip_unlocked":
+                skipped += 1
+                counted = True
+                record_progress(job_id)
+                return
+            if kind == "cancelled":
+                raise EngineError("cancelled", "处理已中断，可重新执行未完成项")
+            if kind == "error":
+                failed += 1
+                failed_ids.append(job_id)
+                if len(errors) < 10:
+                    errors.append(f"{job_id}: {outcome['error_name']}")
+                counted = True
+                with guard:
+                    if cancel_check is None or not cancel_check():
+                        record_progress(job_id)
+                return
+
+            updated: dict = outcome["updated"]  # type: ignore[assignment]
+            job: dict = outcome["job"]  # type: ignore[assignment]
+            run_body = bool(outcome["run_body"])
+            run_title = bool(outcome["run_title"])
+            body_failed = outcome["body_failed"]
             with guard:
                 check_cancelled()
                 queue.replace_manifest(updated)
@@ -440,6 +522,58 @@ def batch_apply_agent_translation(
             if not published:
                 for output in outputs:
                     output.unlink(missing_ok=True)
+
+    is_hosted = str(settings.get("agent_billing_mode") or "byok") == "hosted"
+    if len(job_ids) <= 1 or settings.get("_retry_refinement_stage"):
+        workers = 1
+    elif max_workers > 0:
+        workers = min(len(job_ids), int(max_workers))
+    elif is_hosted:
+        workers = min(len(job_ids), 2)
+    else:
+        try:
+            configured = int(settings.get("worker_concurrency") or 0)
+        except (TypeError, ValueError):
+            configured = 0
+        workers = min(len(job_ids), min(8, configured) if configured >= 1 else 6)
+
+    if workers <= 1:
+        for index, job_id in enumerate(job_ids):
+            if cancel_check is not None and cancel_check():
+                failed_ids.extend(job_ids[index:])
+                failed += len(job_ids) - index
+                errors.append("处理已中断，可重新执行未完成项")
+                break
+            outcome = _compute_item(job_id, queue.get_job(job_id), queue.get_manifest(job_id))
+            _publish_outcome(outcome)
+        return {"done": done, "skipped": skipped, "failed": failed, "errors": errors, "failed_ids": failed_ids}
+
+    # Snapshot queue rows on the coordinator thread so non-thread-safe test fakes remain safe,
+    # run all LLM/verification I/O concurrently, then publish deterministically in original order.
+    snapshots = [(job_id, queue.get_job(job_id), queue.get_manifest(job_id)) for job_id in job_ids]
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="foilpage-batch") as pool:
+        submitted = [(job_id, pool.submit(_compute_item, job_id, job, manifest)) for job_id, job, manifest in snapshots]
+        for index, (job_id, future) in enumerate(submitted):
+            if cancel_check is not None and cancel_check():
+                for _jid, pending in submitted[index:]:
+                    pending.cancel()
+                # Wait for already-started futures so their unpublished outputs/settlements clean up cleanly.
+                for _jid, pending in submitted[index:]:
+                    if not pending.cancelled():
+                        try:
+                            out = pending.result()
+                        except Exception:
+                            continue
+                        if out.get("settlements"):
+                            settle_agent_stages(out["settlements"], success=False)
+                        for output in out.get("outputs") or ():
+                            output.unlink(missing_ok=True)
+                failed_ids.extend(job_ids[index:])
+                failed += len(job_ids) - index
+                errors.append("处理已中断，可重新执行未完成项")
+                break
+            outcome = future.result()
+            _publish_outcome(outcome)
     return {"done": done, "skipped": skipped, "failed": failed, "errors": errors, "failed_ids": failed_ids}
 
 

@@ -458,3 +458,39 @@ def test_fallback_preserves_punctuation_at_long_paragraph_cut(delimiter):
     output = _readable_fallback(raw, "长文")
     body = re.sub(r"(?m)^#{1,2} .*\n?", "", output).replace("**", "")
     assert "".join(body.split()) == "".join(raw.split())
+
+
+def test_chinese_approx_pairs_fractions_and_list_prefixes_are_not_fabrications():
+    from engine.agent_client import _fabricated_numbers
+
+    raw = "一个月挣五六千块，成本两三百，黄金每年磨去一千四百分之一，规模达到三亿。"
+    article = (
+        "# 账本\n\n"
+        "10. 一个月挣 5000-6000 块，成本 200-300 [01:25]。\n"
+        "11. 黄金每年磨去 1/1400，规模达到 300000000。\n\n"
+        "## 存疑清单\n\n- 「？」某词 [12:34]\n"
+    )
+    assert _fabricated_numbers(raw, article) == []
+
+
+def test_fabricated_numbers_self_heals_before_falling_back(tmp_path):
+    """正文内容完整但偶发多出两位阿拉伯数字时，先定向修复，避免整篇长文退回原稿。"""
+    settings = SettingsStore(base_dir=tmp_path).defaults()
+    settings.update(
+        agent_api_key="test-key", agent_profile="knowledge",
+        agent_editing_level="balanced", agent_vision_enabled=False,
+    )
+    source = "这一段讨论核心思想与工作价值，没有具体参数与价格。" * 15
+    drifted = (
+        "<!-- FoilPage 标签: 思考 -->\n# 标题\n\n## 核心观点\n\n"
+        + source + "这里误写成第 37 条与第 58 条。"
+    )
+    repair_reply = '{"fixes":[{"find":"这里误写成第 37 条与第 58 条。","replace":"这里延续原话表述。"}]}'
+    replies = iter([drifted, repair_reply])
+
+    with patch("engine.agent_client._chat", side_effect=lambda *_a, **_kw: next(replies)) as chat:
+        result = rewrite_transcript(source, settings)
+    assert chat.call_count == 2
+    assert result.fidelity_fallback is False
+    assert "37" not in result.markdown and "58" not in result.markdown
+    assert "## 核心观点" in result.markdown

@@ -180,7 +180,7 @@ _MANIFEST_FLOAT_FIELDS = frozenset({
 })
 _MANIFEST_INT_FIELDS = frozenset({
     "agent_vision_frames", "agent_vision_notes_count", "agent_doubts_resolved",
-    "distill_actual_chars", "verify_score", "open_count",
+    "distill_actual_chars", "verify_score", "verify_auto_fixed_count", "open_count",
 })
 _MANIFEST_METADATA_FIELDS = (
     _MANIFEST_STRING_FIELDS | _MANIFEST_BOOL_FIELDS | _MANIFEST_INT_FIELDS |

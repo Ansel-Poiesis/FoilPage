@@ -206,6 +206,10 @@ class SettingsStore:
             # 在段边界协作取消后通常能在窗口内排干；超时才硬杀（丢租约靠
             # lease_timeout 回收）。默认 8，settings.json 可调，无 UI。
             "worker_stop_timeout": 8,
+            # 高并发流水线参数（0=自动：BYOK 默认 8 路总并发 / 2 路 ASR 信号量；hosted 走订阅档位）。
+            "worker_concurrency": 0,
+            "asr_concurrency": 0,
+            "download_concurrency": 3,
             "worker_auto_start": True,
             "worker_auto_restart": True,
             # 2026-11-29：本地服务与资源占用收束——无活跃任务达到设定分钟数后，
@@ -256,6 +260,8 @@ class SettingsStore:
             "reorganize_last_level": "auto",
             "agent_temperature": 0.6,
             "agent_timeout_seconds": 120.0,
+            # BYOK 长文并行分段阈值（字）；0 表示关闭分段走单次整篇。
+            "agent_byok_chunk_chars": 5500,
             "agent_vision_enabled": True,
             "agent_vision_model": "",
             "agent_vision_frame_count": 6,
@@ -491,6 +497,22 @@ class SettingsStore:
         stop_timeout = settings.get("worker_stop_timeout")
         if not isinstance(stop_timeout, int) or isinstance(stop_timeout, bool) or not 1 <= stop_timeout <= 60:
             raise SettingsValidationError("worker_stop_timeout 必须是 1–60 的整数秒")
+        worker_conc = settings.get("worker_concurrency", 0)
+        if not isinstance(worker_conc, int) or isinstance(worker_conc, bool) or not 0 <= worker_conc <= 16:
+            raise SettingsValidationError("worker_concurrency 必须是 0–16 的整数")
+        asr_conc = settings.get("asr_concurrency", 0)
+        if not isinstance(asr_conc, int) or isinstance(asr_conc, bool) or not 0 <= asr_conc <= 4:
+            raise SettingsValidationError("asr_concurrency 必须是 0–4 的整数")
+        dl_conc = settings.get("download_concurrency", 3)
+        if not isinstance(dl_conc, int) or isinstance(dl_conc, bool) or not 1 <= dl_conc <= 8:
+            raise SettingsValidationError("download_concurrency 必须是 1–8 的整数")
+        byok_chunk = settings.get("agent_byok_chunk_chars", 5500)
+        if (
+            not isinstance(byok_chunk, int)
+            or isinstance(byok_chunk, bool)
+            or (byok_chunk != 0 and not 2000 <= byok_chunk <= 30000)
+        ):
+            raise SettingsValidationError("agent_byok_chunk_chars 必须是 0 或 2000–30000 的整数")
         curb_minutes = settings.get("idle_curb_minutes")
         if not isinstance(curb_minutes, int) or isinstance(curb_minutes, bool) or not 0 <= curb_minutes <= 1440:
             raise SettingsValidationError("idle_curb_minutes 必须是 0–1440 的整数分钟")

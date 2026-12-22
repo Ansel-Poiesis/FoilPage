@@ -504,3 +504,81 @@ def test_verify_transcript_strips_doubt_section_and_uses_medium_reasoning():
     assert "## 存疑" not in sent_user
     assert "推测：岗位" not in sent_user
     assert chat.call_args.kwargs.get("reasoning_effort") == "medium"
+
+
+def test_verify_transcript_full_coverage_runs_parallel_windows_without_sampling_blindspot():
+    settings = {
+        "agent_billing_mode": "byok",
+        "agent_api_key": "sk-test",
+        "agent_model": "deepseek-flash",
+    }
+    raw_part1 = "前段原话内容讨论语言世界与游戏价值。" * 250
+    raw_part2 = "中段原话内容讨论想要踩中每一个古典的问题。" * 250
+    raw_text = raw_part1 + raw_part2
+    final_text = "# 长文\n\n" + raw_text
+
+    def fake_chat(_settings, _key, messages, **_kwargs):
+        body = messages[1]["content"]
+        if "古典" in body:
+            return json.dumps({
+                "verdict": "warning", "score": 82, "summary": "中段有错词",
+                "issues": [{
+                    "severity": "medium", "category": "homophone", "timestamp": "12:00",
+                    "quote": "每一个古典", "replacement": "每一个鼓点",
+                    "issue": "古典疑为鼓点", "suggestion": "改为鼓点",
+                }],
+            }, ensure_ascii=False)
+        return json.dumps({"verdict": "pass", "score": 96, "summary": "正常", "issues": []}, ensure_ascii=False)
+
+    with mock.patch("engine.agent_client._chat", side_effect=fake_chat) as chat:
+        res = verify_transcript(raw_text, final_text, settings, title="长文", full_coverage=True)
+    assert chat.call_count >= 2
+    assert "抽样" not in res.summary
+    assert "全篇" in res.summary
+    assert res.verdict == "warning"
+    assert any(it["quote"] == "每一个古典" and it["replacement"] == "每一个鼓点" for it in res.issues)
+
+
+def test_apply_agent_verification_auto_apply_fixes_mutates_body_and_upgrades_verdict(tmp_path):
+    _store, controller, bridge, job_id, raw_path, final_path, _notifier, _beeper = _make_done_job(tmp_path)
+    try:
+        raw_path.write_text("想要踩中每一个古典是很难的。期待与你早日相见字幕志愿者 杨茜茜", encoding="utf-8")
+        final_path.write_text(
+            "# 示例\n\n想要踩中每一个古典是很难的。期待与你早日相见字幕志愿者 杨茜茜\n\n## 存疑\n\n"
+            "- 「？」每一个古典 [00:02]（推测：每一个鼓点）\n",
+            encoding="utf-8",
+        )
+        manifest = controller.queue.get_manifest(job_id)
+        fake_reply = json.dumps({
+            "verdict": "warning",
+            "score": 76,
+            "summary": "发现 2 处问题。",
+            "issues": [
+                {
+                    "severity": "medium", "category": "homophone", "timestamp": "00:02",
+                    "quote": "每一个古典", "replacement": "每一个鼓点",
+                    "issue": "同音错词，应为每一个鼓点", "suggestion": "改为每一个鼓点",
+                },
+                {
+                    "severity": "high", "category": "hallucination", "timestamp": "00:15",
+                    "quote": "字幕志愿者 杨茜茜", "replacement": "",
+                    "issue": "片尾字幕署名属非正文套话残留", "suggestion": "删除字幕署名",
+                },
+            ],
+        }, ensure_ascii=False)
+        with mock.patch("engine.agent_client._chat", return_value=fake_reply):
+            updated = apply_agent_verification(
+                manifest, dict(controller.settings), write_manifest_file=False, auto_apply_fixes=True,
+            )
+        assert updated["verify_status"] == "done"
+        assert updated["verify_verdict"] == "pass"
+        assert updated["verify_score"] >= 92
+        assert updated["verify_auto_fixed_count"] == 2
+        assert updated["verify_issues"] == []
+        disk_text = final_path.read_text(encoding="utf-8")
+        assert "每一个鼓点" in disk_text and "每一个古典" not in disk_text
+        assert "字幕志愿者 杨茜茜" not in disk_text
+        assert "## 存疑" not in disk_text
+    finally:
+        bridge.close_postprocessing()
+        controller.close()

@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable, Literal, Mapping, Sequence
 from urllib.request import Request
@@ -407,7 +409,32 @@ def rewrite_transcript(
             title=title,
         )
     pre_vision_notes_count = len(vision_notes)
-    if hosted_plan is None:
+    is_hosted = str(settings.get("agent_billing_mode") or "byok") == "hosted"
+    raw_byok_chunk = settings.get("agent_byok_chunk_chars", BYOK_CHUNK_CHARS)
+    if raw_byok_chunk in (0, False, "0"):
+        byok_chunk_chars = 0
+    else:
+        try:
+            byok_chunk_chars = max(2000, int(raw_byok_chunk))
+        except (TypeError, ValueError):
+            byok_chunk_chars = BYOK_CHUNK_CHARS
+
+    if hosted_plan is None and not is_hosted and byok_chunk_chars > 0 and len(timestamped) > byok_chunk_chars:
+        byok_chunks = _split_hosted_text(timestamped, byok_chunk_chars)
+        writer_calls = len(byok_chunks)
+        text = _merge_hosted_parts(
+            _rewrite_chunks_parallel(
+                byok_chunks,
+                effective,
+                api_key,
+                system_prompt,
+                title,
+                vision_notes,
+                cancel_check=cancel_check,
+            )
+        )
+    elif hosted_plan is None:
+        writer_calls = 1
         text = _chat(
             effective,
             api_key,
@@ -419,6 +446,7 @@ def rewrite_transcript(
         )
     else:
         chunks = hosted_plan["chunks"]
+        writer_calls = len(chunks)
         text = _merge_hosted_parts([
             _chat(
                 effective,
@@ -445,10 +473,9 @@ def rewrite_transcript(
     did_classify = bool(wants_classify and (hosted_plan is None or hosted_plan["classify"]))
     base_requests = (
         (1 if did_classify else 0)
-        + (len(hosted_plan["chunks"]) if hosted_plan is not None else 1)
+        + writer_calls
         + (1 if vision_frames else 0)
     )
-    is_hosted = str(settings.get("agent_billing_mode") or "byok") == "hosted"
     hosted_budget = (getattr(context, "call_limit", 0) or HOSTED_BODY_CALL_LIMIT) if is_hosted else 0
     cal_outcome = _CalibrationOutcome(markdown=markdown)
     # 托管长文（hosted_plan is not None）严格按服务端规划消耗名额，避免占用未启用的视觉余量。
@@ -483,10 +510,38 @@ def rewrite_transcript(
 
     fidelity_fallback = False
     fallback_reason = ""
+    repair_calls = 0
     # 编造 ≥2 个原文没有的数字：对抗输入下提示词禁令压不住（实测两轮），
-    # 代码层直接降级为逐字排版——宁可失去排版，不给编造留通道。
+    # 但长文偶发格式数字漂移先给 1 次定向 JSON 自愈机会，修不干净再降级为逐字排版。
     fabricated = _fabricated_numbers(raw_text, markdown, extra_source_text=vision_evidence_text)
     too_short = _needs_fidelity_fallback(raw_text, markdown, _FIDELITY_FLOORS.get(level, 0.55))
+    can_repair_numbers = (
+        len(fabricated) >= 2
+        and not too_short
+        and (not is_hosted or (hosted_plan is None and base_requests + (1 if cal_outcome.called else 0) < hosted_budget))
+    )
+    if can_repair_numbers:
+        repaired_md, repaired_called = _repair_fabricated_numbers(
+            markdown,
+            raw_text,
+            fabricated,
+            effective,
+            api_key,
+            cancel_check=cancel_check,
+        )
+        if repaired_called:
+            repair_calls += 1
+        if repaired_md != markdown:
+            rechecked = _fabricated_numbers(raw_text, repaired_md, extra_source_text=vision_evidence_text)
+            if len(rechecked) < len(fabricated) and not _needs_fidelity_fallback(
+                raw_text, repaired_md, _FIDELITY_FLOORS.get(level, 0.55)
+            ):
+                logger.info(
+                    "[agent] 数字保真定向修复 fabricated=%d->%d model=%s",
+                    len(fabricated), len(rechecked), effective.get("agent_model"),
+                )
+                markdown = repaired_md
+                fabricated = rechecked
     if len(fabricated) >= 2 or too_short:
         # A short “summary” is worse than a plain, complete transcript. Keep
         # the raw source as the article body and make the downgrade explicit in
@@ -521,7 +576,7 @@ def rewrite_transcript(
         tags=tags,
         usage_units=estimate_agent_units(raw_text, model),
         input_characters=len(raw_text),
-        request_count=base_requests + (1 if cal_outcome.called else 0),
+        request_count=base_requests + (1 if cal_outcome.called else 0) + repair_calls,
         vision_used=bool(total_vision_frames),
         vision_frames=total_vision_frames,
         vision_notes_count=total_vision_notes,
@@ -601,6 +656,106 @@ def _bounded_verify_excerpt(text: str, limit: int = 9000) -> str:
     )
 
 
+VERIFY_WINDOW_CHARS = 6500
+VERIFY_MAX_WINDOWS = 6
+_VERIFY_SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
+_VERIFY_VERDICT_RANK = {"fail": 0, "warning": 1, "pass": 2}
+_SAFE_AUTO_FIX_CATEGORIES = frozenset({"homophone", "hallucination", "language", "garbled"})
+_HALLUCINATION_DELETE_HINTS = ("删除", "删去", "去除", "清理", "移除", "字幕署名", "片尾套话")
+
+
+def _aligned_verify_windows(
+    timestamped: str,
+    final_body: str,
+    *,
+    window_chars: int = VERIFY_WINDOW_CHARS,
+    max_windows: int = VERIFY_MAX_WINDOWS,
+) -> list[tuple[str, str]]:
+    """Split long raw + final documents into aligned parallel review windows."""
+    primary = final_body or timestamped
+    if not primary:
+        return []
+    raw_chunks = _split_hosted_text(primary, window_chars)
+    if len(raw_chunks) > max_windows:
+        # Merge adjacent chunks evenly to cap parallel window count cleanly.
+        target_limit = max(window_chars, (len(primary) + max_windows - 1) // max_windows + 200)
+        raw_chunks = _split_hosted_text(primary, target_limit)[:max_windows]
+    if len(raw_chunks) <= 1:
+        return [(timestamped, final_body)]
+    total = len(raw_chunks)
+    if not timestamped:
+        return [("", chunk) for chunk in raw_chunks]
+    if not final_body:
+        return [(chunk, "") for chunk in raw_chunks]
+    # Align proportional slices of timestamped raw transcript with small overlap.
+    windows: list[tuple[str, str]] = []
+    raw_len = len(timestamped)
+    overlap = 300
+    for idx, final_chunk in enumerate(raw_chunks):
+        start = max(0, int(raw_len * (idx / total)) - (overlap if idx > 0 else 0))
+        end = min(raw_len, int(raw_len * ((idx + 1) / total)) + (overlap if idx + 1 < total else 0))
+        raw_slice = timestamped[start:end].strip()
+        windows.append((raw_slice, final_chunk))
+    return windows
+
+
+def apply_safe_verify_fixes(
+    raw_text: str,
+    markdown: str,
+    issues: Sequence[Mapping[str, str]],
+    *,
+    extra_source_text: str = "",
+) -> tuple[str, list[dict[str, str]], int]:
+    """Deterministically apply high-confidence verification fixes to prose and prune doubts.
+
+    Returns ``(updated_markdown, remaining_issues, fixed_count)``.
+    Never mutates ``## 存疑`` prose directly (only prunes fixed bullets) and blocks
+    replacements that introduce unverified multi-digit numerals.
+    """
+    updated = str(markdown or "")
+    remaining: list[dict[str, str]] = []
+    fixed_count = 0
+    evidence_source = f"{raw_text}\n{extra_source_text}" if extra_source_text else raw_text
+
+    for raw_item in issues:
+        item = dict(raw_item)
+        category = str(item.get("category") or "").strip().lower()
+        quote = str(item.get("quote") or "").strip()
+        replacement = str(item.get("replacement") or "").strip()
+        detail = f"{item.get('issue') or ''} {item.get('suggestion') or ''}"
+
+        can_delete_hallucination = (
+            category == "hallucination"
+            and not replacement
+            and len(quote) >= 4
+            and any(hint in detail for hint in _HALLUCINATION_DELETE_HINTS)
+        )
+        if (
+            category not in _SAFE_AUTO_FIX_CATEGORIES
+            or len(quote) < 2
+            or (not replacement and not can_delete_hallucination)
+            or replacement == quote
+            or "\n" in replacement
+            or "\r" in replacement
+            or len(replacement) > max(40, len(quote) * 3)
+        ):
+            remaining.append(item)
+            continue
+
+        if replacement and _fabricated_numbers(f"{evidence_source}\n{quote}", replacement):
+            remaining.append(item)
+            continue
+
+        next_md, replaced = _replace_body_preserving_doubt_section(updated, quote, replacement)
+        if not replaced:
+            remaining.append(item)
+            continue
+        updated = prune_doubt_item(next_md, quote)
+        fixed_count += 1
+
+    return updated, remaining, fixed_count
+
+
 def verify_transcript(
     raw_text: str,
     final_text: str,
@@ -610,6 +765,7 @@ def verify_transcript(
     segments: Sequence[Mapping[str, object]] | None = None,
     asr_metrics: Mapping[str, object] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    full_coverage: bool = False,
 ) -> VerificationResult:
     """Run an independent Agent secondary verification pass on transcription accuracy."""
     clean_raw = str(raw_text or "").strip()
@@ -671,6 +827,32 @@ def verify_transcript(
         "交付文稿仍存在若干未修正错词/存疑点/轻微遗漏判 warning（60-84分）；"
         "存在严重幻听、大段乱码、关键编造或大面积失真判 fail（0-59分）。issues 最多 8 条，只列有依据的真实问题，不要吹毛求疵。"
     )
+    effective = dict(settings)
+    effective["agent_temperature"] = 0.2
+    is_hosted = str(settings.get("agent_billing_mode") or "byok") == "hosted"
+    use_windowed = (
+        full_coverage
+        and not is_hosted
+        and (len(timestamped) > 7500 or len(final_for_verify) > 7500)
+    )
+    if use_windowed:
+        windows = _aligned_verify_windows(timestamped, final_for_verify if has_distinct_final or not timestamped else "")
+        if len(windows) > 1:
+            return _verify_transcript_windowed(
+                windows,
+                clean_raw=clean_raw,
+                clean_final=clean_final,
+                has_distinct_final=has_distinct_final,
+                fabricated=fabricated,
+                asr_low_conf=asr_low_conf,
+                signals=signals,
+                title=title,
+                system_prompt=system_prompt,
+                effective=effective,
+                api_key=api_key,
+                cancel_check=cancel_check,
+            )
+
     user_parts = []
     if title.strip():
         user_parts.append(f"素材标题：{title.strip()}")
@@ -690,8 +872,6 @@ def verify_transcript(
             sampled = True
         user_parts.append("【待核验文稿】\n" + _bounded_verify_excerpt(final_for_verify, 9000))
 
-    effective = dict(settings)
-    effective["agent_temperature"] = 0.2
     reply = _chat(
         effective,
         api_key,
@@ -1051,6 +1231,240 @@ def _readable_fallback(
 # 其余留给正文分段）；旧服务端不告知名额时按 3 计，此时长文只能保住正文分段。
 HOSTED_CHUNK_CHARS = 6000
 HOSTED_BODY_CALL_LIMIT = 3
+BYOK_CHUNK_CHARS = 5500
+BYOK_CHUNK_WORKERS = 4
+
+
+def _chat_with_retry(
+    settings: Mapping[str, object],
+    api_key: str,
+    messages: list[dict[str, object]],
+    *,
+    cancel_check: Callable[[], bool] | None,
+    json_mode: bool = False,
+    reasoning_effort: str | None = None,
+    retries: int = 1,
+) -> str:
+    """Retry transient network/5xx/rate-limit errors once for parallel chunk stability."""
+    for attempt in range(max(0, int(retries)) + 1):
+        try:
+            return _chat(
+                settings,
+                api_key,
+                messages,
+                cancel_check=cancel_check,
+                json_mode=json_mode,
+                reasoning_effort=reasoning_effort,
+            )
+        except AgentError as exc:
+            if attempt >= retries or not getattr(exc, "retryable", False):
+                raise
+            _check_cancel(cancel_check)
+            time.sleep(0.8 * (attempt + 1))
+    raise AgentError("Agent 服务连接失败")
+
+
+def _rewrite_chunks_parallel(
+    chunks: Sequence[str],
+    effective: Mapping[str, object],
+    api_key: str,
+    system_prompt: str,
+    title: str,
+    vision_notes: Sequence[Mapping[str, object]] | None,
+    *,
+    cancel_check: Callable[[], bool] | None,
+) -> list[str]:
+    """Run BYOK long-form chunks concurrently while preserving exact document order."""
+    total = len(chunks)
+    if total <= 1:
+        return [
+            _chat_with_retry(
+                effective,
+                api_key,
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": _writer_chunk_prompt(chunks[0], title, 0, 1, vision_notes)},
+                ],
+                cancel_check=cancel_check,
+            )
+        ]
+
+    def _run_chunk(index: int, chunk: str) -> str:
+        _check_cancel(cancel_check)
+        return _chat_with_retry(
+            effective,
+            api_key,
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": _writer_chunk_prompt(chunk, title, index, total, vision_notes)},
+            ],
+            cancel_check=cancel_check,
+        )
+
+    workers = max(1, min(BYOK_CHUNK_WORKERS, total))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="foilpage-chunk") as pool:
+        futures = [pool.submit(_run_chunk, index, chunk) for index, chunk in enumerate(chunks)]
+        return [future.result() for future in futures]
+
+
+def _verify_transcript_windowed(
+    windows: Sequence[tuple[str, str]],
+    *,
+    clean_raw: str,
+    clean_final: str,
+    has_distinct_final: bool,
+    fabricated: list[str],
+    asr_low_conf: bool,
+    signals: list[str],
+    title: str,
+    system_prompt: str,
+    effective: Mapping[str, object],
+    api_key: str,
+    cancel_check: Callable[[], bool] | None,
+) -> VerificationResult:
+    """Verify all windows of a long BYOK document concurrently and merge deduplicated issues."""
+    total = len(windows)
+
+    def _run_window(idx: int, raw_slice: str, final_slice: str) -> dict[str, object]:
+        _check_cancel(cancel_check)
+        parts: list[str] = []
+        if title.strip():
+            parts.append(f"素材标题：{title.strip()}（全篇复核第 {idx + 1}/{total} 段）")
+        if signals and idx == 0:
+            parts.append("客观检测信号：\n- " + "\n- ".join(signals))
+        if raw_slice:
+            parts.append("【原始转写】\n" + raw_slice)
+        if has_distinct_final and final_slice:
+            parts.append("【AI 整理稿】\n" + final_slice)
+        elif final_slice and not raw_slice:
+            parts.append("【待核验文稿】\n" + final_slice)
+        reply = _chat_with_retry(
+            effective,
+            api_key,
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": "\n\n".join(parts)},
+            ],
+            cancel_check=cancel_check,
+            json_mode=True,
+            reasoning_effort="medium",
+        )
+        parsed = json.loads(_json_object(reply))
+        if not isinstance(parsed, dict):
+            raise AgentError("Agent 核验结果格式无效")
+        return parsed
+
+    workers = max(1, min(BYOK_CHUNK_WORKERS, total))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="foilpage-verify") as pool:
+        futures = [
+            pool.submit(_run_window, idx, raw_slice, final_slice)
+            for idx, (raw_slice, final_slice) in enumerate(windows)
+        ]
+        results = [future.result() for future in futures]
+
+    verdicts: list[str] = []
+    scores: list[int] = []
+    merged_issues: list[dict[str, str]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for parsed in results:
+        v = str(parsed.get("verdict") or "pass").strip().lower()
+        if v not in _VERIFY_VERDICTS:
+            v = "warning"
+        verdicts.append(v)
+        try:
+            sc = int(round(float(parsed.get("score"))))
+        except (TypeError, ValueError):
+            sc = 92 if v == "pass" else 72 if v == "warning" else 40
+        scores.append(max(0, min(100, sc)))
+        raw_issues = parsed.get("issues")
+        if not isinstance(raw_issues, list):
+            continue
+        for entry in raw_issues[:8]:
+            if not isinstance(entry, dict):
+                continue
+            issue_text = " ".join(str(entry.get("issue") or "").split()).strip()[:160]
+            if not issue_text:
+                continue
+            severity = str(entry.get("severity") or "medium").strip().lower()
+            if severity not in _VERIFY_SEVERITIES:
+                severity = "medium"
+            category = str(entry.get("category") or "homophone").strip().lower()
+            if category not in _VERIFY_CATEGORIES:
+                category = "homophone"
+            timestamp = " ".join(str(entry.get("timestamp") or "").split()).strip()[:24]
+            quote = " ".join(str(entry.get("quote") or "").split()).strip()[:80]
+            replacement = " ".join(str(entry.get("replacement") or "").split()).strip()[:80]
+            if replacement == quote:
+                replacement = ""
+            suggestion = " ".join(str(entry.get("suggestion") or "").split()).strip()[:160]
+            dedup_key = (category, _compact_verify_text(quote) or issue_text[:24])
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+            merged_issues.append({
+                "severity": severity,
+                "category": category,
+                "timestamp": timestamp,
+                "quote": quote,
+                "replacement": replacement,
+                "issue": issue_text,
+                "suggestion": suggestion,
+            })
+
+    filtered_fixed = 0
+    if has_distinct_final and merged_issues:
+        compact_raw = _compact_verify_text(clean_raw)
+        final_body = _DOUBT_SECTION_ANY_RE.split(clean_final)[0]
+        compact_final_body = _compact_verify_text(final_body)
+        kept: list[dict[str, str]] = []
+        for item in merged_issues:
+            if _is_already_fixed_issue(item, compact_raw, compact_final_body):
+                filtered_fixed += 1
+                continue
+            kept.append(item)
+        merged_issues = kept
+
+    merged_issues.sort(key=lambda item: _VERIFY_SEVERITY_RANK.get(item.get("severity", "medium"), 1))
+    merged_issues = merged_issues[:12]
+
+    verdict = min(verdicts, key=lambda v: _VERIFY_VERDICT_RANK.get(v, 1)) if verdicts else "pass"
+    score = min(scores) if scores else 92
+    if len(fabricated) >= 2 and not any(item["category"] == "fabrication" for item in merged_issues):
+        merged_issues.insert(0, {
+            "severity": "high",
+            "category": "fabrication",
+            "timestamp": "",
+            "quote": "、".join(fabricated[:4]),
+            "replacement": "",
+            "issue": "整理稿中出现了原始转写未提及的多组数字，请核对是否误改或新增数据",
+            "suggestion": "切至「对照改动」或「原始转写」核对原数字",
+        })
+        if verdict == "pass":
+            verdict = "warning"
+            score = min(score, 74)
+    if asr_low_conf and verdict == "pass":
+        verdict = "warning"
+        score = min(score, 78)
+    if filtered_fixed > 0 and not merged_issues and verdict == "warning":
+        verdict = "pass"
+        score = max(score, 90)
+
+    if verdict == "pass":
+        summary = f"已完成全篇 {total} 段并发复核，内容准确，未发现残留问题。"
+    elif verdict == "warning":
+        summary = f"已完成全篇 {total} 段并发复核，发现 {len(merged_issues)} 处待修正问题。"
+    else:
+        summary = f"已完成全篇 {total} 段并发复核，发现 {len(merged_issues)} 处较严重问题，建议核查。"
+
+    model = str(effective.get("agent_model") or "deepseek-chat")
+    return VerificationResult(
+        verdict=verdict,
+        score=score,
+        summary=summary,
+        issues=tuple(merged_issues),
+        model=model,
+        prompt_version=VERIFY_PROMPT_VERSION,
+    )
 
 
 def _split_hosted_text(text: str, limit: int = HOSTED_CHUNK_CHARS) -> list[str]:
@@ -1496,14 +1910,19 @@ def _writer_chunk_prompt(
             + _vision_notes_block(vision_notes))
 
 
-_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
               "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _CN_UNITS = {"十": 10, "百": 100, "千": 1000}
-_CN_NUMERAL = r"[零一二两三四五六七八九十百千万点]+"
+_CN_NUMERAL = r"[零〇一二两三四五六七八九十百千万亿点]+"
+_CN_APPROX_PAIR_RE = re.compile(r"([一二两三四五六七八九])([一二两三四五六七八九])([十百千万亿])")
+_CN_FRACTION_RE = re.compile(r"([零〇一二两三四五六七八九十百千万亿]+)分之([零〇一二两三四五六七八九十百千万亿]+)")
+_DOUBT_SECTION_ANY_RE = re.compile(r"(?m)^#{1,6}\s*存疑[^\n]*$")
+_INLINE_TIMESTAMP_RE = re.compile(r"\[\d{1,2}:\d{2}(?::\d{2})?(?:-\d{1,2}:\d{2}(?::\d{2})?)?\]")
+_ORDERED_LIST_PREFIX_RE = re.compile(r"(?m)^\s*\d{1,2}\.\s+")
 
 
 def _parse_cn_number(text: str) -> float | None:
-    """Parse a compact Chinese numeral (十/百/千/万/点); None when unparseable."""
+    """Parse a compact Chinese numeral (十/百/千/万/亿/点); None when unparseable."""
     if not text or text == "点":
         return None
     whole, _, fraction = text.partition("点")
@@ -1521,6 +1940,10 @@ def _parse_cn_number(text: str) -> float | None:
     for char in whole:
         if char in _CN_DIGITS:
             value = _CN_DIGITS[char]
+        elif char == "亿":
+            total = (total + section + value) * 100_000_000
+            section = 0
+            value = 0
         elif char == "万":
             section = (section + value) * 10000
             total += section
@@ -1545,14 +1968,23 @@ def _parse_cn_number(text: str) -> float | None:
 def _chinese_number_values(text: str) -> set[float]:
     """Numeric values the Chinese numerals in the text could convert to.
 
-    合法成文常把中文数字规范化为阿拉伯数字（"百分之三十八"→"38%"/"0.38"），
-    这不是编造。提取裸数字串与百分之/千分之换算值，供编造检测豁免。
+    合法成文常把中文数字规范化为阿拉伯数字（"百分之三十八"→"38%"/"0.38"、
+    "五六千"→"5000-6000"、"两三百"→"200-300"、"一千四百分之一"→"1/1400"），
+    这不是编造。提取裸数字串、概数对与分数/百分数换算值，供编造检测豁免。
     """
     values: set[float] = set()
     for match in re.finditer(_CN_NUMERAL, text):
         parsed = _parse_cn_number(match.group(0))
         if parsed is not None:
             values.add(round(parsed, 6))
+    # 中文概数对（五六千→5000/6000，两三百→200/300，七八十→70/80，一两万→10000/20000）。
+    unit_scale = {"十": 10.0, "百": 100.0, "千": 1000.0, "万": 10000.0, "亿": 100_000_000.0}
+    for match in _CN_APPROX_PAIR_RE.finditer(text):
+        d1 = _CN_DIGITS[match.group(1)]
+        d2 = _CN_DIGITS[match.group(2)]
+        scale = unit_scale[match.group(3)]
+        values.add(round(d1 * scale, 6))
+        values.add(round(d2 * scale, 6))
     # 百分之/千分之 换算值各加两种写法：小数形式（38%→0.38）与百分数形式
     # （千分之五→0.5%），成文用哪一种都算合法换算。
     for pattern, forms in ((r"百分之(" + _CN_NUMERAL + ")", lambda v: (v, v / 100.0)),
@@ -1562,6 +1994,15 @@ def _chinese_number_values(text: str) -> set[float]:
             if parsed is not None:
                 for value in forms(parsed):
                     values.add(round(value, 6))
+    # 一般分数（如"一千四百分之一"→1400、1、0.000714）。
+    for match in _CN_FRACTION_RE.finditer(text):
+        denom = _parse_cn_number(match.group(1))
+        numer = _parse_cn_number(match.group(2))
+        if denom is not None and denom > 0:
+            values.add(round(denom, 6))
+            if numer is not None:
+                values.add(round(numer, 6))
+                values.add(round(numer / denom, 6))
     return values
 
 
@@ -1575,18 +2016,13 @@ def _fabricated_numbers(
 
     Adversarial transcripts make qwen-plus invent specs and prices despite
     every prompt ban (verified twice 2026-11-02: RTX 3060 / 0.03-0.08 元).
-    Doubt markers are stripped first — their [mm:ss] locators are ours, not
-    the model's. Baseline across the 24-run matrix: zero real articles
-    introduce any multi-digit numeral, so two distinct newcomers is a
-    fabrication signature, not noise. Numerals whose value matches a Chinese
-    numeral in the source (incl. percent conversions) are format changes,
-    not fabrications (2026-11-03 case: a rates video whose 费率 were spoken
-    in Chinese numerals degraded to a verbatim dump).
+    Doubt markers, inline timestamps and Markdown ordered-list prefixes are
+    stripped first — they are layout locators, not fabricated facts.
     """
-    # 文末「存疑」清单与其 [mm:ss] 定位数字不是成文内容（2026-11-19 存疑文末化），
-    # 否则清单里的数字会被误判为编造数字触发保真回退。
-    clean = _DOUBT_SECTION_RE.split(markdown)[0]
+    clean = _DOUBT_SECTION_ANY_RE.split(markdown)[0]
     clean = re.sub(r"〔待确认：[^〕]*〕", "", clean)
+    clean = _INLINE_TIMESTAMP_RE.sub("", clean)
+    clean = _ORDERED_LIST_PREFIX_RE.sub("", clean)
     combined_source = f"{raw_text}\n{extra_source_text}" if extra_source_text else raw_text
     source = set(re.findall(r"\d+(?:\.\d+)?", combined_source))
     output = set(re.findall(r"\d+(?:\.\d+)?", clean))
@@ -2028,6 +2464,86 @@ def _calibrate_doubts(
     )
 
 
+def _repair_fabricated_numbers(
+    markdown: str,
+    raw_text: str,
+    fabricated: Sequence[str],
+    settings: Mapping[str, object],
+    api_key: str,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[str, bool]:
+    """Surgically revert drifted extra numerals in body text before triggering fallback."""
+    body_only = _DOUBT_SECTION_ANY_RE.split(markdown, maxsplit=1)[0]
+    snippets: list[str] = []
+    seen_snip: set[str] = set()
+    for num in list(fabricated)[:12]:
+        for match in re.finditer(rf"(?<!\d){re.escape(num)}(?!\d)", body_only):
+            left = max(0, match.start() - 45)
+            right = min(len(body_only), match.end() + 45)
+            snip = " ".join(body_only[left:right].split())
+            if snip and snip not in seen_snip:
+                seen_snip.add(snip)
+                snippets.append(f"- 数字 `{num}` 所在片段：{snip}")
+            break
+    if not snippets:
+        return markdown, False
+
+    repair_settings = dict(settings)
+    repair_settings["agent_temperature"] = 0.1
+    prompt = (
+        "以下整理稿正文中出现了原始转写未直接包含的多位阿拉伯数字："
+        f"{', '.join(list(fabricated)[:12])}。\n"
+        "请对照原始转写，把正文中这些多出来的阿拉伯数字改回原始转写里的准确表述（例如中文数字、原口播措辞或删除多余序号/臆测数字），"
+        "保留正文其它文字与排版不变。\n\n"
+        "问题片段：\n" + "\n".join(snippets) + "\n\n"
+        "原始转写参考：\n" + _bounded_verify_excerpt(raw_text, 6000)
+    )
+    system = (
+        "你是 FoilPage 保真数字修复器。只修正指定的多余阿拉伯数字，绝不删减正文或新增事实。"
+        '必须只输出严格 JSON：{"fixes":[{"find":"正文原样短句","replace":"改回原文数字表述后的短句"}]}'
+    )
+    try:
+        _check_cancel(cancel_check)
+        reply = _chat(
+            repair_settings,
+            api_key,
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            cancel_check=cancel_check,
+            json_mode=True,
+            reasoning_effort="low",
+        )
+        parsed = json.loads(_json_object(reply))
+        fixes = parsed.get("fixes") if isinstance(parsed, dict) else None
+        if not isinstance(fixes, list):
+            return markdown, True
+    except (AgentError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        logger.warning("[agent] 数字保真定向修复失败: %s: %s", type(exc).__name__, str(exc)[:160])
+        return markdown, True
+
+    updated = markdown
+    for entry in fixes[:16]:
+        if not isinstance(entry, dict):
+            continue
+        find_text = str(entry.get("find") or "").strip()
+        replace_text = str(entry.get("replace") or "").strip()
+        if (
+            len(find_text) < 2
+            or find_text == replace_text
+            or "\n" in find_text
+            or "\n" in replace_text
+            or len(replace_text) > max(120, len(find_text) * 2)
+        ):
+            continue
+        next_md, replaced = _replace_body_preserving_doubt_section(updated, find_text, replace_text)
+        if replaced:
+            updated = next_md
+    return updated, True
+
+
 def _review_video_captions(
     settings: Mapping[str, object],
     api_key: str,
@@ -2180,6 +2696,12 @@ def _chat(
         method="POST",
     )
     timeout = float(settings.get("agent_timeout_seconds") or 90.0)
+    total_chars = sum(
+        len(msg["content"]) if isinstance(msg.get("content"), str) else 0
+        for msg in messages
+    )
+    if total_chars > 6000:
+        timeout = max(timeout, 180.0)
     proxy_route = _settings_proxy_route(settings)
     try:
         body = service_http.request_json(

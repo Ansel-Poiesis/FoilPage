@@ -206,7 +206,7 @@ def validate_manifest(d: Manifest) -> None:
     for _bool_field in ("agent_vision_used", "agent_calibration_used", "agent_fidelity_fallback"):
         if _bool_field in d and not isinstance(d[_bool_field], bool):
             raise ContractValidationError(f"Manifest.{_bool_field} 必须是 bool")
-    for _int_field in ("agent_vision_frames", "agent_vision_notes_count", "agent_doubts_resolved"):
+    for _int_field in ("agent_vision_frames", "agent_vision_notes_count", "agent_doubts_resolved", "verify_auto_fixed_count"):
         if _int_field in d and (
             isinstance(d[_int_field], bool)
             or not isinstance(d[_int_field], int)

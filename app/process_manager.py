@@ -301,6 +301,7 @@ def worker_command(
     heartbeat: float = 5.0,
     lease_timeout: float = 300.0,
     concurrency: int = 1,
+    asr_concurrency: int = 0,
 ) -> list[str]:
     if getattr(sys, "frozen", False):
         app_dir = Path(sys.executable).resolve().parent
@@ -331,6 +332,8 @@ def worker_command(
         "--lease-timeout", str(lease_timeout),
         "--concurrency", str(max(1, int(concurrency))),
     ])
+    if int(asr_concurrency or 0) > 0:
+        command.extend(["--asr-concurrency", str(max(1, int(asr_concurrency)))])
     if model_dir:
         command.extend(["--model-dir", model_dir])
     if settings_dir:

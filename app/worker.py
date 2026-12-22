@@ -114,6 +114,7 @@ class Worker:
         agent_settings: Mapping[str, object] | None = None,
         settings_store: SettingsStore | None = None,
         concurrency: int = 1,
+        asr_concurrency: int | None = None,
         network_policy: service_http.NetworkPolicy | None = None,
         idle_model_unload_seconds: float = 300.0,
     ) -> None:
@@ -132,9 +133,21 @@ class Worker:
         self.idle_model_unload_seconds = max(0.0, float(idle_model_unload_seconds))
         if settings_store is not None:
             _require_restore_ready("", settings_store)
-        # 并发档位（免费 1 / 标准 2 / 高级 4）：>1 时用线程池同时处理
-        # 多条作业；claim_next 的原子抢占保证不会重复领取。
+        # 并发档位：总槽位驱动高并发 LLM/复核流水线，独立 ASR 信号量（默认 <=2）保护单卡 GPU 显存不抖动。
         self.concurrency = max(1, int(concurrency))
+        resolved_asr = int(asr_concurrency or 0)
+        if resolved_asr <= 0:
+            try:
+                src_settings = settings_store.load() if settings_store is not None else self.agent_settings
+                resolved_asr = int(src_settings.get("asr_concurrency") or 0)
+            except Exception:
+                resolved_asr = 0
+        self.asr_concurrency = (
+            max(1, min(self.concurrency, resolved_asr))
+            if resolved_asr > 0
+            else max(1, min(2, self.concurrency))
+        )
+        self._asr_sem = threading.Semaphore(self.asr_concurrency)
         self._stop = False
         self._stop_event = threading.Event()
         self._slot_cond = threading.Condition()
@@ -382,16 +395,24 @@ class Worker:
                     run_kwargs["pre_commit_check"] = verify_lease
             except (TypeError, ValueError):
                 pass
-            manifest = run_engine_run(
-                job["source_path"],
-                job["output_dir"],
-                self.model or job["whisper_model"],
-                self.device or job["device"],
-                self.language or job["language"],
-                self.model_dir or "",
-                job["id"],  # 队列拥有 job_id，回写时与 jobs 行对齐
-                **run_kwargs,
-            )
+            # GPU/CPU 语音识别受独立信号量有界控制，完成后立刻释放给下一条作业，
+            # 后续纯网络 I/O 的 Agent 整理、视觉校准与复核全速并行推进。
+            with self._asr_sem:
+                if lease_lost.is_set():
+                    print(f"[worker] 租约已失效，干净中止 {job['id']}", flush=True)
+                    return
+                if interrupt_check():
+                    raise EngineError("cancelled", "作业已取消")
+                manifest = run_engine_run(
+                    job["source_path"],
+                    job["output_dir"],
+                    self.model or job["whisper_model"],
+                    self.device or job["device"],
+                    self.language or job["language"],
+                    self.model_dir or "",
+                    job["id"],  # 队列拥有 job_id，回写时与 jobs 行对齐
+                    **run_kwargs,
+                )
             manifest.update(stage_state)
             if original_title:
                 manifest["source_title"] = original_title
@@ -442,7 +463,8 @@ class Worker:
                 from app.agent_service import apply_agent_verification
                 try:
                     manifest = apply_agent_verification(
-                        manifest, agent_settings, cancel_check=interrupt_check, write_manifest_file=False,
+                        manifest, agent_settings, cancel_check=interrupt_check,
+                        write_manifest_file=False, auto_apply_fixes=True,
                     )
                 except EngineError:
                     if interrupt_check():
@@ -875,7 +897,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--worker-id", default="worker-0")
     parser.add_argument("--heartbeat", type=float, default=5.0, help="心跳间隔(秒)")
     parser.add_argument("--lease-timeout", type=float, default=300.0, help="租约超时(秒)")
-    parser.add_argument("--concurrency", type=int, default=1, help="并发处理作业数（订阅档位：免费1/标准2/高级4）")
+    parser.add_argument("--concurrency", type=int, default=1, help="并发处理作业数（BYOK 默认高并发流水线，托管走订阅档位）")
+    parser.add_argument("--asr-concurrency", type=int, default=0, help="语音识别并发上限（0=自动，默认<=2保护显存）")
     parser.add_argument("--probe-gpu", action="store_true", help="输出 CUDA 能力报告后退出")
     args = parser.parse_args(argv)
     _route_agent_logs_to_stdout()
@@ -928,6 +951,7 @@ def main(argv: list[str] | None = None) -> int:
             lease_timeout=args.lease_timeout,
             settings_store=settings_store,
             concurrency=args.concurrency,
+            asr_concurrency=args.asr_concurrency,
             network_policy=network_policy,
         )
         if args.oneshot:

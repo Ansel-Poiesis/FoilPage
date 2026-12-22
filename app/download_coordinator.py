@@ -1560,45 +1560,74 @@ class DownloadCoordinator:
 
     def _loop(self) -> None:
         backoff = 0.1
-        while not self._stop.is_set():
-            # Handoff waits for a paired extension, not for a fixed wall-clock
-            # deadline. Browser channels are bounded by attempted candidate hashes;
-            # a temporary offline browser/service must not consume those attempts.
-            now = time.monotonic()
-            sweep_interval = 120.0 if self._standby else 30.0
-            if not self._stale_sweep_at or now - self._stale_sweep_at >= sweep_interval:
-                self._stale_sweep_at = now
-                try:
-                    self.sweep_stale_pending()
-                except Exception:
-                    log.exception("stale pending sweep failed")
+        try:
+            max_downloads = max(1, min(8, int(self.controller.settings.get("download_concurrency") or 3)))
+        except (TypeError, ValueError):
+            max_downloads = 3
+        slots = threading.Semaphore(max_downloads)
+
+        def _execute_item(job_item: DownloadJob) -> None:
             try:
-                self._probe_vpn_state()
+                # 下载期间机器休眠会让任务无声挂起（用户视角=软件卡死）；
+                # 持线程级执行锁直到本任务收敛（含导入与转写入队）。
+                with keep_awake(f"download:{job_item['id']}"):
+                    self._run_one(job_item)
             except Exception:
-                log.exception("vpn state probe failed")
-            if self.dispatch_desktop_link is not None:
+                log.exception("download task crashed: %s", job_item.get("id"))
+            finally:
+                slots.release()
+                self._wake.set()
+
+        with ThreadPoolExecutor(max_workers=max_downloads, thread_name_prefix="foilpage-dl") as pool:
+            while not self._stop.is_set():
+                # Handoff waits for a paired extension, not for a fixed wall-clock
+                # deadline. Browser channels are bounded by attempted candidate hashes;
+                # a temporary offline browser/service must not consume those attempts.
+                now = time.monotonic()
+                sweep_interval = 120.0 if self._standby else 30.0
+                if not self._stale_sweep_at or now - self._stale_sweep_at >= sweep_interval:
+                    self._stale_sweep_at = now
+                    try:
+                        self.sweep_stale_pending()
+                    except Exception:
+                        log.exception("stale pending sweep failed")
                 try:
-                    self.dispatch_desktop_link()
+                    self._probe_vpn_state()
                 except Exception:
-                    log.exception("desktop link dispatch deferred")
-            try:
-                with self._submission_lock:
-                    item = self.store.claim_next()
-            except DownloadClaimBusy:
-                self._stop.wait(backoff)
-                backoff = min(2.0, backoff * 2)
-                continue
-            backoff = 0.1
-            if item is None:
-                wait_seconds = 30.0 if self._standby else 1.5
-                self._wake.wait(wait_seconds)
-                self._wake.clear()
-                continue
-            self._standby = False
-            # 下载期间机器休眠会让任务无声挂起（用户视角=软件卡死）；
-            # 持线程级执行锁直到本任务收敛（含导入与转写入队）。
-            with keep_awake(f"download:{item['id']}"):
-                self._run_one(item)
+                    log.exception("vpn state probe failed")
+                if self.dispatch_desktop_link is not None:
+                    try:
+                        self.dispatch_desktop_link()
+                    except Exception:
+                        log.exception("desktop link dispatch deferred")
+                if not slots.acquire(timeout=0.5):
+                    continue
+                if self._stop.is_set():
+                    slots.release()
+                    break
+                try:
+                    with self._submission_lock:
+                        item = self.store.claim_next()
+                except DownloadClaimBusy:
+                    slots.release()
+                    self._stop.wait(backoff)
+                    backoff = min(2.0, backoff * 2)
+                    continue
+                except Exception:
+                    slots.release()
+                    raise
+                backoff = 0.1
+                if item is None:
+                    slots.release()
+                    wait_seconds = 30.0 if self._standby else 1.5
+                    self._wake.wait(wait_seconds)
+                    self._wake.clear()
+                    continue
+                self._standby = False
+                if max_downloads <= 1:
+                    _execute_item(item)
+                else:
+                    pool.submit(_execute_item, item)
 
     def _run_one(self, item: DownloadJob) -> None:
         download_id = item["id"]

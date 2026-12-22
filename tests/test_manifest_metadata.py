@@ -26,6 +26,7 @@ def _complete(store, job_id="metadata"):
         "agent_editing_level": "balanced", "agent_vision_used": True,
         "agent_vision_frames": 2, "agent_vision_notes_count": 1,
         "agent_calibration_used": True, "agent_doubts_resolved": 2,
+        "verify_auto_fixed_count": 3,
         "agent_fidelity_fallback": False,
         "agent_tags": ["记忆", "研究"], "segments_path": "C:/output/segments.json",
         "asr_avg_logprob": -0.42, "asr_no_speech_prob": 0.07,

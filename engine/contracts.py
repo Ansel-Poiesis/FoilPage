@@ -255,6 +255,7 @@ class Manifest(TypedDict):
     verify_status: NotRequired[str]
     verify_verdict: NotRequired[str]
     verify_score: NotRequired[int]
+    verify_auto_fixed_count: NotRequired[int]
     verify_summary: NotRequired[str]
     verify_issues: NotRequired[list[dict]]
     verify_model: NotRequired[str]
