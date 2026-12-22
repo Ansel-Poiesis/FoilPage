@@ -367,7 +367,7 @@ class Worker:
                 "source_title": job.get("source_title", ""),
                 "cancel_check": interrupt_check,
                 "progress": engine_progress,
-                "initial_prompt": str(agent_settings.get("asr_initial_prompt") or ""),
+                "initial_prompt": str(agent_settings.get("asr_initial_prompt") or "").strip() or None,
                 "hotwords": str(agent_settings.get("asr_hotwords") or ""),
                 "use_batched": (
                     bool(agent_settings.get("asr_batched_enabled", True))

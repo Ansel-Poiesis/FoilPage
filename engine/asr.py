@@ -237,6 +237,85 @@ def _clean_segment_text(value: str) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip()).strip()
 
 
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"^(?:browser-media|video|audio|media|clip|img|vid|rec|screen|recording)[-_]?\d+"
+    r"|^\d+$|^https?://",
+    re.IGNORECASE,
+)
+_HOTWORD_ASCII_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9._+-]{1,24}|\d+(?:\.\d+)?[A-Za-z]{1,4}\b"
+)
+_HOTWORD_NOISE = frozenset({
+    "mp4", "mkv", "webm", "mov", "avi", "flv", "wav", "mp3", "m4a", "flac", "aac",
+    "http", "https", "www", "com", "net", "org", "cn", "io",
+    "browser", "media", "video", "audio", "clip", "img", "vid", "rec",
+    "screen", "recording", "default", "untitled", "download",
+})
+_HOTWORD_SPLIT_RE = re.compile(r"[\s,，、。！？!?；;：:|/\\\[\]()（）【】「」『』《》“”\"'·—–]+")
+
+
+def merge_title_hotwords(
+    source_title: str,
+    user_hotwords: str = "",
+    *,
+    max_chars: int = 160,
+) -> str:
+    """Merge user hotwords with high-value English/model/Chinese terms from source_title.
+
+    User-supplied hotwords keep highest priority. Synthetic/placeholder titles
+    such as ``browser-media-1797...`` are ignored to avoid polluting Whisper decoding.
+    """
+    limit = max(16, int(max_chars))
+    items: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> bool:
+        token = " ".join(str(raw or "").split()).strip(" .,_+-")
+        if len(token) < 2:
+            return False
+        key = token.casefold()
+        if key in seen:
+            return False
+        candidate = " ".join((*items, token))
+        if len(candidate) > limit or len(items) >= 12:
+            return False
+        seen.add(key)
+        items.append(token)
+        return True
+
+    # 1. User hotwords first (highest priority).
+    for part in _HOTWORD_SPLIT_RE.split(str(user_hotwords or "")):
+        if part.strip():
+            _add(part.strip())
+
+    title = " ".join(str(source_title or "").split()).strip()
+    if not title or _PLACEHOLDER_TITLE_RE.match(title):
+        return " ".join(items)
+
+    # 2. English names, model versions, mixed identifiers from title.
+    ascii_tokens: list[str] = []
+    for match in _HOTWORD_ASCII_RE.finditer(title):
+        tok = match.group(0).strip(" .,_+-")
+        if len(tok) < 2 or tok.casefold() in _HOTWORD_NOISE:
+            continue
+        ascii_tokens.append(tok)
+        _add(tok)
+    ascii_keys = {t.casefold() for t in ascii_tokens}
+
+    # 3. Short Chinese phrase chunks from title.
+    for part in _HOTWORD_SPLIT_RE.split(title):
+        chunk = part.strip()
+        if not (2 <= len(chunk) <= 12):
+            continue
+        if chunk.casefold() in ascii_keys or chunk.isdigit():
+            continue
+        if not re.search(r"[\u4e00-\u9fff]", chunk):
+            continue
+        _add(chunk)
+
+    return " ".join(items)
+
+
 def transcribe_audio(
     audio_path: str,
     model,

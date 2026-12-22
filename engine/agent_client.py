@@ -17,7 +17,13 @@ from urllib.parse import urlsplit
 
 from engine import service_http
 from engine.usage import estimate_agent_units
-from engine.video_frames import extract_frame_data_urls, sample_timestamps
+from engine.video_frames import (
+    MAX_FRAME_COUNT,
+    build_targeted_timestamps,
+    extract_frame_data_urls,
+    parse_locator_seconds,
+    sample_timestamps,
+)
 
 logger = logging.getLogger("shengjian.agent")
 
@@ -310,6 +316,9 @@ class AgentResult:
     fidelity_fallback: bool = False
     fidelity_fallback_reason: str = ""  # "numbers" / "short" / "numbers+short"
     editing_level: str = "balanced"
+    vision_notes_count: int = 0
+    calibration_used: bool = False
+    doubts_resolved: int = 0
 
 
 def rewrite_transcript(
@@ -395,7 +404,9 @@ def rewrite_transcript(
             segments,
             duration_sec,
             cancel_check,
+            title=title,
         )
+    pre_vision_notes_count = len(vision_notes)
     if hosted_plan is None:
         text = _chat(
             effective,
@@ -430,11 +441,51 @@ def rewrite_transcript(
     tags = tuple(_simplified_chinese(str(tag)).strip() for tag in tags)
     markdown = _normalize_doubt_section(markdown, timestamped)
     markdown = markdown.replace("\r\n", "\n").replace("\r", "\n")  # qwen 偶发 CRLF，落盘统一 LF
+
+    did_classify = bool(wants_classify and (hosted_plan is None or hosted_plan["classify"]))
+    base_requests = (
+        (1 if did_classify else 0)
+        + (len(hosted_plan["chunks"]) if hosted_plan is not None else 1)
+        + (1 if vision_frames else 0)
+    )
+    is_hosted = str(settings.get("agent_billing_mode") or "byok") == "hosted"
+    hosted_budget = (getattr(context, "call_limit", 0) or HOSTED_BODY_CALL_LIMIT) if is_hosted else 0
+    cal_outcome = _CalibrationOutcome(markdown=markdown)
+    # 托管长文（hosted_plan is not None）严格按服务端规划消耗名额，避免占用未启用的视觉余量。
+    can_calibrate = has_doubt_section(markdown) and (
+        not is_hosted or (hosted_plan is None and base_requests < hosted_budget)
+    )
+    if can_calibrate:
+        cal_vision_allowed = bool(vision_wanted and (hosted_plan is None or hosted_plan["vision"]))
+        cal_outcome = _calibrate_doubts(
+            markdown,
+            raw_text,
+            timestamped,
+            effective,
+            api_key,
+            title=title,
+            source_path=source_path,
+            segments=segments,
+            duration_sec=duration_sec,
+            vision_wanted=cal_vision_allowed,
+            cancel_check=cancel_check,
+        )
+        markdown = cal_outcome.markdown
+    total_vision_frames = vision_frames + cal_outcome.vision_frames
+    total_vision_notes = pre_vision_notes_count + cal_outcome.vision_notes_count
+    vision_evidence_parts = [
+        str(note.get("visible_text") or "").strip()
+        for note in vision_notes
+        if isinstance(note, Mapping) and str(note.get("visible_text") or "").strip()
+    ]
+    vision_evidence_parts.extend(cal_outcome.vision_evidence_texts)
+    vision_evidence_text = "\n".join(vision_evidence_parts)
+
     fidelity_fallback = False
     fallback_reason = ""
     # 编造 ≥2 个原文没有的数字：对抗输入下提示词禁令压不住（实测两轮），
     # 代码层直接降级为逐字排版——宁可失去排版，不给编造留通道。
-    fabricated = _fabricated_numbers(raw_text, markdown)
+    fabricated = _fabricated_numbers(raw_text, markdown, extra_source_text=vision_evidence_text)
     too_short = _needs_fidelity_fallback(raw_text, markdown, _FIDELITY_FLOORS.get(level, 0.55))
     if len(fabricated) >= 2 or too_short:
         # A short “summary” is worse than a plain, complete transcript. Keep
@@ -470,11 +521,12 @@ def rewrite_transcript(
         tags=tags,
         usage_units=estimate_agent_units(raw_text, model),
         input_characters=len(raw_text),
-        request_count=(1 if wants_classify and (hosted_plan is None or hosted_plan["classify"]) else 0)
-        + (len(hosted_plan["chunks"]) if hosted_plan is not None else 1)
-        + (1 if vision_frames else 0),
-        vision_used=bool(vision_frames),
-        vision_frames=vision_frames,
+        request_count=base_requests + (1 if cal_outcome.called else 0),
+        vision_used=bool(total_vision_frames),
+        vision_frames=total_vision_frames,
+        vision_notes_count=total_vision_notes,
+        calibration_used=cal_outcome.succeeded,
+        doubts_resolved=cal_outcome.resolved_count,
         fidelity_fallback=fidelity_fallback,
         fidelity_fallback_reason=fallback_reason,
         editing_level=level,
@@ -584,6 +636,8 @@ def verify_transcript(
     if fabricated:
         signals.append(f"代码前置核查发现整理稿出现原始转写中未出现的数字：{', '.join(fabricated[:6])}")
 
+    final_body_only, _ = strip_doubt_section_text(clean_final)
+    final_for_verify = final_body_only.strip() or clean_final
     if has_distinct_final:
         delivery_rules = (
             "核心核验原则（必须遵守）：\n"
@@ -591,6 +645,7 @@ def verify_transcript(
             "- 如果【原始转写】中的同音错词、口语错字、语气重复或疑似片尾幻听已经在【AI 整理稿】中被正确修正或去除，绝不要将其列入 issues，也不要扣分。\n"
             "- 只报告目前仍残留在【AI 整理稿】正文中的未修正错词/幻听/乱码/语种异常，或整理稿相对原始转写发生的漏段（omission）、编造（fabrication）与误改。\n"
             "- 对于 homophone / hallucination / language / garbled 问题，quote 必须是当前【AI 整理稿】正文里的原样片段（不要引用已被修正的原始转写错词）。\n"
+            "- 仅根据交付正文和原始转写独立判断，不要重复复述已标记存疑或属于正常术语/口语表达的词；只有确有把握的明显错词、漏段、编造或乱码才列入 issues。\n"
         )
     else:
         delivery_rules = (
@@ -627,13 +682,13 @@ def verify_transcript(
             sampled = True
         user_parts.append("【原始转写】\n" + _bounded_verify_excerpt(timestamped, 7500))
     if has_distinct_final:
-        if len(clean_final) > 7500:
+        if len(final_for_verify) > 7500:
             sampled = True
-        user_parts.append("【AI 整理稿】\n" + _bounded_verify_excerpt(clean_final, 7500))
-    elif clean_final and not timestamped:
-        if len(clean_final) > 9000:
+        user_parts.append("【AI 整理稿】\n" + _bounded_verify_excerpt(final_for_verify, 7500))
+    elif final_for_verify and not timestamped:
+        if len(final_for_verify) > 9000:
             sampled = True
-        user_parts.append("【待核验文稿】\n" + _bounded_verify_excerpt(clean_final, 9000))
+        user_parts.append("【待核验文稿】\n" + _bounded_verify_excerpt(final_for_verify, 9000))
 
     effective = dict(settings)
     effective["agent_temperature"] = 0.2
@@ -646,6 +701,7 @@ def verify_transcript(
         ],
         cancel_check=cancel_check,
         json_mode=True,
+        reasoning_effort="medium",
     )
     _check_cancel(cancel_check)
     try:
@@ -1138,11 +1194,12 @@ def _writer_system_prompt(profile: ContentProfile) -> str:
         "4. 行首的 [mm:ss-mm:ss] 是定位标记，正文中不得出现时间。 "
         "错字处理：搭配明显生硬的常用词按语境直接修正（疑似同音误听）；食品、饮品、菜名、品牌、地名、网络流行语等生活专名"
         "是同音误听重灾区，按消费与生活常识直接校正（如街头炸物「淀粉肠」、奶茶的「植脂末」「半糖去冰」、小吃「鸡叉骨」"
-        "这类高频词写错时改正）；方言词与刻意的谐音梗不得当作错字；疑似误听且影响理解、又拿不准的词保留原样，"
+        "这类高频词写错时改正）；科技、AI、软件工具、模型名称及参数缩写（如产品名、框架名、常见英文词）在结合标题与上下文"
+        "能明确判断为误听时同样直接修正；方言词与刻意的谐音梗不得当作错字；确实无法判断且影响理解的词才保留原样，"
         "不在正文做任何标记，只记入文末存疑清单。 "
-        "存疑清单（必须执行）：确需存疑的词在全文最末用 ## 存疑 小节集中列出，每行格式 "
+        "存疑清单（仅在确有必要时输出）：只有结合标题与上下文仍确实拿不准的词，才在全文最末用 ## 存疑 小节集中列出，每行格式 "
         "`- 「？」原词 [mm:ss]（推测：xx）`，推测必须明显标注且不得新增事实；全文不超过 5 处；"
-        "没有存疑词时不得输出该小节；正文中不得出现〔待确认〕或「？」标记。 "
+        "没有真正拿不准的词时严禁输出该小节；正文中不得出现〔待确认〕或「？」标记。 "
         "排版（必须执行）：按语义细分段落，每段 1-3 句、一个意思一段，任何一段都不超过 3 句，宁可多分段也不把几个意思挤在一段，段间空行；"
         "话题转换处加 ## 小标题（原文可支持的完整短语，不超过 20 字；"
         "小标题须概括该段话题，不得照抄该段首句；全文话题不止一个时，每个话题段都应有小标题）；"
@@ -1397,8 +1454,9 @@ def _vision_notes_block(vision_notes: Sequence[Mapping[str, object]] | None) -> 
     if not vision_notes:
         return ""
     return (
-        "\n\n以下是视觉模型从视频字幕帧中读到的候选核对结果。只有在画面确实清晰、"
-        "且与上下文一致时才替换原词；看不清或冲突时保留原词并标记待确认。\n"
+        "\n\n以下是视觉模型从视频字幕帧中读到的核对结果。只要画面确实清晰、"
+        "且与上下文一致，请直接修正正文中的对应词句，不要再列入存疑清单；"
+        "仅在画面模糊或与上下文明显冲突时才保留原词。\n"
         + json.dumps(list(vision_notes), ensure_ascii=False, indent=2)
     )
 
@@ -1507,7 +1565,12 @@ def _chinese_number_values(text: str) -> set[float]:
     return values
 
 
-def _fabricated_numbers(raw_text: str, markdown: str) -> list[str]:
+def _fabricated_numbers(
+    raw_text: str,
+    markdown: str,
+    *,
+    extra_source_text: str = "",
+) -> list[str]:
     """Arabic numerals the article introduced that the transcript never had.
 
     Adversarial transcripts make qwen-plus invent specs and prices despite
@@ -1524,9 +1587,10 @@ def _fabricated_numbers(raw_text: str, markdown: str) -> list[str]:
     # 否则清单里的数字会被误判为编造数字触发保真回退。
     clean = _DOUBT_SECTION_RE.split(markdown)[0]
     clean = re.sub(r"〔待确认：[^〕]*〕", "", clean)
-    source = set(re.findall(r"\d+(?:\.\d+)?", raw_text))
+    combined_source = f"{raw_text}\n{extra_source_text}" if extra_source_text else raw_text
+    source = set(re.findall(r"\d+(?:\.\d+)?", combined_source))
     output = set(re.findall(r"\d+(?:\.\d+)?", clean))
-    source_values = _chinese_number_values(raw_text)
+    source_values = _chinese_number_values(combined_source)
 
     def _exempt(numeral: str) -> bool:
         try:
@@ -1591,6 +1655,379 @@ def _vision_capable(settings: Mapping[str, object]) -> bool:
     return provider in {"mimo", "xiaomi-mimo"} or "mimo" in model or "xiaomimimo.com" in base
 
 
+@dataclass
+class _CalibrationOutcome:
+    markdown: str
+    vision_frames: int = 0
+    vision_notes_count: int = 0
+    resolved_count: int = 0
+    vision_evidence_texts: tuple[str, ...] = ()
+    called: bool = False
+    succeeded: bool = False
+
+
+def _extract_doubt_items(markdown: str) -> list[dict[str, str]]:
+    """Parse up to 5 bullets from the trailing ``## 存疑`` section."""
+    items: list[dict[str, str]] = []
+    in_section = False
+    for line in str(markdown or "").splitlines():
+        stripped = line.strip()
+        if _DOUBT_SECTION_RE.fullmatch(stripped):
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        if not stripped:
+            continue
+        match = _DOUBT_ITEM_RE.match(stripped)
+        if match is None:
+            in_section = False
+            continue
+        word = " ".join((match.group("word") or "").split()).strip()
+        if not word:
+            continue
+        items.append({
+            "word": word,
+            "locator": (match.group("loc") or "").strip(),
+            "guess": " ".join((match.group("guess") or "").split()).strip(),
+        })
+        if len(items) >= 5:
+            break
+    return items
+
+
+def _fmt_mmss(sec: float) -> str:
+    total = max(0, int(round(sec)))
+    hours, rem = divmod(total, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+def _locate_doubt_window(
+    word: str,
+    locator: str,
+    segments: Sequence[Mapping[str, object]] | None,
+    timestamped: str,
+    body: str,
+    duration_sec: float,
+) -> dict[str, object]:
+    """Resolve the tightest timestamp window and local context for a single doubt item."""
+    coarse = parse_locator_seconds(locator)
+    needle_raw = word.strip()
+    needle_compact = _compact_verify_text(word)
+    window: tuple[float, float] | None = coarse
+    asr_context = ""
+
+    valid_segs: list[tuple[float, float, str]] = []
+    for seg in segments or ():
+        if not isinstance(seg, Mapping):
+            continue
+        text = str(seg.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            start = max(0.0, float(seg.get("start", 0.0)))
+            end = max(start, float(seg.get("end", start)))
+        except (TypeError, ValueError):
+            continue
+        valid_segs.append((start, end, text))
+
+    matched_indices: list[int] = []
+    if valid_segs and (needle_raw or needle_compact):
+        for idx, (_s, _e, text) in enumerate(valid_segs):
+            if (needle_raw and needle_raw.casefold() in text.casefold()) or (
+                len(needle_compact) >= 2 and needle_compact in _compact_verify_text(text)
+            ):
+                matched_indices.append(idx)
+
+    if matched_indices:
+        if coarse is not None:
+            target_mid = (coarse[0] + coarse[1]) / 2.0
+            best_idx = min(
+                matched_indices,
+                key=lambda i: abs((valid_segs[i][0] + valid_segs[i][1]) / 2.0 - target_mid),
+            )
+        else:
+            best_idx = matched_indices[0]
+        seg_start, seg_end, _ = valid_segs[best_idx]
+        window = (seg_start, seg_end)
+        ctx_slice = valid_segs[max(0, best_idx - 2):min(len(valid_segs), best_idx + 3)]
+        asr_context = " ".join(f"[{_fmt_mmss(s)}] {t}" for s, _e, t in ctx_slice)
+    elif timestamped:
+        lines = [ln for ln in timestamped.splitlines() if ln.strip()]
+        hit_idx = -1
+        for i, ln in enumerate(lines):
+            if (needle_raw and needle_raw.casefold() in ln.casefold()) or (
+                len(needle_compact) >= 2 and needle_compact in _compact_verify_text(ln)
+            ):
+                hit_idx = i
+                break
+        if hit_idx >= 0:
+            asr_context = "\n".join(lines[max(0, hit_idx - 1):min(len(lines), hit_idx + 2)])
+
+    if duration_sec > 0 and window is not None:
+        max_t = max(0.0, float(duration_sec))
+        window = (max(0.0, min(window[0], max_t)), max(0.0, min(window[1], max_t)))
+        if window[1] < window[0]:
+            window = (window[1], window[0])
+
+    article_context = ""
+    if body and needle_raw:
+        pos = body.find(needle_raw)
+        if pos >= 0:
+            left = max(0, pos - 80)
+            right = min(len(body), pos + len(needle_raw) + 80)
+            article_context = " ".join(body[left:right].split())
+
+    return {
+        "window": window,
+        "asr_context": asr_context[:500],
+        "article_context": article_context[:260],
+    }
+
+
+def _replace_body_preserving_doubt_section(markdown: str, old_word: str, new_word: str) -> tuple[str, bool]:
+    """Replace ``old_word`` strictly inside the prose body, never inside ``## 存疑``."""
+    parts = _DOUBT_SECTION_RE.split(markdown, maxsplit=1)
+    body = parts[0]
+    if old_word not in body:
+        return markdown, False
+    updated_body = body.replace(old_word, new_word)
+    if len(parts) == 1:
+        return updated_body, True
+    heading_match = _DOUBT_SECTION_RE.search(markdown)
+    heading = heading_match.group(0) if heading_match else "## 存疑"
+    return updated_body + heading + parts[1], True
+
+
+def _calibrate_doubts(
+    markdown: str,
+    raw_text: str,
+    timestamped: str,
+    settings: Mapping[str, object],
+    api_key: str,
+    *,
+    title: str = "",
+    source_path: str = "",
+    segments: Sequence[Mapping[str, object]] | None = None,
+    duration_sec: float = 0.0,
+    vision_wanted: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+) -> _CalibrationOutcome:
+    """Resolve ``## 存疑`` entries with targeted subtitle frames and medium reasoning."""
+    doubts = _extract_doubt_items(markdown)
+    if not doubts:
+        return _CalibrationOutcome(markdown=markdown)
+
+    body_only = _DOUBT_SECTION_RE.split(markdown, maxsplit=1)[0]
+    located = [
+        _locate_doubt_window(
+            item["word"], item["locator"], segments, timestamped, body_only, duration_sec,
+        )
+        for item in doubts
+    ]
+
+    frames: list[dict[str, object]] = []
+    frame_labels: list[str] = []
+    if vision_wanted and source_path:
+        window_map: list[tuple[int, tuple[float, float]]] = []
+        for idx, info in enumerate(located):
+            win = info.get("window")
+            if isinstance(win, tuple) and len(win) == 2:
+                window_map.append((idx, win))
+        if window_map:
+            plan = build_targeted_timestamps(
+                [win for _, win in window_map],
+                duration_sec,
+                max_frames=min(MAX_FRAME_COUNT, 10),
+            )
+            if plan:
+                unique_ts = [ts for _, ts in plan]
+                extracted = extract_frame_data_urls(
+                    source_path,
+                    unique_ts,
+                    max_width=1280,
+                    max_height=1280,
+                    quality=4,
+                )
+                for frame in extracted:
+                    ts = float(frame["timestamp"])
+                    matched_refs: list[str] = []
+                    for d_idx, win in window_map:
+                        if win[0] - 1.5 <= ts <= win[1] + 1.5:
+                            matched_refs.append(f"#{d_idx + 1}「{doubts[d_idx]['word']}」")
+                    if not matched_refs:
+                        for plan_idx, plan_ts in plan:
+                            if abs(plan_ts - ts) <= 0.05:
+                                d_idx = window_map[plan_idx][0]
+                                matched_refs.append(f"#{d_idx + 1}「{doubts[d_idx]['word']}」")
+                                break
+                    frames.append(frame)
+                    frame_labels.append("、".join(matched_refs) or "对应存疑片段")
+
+    cal_settings = dict(settings)
+    cal_settings["agent_temperature"] = 0.2
+    if frames:
+        cal_model = str(settings.get("agent_vision_model") or settings.get("agent_model") or "").strip()
+        if cal_model:
+            cal_settings["agent_model"] = cal_model
+
+    if not str(cal_settings.get("agent_model") or "").strip():
+        return _CalibrationOutcome(markdown=markdown)
+
+    item_blocks: list[str] = []
+    for idx, (item, info) in enumerate(zip(doubts, located), start=1):
+        lines = [f"{idx}. 原词：「{item['word']}」"]
+        if item["locator"]:
+            lines.append(f"   定位：[{item['locator']}]")
+        if item["guess"]:
+            lines.append(f"   初稿推测：{item['guess']}")
+        if info["asr_context"]:
+            lines.append(f"   ASR 上下文：{info['asr_context']}")
+        if info["article_context"]:
+            lines.append(f"   正文所在句：{info['article_context']}")
+        item_blocks.append("\n".join(lines))
+
+    header_parts = []
+    if title.strip():
+        header_parts.append(f"素材标题：{title.strip()}")
+    header_parts.append("待校准存疑项：\n" + "\n".join(item_blocks))
+    header_parts.append(
+        "请逐项结合画面字幕（若有）与上下文发音规律判断：\n"
+        "- 若画面清晰出现正确写法，选 evidence=\"vision\" 并填 visible_text；\n"
+        "- 若无画面或画面无字幕，但结合语境/行业常识/拼音近似度能高度确定正确词，选 evidence=\"context\"；\n"
+        "- 若确实无法确定，选 decision=\"keep_doubt\"、confidence=\"low\" 或 \"medium\"。\n"
+        "严禁编造原文和画面中均不存在的数字或事实。"
+    )
+    prompt_text = "\n\n".join(header_parts)
+
+    system_prompt = (
+        "你是 FoilPage 转写存疑定点校准员。优先采信清晰可见的视频字幕、标题和界面文字，"
+        "其次结合上下文语义与中文/英文发音近似度进行审慎推理。只有高度确定时才给 confidence=\"high\"。"
+        "必须只输出严格 JSON：\n"
+        '{"resolutions":[{"index":1,"word":"原词","decision":"replace|keep_text|keep_doubt",'
+        '"replacement":"替换后的正确词句","evidence":"vision|context|uncertain",'
+        '"confidence":"high|medium|low","visible_text":"画面实际看到的相关文字",'
+        '"reason":"简短依据"}]}'
+    )
+
+    if frames:
+        user_content: object = [{"type": "text", "text": prompt_text}]
+        for idx, (frame, label) in enumerate(zip(frames, frame_labels), start=1):
+            ts = float(frame["timestamp"])
+            user_content.append({
+                "type": "image_url",
+                "image_url": {"url": str(frame["data_url"])},
+            })
+            user_content.append({
+                "type": "text",
+                "text": f"帧 {idx}：对应存疑 {label}，时间 {_fmt_mmss(ts)}（{ts:.1f}s）",
+            })
+    else:
+        user_content = prompt_text
+
+    called = False
+    try:
+        _check_cancel(cancel_check)
+        called = True
+        answer = _chat(
+            cal_settings,
+            api_key,
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            cancel_check=cancel_check,
+            json_mode=True,
+            reasoning_effort="medium",
+        )
+        parsed = json.loads(_json_object(answer))
+        resolutions = parsed.get("resolutions") if isinstance(parsed, dict) else None
+        if not isinstance(resolutions, list):
+            logger.warning("[agent] 存疑二次校准返回格式异常，保留原稿")
+            return _CalibrationOutcome(markdown=markdown, vision_frames=len(frames), called=called)
+    except (AgentError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        logger.warning("[agent] 存疑二次校准失败，保留原稿: %s: %s", type(exc).__name__, str(exc)[:160])
+        return _CalibrationOutcome(markdown=markdown, vision_frames=len(frames), called=called)
+
+    updated = markdown
+    resolved_count = 0
+    vision_notes_count = 0
+    vision_evidence_texts: list[str] = []
+    handled_indices: set[int] = set()
+
+    for entry in resolutions[:8]:
+        if not isinstance(entry, dict):
+            continue
+        target_idx = -1
+        raw_index = entry.get("index")
+        if isinstance(raw_index, int) and not isinstance(raw_index, bool) and 1 <= raw_index <= len(doubts):
+            target_idx = raw_index - 1
+        else:
+            entry_word = " ".join(str(entry.get("word") or "").split()).strip()
+            for i, d in enumerate(doubts):
+                if d["word"] == entry_word:
+                    target_idx = i
+                    break
+        if target_idx < 0 or target_idx in handled_indices:
+            continue
+
+        word = doubts[target_idx]["word"]
+        decision = str(entry.get("decision") or "").strip().lower()
+        confidence = str(entry.get("confidence") or "").strip().lower()
+        evidence = str(entry.get("evidence") or "").strip().lower()
+        replacement = " ".join(str(entry.get("replacement") or "").split()).strip()
+        visible_text = " ".join(str(entry.get("visible_text") or "").split()).strip()[:240]
+
+        if confidence != "high":
+            continue
+
+        if decision == "replace":
+            if (
+                len(word.strip()) < 2
+                or not replacement
+                or replacement == word
+                or "\n" in replacement
+                or "\r" in replacement
+                or len(replacement) > max(24, len(word) * 3)
+            ):
+                continue
+            if evidence != "vision" and _fabricated_numbers(f"{raw_text}\n{word}", replacement):
+                continue
+            next_md, replaced = _replace_body_preserving_doubt_section(updated, word, replacement)
+            if not replaced:
+                continue
+            updated = prune_doubt_item(next_md, word)
+            resolved_count += 1
+            handled_indices.add(target_idx)
+            if evidence == "vision":
+                vision_notes_count += 1
+                if visible_text:
+                    vision_evidence_texts.append(visible_text)
+                vision_evidence_texts.append(replacement)
+        elif decision == "keep_text":
+            updated = prune_doubt_item(updated, word)
+            resolved_count += 1
+            handled_indices.add(target_idx)
+            if evidence == "vision" and visible_text:
+                vision_notes_count += 1
+                vision_evidence_texts.append(visible_text)
+
+    logger.info(
+        "[agent] 存疑二次校准完成 doubts=%d resolved=%d vision_frames=%d model=%s",
+        len(doubts), resolved_count, len(frames), cal_settings.get("agent_model"),
+    )
+    return _CalibrationOutcome(
+        markdown=updated,
+        vision_frames=len(frames),
+        vision_notes_count=vision_notes_count,
+        resolved_count=resolved_count,
+        vision_evidence_texts=tuple(vision_evidence_texts),
+        called=called,
+        succeeded=True,
+    )
+
+
 def _review_video_captions(
     settings: Mapping[str, object],
     api_key: str,
@@ -1598,14 +2035,19 @@ def _review_video_captions(
     segments: Sequence[Mapping[str, object]] | None,
     duration_sec: float,
     cancel_check: Callable[[], bool] | None,
+    *,
+    title: str = "",
 ) -> tuple[list[dict[str, object]], int]:
-    """Ask MiMo to read a few subtitle frames and return conservative notes."""
+    """Read a small anchor set of subtitle/title frames before writing."""
     try:
         frame_count = int(settings.get("agent_vision_frame_count") or 6)
     except (TypeError, ValueError):
         frame_count = 6
-    timestamps = sample_timestamps(duration_sec, segments, count=frame_count)
-    frames = extract_frame_data_urls(source_path, timestamps)
+    pre_count = max(1, min(frame_count, 3))
+    timestamps = sample_timestamps(duration_sec, segments, count=pre_count)
+    frames = extract_frame_data_urls(
+        source_path, timestamps, max_width=1280, max_height=1280, quality=4,
+    )
     if not frames:
         return [], 0
     _check_cancel(cancel_check)
@@ -1619,10 +2061,11 @@ def _review_video_captions(
             "type": "text",
             "text": f"帧 {index + 1}，时间 {float(frame['timestamp']):.3f}s",
         })
+    title_hint = f"素材标题：{title.strip()}。" if title.strip() else ""
     content.append({
         "type": "text",
         "text": (
-            "你是视频字幕校对器。只阅读画面中确实可见的字幕、标题或专名，"
+            f"{title_hint}你是视频字幕校对器。只阅读画面中确实可见的字幕、标题、人名、模型名或专名，"
             "不要根据常识补全。请返回严格 JSON："
             '{"corrections":[{"frame":1,"visible_text":"...","use_when":"..."}]}'
             "。画面看不清或没有字幕时返回空数组。visible_text 必须逐字抄录，"
@@ -1647,9 +2090,10 @@ def _review_video_captions(
             json_mode=True,
         )
         parsed = json.loads(_json_object(answer))
-        corrections = parsed.get("corrections") if isinstance(parsed, dict) else []
+        corrections = parsed.get("corrections") if isinstance(parsed, dict) else None
         if not isinstance(corrections, list):
-            return [], len(frames)
+            logger.warning("[agent] 视觉字幕初检返回格式异常，已降级跳过")
+            return [], 0
         notes: list[dict[str, object]] = []
         for item in corrections[:12]:
             if not isinstance(item, dict):
@@ -1662,11 +2106,17 @@ def _review_video_captions(
                     "visible_text": visible[:240],
                     "use_when": use_when[:400],
                 })
+        logger.info(
+            "[agent] 视觉字幕初检完成 frames=%d notes=%d model=%s",
+            len(frames), len(notes), vision_model,
+        )
         return notes, len(frames)
-    except (AgentError, OSError, ValueError, TypeError, json.JSONDecodeError):
-        # The local transcript remains usable when the optional visual review
-        # is unavailable, rate-limited, or returns malformed JSON.
-        return [], len(frames)
+    except (AgentError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        logger.warning(
+            "[agent] 视觉字幕初检失败，已降级跳过: %s: %s",
+            type(exc).__name__, str(exc)[:160],
+        )
+        return [], 0
 
 
 _TAG_MARKER_RE = re.compile(
@@ -1700,6 +2150,7 @@ def _chat(
     *,
     cancel_check: Callable[[], bool] | None,
     json_mode: bool = False,
+    reasoning_effort: str | None = None,
 ) -> str:
     _check_cancel(cancel_check)
     context = settings.get("_agent_stage_context")
@@ -1717,7 +2168,9 @@ def _chat(
         "temperature": float(settings.get("agent_temperature") or 0.6),
     }
     if urlsplit(base).hostname == "api.deepseek.com" and payload["model"] in ("deepseek-flash", "deepseek-v4-pro"):
-        payload["reasoning_effort"] = "low"
+        payload["reasoning_effort"] = (
+            reasoning_effort if reasoning_effort in ("low", "medium", "high") else "low"
+        )
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
     request = Request(

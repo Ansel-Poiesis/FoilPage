@@ -106,8 +106,14 @@ def apply_agent_translation(
             raw_tags = getattr(result, "tags", ())
             tags = list(raw_tags) if isinstance(raw_tags, (list, tuple)) else []
             vision_frames_value = getattr(result, "vision_frames", 0)
-            if not isinstance(vision_frames_value, int) or vision_frames_value < 0:
+            if not isinstance(vision_frames_value, int) or isinstance(vision_frames_value, bool) or vision_frames_value < 0:
                 vision_frames_value = 0
+            vision_notes_count_value = getattr(result, "vision_notes_count", 0)
+            if not isinstance(vision_notes_count_value, int) or isinstance(vision_notes_count_value, bool) or vision_notes_count_value < 0:
+                vision_notes_count_value = 0
+            doubts_resolved_value = getattr(result, "doubts_resolved", 0)
+            if not isinstance(doubts_resolved_value, int) or isinstance(doubts_resolved_value, bool) or doubts_resolved_value < 0:
+                doubts_resolved_value = 0
             updated.update({
                 "content_mode": "article",
                 "prompt_version": "agent-v6-dense-paragraph-bold",
@@ -118,6 +124,9 @@ def apply_agent_translation(
                 "agent_status": "done", "agent_tags": tags, "body_error_code": "", "body_error": "",
                 "agent_vision_used": getattr(result, "vision_used", False) is True,
                 "agent_vision_frames": vision_frames_value,
+                "agent_vision_notes_count": vision_notes_count_value,
+                "agent_calibration_used": getattr(result, "calibration_used", False) is True,
+                "agent_doubts_resolved": doubts_resolved_value,
                 "agent_fidelity_fallback": getattr(result, "fidelity_fallback", False) is True,
                 "agent_fidelity_fallback_reason": _fidelity_fallback_reason(result),
             })

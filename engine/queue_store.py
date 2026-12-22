@@ -170,7 +170,7 @@ _MANIFEST_STRING_FIELDS = frozenset({
 # 保真降级只记录固定分类（编造数字 / 成稿过短），不接受任意文本。
 _FIDELITY_FALLBACK_REASONS = frozenset({"", "numbers", "short", "numbers+short"})
 _MANIFEST_BOOL_FIELDS = frozenset({
-    "agent_vision_used", "agent_fidelity_fallback",
+    "agent_vision_used", "agent_calibration_used", "agent_fidelity_fallback",
     "text_outputs_cleared",
     "asr_low_confidence",
 })
@@ -179,7 +179,8 @@ _MANIFEST_FLOAT_FIELDS = frozenset({
     "asr_avg_logprob", "asr_no_speech_prob",
 })
 _MANIFEST_INT_FIELDS = frozenset({
-    "agent_vision_frames", "distill_actual_chars", "verify_score", "open_count",
+    "agent_vision_frames", "agent_vision_notes_count", "agent_doubts_resolved",
+    "distill_actual_chars", "verify_score", "open_count",
 })
 _MANIFEST_METADATA_FIELDS = (
     _MANIFEST_STRING_FIELDS | _MANIFEST_BOOL_FIELDS | _MANIFEST_INT_FIELDS |

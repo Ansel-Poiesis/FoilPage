@@ -479,3 +479,28 @@ def test_record_document_open_persists_without_bumping_updated_at(tmp_path):
     finally:
         bridge.close_postprocessing()
         controller.close()
+
+
+def test_verify_transcript_strips_doubt_section_and_uses_medium_reasoning():
+    settings = {
+        "agent_billing_mode": "byok",
+        "agent_provider": "deepseek",
+        "agent_base_url": "https://api.deepseek.com/v1",
+        "agent_api_key": "sk-test",
+        "agent_model": "deepseek-flash",
+    }
+    raw_text = "AI 让一个稿位变得更高效，很多岗位都要升级技能。"
+    final_text = (
+        "# 岗位变化\n\n"
+        "AI 让一个稿位变得更高效，很多岗位都要升级技能。\n\n"
+        "## 存疑\n\n"
+        "- 「？」稿位 [0:01]（推测：岗位）\n"
+    )
+    fake_reply = json.dumps({"verdict": "pass", "score": 95, "summary": "一致。", "issues": []}, ensure_ascii=False)
+    with mock.patch("engine.agent_client._chat", return_value=fake_reply) as chat:
+        res = verify_transcript(raw_text, final_text, settings, title="岗位变化")
+    assert res.prompt_version == "verify-v2"
+    sent_user = chat.call_args.args[2][1]["content"]
+    assert "## 存疑" not in sent_user
+    assert "推测：岗位" not in sent_user
+    assert chat.call_args.kwargs.get("reasoning_effort") == "medium"

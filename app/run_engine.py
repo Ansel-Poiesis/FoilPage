@@ -118,7 +118,7 @@ def _transcribe_with_device_fallback(
     cancel_check: Callable[[], bool] | None,
     progress: Callable[[float], None] | None = None,
     *,
-    initial_prompt: str = "",
+    initial_prompt: str | None = None,
     hotwords: str = "",
     use_batched: bool = False,
 ) -> tuple[TranscriptionResult, str]:
@@ -197,7 +197,7 @@ def run(
     source_title: str = "",
     cancel_check: Callable[[], bool] | None = None,
     progress: Callable[[float], None] | None = None,
-    initial_prompt: str = "",
+    initial_prompt: str | None = None,
     hotwords: str = "",
     use_batched: bool = False,
     pre_commit_check: Callable[[], None] | None = None,
@@ -245,11 +245,12 @@ def run(
 
         # ---- 转写 ----
         check_cancelled()
+        effective_hotwords = asr.merge_title_hotwords(source_title, hotwords)
         result, actual_device = _transcribe_with_device_fallback(
             wav, model, device, language, model_dir, cancel_check,
             lambda value: report(0.12 + value * 0.78),
             initial_prompt=initial_prompt,
-            hotwords=hotwords,
+            hotwords=effective_hotwords,
             use_batched=use_batched and device == "cuda",
         )
         print(
