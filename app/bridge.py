@@ -1126,6 +1126,27 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                             pass
             combing = combing_lookup(media["id"]) if available and callable(combing_lookup) else None
             combing_detected = bool(isinstance(combing, dict) and combing.get("detected"))
+            raw_issues = combing.get("issues") if isinstance(combing, dict) and isinstance(combing.get("issues"), list) else []
+            video_issues = list(raw_issues)
+            if combing_detected and "combing" not in video_issues:
+                video_issues.insert(0, "combing")
+            hdr_info = combing.get("hdr") if isinstance(combing, dict) and isinstance(combing.get("hdr"), dict) else {}
+            bars_info = combing.get("black_bars") if isinstance(combing, dict) and isinstance(combing.get("black_bars"), dict) else {}
+            aud_info = combing.get("audio") if isinstance(combing, dict) and isinstance(combing.get("audio"), dict) else {}
+            video_health = {
+                "checked": isinstance(combing, dict),
+                "combing": combing_detected,
+                "combing_kind": str(combing.get("kind") or "") if combing_detected else "",
+                "combing_period_px": float(combing.get("period_px") or 0.0) if combing_detected else 0.0,
+                "hdr": bool(hdr_info.get("detected")),
+                "hdr_transfer": str(hdr_info.get("transfer") or ""),
+                "black_bars": bool(bars_info.get("detected")),
+                "crop_rect": str(bars_info.get("crop") or ""),
+                "audio_one_sided": bool(aud_info.get("one_sided")),
+                "audio_channel": str(aud_info.get("active_channel") or ""),
+                "audio_low_volume": bool(aud_info.get("low_volume")),
+                "lufs": aud_info.get("lufs"),
+            }
             items.append({"id": media["id"], "title": self._video_display_title(media, related),
                           "source": download.get("platform_hint") or "本地导入", "source_url": download.get("url") or "",
                           "downloaded_at": download.get("updated_at") or media.get("created_at"),
@@ -1135,6 +1156,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                           "combing_detected": combing_detected,
                           "combing_kind": str(combing.get("kind") or "") if combing_detected else "",
                           "combing_period_px": float(combing.get("period_px") or 0.0) if combing_detected else 0.0,
+                          "video_issues": video_issues,
+                          "video_health": video_health,
                           "deinterlacing": media["id"] in active_deint,
                           **action})
         return {"ok": True, "items": items, "total": len(items), "scan": scan}
@@ -1240,14 +1263,32 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
     @staticmethod
     def _is_derived_decomb_media(media: dict, downloads: list[dict]) -> bool:
         stem = Path(str(media.get("source_path") or media.get("filename") or "")).stem
-        if stem.endswith(("-去拉丝", "-去横纹")) or re.search(r"-(?:去拉丝|去横纹)-(?:\d+|[a-f0-9]{8})$", stem):
+        if stem.endswith(("-去拉丝", "-去横纹", "-已修复")) or re.search(
+            r"-(?:去拉丝|去横纹|已修复)-(?:\d+|[a-f0-9]{8})$", stem,
+        ):
             return True
         for row in downloads:
             url = str(row.get("url") or "")
             opts = row.get("options") if isinstance(row.get("options"), dict) else {}
-            if url.startswith("foilpage://deinterlace/") or opts.get("derived_from_deinterlace"):
+            if (
+                url.startswith(("foilpage://deinterlace/", "foilpage://repair/"))
+                or opts.get("derived_from_deinterlace")
+                or opts.get("derived_from_repair")
+            ):
                 return True
         return False
+
+    @staticmethod
+    def _format_video_issue_labels(issues: list[str]) -> str:
+        mapping = {
+            "combing": "横纹",
+            "hdr": "HDR 泛白",
+            "black_bars": "黑边",
+            "audio_one_sided": "单边声道",
+            "audio_low_volume": "音量偏小",
+        }
+        labels = [mapping[k] for k in issues if k in mapping]
+        return "、".join(labels) if labels else "画质异常"
 
     def detect_video_combing(self, media_id: str, force: bool = False) -> dict:
         """Detect native interlacing or rescaled baked horizontal stripes on a registered video."""
@@ -1269,8 +1310,17 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             preview = self._preview_server()
             prev = preview.combing_status(item_key, source)
         report = preview.detect_combing(media, source, force=bool(force))
-        if (prev is None and report.get("detected")) or (
-            isinstance(prev, dict) and bool(prev.get("detected")) != bool(report.get("detected"))
+        prev_issues = list(prev.get("issues") or []) if isinstance(prev, dict) else []
+        curr_issues = list(report.get("issues") or [])
+        if (
+            (prev is None and (report.get("detected") or curr_issues))
+            or (
+                isinstance(prev, dict)
+                and (
+                    bool(prev.get("detected")) != bool(report.get("detected"))
+                    or prev_issues != curr_issues
+                )
+            )
         ):
             self._bump_video_catalog_revision()
         return {"ok": True, "media_id": item_key, **report}
@@ -1313,22 +1363,29 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             raw_title = self._video_display_title(media, downloads) or source.stem
 
         def _probe_worker() -> None:
+            from engine.video_combing import auto_repair_options_from_health, has_any_repair
+
             try:
                 with sem:
                     if self._postprocess_stop.is_set():
                         return
                     report = preview.detect_combing(media, source)
-                if self._postprocess_stop.is_set() or not report.get("detected"):
+                issues = list(report.get("issues") or [])
+                if report.get("detected") and "combing" not in issues:
+                    issues.insert(0, "combing")
+                if self._postprocess_stop.is_set() or not issues:
                     return
                 self._bump_video_catalog_revision()
                 with self._lock:
                     current_policy = str(self.controller.settings.get("video_combing_policy") or "auto_repair")
-                if current_policy == "auto_repair":
-                    self._start_deinterlace(item_key, mode="auto", auto_triggered=True)
-                elif current_policy == "detect_only":
+                auto_opts = auto_repair_options_from_health(report)
+                if current_policy == "auto_repair" and has_any_repair(auto_opts):
+                    self._start_repair(item_key, options=auto_opts, auto_triggered=True)
+                elif current_policy in ("auto_repair", "detect_only"):
+                    issue_text = self._format_video_issue_labels(issues)
                     self._emit_notification(
-                        "检测到视频横纹",
-                        f"「{raw_title[:48]}」存在明显横纹，播放时已自动提供去横纹预览与一键导出",
+                        "检测到视频画质问题",
+                        f"「{raw_title[:48]}」检测到{issue_text}，播放时已提供一键修复预览与导出",
                         kind="deinterlace",
                         task_id=item_key,
                         failed=False,
@@ -1352,13 +1409,34 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         """Create a de-combed MP4 copy next to the source video without touching the original."""
         return self._start_deinterlace(media_id, mode=mode, auto_triggered=False)
 
+    def repair_video(self, media_id: str, options: dict | None = None) -> dict:
+        """Create a single-pass repaired MP4 copy (decomb/HDR/crop/audio/rotate/flip/aspect)."""
+        if options is not None and not isinstance(options, dict):
+            return {"ok": False, "error": "视频修复参数无效。"}
+        return self._start_repair(media_id, options=options or {}, auto_triggered=False)
+
     def _start_deinterlace(self, media_id: str, *, mode: str = "auto", auto_triggered: bool = False) -> dict:
+        from engine.video_combing import normalize_decomb_mode
+
+        norm_mode = normalize_decomb_mode(mode)
+        return self._start_repair(
+            media_id,
+            options={"decomb": True, "decomb_mode": norm_mode},
+            auto_triggered=auto_triggered,
+        )
+
+    def _start_repair(self, media_id: str, *, options: dict, auto_triggered: bool = False) -> dict:
         from engine.media_store import MediaStoreError
-        from engine.video_combing import empty_combing_report, normalize_decomb_mode
-        from app.media_preview import deinterlace_video_file
+        from engine.video_combing import (
+            auto_repair_options_from_health,
+            build_repair_plan,
+            empty_combing_report,
+            has_any_repair,
+            normalize_repair_options,
+        )
+        from app.media_preview import repair_video_file
 
         item_key = str(media_id or "").strip()
-        norm_mode = normalize_decomb_mode(mode)
         if self._postprocess_stop.is_set():
             return {"ok": False, "error": "应用正在退出，请重新打开后再执行。"}
 
@@ -1366,12 +1444,23 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             try:
                 media = self.controller.media.get_media(item_key)
                 if media["media_type"] != "video":
-                    return {"ok": False, "error": "仅支持视频文件去横纹修复。"}
+                    return {"ok": False, "error": "仅支持视频文件画质修复。"}
                 source = Path(media["source_path"]).expanduser()
                 if not source.is_file():
                     return {"ok": False, "error": "视频文件已移走或不存在。"}
             except (OSError, ValueError, MediaStoreError):
                 return {"ok": False, "error": "视频文件不存在或未登记。"}
+
+            preview = self._preview_server()
+            cached_health = preview.combing_status(item_key, source)
+            raw_opts = dict(options) if isinstance(options, dict) else {}
+            if not raw_opts and isinstance(cached_health, dict):
+                raw_opts = auto_repair_options_from_health(cached_health)
+                if not has_any_repair(raw_opts) and (cached_health.get("black_bars") or {}).get("detected"):
+                    raw_opts = {"crop_bars": True, "crop_rect": (cached_health.get("black_bars") or {}).get("crop", "")}
+            norm_opts = normalize_repair_options(raw_opts, health=cached_health)
+            if not has_any_repair(norm_opts):
+                return {"ok": False, "error": "请至少选择一项修复操作。"}
 
             active = getattr(self, "_deinterlace_active", None)
             if active is None:
@@ -1381,7 +1470,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 return {
                     "ok": True,
                     "already_running": True,
-                    "message": "该视频正在去横纹修复中，完成后将通知你",
+                    "message": "该视频正在修复中，完成后将通知你",
                 }
             active.add(item_key)
             sem = getattr(self, "_deinterlace_sem", None)
@@ -1392,27 +1481,30 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             source_downloads = self.controller.downloads.by_media([item_key]).get(item_key, [])
             raw_title = self._video_display_title(media, source_downloads) or source.stem
             duration_sec = float(media.get("duration_sec") or 0.0)
+            existing_rotation = int((cached_health or {}).get("rotation_deg") or 0) if isinstance(cached_health, dict) else 0
             resolved_roots = self._default_managed_download_roots()
             source_managed = any(
                 self.controller.is_managed_download(source, media, row, resolved_roots=resolved_roots)
                 for row in source_downloads
             )
             source_platform = str(source_downloads[0].get("platform_hint") or "generic") if source_downloads else "generic"
-            preview = self._preview_server()
-            cached_combing = preview.combing_status(item_key, source)
-            cached_period: float | None = None
-            if isinstance(cached_combing, dict):
-                cached_period = (
-                    float(cached_combing.get("period_px") or 0.0)
-                    if cached_combing.get("detected") and cached_combing.get("kind") == "rescaled_combing"
-                    else 0.0
-                )
+
+            plan_preview = build_repair_plan(norm_opts, source_suffix=source.suffix, existing_rotation=existing_rotation)
+            file_suffix = plan_preview["suffix"]
+            display_tag = plan_preview["display_tag"]
+            only_decomb = file_suffix == "-去横纹"
+            need_probe_for_decomb = bool(
+                norm_opts["decomb"]
+                and norm_opts["decomb_mode"] == "auto"
+                and norm_opts["decomb_period_px"] <= 0.0
+                and cached_health is None
+            )
 
             base_stem = source.stem
             candidate_stem = (
                 base_stem
-                if base_stem.endswith(("-去横纹", "-去拉丝"))
-                else f"{base_stem}-去横纹"
+                if base_stem.endswith(("-去横纹", "-去拉丝", "-已修复"))
+                else f"{base_stem}{file_suffix}"
             )
             reserved = getattr(self, "_deinterlace_targets", None)
             if reserved is None:
@@ -1430,8 +1522,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
 
         display_stem = (
             raw_title
-            if raw_title.endswith(("（去横纹）", "（去拉丝）"))
-            else f"{raw_title}（去横纹）"
+            if raw_title.endswith(("（去横纹）", "（去拉丝）", "（已修复）"))
+            else f"{raw_title}{display_tag}"
         )
         self._bump_video_catalog_revision()
 
@@ -1439,32 +1531,36 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             ok = False
             imported_ok = False
             try:
+                effective_opts = dict(norm_opts)
+                effective_rot = existing_rotation
                 with sem:
                     if self._postprocess_stop.is_set():
                         return
-                    ok = deinterlace_video_file(
+                    if need_probe_for_decomb:
+                        probed = preview.detect_combing(media, source)
+                        if self._postprocess_stop.is_set():
+                            return
+                        effective_rot = int(probed.get("rotation_deg") or 0)
+                        effective_opts = normalize_repair_options(raw_opts, health=probed)
+                    ok = repair_video_file(
                         source,
                         target,
+                        options=effective_opts,
                         ffmpeg_path=ffmpeg_path,
                         duration_sec=duration_sec,
+                        existing_rotation=effective_rot,
                         cancel_check=self._postprocess_stop.is_set,
-                        mode=norm_mode,
-                        period_px=cached_period,
                     )
                 if ok and target.is_file() and not self._postprocess_stop.is_set():
                     with self._lock, self.controller.media_action_lock:
                         repaired = self.controller.media.import_file(str(target), display_name=display_stem)
                         imported_ok = True
-                        # Mark repaired copy clean in combing cache so it is never re-flagged.
                         cache_obj = getattr(preview, "combing_cache", None)
                         if cache_obj is not None:
-                            cache_obj.put(repaired.item["id"], target, empty_combing_report("derived_decombed"))
-                        # If the source lived in FoilPage's managed downloads folder, attach a
-                        # terminal managed download record so the repaired copy appears in Space
-                        # Cleaner and can be genuinely deleted from Video Library.
+                            cache_obj.put(repaired.item["id"], target, empty_combing_report("derived_repaired"))
                         if source_managed:
                             dl_row = self.controller.downloads.create(
-                                f"foilpage://deinterlace/{repaired.item['id']}",
+                                f"foilpage://repair/{repaired.item['id']}",
                                 display_stem,
                                 source_platform,
                                 {
@@ -1472,6 +1568,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                                     "audio_only": False,
                                     "transcribe_after_download": False,
                                     "derived_from_deinterlace": True,
+                                    "derived_from_repair": True,
                                     "source_media_id": item_key,
                                     "managed_download_root": str(target.parent),
                                 },
@@ -1489,10 +1586,15 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                                 media_id=repaired.item["id"],
                             )
                     self._bump_video_catalog_revision(push=False)
+                    ok_title = (
+                        ("已自动去横纹" if only_decomb else "已自动修复视频")
+                        if auto_triggered
+                        else ("去横纹修复完成" if only_decomb else "视频修复完成")
+                    )
                     self._emit_notification(
-                        "已自动去横纹" if auto_triggered else "去横纹修复完成",
+                        ok_title,
                         (
-                            f"检测到横纹，已导出无横纹副本：{target.name}（原视频已保留）"
+                            f"检测到画质问题，已导出修复副本：{target.name}（原视频已保留）"
                             if auto_triggered
                             else f"已导出修复副本：{target.name}"
                         ),
@@ -1504,8 +1606,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     )
                 elif not self._postprocess_stop.is_set():
                     self._emit_notification(
-                        "去横纹修复失败",
-                        f"「{raw_title[:48]}」去横纹处理未完成，原视频未受影响",
+                        "去横纹修复失败" if only_decomb else "视频修复失败",
+                        f"「{raw_title[:48]}」修复处理未完成，原视频未受影响",
                         kind="deinterlace",
                         task_id=item_key,
                         failed=True,
@@ -1513,7 +1615,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                         system_category="postprocess",
                     )
             except Exception:
-                log.exception("deinterlace_video failed for %s", item_key)
+                log.exception("repair_video failed for %s", item_key)
                 if ok and not imported_ok:
                     try:
                         target.unlink(missing_ok=True)
@@ -1521,8 +1623,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                         pass
                 if not self._postprocess_stop.is_set():
                     self._emit_notification(
-                        "去横纹修复失败",
-                        f"「{raw_title[:48]}」去横纹处理异常，原视频未受影响",
+                        "去横纹修复失败" if only_decomb else "视频修复失败",
+                        f"「{raw_title[:48]}」修复处理异常，原视频未受影响",
                         kind="deinterlace",
                         task_id=item_key,
                         failed=True,
@@ -1539,7 +1641,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                         res_set.discard(target_key)
                 self._bump_video_catalog_revision()
 
-        thread = threading.Thread(target=_worker, name=f"foilpage-deint-{item_key[:8]}", daemon=True)
+        thread = threading.Thread(target=_worker, name=f"foilpage-rep-{item_key[:8]}", daemon=True)
         with self._lock:
             self._register_postprocess_thread(thread)
             thread.start()
@@ -1547,7 +1649,11 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             "ok": True,
             "started": True,
             "output_name": target.name,
-            "message": "已开始去横纹修复，完成后将自动加入视频库并通知你",
+            "message": (
+                "已开始去横纹修复，完成后将自动加入视频库并通知你"
+                if only_decomb
+                else "已开始视频修复，完成后将自动加入视频库并通知你"
+            ),
         }
 
     def active_deinterlace_media_ids(self) -> frozenset[str]:

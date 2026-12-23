@@ -10,13 +10,15 @@ from urllib.request import Request, urlopen
 from app.bridge import Bridge
 from app.controller import AppController
 from app.download_coordinator import DownloadCoordinator
-from app.media_preview import MediaPreviewServer, deinterlace_video_file
+from app.media_preview import MediaPreviewServer, deinterlace_video_file, repair_video_file
 from engine.audio import get_ffmpeg
 from engine.media_store import MediaStore, mp4_duration_sec
 from engine.settings import SettingsStore
 from engine.video_combing import (
     _parse_idet_stderr,
+    auto_repair_options_from_health,
     build_decomb_vf,
+    build_repair_plan,
     decomb_cache_tag,
     detect_video_combing,
     rescaled_blur_radius,
@@ -300,6 +302,156 @@ def test_preview_playback_activity_evict_and_timeout_retry(tmp_path: Path, monke
         assert server.combing_cache.prune_missing({item["id"]}) == 1
         server.evict(item["id"])
         assert not cached.exists()
+    finally:
+        server.stop()
+        media.close()
+
+
+def test_unified_health_detects_hdr_black_bars_and_audio_faults_with_real_ffmpeg(tmp_path: Path) -> None:
+    ffmpeg = get_ffmpeg()
+
+    # 1) PQ HDR10 clip -> hdr detected & included in auto_repair_issues
+    hdr_clip = tmp_path / "hdr_pq.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=0.8",
+            "-vf", "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p10le", str(hdr_clip),
+        ],
+        check=True,
+    )
+    rep_hdr = detect_video_combing(hdr_clip, ffmpeg_path=ffmpeg)
+    assert rep_hdr["hdr"]["detected"] is True
+    assert rep_hdr["hdr"]["transfer"] == "smpte2084"
+    assert "hdr" in rep_hdr["issues"]
+    assert "hdr" in rep_hdr["auto_repair_issues"]
+    auto_hdr = auto_repair_options_from_health(rep_hdr)
+    assert auto_hdr["hdr_to_sdr"] is True
+
+    # 2) 4:3 pillarbox inside 16:9 -> black_bars detected in issues, NEVER in auto_repair_issues
+    pillar_clip = _make_clip(
+        ffmpeg, tmp_path / "pillar.mp4",
+        src="testsrc2=size=480x360:rate=25:duration=1.2",
+        vf="pad=640:360:80:0:black",
+    )
+    rep_bars = detect_video_combing(pillar_clip, ffmpeg_path=ffmpeg)
+    assert rep_bars["black_bars"]["detected"] is True
+    assert rep_bars["black_bars"]["crop"] == "480:360:80:0"
+    assert "black_bars" in rep_bars["issues"]
+    assert "black_bars" not in rep_bars["auto_repair_issues"]
+
+    # 3) Left-only stereo audio -> audio_one_sided detected
+    left_clip = tmp_path / "left_only.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=1.5",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5,volume=-14dB,pan=stereo|c0=c0|c1=0*c0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(left_clip),
+        ],
+        check=True,
+    )
+    rep_left = detect_video_combing(left_clip, ffmpeg_path=ffmpeg)
+    assert rep_left["audio"]["one_sided"] is True
+    assert rep_left["audio"]["active_channel"] == "left"
+    assert "audio_one_sided" in rep_left["auto_repair_issues"]
+
+    # 4) Quiet audio (-32 dB) -> audio_low_volume detected; pure silence -> NOT flagged
+    quiet_clip = tmp_path / "quiet.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=1.5",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5,volume=-32dB,aformat=channel_layouts=stereo",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(quiet_clip),
+        ],
+        check=True,
+    )
+    rep_quiet = detect_video_combing(quiet_clip, ffmpeg_path=ffmpeg)
+    assert rep_quiet["audio"]["low_volume"] is True
+    assert "audio_low_volume" in rep_quiet["auto_repair_issues"]
+
+    silent_clip = tmp_path / "silent.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=1.5",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=1.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(silent_clip),
+        ],
+        check=True,
+    )
+    rep_silent = detect_video_combing(silent_clip, ffmpeg_path=ffmpeg)
+    assert rep_silent["audio"]["low_volume"] is False
+    assert rep_silent["audio"]["one_sided"] is False
+
+
+def test_repair_video_file_lossless_copy_combined_and_preview_endpoint(tmp_path: Path, monkeypatch) -> None:
+    ffmpeg = get_ffmpeg()
+    monkeypatch.setattr("app.media_preview._DEINT_NVENC_AVAILABLE", False)
+
+    # 1) Pure audio repair uses lossless video_copy=True and fixes one-sided stereo.
+    left_clip = tmp_path / "left_src.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25:duration=1.2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2,volume=-14dB,pan=stereo|c0=c0|c1=0*c0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(left_clip),
+        ],
+        check=True,
+    )
+    aud_opts = {"audio_mono_fix": True, "audio_channel": "left", "audio_loudnorm": True}
+    plan_aud = build_repair_plan(aud_opts, source_suffix=".mp4")
+    assert plan_aud["mode"] == "audio_only" and plan_aud["video_copy"] is True
+    aud_out = tmp_path / "left_src-已修复.mp4"
+    assert repair_video_file(left_clip, aud_out, options=aud_opts, ffmpeg_path=ffmpeg, use_nvenc=False) is True
+    rep_fixed_aud = detect_video_combing(aud_out, ffmpeg_path=ffmpeg)
+    assert rep_fixed_aud["audio"]["one_sided"] is False
+    assert rep_fixed_aud["audio"]["low_volume"] is False
+
+    # 2) Pure rotate + aspect uses lossless metadata_copy (display_rotation=270 for 90 deg CW).
+    rot_opts = {"rotate": 90, "aspect": "4:3"}
+    plan_rot = build_repair_plan(rot_opts, source_suffix=".mp4", existing_rotation=0)
+    assert plan_rot["mode"] == "metadata_copy" and plan_rot["display_rotation"] == 270
+    rot_out = tmp_path / "rot_copy.mp4"
+    assert repair_video_file(left_clip, rot_out, options=rot_opts, ffmpeg_path=ffmpeg, use_nvenc=False) is True
+    assert rot_out.is_file() and rot_out.stat().st_size > 0
+
+    # 3) Single-pass combined HDR->SDR + crop + flip_h + live ?repair=1 preview endpoint.
+    hdr_pillar = tmp_path / "hdr_pillar.mp4"
+    subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=480x360:rate=25:duration=0.8",
+            "-vf", "pad=640:360:80:0:black,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p10le", str(hdr_pillar),
+        ],
+        check=True,
+    )
+    combo_opts = {
+        "hdr_to_sdr": True,
+        "hdr_transfer": "smpte2084",
+        "crop_bars": True,
+        "crop_rect": "480:360:80:0",
+        "flip_h": True,
+    }
+    combo_out = tmp_path / "hdr_pillar-已修复.mp4"
+    assert repair_video_file(hdr_pillar, combo_out, options=combo_opts, ffmpeg_path=ffmpeg, use_nvenc=False) is True
+    rep_combo = detect_video_combing(combo_out, ffmpeg_path=ffmpeg)
+    assert rep_combo["hdr"]["detected"] is False
+    assert (rep_combo["width"], rep_combo["height"]) == (480, 360)
+
+    media = MediaStore(tmp_path / "library.db")
+    item = media.import_file(str(hdr_pillar)).item
+    server = MediaPreviewServer(media, tmp_path / "cache" / "video-covers", ffmpeg_path=ffmpeg)
+    server._nvenc_available = False
+    try:
+        urls = server.urls(item["id"])
+        assert "repair=1" in urls["repair_url"]
+        code, headers, body = _http_get(urls["repair_url"] + "&hdr=1&hdr_trc=smpte2084&crop=480:360:80:0")
+        assert code == 200 and headers["Content-Type"] == "video/mp4" and len(body) > 512
     finally:
         server.stop()
         media.close()

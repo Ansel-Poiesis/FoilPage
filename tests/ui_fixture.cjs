@@ -161,7 +161,8 @@ module.exports = function installMock(options = {}) {
         get_agent_setup_guide:()=>({ok:true,markdown:'# 当前 FoilPage 实例\n\n版本与当前目录，基础配置与修复指南。',file_name:'ShengJian-Agent-Setup.md'}),
         open_video_location:()=>options.openVideoFail ? {ok:false,error:'视频目录暂时无法打开'} : {ok:true},
         deinterlace_video:async(id,mode)=>({ok:true,started:true,media_id:id,mode:mode||'auto',output_name:'fixture-去横纹.mp4',message:'已开始去横纹修复，完成后将自动加入视频库并通知你'}),
-        detect_video_combing:async(id,force)=>options.combingReport || {ok:true,media_id:id,detected:false,kind:'none',period_px:0,confidence:0,recommended_mode:'none',detail:'clean'},
+        repair_video:async(id,opts)=>({ok:true,started:true,media_id:id,options:opts||{},output_name:'fixture-已修复.mp4',message:'已开始视频修复，完成后将自动加入视频库并通知你'}),
+        detect_video_combing:async(id,force)=>options.combingReport || {ok:true,media_id:id,detected:false,kind:'none',period_px:0,confidence:0,recommended_mode:'none',detail:'clean',hdr:{detected:false,transfer:''},black_bars:{detected:false,crop:'',bar_ratio:0},audio:{has_audio:true,one_sided:false,active_channel:'',low_volume:false,lufs:-15},issues:[],auto_repair_issues:[]},
         delete_video:async id=>{
           if(options.deleteVideoDelay) await new Promise(resolve=>setTimeout(resolve,options.deleteVideoDelay));
           if(options.deleteVideoFail) return {ok:false,error:'视频删除失败，请重试'};
@@ -198,6 +199,7 @@ module.exports = function installMock(options = {}) {
             title:videoItems.find(item=>item.id===id)?.title || '视频',
             preview_url:options.previewUrl || 'http://127.0.0.1:18765/v1/media/fixture/video.mp4',
             decomb_url:options.decombUrl === false ? '' : (options.decombUrl || 'http://127.0.0.1:18765/v1/media/fixture/video.mp4?decomb=1'),
+            repair_url:options.repairUrl === false ? '' : (options.repairUrl || 'http://127.0.0.1:18765/v1/media/fixture/video.mp4?repair=1'),
             mime_type:'video/mp4',
             ...meta,
           };

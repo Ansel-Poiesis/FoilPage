@@ -433,3 +433,77 @@ test('player exposes permanent de-comb toggle, auto-enables when combing detecte
     assert.deepEqual(p2.errors,[]);
   }finally{await p2.close();}
 });
+
+test('player repair popover exposes HDR, black-bar crop, audio, geometry controls and exports combined repair copy',async()=>{
+  const sampleMp4=Buffer.from('AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMYbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAkN0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAB4AAAAQ4AAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAAAAABAAAAAAG7bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAQABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABZm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAASZzdGJsAAAAwnN0c2QAAAAAAAAAAQAAALJhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDAgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAAOGF2Y0MBZAAo/+EAG2dkACis2UB4AiflwEQAAAMABAAAAwAIPGDGWAEABmjr4GUsi/34+AAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAi0AAAItAAAAAYc3R0cwAAAAAAAAABAAAAAQAAQAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAEWgAAAAEAAAAUc3RjbwAAAAAAAAABAAADSAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuNy4xMDAAAAAIZnJlZQAABGJtZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzE5MiBjMjRlMDZjIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNCAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTI3IGxvb2thaGVhZF90aHJlYWRzPTQgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0xIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAABpGWIhAAV//6kfwKMAplS6ZT9ZqquFPNpDi/QAAADAAADAAADAAADADviT0GKUXtuNAAAAwAAAwABgQAAAwC9AAADAG8AAAMAWIAAAFQAAAMAVwAAAwB/AAADAJkAAAMBDQAAAwICAAADAxQAAAdgAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAACAgQ==','base64');
+  const page=await open({
+    videoItems:[{
+      id:'download:hdr',title:'iPhone HDR 竖屏样片',source:'本地导入',
+      source_path:'C:\\fixture\\downloads\\hdr.mp4',downloaded_at:'2026-12-23',
+      available:true,deletable:true,
+      combing_detected:false,
+      video_issues:['hdr','black_bars','audio_one_sided'],
+      video_health:{
+        checked:true,combing:false,hdr:true,hdr_transfer:'smpte2084',
+        black_bars:true,crop_rect:'480:360:80:0',
+        audio_one_sided:true,audio_channel:'left',audio_low_volume:false,
+      },
+    }],
+    previewMeta:{
+      health:{
+        detected:false,kind:'none',period_px:0,
+        hdr:{detected:true,transfer:'smpte2084'},
+        black_bars:{detected:true,crop:'480:360:80:0',bar_ratio:0.25},
+        audio:{one_sided:true,active_channel:'left',low_volume:false,lufs:-16},
+      },
+    },
+  });
+  try{
+    const hits=[];
+    await page.route('http://127.0.0.1:18765/v1/media/**',route=>{
+      hits.push(route.request().url());
+      return route.fulfill({status:200,contentType:'video/mp4',body:sampleMp4});
+    });
+    assert.equal(await page.locator('.video-combing-badge').textContent(),'HDR 泛白');
+    const initialRepair=page.waitForResponse(res=>res.url().includes('repair=1') && res.url().includes('hdr=1') && res.url().includes('audio_mono=1'));
+    await page.locator('.video-cover').first().click();
+    await initialRepair;
+    // Black bars are NOT auto-enabled (per policy).
+    assert.ok(!hits[hits.length-1].includes('crop='),'black bars should not be auto-cropped');
+
+    // Open repair popover, verify detected tags, enable crop + rotate 90 + flip_h + 4:3 aspect.
+    await page.locator('#videoRepairToggle').click();
+    await page.locator('#videoRepairPopover').waitFor({state:'visible'});
+    assert.equal(await page.locator('#videoRepairPopover [data-tag="hdr"]').isVisible(),true);
+    assert.equal(await page.locator('#videoRepairPopover [data-tag="black_bars"]').isVisible(),true);
+    assert.equal(await page.locator('#videoRepairPopover [data-tag="audio_one_sided"]').isVisible(),true);
+
+    const cropResp=page.waitForResponse(res=>res.url().includes('crop=480%3A360%3A80%3A0') || res.url().includes('crop=480:360:80:0'));
+    await page.locator('#vrCrop').check();
+    await cropResp;
+
+    await page.locator('#vrRotate').click();
+    await page.locator('#vrFlipH').click();
+    await page.locator('.video-repair-seg-btn[data-aspect="4:3"]').click();
+    const transform=await page.locator('.modal.is-video-player video').evaluate(v=>v.style.transform);
+    assert.match(transform,/scaleX\(-1\).*rotate\(90deg\)/);
+
+    await page.locator('#vrExport').click();
+    await page.waitForFunction(()=>__fixtureCalls.includes('repair_video'));
+    const repairArgs=await page.evaluate(()=>window.__fixtureCallArgs.filter(a=>a[0]==='repair_video').at(-1));
+    assert.equal(repairArgs[1],'download:hdr');
+    assert.equal(repairArgs[2].hdr_to_sdr,true);
+    assert.equal(repairArgs[2].crop_bars,true);
+    assert.equal(repairArgs[2].crop_rect,'480:360:80:0');
+    assert.equal(repairArgs[2].audio_mono_fix,true);
+    assert.equal(repairArgs[2].rotate,90);
+    assert.equal(repairArgs[2].flip_h,true);
+    assert.equal(repairArgs[2].aspect,'4:3');
+
+    // Escape closes popover first without closing video player modal.
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#videoRepairPopover').isHidden(),true);
+    assert.equal(await page.locator('.modal.is-video-player').isVisible(),true);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});

@@ -220,6 +220,40 @@ window.Videos = (() => {
       deinterlacing.delete(item.id);
     }
   }
+  async function repairVideo(item, options = {}) {
+    if (!item?.id || deinterlacing.has(item.id)) return false;
+    if (typeof AppApi.repairVideo !== "function") return deinterlaceVideo(item);
+    deinterlacing.add(item.id);
+    try {
+      const result = await AppApi.repairVideo(item.id, options || {});
+      if (result?.ok) {
+        toast(result.message || "已开始视频修复，完成后将自动加入视频库并通知你");
+        return true;
+      }
+      toast(result?.error || "暂时无法启动视频修复，请重试", "error");
+      return false;
+    } catch (_) {
+      toast("暂时无法启动视频修复，请重试", "error");
+      return false;
+    } finally {
+      deinterlacing.delete(item.id);
+    }
+  }
+  function cardHealthBadge(item) {
+    if (item.deinterlacing === true) {
+      return { text: "修复中…", busy: true };
+    }
+    if (item.combing_detected === true) {
+      return { text: "检测到横纹", busy: false };
+    }
+    const h = item.video_health && typeof item.video_health === "object" ? item.video_health : {};
+    const issues = Array.isArray(item.video_issues) ? item.video_issues : [];
+    if (h.hdr || issues.includes("hdr")) return { text: "HDR 泛白", busy: false };
+    if (h.audio_one_sided || issues.includes("audio_one_sided")) return { text: "单边声道", busy: false };
+    if (h.audio_low_volume || issues.includes("audio_low_volume")) return { text: "音量偏小", busy: false };
+    if (h.black_bars || issues.includes("black_bars")) return { text: "检测到黑边", busy: false };
+    return null;
+  }
   async function startTranscribe(item) {
     if (!item?.id || transcribing.has(item.id)) return;
     transcribing.add(item.id);
@@ -717,6 +751,15 @@ window.Videos = (() => {
         disabled: Boolean(item.deinterlacing || deinterlacing.has(item.id)),
         run: () => deinterlaceVideo(item),
       });
+      const nonCombingIssues = (Array.isArray(item.video_issues) ? item.video_issues : []).filter(k => k !== "combing");
+      if (nonCombingIssues.length > 0 && typeof AppApi.repairVideo === "function") {
+        primaryGroup.push({
+          label: item.deinterlacing ? "正在修复…" : "一键画质修复（导出副本）",
+          icon: '<path d="M12 3l1.9 4.2L18 9l-4.1 1.8L12 15l-1.9-4.2L6 9l4.1-1.8L12 3z"/>',
+          disabled: Boolean(item.deinterlacing || deinterlacing.has(item.id)),
+          run: () => repairVideo(item, {}),
+        });
+      }
       primaryGroup.push(jobIds.length ? {
         label: "重新转写",
         icon: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
@@ -870,6 +913,7 @@ window.Videos = (() => {
       if (!url || url.startsWith("data:")) { setStatus(result?.error || "视频暂时无法打开",true); return; }
       const compatUrl = result?.compat_url ? mediaUrl(result.compat_url) : "";
       const decombBaseUrl = result?.decomb_url ? mediaUrl(result.decomb_url) : "";
+      const repairBaseUrl = result?.repair_url ? mediaUrl(result.repair_url) : "";
       const needsCompat = result?.needs_compat === true && Boolean(compatUrl);
       const mask = openModal(
         result.title || item.title || "视频",
@@ -885,13 +929,91 @@ window.Videos = (() => {
       const playerEvents = new AbortController();
       const { signal } = playerEvents;
       let watchdogTimer = null, idleTimer = null;
-      let combingInfo = result?.combing && typeof result.combing === "object"
-        ? result.combing
-        : (item.combing_detected
-          ? { detected: true, kind: item.combing_kind || "interlaced", period_px: Number(item.combing_period_px) || 0 }
-          : null);
-      let userToggledDecomb = false;
-      let usingDecomb = Boolean(decombBaseUrl && combingInfo?.detected === true);
+
+      const buildHealthFromSources = (rawReport, itemData) => {
+        if (rawReport && typeof rawReport === "object") {
+          return {
+            checked: true,
+            detected: Boolean(rawReport.detected),
+            kind: rawReport.kind || "none",
+            period_px: Number(rawReport.period_px) || 0,
+            hdr: rawReport.hdr && typeof rawReport.hdr === "object"
+              ? { detected: Boolean(rawReport.hdr.detected), transfer: rawReport.hdr.transfer || "" }
+              : { detected: false, transfer: "" },
+            black_bars: rawReport.black_bars && typeof rawReport.black_bars === "object"
+              ? { detected: Boolean(rawReport.black_bars.detected), crop: rawReport.black_bars.crop || "", bar_ratio: Number(rawReport.black_bars.bar_ratio) || 0 }
+              : { detected: false, crop: "", bar_ratio: 0 },
+            audio: rawReport.audio && typeof rawReport.audio === "object"
+              ? {
+                  one_sided: Boolean(rawReport.audio.one_sided),
+                  active_channel: rawReport.audio.active_channel || "",
+                  low_volume: Boolean(rawReport.audio.low_volume),
+                  lufs: rawReport.audio.lufs ?? null,
+                }
+              : { one_sided: false, active_channel: "", low_volume: false, lufs: null },
+          };
+        }
+        const vh = itemData?.video_health && typeof itemData.video_health === "object" ? itemData.video_health : null;
+        if (vh && vh.checked) {
+          return {
+            checked: true,
+            detected: Boolean(vh.combing || itemData.combing_detected),
+            kind: vh.combing_kind || itemData.combing_kind || (itemData.combing_detected ? "interlaced" : "none"),
+            period_px: Number(vh.combing_period_px || itemData.combing_period_px) || 0,
+            hdr: { detected: Boolean(vh.hdr), transfer: vh.hdr_transfer || "" },
+            black_bars: { detected: Boolean(vh.black_bars), crop: vh.crop_rect || "", bar_ratio: 0 },
+            audio: {
+              one_sided: Boolean(vh.audio_one_sided),
+              active_channel: vh.audio_channel || "",
+              low_volume: Boolean(vh.audio_low_volume),
+              lufs: vh.lufs ?? null,
+            },
+          };
+        }
+        if (itemData?.combing_detected) {
+          return {
+            checked: true,
+            detected: true,
+            kind: itemData.combing_kind || "interlaced",
+            period_px: Number(itemData.combing_period_px) || 0,
+            hdr: { detected: false, transfer: "" },
+            black_bars: { detected: false, crop: "", bar_ratio: 0 },
+            audio: { one_sided: false, active_channel: "", low_volume: false, lufs: null },
+          };
+        }
+        return null;
+      };
+
+      let combingInfo = buildHealthFromSources(result?.health || result?.combing, item);
+      let userToggledRepair = false;
+      const repairState = {
+        decomb: Boolean(decombBaseUrl && combingInfo?.detected === true),
+        hdr_to_sdr: Boolean(repairBaseUrl && combingInfo?.hdr?.detected === true),
+        crop_bars: false,
+        audio_mono_fix: Boolean(repairBaseUrl && combingInfo?.audio?.one_sided === true),
+        audio_loudnorm: Boolean(repairBaseUrl && combingInfo?.audio?.low_volume === true),
+        rotate: 0,
+        flip_h: false,
+        aspect: "",
+      };
+      const hasBackendRepair = () => Boolean(
+        repairState.decomb || repairState.hdr_to_sdr || repairState.crop_bars
+        || repairState.audio_mono_fix || repairState.audio_loudnorm
+      );
+      const hasAnyActiveRepair = () => Boolean(
+        hasBackendRepair() || repairState.rotate !== 0 || repairState.flip_h || Boolean(repairState.aspect)
+      );
+      const isDecombOnly = () => Boolean(
+        repairState.decomb
+        && !repairState.hdr_to_sdr && !repairState.crop_bars
+        && !repairState.audio_mono_fix && !repairState.audio_loudnorm
+        && repairState.rotate === 0 && !repairState.flip_h && !repairState.aspect
+      );
+      const hasDetectedIssue = () => Boolean(
+        combingInfo?.detected || combingInfo?.hdr?.detected || combingInfo?.black_bars?.detected
+        || combingInfo?.audio?.one_sided || combingInfo?.audio?.low_volume
+      );
+      let usingDecomb = hasBackendRepair();
       let usingCompat = !usingDecomb && needsCompat;
       let compatAttempted = needsCompat;
       let pendingSeekTime = null;
@@ -913,9 +1035,118 @@ window.Videos = (() => {
         }
       };
 
+      const buildStreamRepairUrl = () => {
+        const onlyDecombStream = repairState.decomb
+          && !repairState.hdr_to_sdr && !repairState.crop_bars
+          && !repairState.audio_mono_fix && !repairState.audio_loudnorm;
+        if (onlyDecombStream) return buildDecombUrl();
+        const base = repairBaseUrl || decombBaseUrl;
+        if (!base) return "";
+        try {
+          const parsed = new URL(base);
+          parsed.searchParams.delete("decomb");
+          parsed.searchParams.set("repair", "1");
+          if (repairState.decomb) {
+            parsed.searchParams.set("decomb", "1");
+            if (combingInfo?.detected && combingInfo.kind === "rescaled_combing" && Number(combingInfo.period_px) > 0) {
+              parsed.searchParams.set("mode", "rescaled");
+              parsed.searchParams.set("period", String(Number(combingInfo.period_px).toFixed(2)));
+            } else {
+              parsed.searchParams.set("mode", "auto");
+            }
+          }
+          if (repairState.hdr_to_sdr) {
+            parsed.searchParams.set("hdr", "1");
+            parsed.searchParams.set("hdr_trc", combingInfo?.hdr?.transfer || "smpte2084");
+          }
+          if (repairState.crop_bars && combingInfo?.black_bars?.crop) {
+            parsed.searchParams.set("crop", combingInfo.black_bars.crop);
+          }
+          if (repairState.audio_mono_fix) {
+            parsed.searchParams.set("audio_mono", "1");
+            parsed.searchParams.set("audio_ch", combingInfo?.audio?.active_channel || "left");
+          }
+          if (repairState.audio_loudnorm) {
+            parsed.searchParams.set("audio_loud", "1");
+          }
+          return parsed.href;
+        } catch (_) {
+          return base;
+        }
+      };
+
+      const buildExportPayload = () => ({
+        decomb: Boolean(repairState.decomb),
+        decomb_mode: (combingInfo?.detected && combingInfo.kind === "rescaled_combing") ? "rescaled" : "auto",
+        decomb_period_px: Number(combingInfo?.period_px) || 0,
+        hdr_to_sdr: Boolean(repairState.hdr_to_sdr),
+        hdr_transfer: combingInfo?.hdr?.transfer || "smpte2084",
+        crop_bars: Boolean(repairState.crop_bars && combingInfo?.black_bars?.crop),
+        crop_rect: combingInfo?.black_bars?.crop || "",
+        audio_mono_fix: Boolean(repairState.audio_mono_fix),
+        audio_channel: combingInfo?.audio?.active_channel || "left",
+        audio_loudnorm: Boolean(repairState.audio_loudnorm),
+        rotate: repairState.rotate,
+        flip_h: Boolean(repairState.flip_h),
+        aspect: repairState.aspect || "",
+      });
+
       let liveItem = item;
       let exportPending = Boolean(item.deinterlacing || deinterlacing.has(item.id));
-      let decombBtn = null, exportBtn = null;
+      let decombBtn = null, repairBtn = null, exportBtn = null;
+      let repairPopover = null, popExportBtn = null, popResetBtn = null;
+      let popControls = {};
+
+      const triggerExportCopy = async () => {
+        if (exportPending || deinterlacing.has(liveItem.id)) return;
+        exportPending = true;
+        if (exportBtn) window.lockButtonWidth?.(exportBtn);
+        if (popExportBtn) window.lockButtonWidth?.(popExportBtn);
+        syncDecombControls();
+        let started = false;
+        if (isDecombOnly() || (!hasAnyActiveRepair() && combingInfo?.detected)) {
+          started = await deinterlaceVideo(liveItem);
+        } else if (hasAnyActiveRepair()) {
+          started = await repairVideo(liveItem, buildExportPayload());
+        } else {
+          started = await repairVideo(liveItem, {});
+        }
+        if (!video.isConnected) return;
+        if (!started) {
+          exportPending = false;
+          if (exportBtn) window.unlockButtonWidth?.(exportBtn);
+          if (popExportBtn) window.unlockButtonWidth?.(popExportBtn);
+          syncDecombControls();
+        }
+      };
+
+      const closeRepairPopover = (restoreFocus = false) => {
+        if (!repairPopover || repairPopover.hidden) return;
+        repairPopover.hidden = true;
+        dialog.classList.remove("has-repair-popover");
+        repairBtn?.setAttribute("aria-expanded", "false");
+        if (restoreFocus && repairBtn?.isConnected) repairBtn.focus({ preventScroll: true });
+      };
+
+      const positionRepairPopover = () => {
+        if (!repairPopover || repairPopover.hidden || !repairBtn?.isConnected) return;
+        const rect = repairBtn.getBoundingClientRect();
+        const popW = repairPopover.offsetWidth || 292;
+        const left = Math.max(12, Math.min(rect.right - popW, window.innerWidth - popW - 12));
+        const top = Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 160));
+        repairPopover.style.left = Math.round(left) + "px";
+        repairPopover.style.top = Math.round(top) + "px";
+      };
+
+      const openRepairPopover = () => {
+        if (!repairPopover) return;
+        repairPopover.hidden = false;
+        dialog.classList.add("has-repair-popover");
+        repairBtn?.setAttribute("aria-expanded", "true");
+        syncDecombControls();
+        positionRepairPopover();
+      };
+
       if (modalHead && decombBaseUrl) {
         const headActions = document.createElement("div");
         headActions.className = "video-player-actions";
@@ -924,52 +1155,172 @@ window.Videos = (() => {
         decombBtn.id = "videoDecombToggle";
         decombBtn.type = "button";
         decombBtn.className = "video-head-btn";
-        decombBtn.setAttribute("aria-pressed", String(usingDecomb));
+        decombBtn.setAttribute("aria-pressed", String(repairState.decomb));
         decombBtn.setAttribute("aria-label", "切换去横纹播放");
         decombBtn.innerHTML = '<span class="video-head-dot" aria-hidden="true"></span><span>去横纹</span>';
+
+        repairBtn = document.createElement("button");
+        repairBtn.id = "videoRepairToggle";
+        repairBtn.type = "button";
+        repairBtn.className = "video-head-btn";
+        repairBtn.setAttribute("aria-expanded", "false");
+        repairBtn.setAttribute("aria-haspopup", "dialog");
+        repairBtn.setAttribute("aria-label", "打开画面修复面板");
+        repairBtn.innerHTML = '<span class="video-head-dot" aria-hidden="true"></span><span>画面修复</span>';
+        repairBtn.onclick = (e) => {
+          e.stopPropagation();
+          if (repairPopover && !repairPopover.hidden) closeRepairPopover();
+          else openRepairPopover();
+        };
 
         exportBtn = document.createElement("button");
         exportBtn.id = "videoDecombExport";
         exportBtn.type = "button";
         exportBtn.className = "video-head-btn";
         exportBtn.textContent = "导出副本";
-        exportBtn.title = "导出无横纹 MP4 副本（保留原视频）";
-        exportBtn.hidden = !(usingDecomb || combingInfo?.detected === true);
-        exportBtn.onclick = async () => {
-          if (exportPending || deinterlacing.has(liveItem.id)) return;
-          exportPending = true;
-          window.lockButtonWidth?.(exportBtn);
-          syncDecombControls();
-          const started = await deinterlaceVideo(liveItem);
-          if (!exportBtn.isConnected) return;
-          if (!started) {
-            exportPending = false;
-            window.unlockButtonWidth?.(exportBtn);
-            syncDecombControls();
-          }
-        };
+        exportBtn.title = "导出修复后的 MP4 副本（保留原视频）";
+        exportBtn.hidden = !(hasAnyActiveRepair() || hasDetectedIssue());
+        exportBtn.onclick = triggerExportCopy;
 
-        headActions.append(decombBtn, exportBtn);
+        headActions.append(decombBtn, repairBtn, exportBtn);
         if (closeBtn) modalHead.insertBefore(headActions, closeBtn);
         else modalHead.append(headActions);
+
+        // Build floating glass repair popover inside modal-mask so small videos never clip it.
+        repairPopover = document.createElement("div");
+        repairPopover.id = "videoRepairPopover";
+        repairPopover.className = "video-repair-popover";
+        repairPopover.setAttribute("role", "dialog");
+        repairPopover.setAttribute("aria-label", "画面修复");
+        repairPopover.hidden = true;
+        repairPopover.innerHTML = `
+          <div class="video-repair-section">
+            <div class="video-repair-heading">画质与声音</div>
+            <label class="video-repair-row">
+              <span class="video-repair-name"><span>去横纹</span><em class="video-repair-tag" data-tag="combing" hidden>已检出</em></span>
+              <input id="vrDecomb" type="checkbox">
+            </label>
+            <label class="video-repair-row">
+              <span class="video-repair-name"><span>HDR 转 SDR</span><em class="video-repair-tag" data-tag="hdr" hidden>已检出</em></span>
+              <input id="vrHdr" type="checkbox">
+            </label>
+            <label class="video-repair-row">
+              <span class="video-repair-name"><span>裁去黑边</span><em class="video-repair-tag" data-tag="black_bars" hidden>已检出</em></span>
+              <input id="vrCrop" type="checkbox">
+            </label>
+            <label class="video-repair-row">
+              <span class="video-repair-name"><span>单边声道修复</span><em class="video-repair-tag" data-tag="audio_one_sided" hidden>已检出</em></span>
+              <input id="vrAudioMono" type="checkbox">
+            </label>
+            <label class="video-repair-row">
+              <span class="video-repair-name"><span>音量增强</span><em class="video-repair-tag" data-tag="audio_low_volume" hidden>已检出</em></span>
+              <input id="vrAudioLoud" type="checkbox">
+            </label>
+          </div>
+          <div class="video-repair-section">
+            <div class="video-repair-heading">画面几何</div>
+            <div class="video-repair-geo">
+              <button id="vrRotate" class="video-repair-chip" type="button">旋转 90°</button>
+              <button id="vrFlipH" class="video-repair-chip" type="button" aria-pressed="false">左右镜像</button>
+            </div>
+            <div class="video-repair-seg" role="group" aria-label="画面比例">
+              <button type="button" class="video-repair-seg-btn is-active" data-aspect="">原始比例</button>
+              <button type="button" class="video-repair-seg-btn" data-aspect="4:3">4:3</button>
+              <button type="button" class="video-repair-seg-btn" data-aspect="16:9">16:9</button>
+            </div>
+          </div>
+          <div class="video-repair-foot">
+            <button id="vrReset" class="video-repair-chip" type="button">重置</button>
+            <button id="vrExport" class="video-repair-primary" type="button">导出修复副本</button>
+          </div>
+        `;
+        mask.append(repairPopover);
+        popControls = {
+          decomb: repairPopover.querySelector("#vrDecomb"),
+          hdr: repairPopover.querySelector("#vrHdr"),
+          crop: repairPopover.querySelector("#vrCrop"),
+          audioMono: repairPopover.querySelector("#vrAudioMono"),
+          audioLoud: repairPopover.querySelector("#vrAudioLoud"),
+          rotate: repairPopover.querySelector("#vrRotate"),
+          flipH: repairPopover.querySelector("#vrFlipH"),
+          aspects: [...repairPopover.querySelectorAll(".video-repair-seg-btn")],
+          tags: {
+            combing: repairPopover.querySelector('[data-tag="combing"]'),
+            hdr: repairPopover.querySelector('[data-tag="hdr"]'),
+            black_bars: repairPopover.querySelector('[data-tag="black_bars"]'),
+            audio_one_sided: repairPopover.querySelector('[data-tag="audio_one_sided"]'),
+            audio_low_volume: repairPopover.querySelector('[data-tag="audio_low_volume"]'),
+          },
+        };
+        popResetBtn = repairPopover.querySelector("#vrReset");
+        popExportBtn = repairPopover.querySelector("#vrExport");
+        popExportBtn.onclick = triggerExportCopy;
       }
 
       const syncDecombControls = () => {
         const busyExport = Boolean(exportPending || liveItem.deinterlacing || deinterlacing.has(liveItem.id));
+        const activeCount = [
+          repairState.decomb, repairState.hdr_to_sdr, repairState.crop_bars,
+          repairState.audio_mono_fix, repairState.audio_loudnorm,
+          repairState.rotate !== 0, repairState.flip_h, Boolean(repairState.aspect),
+        ].filter(Boolean).length;
+        const nonDecombActive = activeCount > (repairState.decomb ? 1 : 0);
         if (decombBtn) {
-          decombBtn.classList.toggle("is-active", usingDecomb);
-          decombBtn.setAttribute("aria-pressed", String(usingDecomb));
-          decombBtn.title = usingDecomb
+          decombBtn.classList.toggle("is-active", repairState.decomb);
+          decombBtn.setAttribute("aria-pressed", String(repairState.decomb));
+          decombBtn.title = repairState.decomb
             ? (combingInfo?.kind === "rescaled_combing"
               ? "已开启强力去横纹预览（点击切回原画面）"
               : "已开启去横纹预览（点击切回原画面）")
             : "开启去横纹实时预览（不改动原视频）";
         }
+        if (repairBtn) {
+          const hasNonCombingIssue = Boolean(
+            combingInfo?.hdr?.detected || combingInfo?.black_bars?.detected
+            || combingInfo?.audio?.one_sided || combingInfo?.audio?.low_volume
+          );
+          repairBtn.classList.toggle("is-active", nonDecombActive || Boolean(repairPopover && !repairPopover.hidden));
+          repairBtn.classList.toggle("has-alert", !nonDecombActive && hasNonCombingIssue);
+        }
         if (exportBtn) {
-          exportBtn.hidden = !(usingDecomb || combingInfo?.detected === true || busyExport);
+          exportBtn.hidden = !(hasAnyActiveRepair() || hasDetectedIssue() || busyExport);
           exportBtn.disabled = busyExport;
           const label = busyExport ? "导出中…" : "导出副本";
           exportBtn.textContent = window.I18n?.t ? I18n.t(label) : label;
+        }
+        if (repairPopover) {
+          if (popControls.decomb) popControls.decomb.checked = repairState.decomb;
+          if (popControls.hdr) popControls.hdr.checked = repairState.hdr_to_sdr;
+          if (popControls.crop) popControls.crop.checked = repairState.crop_bars;
+          if (popControls.audioMono) popControls.audioMono.checked = repairState.audio_mono_fix;
+          if (popControls.audioLoud) popControls.audioLoud.checked = repairState.audio_loudnorm;
+          if (popControls.rotate) {
+            const rotTxt = repairState.rotate ? `旋转 ${repairState.rotate}°` : "旋转 90°";
+            popControls.rotate.textContent = window.I18n?.t ? I18n.t(rotTxt) : rotTxt;
+            popControls.rotate.classList.toggle("is-active", repairState.rotate !== 0);
+          }
+          if (popControls.flipH) {
+            popControls.flipH.classList.toggle("is-active", repairState.flip_h);
+            popControls.flipH.setAttribute("aria-pressed", String(repairState.flip_h));
+          }
+          if (Array.isArray(popControls.aspects)) {
+            popControls.aspects.forEach(btn => {
+              btn.classList.toggle("is-active", (btn.dataset.aspect || "") === (repairState.aspect || ""));
+            });
+          }
+          if (popControls.tags) {
+            if (popControls.tags.combing) popControls.tags.combing.hidden = !combingInfo?.detected;
+            if (popControls.tags.hdr) popControls.tags.hdr.hidden = !combingInfo?.hdr?.detected;
+            if (popControls.tags.black_bars) popControls.tags.black_bars.hidden = !combingInfo?.black_bars?.detected;
+            if (popControls.tags.audio_one_sided) popControls.tags.audio_one_sided.hidden = !combingInfo?.audio?.one_sided;
+            if (popControls.tags.audio_low_volume) popControls.tags.audio_low_volume.hidden = !combingInfo?.audio?.low_volume;
+          }
+          if (popResetBtn) popResetBtn.disabled = !hasAnyActiveRepair();
+          if (popExportBtn) {
+            popExportBtn.disabled = busyExport || (!hasAnyActiveRepair() && !hasDetectedIssue());
+            const pLabel = busyExport ? "导出中…" : "导出修复副本";
+            popExportBtn.textContent = window.I18n?.t ? I18n.t(pLabel) : pLabel;
+          }
         }
       };
       syncDecombControls();
@@ -977,6 +1328,7 @@ window.Videos = (() => {
       const cleanup = () => {
         clearTimeout(watchdogTimer); watchdogTimer = null;
         clearTimeout(idleTimer); idleTimer = null;
+        if (repairPopover) { repairPopover.remove(); repairPopover = null; }
         playerEvents.abort();
         if (activePlayer?.node === video) activePlayer = null;
       };
@@ -992,13 +1344,11 @@ window.Videos = (() => {
           } else if (exportPending && !deinterlacing.has(item.id)) {
             exportPending = false;
             if (exportBtn) window.unlockButtonWidth?.(exportBtn);
+            if (popExportBtn) window.unlockButtonWidth?.(popExportBtn);
           }
-          if (updated.combing_detected === true && (!combingInfo || !combingInfo.detected)) {
-            combingInfo = {
-              detected: true,
-              kind: updated.combing_kind || "interlaced",
-              period_px: Number(updated.combing_period_px) || 0,
-            };
+          const updatedHealth = buildHealthFromSources(null, updated);
+          if (updatedHealth && (!combingInfo || !combingInfo.checked)) {
+            combingInfo = updatedHealth;
           }
           syncDecombControls();
         },
@@ -1049,18 +1399,42 @@ window.Videos = (() => {
         stage.style.height = Math.max(136, Math.round(vh * scale)) + "px";
       };
 
-      // 无边框自适应比例：按实际画面比例贴合当前视口（零滚动条、不放大极小视频、随窗口缩放重算）。
+      // 无边框自适应比例：按实际画面比例贴合当前视口，支持即时旋转/镜像/比例预览。
       const fitPlayer = () => {
         const vw = video.videoWidth, vh = video.videoHeight;
         if (!vw || !vh || !video.isConnected) return;
+        let dispW = vw, dispH = vh;
+        if (repairState.aspect === "4:3") {
+          dispW = Math.round(vh * 4 / 3);
+          video.style.objectFit = "fill";
+        } else if (repairState.aspect === "16:9") {
+          dispW = Math.round(vh * 16 / 9);
+          video.style.objectFit = "fill";
+        } else {
+          video.style.objectFit = "";
+        }
+        const swapped = repairState.rotate === 90 || repairState.rotate === 270;
+        const boxW = swapped ? dispH : dispW;
+        const boxH = swapped ? dispW : dispH;
         const { maxW, maxH } = viewportBounds();
-        const scale = Math.min(1, maxW / vw, maxH / vh);
-        const width = Math.max(1, Math.round(vw * scale));
-        const height = Math.max(1, Math.round(vh * scale));
-        stage.style.width = "";
-        stage.style.height = "";
+        const scale = Math.min(1, maxW / boxW, maxH / boxH);
+        const width = Math.max(1, Math.round(dispW * scale));
+        const height = Math.max(1, Math.round(dispH * scale));
+        if (swapped) {
+          stage.style.width = Math.max(1, Math.round(boxW * scale)) + "px";
+          stage.style.height = Math.max(1, Math.round(boxH * scale)) + "px";
+        } else {
+          stage.style.width = "";
+          stage.style.height = "";
+        }
         video.style.width = width + "px";
         video.style.height = height + "px";
+        const transforms = [];
+        // CSS applies right-to-left: rotate first, then horizontal flip in final display coords (matches FFmpeg).
+        if (repairState.flip_h) transforms.push("scaleX(-1)");
+        if (repairState.rotate) transforms.push(`rotate(${repairState.rotate}deg)`);
+        video.style.transform = transforms.join(" ");
+        positionRepairPopover();
       };
 
       const revealChrome = () => {
@@ -1083,22 +1457,20 @@ window.Videos = (() => {
         dialog.classList.toggle("is-ui-idle", playing);
       };
 
-      const applyDecomb = (enable) => {
-        if (!decombBaseUrl || !video.isConnected || serial !== playRequest) return;
-        const next = Boolean(enable);
-        if (next === usingDecomb) return;
-        userToggledDecomb = true;
+      const reloadBackendRepairStream = (reasonLabel = "") => {
+        if (!video.isConnected || serial !== playRequest) return;
+        const needBackend = hasBackendRepair();
         pendingSeekTime = Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : null;
         pendingAutoPlay = !video.paused && !video.ended;
-        usingDecomb = next;
+        usingDecomb = needBackend;
         clearTimeout(watchdogTimer);
         syncDecombControls();
         video.pause();
         video.removeAttribute("poster");
-        if (usingDecomb) {
+        if (needBackend) {
           usingCompat = false;
-          setPlayerState("正在生成去横纹预览，请稍候…");
-          video.src = buildDecombUrl();
+          setPlayerState(reasonLabel || (isDecombOnly() ? "正在生成去横纹预览，请稍候…" : "正在生成修复预览，请稍候…"));
+          video.src = buildStreamRepairUrl();
         } else {
           usingCompat = needsCompat;
           setPlayerState(needsCompat ? "正在切回兼容原画面…" : "");
@@ -1113,8 +1485,116 @@ window.Videos = (() => {
         }
       };
 
+      const applyDecomb = (enable) => {
+        if (!decombBaseUrl || !video.isConnected || serial !== playRequest) return;
+        const next = Boolean(enable);
+        if (next === repairState.decomb) return;
+        userToggledRepair = true;
+        repairState.decomb = next;
+        reloadBackendRepairStream(next ? "正在生成去横纹预览，请稍候…" : "");
+      };
+
+      const ensureCropRectAndEnable = async () => {
+        if (combingInfo?.black_bars?.crop) {
+          repairState.crop_bars = true;
+          reloadBackendRepairStream("正在裁剪黑边预览，请稍候…");
+          return;
+        }
+        if (typeof AppApi.detectVideoCombing !== "function") {
+          toast("当前视频未检测到明显黑边");
+          syncDecombControls();
+          return;
+        }
+        setPlayerState("正在检测画面黑边…");
+        try {
+          const probe = await AppApi.detectVideoCombing(item.id, false);
+          if (!video.isConnected || serial !== playRequest) return;
+          if (probe?.ok) {
+            combingInfo = buildHealthFromSources(probe, liveItem);
+          }
+          if (combingInfo?.black_bars?.crop) {
+            repairState.crop_bars = true;
+            reloadBackendRepairStream("正在裁剪黑边预览，请稍候…");
+          } else {
+            setPlayerState("");
+            toast("当前视频未检测到明显黑边");
+            syncDecombControls();
+          }
+        } catch (_) {
+          setPlayerState("");
+          syncDecombControls();
+        }
+      };
+
       if (decombBtn) {
-        decombBtn.onclick = () => applyDecomb(!usingDecomb);
+        decombBtn.onclick = () => applyDecomb(!repairState.decomb);
+      }
+      if (repairPopover) {
+        popControls.decomb.onchange = () => applyDecomb(popControls.decomb.checked);
+        popControls.hdr.onchange = () => {
+          userToggledRepair = true;
+          repairState.hdr_to_sdr = Boolean(popControls.hdr.checked);
+          reloadBackendRepairStream(repairState.hdr_to_sdr ? "正在生成 HDR 转 SDR 预览，请稍候…" : "");
+        };
+        popControls.crop.onchange = () => {
+          userToggledRepair = true;
+          if (popControls.crop.checked) {
+            ensureCropRectAndEnable();
+          } else {
+            repairState.crop_bars = false;
+            reloadBackendRepairStream("");
+          }
+        };
+        popControls.audioMono.onchange = () => {
+          userToggledRepair = true;
+          repairState.audio_mono_fix = Boolean(popControls.audioMono.checked);
+          reloadBackendRepairStream(repairState.audio_mono_fix ? "正在生成双声道修复预览…" : "");
+        };
+        popControls.audioLoud.onchange = () => {
+          userToggledRepair = true;
+          repairState.audio_loudnorm = Boolean(popControls.audioLoud.checked);
+          reloadBackendRepairStream(repairState.audio_loudnorm ? "正在生成音量增强预览…" : "");
+        };
+        popControls.rotate.onclick = () => {
+          userToggledRepair = true;
+          repairState.rotate = (repairState.rotate + 90) % 360;
+          syncDecombControls();
+          fitPlayer();
+        };
+        popControls.flipH.onclick = () => {
+          userToggledRepair = true;
+          repairState.flip_h = !repairState.flip_h;
+          syncDecombControls();
+          fitPlayer();
+        };
+        popControls.aspects.forEach(btn => {
+          btn.onclick = () => {
+            userToggledRepair = true;
+            repairState.aspect = btn.dataset.aspect || "";
+            syncDecombControls();
+            fitPlayer();
+          };
+        });
+        popResetBtn.onclick = () => {
+          const hadBackend = hasBackendRepair();
+          userToggledRepair = true;
+          repairState.decomb = false;
+          repairState.hdr_to_sdr = false;
+          repairState.crop_bars = false;
+          repairState.audio_mono_fix = false;
+          repairState.audio_loudnorm = false;
+          repairState.rotate = 0;
+          repairState.flip_h = false;
+          repairState.aspect = "";
+          syncDecombControls();
+          fitPlayer();
+          if (hadBackend) reloadBackendRepairStream("");
+        };
+        mask.addEventListener("pointerdown", (ev) => {
+          if (repairPopover && !repairPopover.hidden && !repairPopover.contains(ev.target) && !repairBtn?.contains(ev.target)) {
+            closeRepairPopover();
+          }
+        }, { signal });
       }
 
       const switchToCompat = () => {
@@ -1125,10 +1605,15 @@ window.Videos = (() => {
           const resumePlay = pendingAutoPlay || (!video.paused && !video.ended);
           pendingSeekTime = resumeTime;
           pendingAutoPlay = resumePlay;
+          repairState.decomb = false;
+          repairState.hdr_to_sdr = false;
+          repairState.crop_bars = false;
+          repairState.audio_mono_fix = false;
+          repairState.audio_loudnorm = false;
           usingDecomb = false;
           usingCompat = needsCompat;
           syncDecombControls();
-          setPlayerState("去横纹预览暂时不可用，已切回原画面");
+          setPlayerState("修复预览暂时不可用，已切回原画面");
           video.pause();
           video.src = needsCompat ? compatUrl : url;
           video.load();
@@ -1232,9 +1717,17 @@ window.Videos = (() => {
       window.addEventListener("resize", () => {
         if (video.videoWidth > 0 && video.videoHeight > 0) fitPlayer();
         else if (hintW > 0 && hintH > 0 && stage.style.width) fitStagePlaceholder(hintW, hintH);
+        positionRepairPopover();
       }, { signal });
       dialog.addEventListener("pointermove", revealChrome, { signal });
       dialog.addEventListener("focusin", revealChrome, { signal });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape" && repairPopover && !repairPopover.hidden) {
+          event.preventDefault();
+          event.stopPropagation();
+          closeRepairPopover(true);
+        }
+      }, { capture: true, signal });
       dialog.addEventListener("keydown", (event) => {
         if (event.code === "Space" && document.activeElement === dialog) {
           event.preventDefault();
@@ -1247,13 +1740,25 @@ window.Videos = (() => {
       if (poster) video.poster = poster;
       video.setAttribute("aria-label", result.title || item.title || "视频播放");
       if (usingDecomb) {
-        setPlayerState("检测到横纹，正在准备去横纹预览…");
-        video.src = buildDecombUrl();
+        setPlayerState(isDecombOnly() ? "检测到横纹，正在准备去横纹预览…" : "检测到画质问题，正在准备修复预览…");
+        video.src = buildStreamRepairUrl();
       } else if (needsCompat) {
         setPlayerState("正在准备兼容画面，请稍候…");
         video.src = compatUrl;
       } else {
         video.src = url;
+      }
+      if (!usingDecomb && combingInfo?.black_bars?.detected && combingInfo.black_bars.crop) {
+        setPlayerState("检测到视频黑边", {
+          action: {
+            label: "裁去黑边",
+            run: () => {
+              userToggledRepair = true;
+              repairState.crop_bars = true;
+              reloadBackendRepairStream("正在裁剪黑边预览，请稍候…");
+            },
+          },
+        });
       }
       video.play().catch(() => {
         if (video.isConnected && !video.error && !needsCompat && !usingDecomb) setPlayerState("点击播放开始观看");
@@ -1266,11 +1771,47 @@ window.Videos = (() => {
       ) {
         AppApi.detectVideoCombing(item.id).then((probe) => {
           if (!probe?.ok || !video.isConnected || serial !== playRequest) return;
-          combingInfo = probe;
+          combingInfo = buildHealthFromSources(probe, liveItem);
           syncDecombControls();
-          if (probe.detected === true && !usingDecomb && !userToggledDecomb) {
+          if (userToggledRepair || hasBackendRepair()) return;
+          if (combingInfo?.detected) {
             setPlayerState("检测到视频横纹", {
               action: { label: "开启去横纹", run: () => applyDecomb(true) },
+            });
+          } else if (combingInfo?.hdr?.detected) {
+            setPlayerState("检测到 HDR 画面泛白", {
+              action: {
+                label: "HDR 转 SDR",
+                run: () => {
+                  userToggledRepair = true;
+                  repairState.hdr_to_sdr = true;
+                  reloadBackendRepairStream("正在生成 HDR 转 SDR 预览，请稍候…");
+                },
+              },
+            });
+          } else if (combingInfo?.audio?.one_sided || combingInfo?.audio?.low_volume) {
+            const label = combingInfo.audio.one_sided ? "检测到单边声道静音" : "检测到视频音量偏小";
+            setPlayerState(label, {
+              action: {
+                label: "一键音频修复",
+                run: () => {
+                  userToggledRepair = true;
+                  repairState.audio_mono_fix = Boolean(combingInfo.audio.one_sided);
+                  repairState.audio_loudnorm = Boolean(combingInfo.audio.low_volume);
+                  reloadBackendRepairStream("正在生成音频修复预览…");
+                },
+              },
+            });
+          } else if (combingInfo?.black_bars?.detected && combingInfo.black_bars.crop) {
+            setPlayerState("检测到视频黑边", {
+              action: {
+                label: "裁去黑边",
+                run: () => {
+                  userToggledRepair = true;
+                  repairState.crop_bars = true;
+                  reloadBackendRepairStream("正在裁剪黑边预览，请稍候…");
+                },
+              },
             });
           }
         }).catch(() => {});
@@ -1335,15 +1876,11 @@ window.Videos = (() => {
       button.append(glyph, coverNote);
       const time = duration(item.duration_seconds);
       if (time) { const badge = document.createElement("span"); badge.className = "video-duration"; badge.textContent = time; button.append(badge); }
-      if (item.deinterlacing === true) {
+      const badgeInfo = cardHealthBadge(item);
+      if (badgeInfo) {
         const combBadge = document.createElement("span");
-        combBadge.className = "video-combing-badge is-busy";
-        combBadge.textContent = "去横纹中…";
-        button.append(combBadge);
-      } else if (item.combing_detected === true) {
-        const combBadge = document.createElement("span");
-        combBadge.className = "video-combing-badge";
-        combBadge.textContent = "检测到横纹";
+        combBadge.className = "video-combing-badge" + (badgeInfo.busy ? " is-busy" : "");
+        combBadge.textContent = badgeInfo.text;
         button.append(combBadge);
       }
       button.onclick = () => play(item, button);

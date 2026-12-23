@@ -220,6 +220,7 @@ window.AppApi = (() => {
     deinterlaceVideo: (mediaId, mode = "") => (mode
       ? call("deinterlace_video", mediaId, mode)
       : call("deinterlace_video", mediaId)),
+    repairVideo: (mediaId, options = {}) => call("repair_video", mediaId, options || {}),
     detectVideoCombing: (mediaId, force = false) => call("detect_video_combing", mediaId, Boolean(force)),
     checkUpdate: () => call("check_update"),
     downloadAndLaunchUpdate: (url, sha256) => call("download_and_launch_update", url, sha256 || ""),

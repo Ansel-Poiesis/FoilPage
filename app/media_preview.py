@@ -21,11 +21,15 @@ from urllib.parse import parse_qs, urlsplit
 
 from engine.audio import get_ffmpeg
 from engine.video_combing import (
+    HEALTH_REPORT_VERSION,
     build_decomb_vf,
+    build_repair_plan,
     decomb_cache_tag,
     detect_video_combing,
     empty_combing_report,
+    has_any_repair,
     normalize_decomb_mode,
+    normalize_repair_options,
 )
 from engine.video_frames import extract_frame_data_urls
 from engine.media_store import MediaStoreError
@@ -142,13 +146,43 @@ class CombingIndexCache:
         key = self._file_key(media_id, source)
         if not key:
             return None
+        hdr = report.get("hdr") if isinstance(report.get("hdr"), dict) else {}
+        bars = report.get("black_bars") if isinstance(report.get("black_bars"), dict) else {}
+        aud = report.get("audio") if isinstance(report.get("audio"), dict) else {}
+        raw_issues = report.get("issues") if isinstance(report.get("issues"), list) else []
+        raw_auto = report.get("auto_repair_issues") if isinstance(report.get("auto_repair_issues"), list) else []
         record = {
+            "health_v": int(report.get("health_v") or HEALTH_REPORT_VERSION),
             "detected": bool(report.get("detected")),
             "kind": str(report.get("kind") or "none"),
             "period_px": round(float(report.get("period_px") or 0.0), 2),
             "confidence": round(float(report.get("confidence") or 0.0), 2),
             "recommended_mode": str(report.get("recommended_mode") or "none"),
             "detail": str(report.get("detail") or "")[:160],
+            "width": int(report.get("width") or 0),
+            "height": int(report.get("height") or 0),
+            "rotation_deg": int(report.get("rotation_deg") or 0),
+            "hdr": {
+                "detected": bool(hdr.get("detected")),
+                "transfer": str(hdr.get("transfer") or ""),
+                "detail": str(hdr.get("detail") or "")[:40],
+            },
+            "black_bars": {
+                "detected": bool(bars.get("detected")),
+                "crop": str(bars.get("crop") or ""),
+                "bar_ratio": round(float(bars.get("bar_ratio") or 0.0), 3),
+            },
+            "audio": {
+                "has_audio": bool(aud.get("has_audio")),
+                "one_sided": bool(aud.get("one_sided")),
+                "active_channel": str(aud.get("active_channel") or ""),
+                "low_volume": bool(aud.get("low_volume")),
+                "lufs": aud.get("lufs"),
+                "rms_left": aud.get("rms_left"),
+                "rms_right": aud.get("rms_right"),
+            },
+            "issues": [str(x) for x in raw_issues[:8]],
+            "auto_repair_issues": [str(x) for x in raw_auto[:8]],
             "checked_at": round(time.time(), 3),
         }
         with self._lock:
@@ -513,6 +547,25 @@ class MediaPreviewServer:
                                 query = parse_qs(parsed.query)
                                 if match[1] == "cover":
                                     path = owner.cover(item, source)
+                                elif query.get("repair", [""])[0] == "1":
+                                    raw_period = query.get("period", ["0"])[0]
+                                    try:
+                                        period_px = max(0.0, min(16.0, float(raw_period)))
+                                    except (TypeError, ValueError):
+                                        period_px = 0.0
+                                    repair_opts = {
+                                        "decomb": query.get("decomb", ["0"])[0] == "1",
+                                        "decomb_mode": query.get("mode", ["auto"])[0],
+                                        "decomb_period_px": period_px,
+                                        "hdr_to_sdr": query.get("hdr", ["0"])[0] == "1",
+                                        "hdr_transfer": query.get("hdr_trc", [""])[0],
+                                        "crop_bars": bool(query.get("crop", [""])[0]),
+                                        "crop_rect": query.get("crop", [""])[0],
+                                        "audio_mono_fix": query.get("audio_mono", ["0"])[0] == "1",
+                                        "audio_channel": query.get("audio_ch", [""])[0],
+                                        "audio_loudnorm": query.get("audio_loud", ["0"])[0] == "1",
+                                    }
+                                    path = owner.repair_video(item, source, repair_opts)
                                 elif query.get("decomb", [""])[0] == "1":
                                     mode = normalize_decomb_mode(query.get("mode", ["auto"])[0])
                                     raw_period = query.get("period", ["0"])[0]
@@ -622,6 +675,7 @@ class MediaPreviewServer:
             "needs_compat": bool(info.get("needs_compat")),
             "video_codec": str(info.get("codec") or ""),
             "combing": combing,
+            "health": combing,
         })
         if info.get("width") and info.get("height"):
             payload["width"] = int(info["width"])
@@ -639,6 +693,7 @@ class MediaPreviewServer:
             "preview_url": f"{base}/video/{media_id}?key={self._token}",
             "compat_url": f"{base}/video/{media_id}?key={self._token}&compat=1",
             "decomb_url": f"{base}/video/{media_id}?key={self._token}&decomb=1",
+            "repair_url": f"{base}/video/{media_id}?key={self._token}&repair=1",
             "thumbnail_url": f"{base}/cover/{media_id}?key={self._token}",
         }
 
@@ -651,7 +706,7 @@ class MediaPreviewServer:
         media_id = str(item["id"])
         if not force:
             cached = self.combing_cache.get(media_id, source)
-            if cached is not None:
+            if cached is not None and int(cached.get("health_v") or 1) >= HEALTH_REPORT_VERSION:
                 return cached
         if self._stop_event.is_set():
             return empty_combing_report("stopped")
@@ -662,7 +717,7 @@ class MediaPreviewServer:
         with lock:
             if not force:
                 cached = self.combing_cache.get(media_id, source)
-                if cached is not None:
+                if cached is not None and int(cached.get("health_v") or 1) >= HEALTH_REPORT_VERSION:
                     return cached
             with self._decode_slots:
                 if self._stop_event.is_set():
@@ -849,32 +904,41 @@ class MediaPreviewServer:
         *,
         use_nvenc: bool,
         vf_override: str = "",
+        af_override: str = "",
+        video_copy: bool = False,
     ) -> bool:
         self._compat_thread_state.outcome = "failed"
         if self._stop_event.is_set():
             self._compat_thread_state.outcome = "cancelled"
             return False
-        # 预览转码上限 1440px 长边：兼顾桌面高分屏清晰度与 4K HEVC 首播转码速度（实测 4K 40s ~5s）。
-        # yadif deint=1 仅对带隔行标记的帧做反交错，正常逐行片零损耗，避免缩放把隔行拉丝焊死。
-        vf = vf_override or (
-            "yadif=mode=0:parity=-1:deint=1,"
-            "scale='min(1440,iw)':'min(1440,ih)':force_original_aspect_ratio=decrease,"
-            "pad=ceil(iw/2)*2:ceil(ih/2)*2"
-        )
-        encoder = (
-            ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "24"]
-            if use_nvenc
-            else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"]
+        if video_copy and not vf_override:
+            video_args = ["-c:v", "copy"]
+        else:
+            # 预览转码上限 1440px 长边：兼顾桌面高分屏清晰度与 4K HEVC 首播转码速度（实测 4K 40s ~5s）。
+            # yadif deint=1 仅对带隔行标记的帧做反交错，正常逐行片零损耗，避免缩放把隔行拉丝焊死。
+            vf = vf_override or (
+                "yadif=mode=0:parity=-1:deint=1,"
+                "scale='min(1440,iw)':'min(1440,ih)':force_original_aspect_ratio=decrease,"
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+            )
+            encoder = (
+                ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "24"]
+                if use_nvenc
+                else ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23"]
+            )
+            video_args = ["-vf", vf, *encoder, "-pix_fmt", "yuv420p"]
+        audio_args = (
+            ["-af", af_override, "-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+            if af_override
+            else ["-c:a", "aac", "-b:a", "128k", "-ac", "2"]
         )
         cmd = [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(source),
             "-map", "0:v:0",
             "-map", "0:a:0?",
-            "-vf", vf,
-            *encoder,
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k", "-ac", "2",
+            *video_args,
+            *audio_args,
             "-movflags", "+faststart",
             "-f", "mp4",
             str(target),
@@ -979,6 +1043,8 @@ class MediaPreviewServer:
         source: Path,
         *,
         vf_override: str = "",
+        af_override: str = "",
+        video_copy: bool = False,
         media_id: str = "",
     ) -> Path | None:
         target = self.compat_cache_dir / f"{fingerprint}.mp4"
@@ -1009,12 +1075,29 @@ class MediaPreviewServer:
                 with self._decode_slots:
                     if self._stop_event.is_set():
                         return None
-                    if self._nvenc_available is not False:
+                    extra_kwargs: dict = {}
+                    if vf_override:
+                        extra_kwargs["vf_override"] = vf_override
+                    if af_override:
+                        extra_kwargs["af_override"] = af_override
+                    if video_copy:
                         self._compat_thread_state.outcome = "failed"
-                        run_kwargs = {"use_nvenc": True}
-                        if vf_override:
-                            run_kwargs["vf_override"] = vf_override
-                        ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, **run_kwargs)
+                        ok = self._run_compat_ffmpeg(
+                            ffmpeg, source, tmp_target, use_nvenc=False, video_copy=True, **extra_kwargs,
+                        )
+                        if not ok:
+                            try:
+                                tmp_target.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            outcome = getattr(self._compat_thread_state, "outcome", "failed")
+                            if self._stop_event.is_set() or outcome == "cancelled":
+                                return None
+                            if outcome == "timeout":
+                                transient_failure = True
+                    if not ok and not transient_failure and not self._stop_event.is_set() and self._nvenc_available is not False:
+                        self._compat_thread_state.outcome = "failed"
+                        ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, use_nvenc=True, **extra_kwargs)
                         outcome = getattr(self._compat_thread_state, "outcome", "failed")
                         if ok:
                             self._nvenc_available = True
@@ -1031,10 +1114,7 @@ class MediaPreviewServer:
                                 self._nvenc_available = False
                     if not ok and not transient_failure and not self._stop_event.is_set():
                         self._compat_thread_state.outcome = "failed"
-                        run_kwargs = {"use_nvenc": False}
-                        if vf_override:
-                            run_kwargs["vf_override"] = vf_override
-                        ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, **run_kwargs)
+                        ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, use_nvenc=False, **extra_kwargs)
                         outcome = getattr(self._compat_thread_state, "outcome", "failed")
                         if not ok and outcome in ("timeout", "cancelled"):
                             transient_failure = True
@@ -1087,6 +1167,45 @@ class MediaPreviewServer:
             f"decomb-v2:{tag}:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
         ).hexdigest()
         return self._transcode_preview_cached(fingerprint, source, vf_override=vf, media_id=str(item["id"]))
+
+    def repair_video(self, item, source: Path, options: dict | None) -> Path | None:
+        """On-demand single-pass preview stream for combined decomb/HDR/crop/audio repair."""
+        stat = source.stat()
+        health = self.combing_cache.get(str(item["id"]), source)
+        raw = dict(options) if isinstance(options, dict) else {}
+        if (
+            (raw.get("decomb") and not raw.get("decomb_period_px"))
+            or (raw.get("crop_bars") and not raw.get("crop_rect"))
+            or (raw.get("hdr_to_sdr") and not raw.get("hdr_transfer"))
+            or (raw.get("audio_mono_fix") and not raw.get("audio_channel"))
+        ) and (health is None or int(health.get("health_v") or 1) < HEALTH_REPORT_VERSION):
+            health = self.detect_combing(item, source)
+        norm = normalize_repair_options(raw, health=health)
+        if not has_any_repair(norm):
+            return source
+        # Geometry (rotate/flip/aspect) is previewed zero-latency in CSS; keep backend stream pixel/audio only.
+        stream_opts = {**norm, "rotate": 0, "flip_h": False, "aspect": ""}
+        if not has_any_repair(stream_opts):
+            return source
+        info = self._inspect_cached(item, source)
+        plan = build_repair_plan(
+            stream_opts,
+            source_suffix=source.suffix,
+            max_long_edge=1440,
+        )
+        # If video needs compat decoding anyway (HEVC/10-bit/MKV), never copy incompatible video codec!
+        allow_vcopy = bool(plan["video_copy"] and not info.get("needs_compat"))
+        fingerprint = hashlib.sha256(
+            f"repair-v1:{plan['cache_tag']}:{int(allow_vcopy)}:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
+        ).hexdigest()
+        return self._transcode_preview_cached(
+            fingerprint,
+            source,
+            vf_override=plan["vf"],
+            af_override=plan["af"],
+            video_copy=allow_vcopy,
+            media_id=str(item["id"]),
+        )
 
     def evict(self, media_id: str) -> None:
         key_id = str(media_id)
@@ -1306,6 +1425,225 @@ def deinterlace_video_file(
         return False
     except OSError as exc:
         log.warning("deinterlace_video_file os error (%s): %s", source.name, exc)
+        return False
+    finally:
+        try:
+            tmp_target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def repair_video_file(
+    source: Path,
+    target: Path,
+    *,
+    options: dict,
+    ffmpeg_path: str = "",
+    use_nvenc: bool = True,
+    timeout: int | None = None,
+    duration_sec: float = 0.0,
+    existing_rotation: int = 0,
+    cancel_check=None,
+) -> bool:
+    """Single-pass video/audio repair copy export (never mutates ``source``).
+
+    Supports lossless container metadata copy (rotate/aspect), lossless video copy
+    for audio-only fixes (one-sided mono/loudnorm), and single-pass NVENC/x264
+    transcode for pixel filters (decomb, HDR->SDR, black-bar crop, flip).
+    """
+    global _DEINT_NVENC_AVAILABLE
+    source = Path(source).expanduser()
+    target = Path(target).expanduser()
+    if not source.is_file():
+        return False
+    if callable(cancel_check) and cancel_check():
+        return False
+    try:
+        ffmpeg = get_ffmpeg(ffmpeg_path)
+    except Exception:
+        log.warning("repair_video_file: ffmpeg unavailable for %s", source.name)
+        return False
+
+    plan = build_repair_plan(
+        options,
+        source_suffix=source.suffix,
+        max_long_edge=0,
+        existing_rotation=existing_rotation,
+    )
+    if plan["mode"] == "noop":
+        return False
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_target = target.parent / f".repair-{target.stem[:40]}.{os.getpid()}.{threading.get_ident()}.tmp"
+    if timeout is None:
+        dur = max(0.0, float(duration_sec or 0.0))
+        limit = max(600, min(3600, int(dur * 2.5))) if dur > 0.0 else 600
+    else:
+        limit = max(30, int(timeout))
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    last_stderr = ""
+
+    def _run_cmd(cmd: list[str]) -> str:
+        nonlocal last_stderr
+        with tempfile.TemporaryFile() as stderr_file:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file,
+                    creationflags=creationflags,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_stderr = str(exc)
+                return "failed"
+            deadline = time.monotonic() + limit
+            try:
+                while proc.poll() is None:
+                    if callable(cancel_check) and cancel_check():
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                        return "cancelled"
+                    if time.monotonic() >= deadline:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                        return "timeout"
+                    time.sleep(0.15)
+                if proc.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
+                    return "ok"
+                stderr_file.seek(0)
+                last_stderr = stderr_file.read(2048).decode("utf-8", errors="replace").strip()
+                return "failed"
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_stderr = str(exc)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                return "failed"
+
+    ok = False
+    try:
+        # Mode 1: Lossless container metadata copy (rotate / aspect only on MP4/MOV).
+        if plan["mode"] == "metadata_copy":
+            cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+            if plan["display_rotation"] is not None:
+                cmd += ["-display_rotation", str(plan["display_rotation"])]
+            cmd += ["-i", str(source), "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"]
+            if plan["aspect"]:
+                cmd += ["-aspect", plan["aspect"]]
+            cmd += ["-movflags", "+faststart", "-f", "mp4", str(tmp_target)]
+            status = _run_cmd(cmd)
+            if status == "ok":
+                os.replace(tmp_target, target)
+                return True
+            if status in ("cancelled", "timeout"):
+                return False
+            # Fall back to clean pixel transcode if stream copy rejected by container.
+            plan = build_repair_plan(options, source_suffix=".mkv", max_long_edge=0, existing_rotation=existing_rotation)
+
+        # Mode 2: Lossless video copy for audio-only repair (mono->stereo / loudnorm).
+        if plan["mode"] == "audio_only":
+            cmd = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(source),
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-c:v", "copy",
+                "-af", plan["af"],
+                "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+                "-movflags", "+faststart", "-f", "mp4",
+                str(tmp_target),
+            ]
+            status = _run_cmd(cmd)
+            if status == "ok":
+                os.replace(tmp_target, target)
+                return True
+            if status in ("cancelled", "timeout"):
+                return False
+            # Fall back to transcode if video codec cannot be stream-copied into MP4.
+            plan = build_repair_plan(options, source_suffix=".mkv", max_long_edge=0, existing_rotation=existing_rotation)
+
+        # Mode 3: Single-pass video (+ optional audio) filter transcode.
+        try_nvenc = use_nvenc
+        if try_nvenc:
+            with _DEINT_NVENC_LOCK:
+                if _DEINT_NVENC_AVAILABLE is False:
+                    try_nvenc = False
+        has_af = bool(plan["af"])
+        if has_af:
+            attempts = [(True, False), (False, False)] if try_nvenc else [(False, False)]
+        else:
+            attempts = (
+                [(True, True), (True, False), (False, True), (False, False)]
+                if try_nvenc
+                else [(False, True), (False, False)]
+            )
+        nvenc_failed_all = try_nvenc
+        for nvenc_flag, copy_audio_flag in attempts:
+            try:
+                tmp_target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            encoder = (
+                ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19"]
+                if nvenc_flag
+                else ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+            )
+            if has_af:
+                audio_args = ["-af", plan["af"], "-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+            elif copy_audio_flag:
+                audio_args = ["-c:a", "copy"]
+            else:
+                audio_args = ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
+            cmd = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(source),
+                "-map", "0:v:0",
+                "-map", "0:a:0?",
+                *(["-vf", plan["vf"]] if plan["vf"] else []),
+                *encoder,
+                "-pix_fmt", "yuv420p",
+                *audio_args,
+                "-movflags", "+faststart",
+                "-f", "mp4",
+                str(tmp_target),
+            ]
+            status = _run_cmd(cmd)
+            if status == "ok":
+                if nvenc_flag:
+                    nvenc_failed_all = False
+                    with _DEINT_NVENC_LOCK:
+                        _DEINT_NVENC_AVAILABLE = True
+                ok = True
+                break
+            if status in ("cancelled", "timeout"):
+                nvenc_failed_all = False
+                if status == "timeout":
+                    log.warning("repair_video_file timed out (%ss): %s", limit, source.name)
+                break
+        if not ok and try_nvenc and nvenc_failed_all:
+            with _DEINT_NVENC_LOCK:
+                _DEINT_NVENC_AVAILABLE = False
+        if ok:
+            os.replace(tmp_target, target)
+            return True
+        if last_stderr:
+            log.warning("repair_video_file failed (%s, tag=%s): %s", source.name, plan["cache_tag"], last_stderr[:400])
+        return False
+    except OSError as exc:
+        log.warning("repair_video_file os error (%s): %s", source.name, exc)
         return False
     finally:
         try:
