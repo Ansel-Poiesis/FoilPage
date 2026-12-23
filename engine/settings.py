@@ -299,6 +299,7 @@ class SettingsStore:
             "agent_usage_used": 0,
             "transcribe_after_download": False,
             "download_covers": True,
+            "video_combing_policy": "auto_repair",
             "download_pending_timeout_minutes": 120,
             "delete_video_after_transcribe": False,
             "delete_process_files_after_transcribe": False,
@@ -700,6 +701,8 @@ class SettingsStore:
             raise SettingsValidationError("视频目录须为本机绝对路径，最多20项")
         if type(settings.get("video_scan_recursive")) is not bool:
             raise SettingsValidationError("video_scan_recursive 必须是 bool")
+        if settings.get("video_combing_policy", "auto_repair") not in {"auto_repair", "detect_only", "manual"}:
+            raise SettingsValidationError("video_combing_policy 必须是 auto_repair、detect_only 或 manual")
         for field, lower, upper in (("failed_task_retention_days", 0, 3650),
                                     ("failed_task_cleanup_interval_hours", 1, 720),
                                     ("superseded_failure_retention_hours", 0, 8760),

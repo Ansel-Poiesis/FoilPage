@@ -596,11 +596,12 @@ class LocalApiServer:
         agent_operations=None,
         app_version: str = "",
         watchdog_allowed: Callable[[], bool] | None = None,
+        on_video_imported: Callable[[str], None] | None = None,
     ) -> None:
         if host != "127.0.0.1":
             raise ValueError("本地 API 只能监听 127.0.0.1")
         self.controller = controller
-        self.coordinator = coordinator or DownloadCoordinator(controller)
+        self.coordinator = coordinator or DownloadCoordinator(controller, on_video_imported=on_video_imported)
         self.host = host
         self.port = int(port if port is not None else controller.settings["local_api_port"])
         self.setup_callback = setup_callback or self._default_setup

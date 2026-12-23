@@ -160,7 +160,8 @@ module.exports = function installMock(options = {}) {
         },
         get_agent_setup_guide:()=>({ok:true,markdown:'# 当前 FoilPage 实例\n\n版本与当前目录，基础配置与修复指南。',file_name:'ShengJian-Agent-Setup.md'}),
         open_video_location:()=>options.openVideoFail ? {ok:false,error:'视频目录暂时无法打开'} : {ok:true},
-        deinterlace_video:async id=>({ok:true,started:true,media_id:id,output_name:'fixture-去拉丝.mp4',message:'已开始去拉丝修复，完成后将自动加入视频库并通知你'}),
+        deinterlace_video:async(id,mode)=>({ok:true,started:true,media_id:id,mode:mode||'auto',output_name:'fixture-去横纹.mp4',message:'已开始去横纹修复，完成后将自动加入视频库并通知你'}),
+        detect_video_combing:async(id,force)=>options.combingReport || {ok:true,media_id:id,detected:false,kind:'none',period_px:0,confidence:0,recommended_mode:'none',detail:'clean'},
         delete_video:async id=>{
           if(options.deleteVideoDelay) await new Promise(resolve=>setTimeout(resolve,options.deleteVideoDelay));
           if(options.deleteVideoFail) return {ok:false,error:'视频删除失败，请重试'};
@@ -196,6 +197,7 @@ module.exports = function installMock(options = {}) {
             ok:true,
             title:videoItems.find(item=>item.id===id)?.title || '视频',
             preview_url:options.previewUrl || 'http://127.0.0.1:18765/v1/media/fixture/video.mp4',
+            decomb_url:options.decombUrl === false ? '' : (options.decombUrl || 'http://127.0.0.1:18765/v1/media/fixture/video.mp4?decomb=1'),
             mime_type:'video/mp4',
             ...meta,
           };

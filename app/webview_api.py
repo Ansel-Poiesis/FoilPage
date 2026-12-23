@@ -19,7 +19,7 @@ WEBVIEW_API_METHODS = frozenset({
     "buyer_verification_stop", "cache_status", "cancel_account_login",
     "cancel_tasks", "check_subscription_service", "check_update", "cleanup_cache",
     "cleanup_orphans", "clean_empty_shell_jobs", "clean_failed_tasks", "clear_completed", "complete_account_login", "curb_resources_now", "data_reconcile",
-    "deinterlace_video", "delete_all_models", "delete_files", "delete_library_items", "delete_model", "delete_task_videos", "delete_tasks", "delete_texts",
+    "deinterlace_video", "detect_video_combing", "delete_all_models", "delete_files", "delete_library_items", "delete_model", "delete_task_videos", "delete_tasks", "delete_texts",
     "delete_video", "distill_text", "download_and_launch_update", "download_from_url", "download_model", "email_login_start",
     "email_login_verify", "export_backup", "export_diagnostics", "export_documents_zip", "export_subtitles",
     "get_account_devices", "get_agent_setup_guide", "get_agent_control_config", "get_auto_cleanup_preview", "get_batch_agent_status",

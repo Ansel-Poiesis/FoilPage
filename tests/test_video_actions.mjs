@@ -366,14 +366,68 @@ test('player proactively uses compat_url when needs_compat is true and falls bac
   }finally{await p3.close();}
 });
 
-test('video context menu exposes on-demand deinterlace copy repair action',async()=>{
+test('video context menu exposes on-demand de-comb copy repair action',async()=>{
   const page=await open();try{
     await card(page).locator('.video-menu-trigger').click();
-    const item=page.getByRole('menuitem',{name:'去拉丝修复（导出副本）',exact:true});
+    const item=page.getByRole('menuitem',{name:'去横纹修复（导出副本）',exact:true});
     assert.equal(await item.isVisible(),true);
     await item.click();
     await page.waitForFunction(()=>__fixtureCalls.includes('deinterlace_video'));
-    assert.match(await page.locator('#toast').textContent(),/去拉丝修复/);
+    assert.match(await page.locator('#toast').textContent(),/去横纹修复/);
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
+});
+
+test('player exposes permanent de-comb toggle, auto-enables when combing detected, and exports copy',async()=>{
+  const sampleMp4=Buffer.from('AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMYbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAkN0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAB4AAAAQ4AAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAAAAABAAAAAAG7bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAQABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABZm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAASZzdGJsAAAAwnN0c2QAAAAAAAAAAQAAALJhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDAgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAAOGF2Y0MBZAAo/+EAG2dkACis2UB4AiflwEQAAAMABAAAAwAIPGDGWAEABmjr4GUsi/34+AAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAi0AAAItAAAAAYc3R0cwAAAAAAAAABAAAAAQAAQAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAEWgAAAAEAAAAUc3RjbwAAAAAAAAABAAADSAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuNy4xMDAAAAAIZnJlZQAABGJtZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzE5MiBjMjRlMDZjIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNCAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTI3IGxvb2thaGVhZF90aHJlYWRzPTQgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0xIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAABpGWIhAAV//6kfwKMAplS6ZT9ZqquFPNpDi/QAAADAAADAAADAAADADviT0GKUXtuNAAAAwAAAwABgQAAAwC9AAADAG8AAAMAWIAAAFQAAAMAVwAAAwB/AAADAJkAAAMBDQAAAwICAAADAxQAAAdgAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAACAgQ==','base64');
+
+  // 1) Normal video: toggle starts off, clicking switches live to decomb=1 stream & reveals export copy button.
+  const p1=await open({
+    previewMeta:{combing:{detected:false,kind:'none',period_px:0}},
+  });
+  try{
+    const hits=[];
+    await p1.route('http://127.0.0.1:18765/v1/media/**',route=>{
+      hits.push(route.request().url());
+      return route.fulfill({status:200,contentType:'video/mp4',body:sampleMp4});
+    });
+    await card(p1).locator('.video-cover').click();
+    const toggle=p1.locator('#videoDecombToggle');
+    const exp=p1.locator('#videoDecombExport');
+    await toggle.waitFor({state:'visible'});
+    assert.equal(await toggle.getAttribute('aria-pressed'),'false');
+    assert.equal(await exp.isHidden(),true);
+    const respDecomb=p1.waitForResponse(res=>res.url().includes('decomb=1'));
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-pressed'),'true');
+    assert.equal(await exp.isVisible(),true);
+    await respDecomb;
+    assert.ok(hits.some(u=>u.includes('decomb=1')),'switches to live decomb stream when toggled');
+    await exp.click();
+    await p1.waitForFunction(()=>__fixtureCalls.includes('deinterlace_video'));
+    assert.deepEqual(p1.errors,[]);
+  }finally{await p1.close();}
+
+  // 2) Pre-detected rescaled combing: badge visible on card, player opens directly on rescaled decomb stream.
+  const p2=await open({
+    videoItems:[{
+      id:'download:combed',title:'老剧横纹样片',source:'youtube',
+      source_path:'C:\\fixture\\downloads\\old.mp4',downloaded_at:'2026-12-23',
+      available:true,deletable:true,combing_detected:true,combing_kind:'rescaled_combing',combing_period_px:7.5,
+    }],
+    previewMeta:{combing:{detected:true,kind:'rescaled_combing',period_px:7.5}},
+  });
+  try{
+    const hits=[];
+    await p2.route('http://127.0.0.1:18765/v1/media/**',route=>{
+      hits.push(route.request().url());
+      return route.fulfill({status:200,contentType:'video/mp4',body:sampleMp4});
+    });
+    assert.equal(await p2.locator('.video-combing-badge').textContent(),'检测到横纹');
+    await p2.locator('.video-cover').first().click();
+    await p2.waitForFunction(()=>document.querySelector('#videoDecombToggle')?.getAttribute('aria-pressed')==='true');
+    assert.ok(hits.some(u=>u.includes('decomb=1') && u.includes('mode=rescaled') && u.includes('period=7.50')));
+    assert.equal(await p2.locator('#videoDecombExport').isVisible(),true);
+    assert.deepEqual(p2.errors,[]);
+  }finally{await p2.close();}
 });

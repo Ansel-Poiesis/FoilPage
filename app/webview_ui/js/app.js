@@ -789,6 +789,7 @@ window.__onState = (payload) => {
   }
   if (payload.launch_context) AppState.launchContext = payload.launch_context;
   if (payload.tasks) AppState.tasks = payload.tasks;
+  if (typeof payload.video_revision === "number") AppState.videoRevision = payload.video_revision;
   if (payload.window_chrome) renderWindowChrome(payload.window_chrome);
   if (payload.summary) AppState.summary = payload.summary;
   if (payload.worker) AppState.worker = payload.worker;

@@ -3,7 +3,7 @@
 /* Downloaded media stays local; preview URLs are issued by the desktop bridge. */
 'use strict';
 window.Videos = (() => {
-  let request = 0, playRequest = 0, lastTaskKey = "", lastItemsKey = "";
+  let request = 0, playRequest = 0, lastTaskKey = "", lastItemsKey = "", lastVideoRevision = -1;
   let contextMenu = null, menuAnchor = null, menuEvents = null, pageObserver = null, activePlayer = null;
   let scanTimer = null, scanGeneration = 0, scanVisibilityHandler = null;
   const deleting = new Set();
@@ -202,18 +202,18 @@ window.Videos = (() => {
       if (!result?.ok) toast(result?.error || "暂时无法用系统播放器打开", "error");
     } catch (_) { toast("暂时无法用系统播放器打开，请重试", "error"); }
   }
-  async function deinterlaceVideo(item) {
+  async function deinterlaceVideo(item, mode = "") {
     if (!item?.id || deinterlacing.has(item.id)) return;
     deinterlacing.add(item.id);
     try {
-      const result = await AppApi.deinterlaceVideo(item.id);
+      const result = await AppApi.deinterlaceVideo(item.id, mode);
       if (result?.ok) {
-        toast(result.message || "已开始去拉丝修复，完成后将自动加入视频库并通知你");
+        toast(result.message || "已开始去横纹修复，完成后将自动加入视频库并通知你");
       } else {
-        toast(result?.error || "暂时无法启动去拉丝修复，请重试", "error");
+        toast(result?.error || "暂时无法启动去横纹修复，请重试", "error");
       }
     } catch (_) {
-      toast("暂时无法启动去拉丝修复，请重试", "error");
+      toast("暂时无法启动去横纹修复，请重试", "error");
     } finally {
       deinterlacing.delete(item.id);
     }
@@ -710,8 +710,9 @@ window.Videos = (() => {
         });
       }
       primaryGroup.push({
-        label: "去拉丝修复（导出副本）",
+        label: item.deinterlacing ? "正在去横纹…" : "去横纹修复（导出副本）",
         icon: '<path d="M4 7h16M4 12h16M4 17h16"/><path d="m16 4 3 3-3 3"/>',
+        disabled: Boolean(item.deinterlacing || deinterlacing.has(item.id)),
         run: () => deinterlaceVideo(item),
       });
       primaryGroup.push(jobIds.length ? {
@@ -866,6 +867,7 @@ window.Videos = (() => {
       const url = result?.ok && mediaUrl(result.preview_url);
       if (!url || url.startsWith("data:")) { setStatus(result?.error || "视频暂时无法打开",true); return; }
       const compatUrl = result?.compat_url ? mediaUrl(result.compat_url) : "";
+      const decombBaseUrl = result?.decomb_url ? mediaUrl(result.decomb_url) : "";
       const needsCompat = result?.needs_compat === true && Boolean(compatUrl);
       const mask = openModal(
         result.title || item.title || "视频",
@@ -874,13 +876,85 @@ window.Videos = (() => {
       mask.classList.add("is-video-player");
       const dialog = mask.querySelector(".modal");
       dialog.classList.add("is-video-player");
+      const modalHead = dialog.querySelector(".modal-head");
+      const closeBtn = modalHead?.querySelector(".modal-x");
       const stage = mask.querySelector(".video-stage");
       const video = mask.querySelector("video"), status = mask.querySelector(".video-player-state");
       const playerEvents = new AbortController();
       const { signal } = playerEvents;
       let watchdogTimer = null, idleTimer = null;
-      let usingCompat = needsCompat;
+      let combingInfo = result?.combing && typeof result.combing === "object"
+        ? result.combing
+        : (item.combing_detected
+          ? { detected: true, kind: item.combing_kind || "interlaced", period_px: Number(item.combing_period_px) || 0 }
+          : null);
+      let userToggledDecomb = false;
+      let usingDecomb = Boolean(decombBaseUrl && combingInfo?.detected === true);
+      let usingCompat = !usingDecomb && needsCompat;
       let compatAttempted = needsCompat;
+      let pendingSeekTime = null;
+      let pendingAutoPlay = false;
+
+      const buildDecombUrl = () => {
+        if (!decombBaseUrl) return "";
+        try {
+          const parsed = new URL(decombBaseUrl);
+          if (combingInfo?.detected && combingInfo.kind === "rescaled_combing" && Number(combingInfo.period_px) > 0) {
+            parsed.searchParams.set("mode", "rescaled");
+            parsed.searchParams.set("period", String(Number(combingInfo.period_px).toFixed(2)));
+          } else {
+            parsed.searchParams.set("mode", "auto");
+          }
+          return parsed.href;
+        } catch (_) {
+          return decombBaseUrl;
+        }
+      };
+
+      let decombBtn = null, exportBtn = null;
+      if (modalHead && decombBaseUrl) {
+        const headActions = document.createElement("div");
+        headActions.className = "video-player-actions";
+
+        decombBtn = document.createElement("button");
+        decombBtn.id = "videoDecombToggle";
+        decombBtn.type = "button";
+        decombBtn.className = "video-head-btn";
+        decombBtn.setAttribute("aria-pressed", String(usingDecomb));
+        decombBtn.setAttribute("aria-label", "切换去横纹播放");
+        decombBtn.innerHTML = '<span class="video-head-dot" aria-hidden="true"></span><span>去横纹</span>';
+
+        exportBtn = document.createElement("button");
+        exportBtn.id = "videoDecombExport";
+        exportBtn.type = "button";
+        exportBtn.className = "video-head-btn";
+        exportBtn.textContent = "导出副本";
+        exportBtn.title = "导出无横纹 MP4 副本（保留原视频）";
+        exportBtn.hidden = !(usingDecomb || combingInfo?.detected === true);
+        exportBtn.onclick = () => deinterlaceVideo(item);
+
+        headActions.append(decombBtn, exportBtn);
+        if (closeBtn) modalHead.insertBefore(headActions, closeBtn);
+        else modalHead.append(headActions);
+      }
+
+      const syncDecombControls = () => {
+        if (decombBtn) {
+          decombBtn.classList.toggle("is-active", usingDecomb);
+          decombBtn.setAttribute("aria-pressed", String(usingDecomb));
+          decombBtn.title = usingDecomb
+            ? (combingInfo?.kind === "rescaled_combing"
+              ? "已开启强力去横纹预览（点击切回原画面）"
+              : "已开启去横纹预览（点击切回原画面）")
+            : "开启去横纹实时预览（不改动原视频）";
+        }
+        if (exportBtn) {
+          exportBtn.hidden = !(usingDecomb || combingInfo?.detected === true);
+          exportBtn.disabled = Boolean(item.deinterlacing || deinterlacing.has(item.id));
+        }
+      };
+      syncDecombControls();
+
       const cleanup = () => {
         clearTimeout(watchdogTimer); watchdogTimer = null;
         clearTimeout(idleTimer); idleTimer = null;
@@ -890,7 +964,7 @@ window.Videos = (() => {
       mask._onClose = cleanup;
       activePlayer = { id: item.id, node: video };
 
-      const setPlayerState = (message, { alert = false, showExternal = false } = {}) => {
+      const setPlayerState = (message, { alert = false, showExternal = false, action = null } = {}) => {
         if (!status.isConnected) return;
         status.replaceChildren();
         status.classList.toggle("is-alert", Boolean(alert));
@@ -904,6 +978,14 @@ window.Videos = (() => {
         copy.className = "video-player-state-text";
         copy.textContent = message;
         status.append(copy);
+        if (action?.label && typeof action.run === "function") {
+          const actBtn = document.createElement("button");
+          actBtn.type = "button";
+          actBtn.className = "btn small video-external-btn";
+          actBtn.textContent = action.label;
+          actBtn.onclick = action.run;
+          status.append(actBtn);
+        }
         if (showExternal && item.source_path) {
           const extBtn = document.createElement("button");
           extBtn.type = "button";
@@ -961,7 +1043,51 @@ window.Videos = (() => {
         dialog.classList.toggle("is-ui-idle", playing);
       };
 
+      const applyDecomb = (enable) => {
+        if (!decombBaseUrl || !video.isConnected || serial !== playRequest) return;
+        const next = Boolean(enable);
+        if (next === usingDecomb) return;
+        userToggledDecomb = true;
+        pendingSeekTime = Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : null;
+        pendingAutoPlay = !video.paused && !video.ended;
+        usingDecomb = next;
+        clearTimeout(watchdogTimer);
+        syncDecombControls();
+        video.pause();
+        video.removeAttribute("poster");
+        if (usingDecomb) {
+          usingCompat = false;
+          setPlayerState("正在生成去横纹预览，请稍候…");
+          video.src = buildDecombUrl();
+        } else {
+          usingCompat = needsCompat;
+          setPlayerState(needsCompat ? "正在切回兼容原画面…" : "");
+          video.src = needsCompat ? compatUrl : url;
+        }
+        video.load();
+        if (pendingAutoPlay) {
+          video.play().catch(() => {
+            if (video.isConnected && !video.error) setPlayerState("点击播放开始观看");
+          });
+        }
+      };
+
+      if (decombBtn) {
+        decombBtn.onclick = () => applyDecomb(!usingDecomb);
+      }
+
       const switchToCompat = () => {
+        if (usingDecomb) {
+          usingDecomb = false;
+          usingCompat = needsCompat;
+          syncDecombControls();
+          setPlayerState("去横纹预览暂时不可用，已切回原画面");
+          video.pause();
+          video.src = needsCompat ? compatUrl : url;
+          video.load();
+          video.play().catch(() => {});
+          return true;
+        }
         if (compatAttempted || !compatUrl || !video.isConnected || serial !== playRequest) return false;
         compatAttempted = true;
         usingCompat = true;
@@ -1008,6 +1134,13 @@ window.Videos = (() => {
       }
 
       video.addEventListener("loadedmetadata", () => {
+        if (pendingSeekTime !== null && Number.isFinite(video.duration) && video.duration > 0) {
+          const targetTime = Math.min(pendingSeekTime, Math.max(0, video.duration - 0.1));
+          pendingSeekTime = null;
+          try { video.currentTime = targetTime; } catch (_) {}
+        } else {
+          pendingSeekTime = null;
+        }
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           fitPlayer();
         } else {
@@ -1017,7 +1150,11 @@ window.Videos = (() => {
       video.addEventListener("loadeddata", () => {
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           fitPlayer();
-          if (usingCompat) setPlayerState("");
+          if (usingCompat || usingDecomb) setPlayerState("");
+          if (pendingAutoPlay) {
+            pendingAutoPlay = false;
+            video.play().catch(() => {});
+          }
         } else {
           checkBlackOrFrozen();
         }
@@ -1059,15 +1196,35 @@ window.Videos = (() => {
       const poster = mediaUrl(result.thumbnail_url || item.thumbnail_url);
       if (poster) video.poster = poster;
       video.setAttribute("aria-label", result.title || item.title || "视频播放");
-      if (needsCompat) {
+      if (usingDecomb) {
+        setPlayerState("检测到横纹，正在准备去横纹预览…");
+        video.src = buildDecombUrl();
+      } else if (needsCompat) {
         setPlayerState("正在准备兼容画面，请稍候…");
         video.src = compatUrl;
       } else {
         video.src = url;
       }
       video.play().catch(() => {
-        if (video.isConnected && !video.error && !needsCompat) setPlayerState("点击播放开始观看");
+        if (video.isConnected && !video.error && !needsCompat && !usingDecomb) setPlayerState("点击播放开始观看");
       });
+      if (
+        combingInfo === null
+        && decombBaseUrl
+        && typeof AppApi.detectVideoCombing === "function"
+        && AppState.settings?.video_combing_policy !== "manual"
+      ) {
+        AppApi.detectVideoCombing(item.id).then((probe) => {
+          if (!probe?.ok || !video.isConnected || serial !== playRequest) return;
+          combingInfo = probe;
+          syncDecombControls();
+          if (probe.detected === true && !usingDecomb && !userToggledDecomb) {
+            setPlayerState("检测到视频横纹", {
+              action: { label: "开启去横纹", run: () => applyDecomb(true) },
+            });
+          }
+        }).catch(() => {});
+      }
       setStatus("");
     } catch (_) { if (serial === playRequest) setStatus("视频暂时无法打开，请重试",true); }
     finally { if (button.isConnected) button.disabled = item.available !== true || deleting.has(item.id); }
@@ -1128,6 +1285,17 @@ window.Videos = (() => {
       button.append(glyph, coverNote);
       const time = duration(item.duration_seconds);
       if (time) { const badge = document.createElement("span"); badge.className = "video-duration"; badge.textContent = time; button.append(badge); }
+      if (item.deinterlacing === true) {
+        const combBadge = document.createElement("span");
+        combBadge.className = "video-combing-badge is-busy";
+        combBadge.textContent = "去横纹中…";
+        button.append(combBadge);
+      } else if (item.combing_detected === true) {
+        const combBadge = document.createElement("span");
+        combBadge.className = "video-combing-badge";
+        combBadge.textContent = "检测到横纹";
+        button.append(combBadge);
+      }
       button.onclick = () => play(item, button);
       const more = document.createElement("button"); more.type = "button"; more.className = "icon-btn video-menu-trigger"; more.setAttribute("aria-label", "视频操作 " + (item.title || "未命名视频")); more.setAttribute("aria-haspopup","menu"); more.setAttribute("aria-expanded","false");
       more.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
@@ -1341,7 +1509,12 @@ window.Videos = (() => {
   }
   function refreshLight() {
     const key = taskListKey();
-    if (key !== lastTaskKey) { lastTaskKey = key; refresh(); }
+    const rev = Number(AppState.videoRevision) || 0;
+    if (key !== lastTaskKey || rev !== lastVideoRevision) {
+      lastTaskKey = key;
+      lastVideoRevision = rev;
+      refresh();
+    }
   }
   return {render,leave,refreshLight,snapshot,openSpaceCleaner};
 })();

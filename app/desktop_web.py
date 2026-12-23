@@ -480,6 +480,7 @@ class WebDesktopApp:
                     agent_operations=self.bridge.agent_operations_facade(),
                     app_version=CLIENT_CONFIG_COMPATIBILITY_VERSION,
                     watchdog_allowed=self._local_api_allowed,
+                    on_video_imported=self.bridge.schedule_video_combing_check,
                 )
                 recover = False
             self.local_api.start(recover=recover)

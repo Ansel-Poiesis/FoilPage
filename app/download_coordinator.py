@@ -264,10 +264,12 @@ class DownloadCoordinator:
         controller: AppController,
         *,
         adapter: DownloadAdapter | None = None,
+        on_video_imported: Callable[[str], None] | None = None,
     ) -> None:
         self.controller = controller
         self.store = controller.downloads
         self.adapter = adapter or YtDlpAdapter()
+        self._on_video_imported = on_video_imported
         self.download_dir = Path(controller.settings["download_dir"]).expanduser().resolve()
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -694,7 +696,19 @@ class DownloadCoordinator:
                         self.store.transition(download_id, "queued", job_id=job_id)
                     else:
                         self.store.transition(download_id, "done")
-            return result
+            imported_is_video = imported.item.get("media_type") == "video"
+        if imported_is_video:
+            self._notify_video_imported(media_id)
+        return result
+
+    def _notify_video_imported(self, media_id: str) -> None:
+        cb = getattr(self, "_on_video_imported", None)
+        if not callable(cb) or not media_id:
+            return
+        try:
+            cb(str(media_id))
+        except Exception:
+            log.debug("on_video_imported callback failed for %s", media_id, exc_info=True)
 
     def _list_all_downloads(self, statuses=None) -> list[DownloadJob]:
         store = self.store
@@ -1810,6 +1824,7 @@ class DownloadCoordinator:
                 raise DownloadCancelled()
             # 封面取回/落位在媒体锁外完成（网络动作不占锁），失败不阻断。
             cover_path = self._fetch_task_cover(dict(item["options"]), media_path)
+            imported_video_id = ""
             with self.controller.media_action_lock:
                 if cancelled():
                     raise DownloadCancelled()
@@ -1817,6 +1832,8 @@ class DownloadCoordinator:
                 options = self.store.get(download_id)["options"]
                 imported = self.controller.import_files([str(media_path)])[0]
                 media_id = imported.item["id"]
+                if imported.item.get("media_type") == "video":
+                    imported_video_id = media_id
                 self.store.transition(
                     download_id, "imported", progress=1.0,
                     bytes_done=media_path.stat().st_size,
@@ -1827,12 +1844,14 @@ class DownloadCoordinator:
                 )
                 if not options["transcribe_after_download"]:
                     self.store.transition(download_id, "done")
-                    return
-                queued = self.controller.enqueue_media([media_id])
-                linked_id = queued.created[0] if queued.created else self._active_job_for_media(media_id)
-                if not linked_id:
-                    raise DownloadAdapterError("queue_conflict", "媒体已存在但无法关联转写任务")
-                self.store.transition(download_id, "queued", job_id=linked_id)
+                else:
+                    queued = self.controller.enqueue_media([media_id])
+                    linked_id = queued.created[0] if queued.created else self._active_job_for_media(media_id)
+                    if not linked_id:
+                        raise DownloadAdapterError("queue_conflict", "媒体已存在但无法关联转写任务")
+                    self.store.transition(download_id, "queued", job_id=linked_id)
+            if imported_video_id:
+                self._notify_video_imported(imported_video_id)
         except DownloadCancelled:
             current = self.store.get(download_id)
             if current and current["status"] != "cancelled":

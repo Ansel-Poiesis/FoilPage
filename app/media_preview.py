@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import logging
 import mimetypes
 import os
 import re
 import secrets
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,8 +20,17 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from engine.audio import get_ffmpeg
+from engine.video_combing import (
+    build_decomb_vf,
+    decomb_cache_tag,
+    detect_video_combing,
+    empty_combing_report,
+    normalize_decomb_mode,
+)
 from engine.video_frames import extract_frame_data_urls
 from engine.media_store import MediaStoreError
+
+log = logging.getLogger(__name__)
 
 _COMPAT_REQUIRED_EXTS = frozenset({
     ".mkv", ".avi", ".flv", ".wmv", ".mov", ".ts", ".m2ts", ".mts", ".rmvb", ".vob", ".3gp",
@@ -43,7 +55,121 @@ _COMPAT_MAX_BYTES = 512 * 1024 * 1024
 _COVER_MAX_FILES = 300
 _COVER_PRUNE_EVERY_WRITES = 32
 _COVER_PRUNE_INTERVAL_SEC = 60.0
+_COMBING_INDEX_MAX_ENTRIES = 500
 _STDLIB_SUBPROCESS_RUN = subprocess.run
+
+
+class CombingIndexCache:
+    """Bounded persistent JSON cache of per-file combing detection results."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.RLock()
+        self._loaded = False
+        self._entries: dict[str, dict] = {}
+
+    @staticmethod
+    def _file_key(media_id: str, source: Path) -> str | None:
+        try:
+            st = source.stat()
+        except OSError:
+            return None
+        return f"{media_id}:{st.st_size}:{st.st_mtime_ns}"
+
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        try:
+            if not self.path.is_file():
+                return
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cleaned: dict[str, dict] = {}
+                for k, v in data.items():
+                    if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("detected"), bool):
+                        cleaned[k] = v
+                self._entries = cleaned
+        except (OSError, ValueError, TypeError):
+            self._entries = {}
+
+    def _flush_locked(self) -> None:
+        if len(self._entries) > _COMBING_INDEX_MAX_ENTRIES:
+            ordered = sorted(
+                self._entries.items(),
+                key=lambda kv: float(kv[1].get("checked_at") or 0.0),
+            )
+            self._entries = dict(ordered[-_COMBING_INDEX_MAX_ENTRIES:])
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.parent / f".combing-index.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                tmp.write_text(json.dumps(self._entries, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, self.path)
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def get(self, media_id: str, source: Path) -> dict | None:
+        key = self._file_key(media_id, source)
+        if not key:
+            return None
+        with self._lock:
+            self._ensure_loaded()
+            entry = self._entries.get(key)
+            return dict(entry) if entry is not None else None
+
+    def get_by_id_prefix(self, media_id: str) -> dict | None:
+        """Fast memory-only lookup for listing without re-statting unchanged entries."""
+        prefix = f"{media_id}:"
+        with self._lock:
+            self._ensure_loaded()
+            best: dict | None = None
+            best_ts = -1.0
+            for k, v in self._entries.items():
+                if k.startswith(prefix):
+                    ts = float(v.get("checked_at") or 0.0)
+                    if ts >= best_ts:
+                        best_ts = ts
+                        best = v
+            return dict(best) if best is not None else None
+
+    def put(self, media_id: str, source: Path, report: dict) -> dict | None:
+        key = self._file_key(media_id, source)
+        if not key:
+            return None
+        record = {
+            "detected": bool(report.get("detected")),
+            "kind": str(report.get("kind") or "none"),
+            "period_px": round(float(report.get("period_px") or 0.0), 2),
+            "confidence": round(float(report.get("confidence") or 0.0), 2),
+            "recommended_mode": str(report.get("recommended_mode") or "none"),
+            "detail": str(report.get("detail") or "")[:160],
+            "checked_at": round(time.time(), 3),
+        }
+        with self._lock:
+            self._ensure_loaded()
+            prefix = f"{media_id}:"
+            for old_key in [k for k in self._entries if k.startswith(prefix) and k != key]:
+                self._entries.pop(old_key, None)
+            self._entries[key] = record
+            self._flush_locked()
+            return dict(record)
+
+    def evict(self, media_id: str) -> None:
+        prefix = f"{media_id}:"
+        with self._lock:
+            self._ensure_loaded()
+            removed = [k for k in self._entries if k.startswith(prefix)]
+            if not removed:
+                return
+            for k in removed:
+                self._entries.pop(k, None)
+            self._flush_locked()
 
 
 def _iter_mp4_boxes(buf: bytes, start: int, end: int):
@@ -198,11 +324,13 @@ class MediaPreviewServer:
         self.media = media_store
         self.cache_dir = Path(cache_dir)
         self.compat_cache_dir = self.cache_dir.parent / "video-compat"
+        self.combing_cache = CombingIndexCache(self.cache_dir.parent / "combing-index.json")
         self.ffmpeg_path = ffmpeg_path
         self._token = secrets.token_urlsafe(32)
         self._lock = threading.RLock()
         self._covers: dict[str, threading.Lock] = {}
         self._compat_locks: dict[str, threading.Lock] = {}
+        self._combing_locks: dict[str, threading.Lock] = {}
         self._probe_cache: dict[str, dict] = {}
         self._decode_slots = threading.BoundedSemaphore(2)
         self._failed_covers: set[str] = set()
@@ -324,9 +452,18 @@ class MediaPreviewServer:
                             path = registered[int(index)] if index.isdigit() and int(index) < len(registered) else None
                         else:
                             item, source = owner._source(match[2])
+                            query = parse_qs(parsed.query)
                             if match[1] == "cover":
                                 path = owner.cover(item, source)
-                            elif parse_qs(parsed.query).get("compat", [""])[0] == "1":
+                            elif query.get("decomb", [""])[0] == "1":
+                                mode = normalize_decomb_mode(query.get("mode", ["auto"])[0])
+                                raw_period = query.get("period", ["0"])[0]
+                                try:
+                                    period_px = max(0.0, min(16.0, float(raw_period)))
+                                except (TypeError, ValueError):
+                                    period_px = 0.0
+                                path = owner.decomb_video(item, source, mode=mode, period_px=period_px)
+                            elif query.get("compat", [""])[0] == "1":
                                 path = owner.compat_video(item, source)
                             else:
                                 path = source
@@ -416,10 +553,12 @@ class MediaPreviewServer:
     def urls(self, media_id: str) -> dict:
         item, source = self._source(media_id)
         info = self._inspect_cached(item, source)
+        combing = self.combing_cache.get(str(item["id"]), source)
         payload = self._media_urls(media_id)
         payload.update({
             "needs_compat": bool(info.get("needs_compat")),
             "video_codec": str(info.get("codec") or ""),
+            "combing": combing,
         })
         if info.get("width") and info.get("height"):
             payload["width"] = int(info["width"])
@@ -436,8 +575,45 @@ class MediaPreviewServer:
         return {
             "preview_url": f"{base}/video/{media_id}?key={self._token}",
             "compat_url": f"{base}/video/{media_id}?key={self._token}&compat=1",
+            "decomb_url": f"{base}/video/{media_id}?key={self._token}&decomb=1",
             "thumbnail_url": f"{base}/cover/{media_id}?key={self._token}",
         }
+
+    def combing_status(self, media_id: str, source: Path | None = None) -> dict | None:
+        if source is not None:
+            return self.combing_cache.get(str(media_id), source)
+        return self.combing_cache.get_by_id_prefix(str(media_id))
+
+    def detect_combing(self, item: dict, source: Path, *, force: bool = False) -> dict:
+        media_id = str(item["id"])
+        if not force:
+            cached = self.combing_cache.get(media_id, source)
+            if cached is not None:
+                return cached
+        if self._stop_event.is_set():
+            return empty_combing_report("stopped")
+        with self._lock:
+            if media_id not in self._combing_locks and len(self._combing_locks) >= 256:
+                self._combing_locks.pop(next(iter(self._combing_locks)))
+            lock = self._combing_locks.setdefault(media_id, threading.Lock())
+        with lock:
+            if not force:
+                cached = self.combing_cache.get(media_id, source)
+                if cached is not None:
+                    return cached
+            with self._decode_slots:
+                if self._stop_event.is_set():
+                    return empty_combing_report("stopped")
+                report = detect_video_combing(
+                    source,
+                    ffmpeg_path=self.ffmpeg_path,
+                    duration_sec=float(item.get("duration_sec") or 0.0),
+                    cancel_check=self._stop_event.is_set,
+                )
+            if self._stop_event.is_set() or report.get("detail") in ("cancelled", "probe_aborted", "ffmpeg_missing"):
+                return report
+            stored = self.combing_cache.put(media_id, source, report)
+            return stored if stored is not None else report
 
     def _register_task_files(self, download_id: str, paths: list[Path]) -> str:
         if not re.fullmatch(r"[a-f0-9]{12,64}", download_id):
@@ -589,12 +765,20 @@ class MediaPreviewServer:
                 continue
             total_bytes -= size
 
-    def _run_compat_ffmpeg(self, ffmpeg: str, source: Path, target: Path, *, use_nvenc: bool) -> bool:
+    def _run_compat_ffmpeg(
+        self,
+        ffmpeg: str,
+        source: Path,
+        target: Path,
+        *,
+        use_nvenc: bool,
+        vf_override: str = "",
+    ) -> bool:
         if self._stop_event.is_set():
             return False
         # 预览转码上限 1440px 长边：兼顾桌面高分屏清晰度与 4K HEVC 首播转码速度（实测 4K 40s ~5s）。
         # yadif deint=1 仅对带隔行标记的帧做反交错，正常逐行片零损耗，避免缩放把隔行拉丝焊死。
-        vf = (
+        vf = vf_override or (
             "yadif=mode=0:parity=-1:deint=1,"
             "scale='min(1440,iw)':'min(1440,ih)':force_original_aspect_ratio=decrease,"
             "pad=ceil(iw/2)*2:ceil(ih/2)*2"
@@ -686,12 +870,13 @@ class MediaPreviewServer:
                 pass
             return False
 
-    def compat_video(self, item, source: Path) -> Path | None:
-        """On-demand H.264/yuv420p MP4 transcode cache for HEVC/non-WebView2 codecs."""
-        stat = source.stat()
-        fingerprint = hashlib.sha256(
-            f"compat-v3:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
-        ).hexdigest()
+    def _transcode_preview_cached(
+        self,
+        fingerprint: str,
+        source: Path,
+        *,
+        vf_override: str = "",
+    ) -> Path | None:
         target = self.compat_cache_dir / f"{fingerprint}.mp4"
         with self._lock:
             if fingerprint not in self._compat_locks and len(self._compat_locks) >= 256:
@@ -718,7 +903,10 @@ class MediaPreviewServer:
                     if self._stop_event.is_set():
                         return None
                     if self._nvenc_available is not False:
-                        ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, use_nvenc=True)
+                        run_kwargs = {"use_nvenc": True}
+                        if vf_override:
+                            run_kwargs["vf_override"] = vf_override
+                        ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, **run_kwargs)
                         if ok:
                             self._nvenc_available = True
                         else:
@@ -731,7 +919,10 @@ class MediaPreviewServer:
                             if self._nvenc_available is None:
                                 self._nvenc_available = False
                     if not ok and not self._stop_event.is_set():
-                        ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, use_nvenc=False)
+                        run_kwargs = {"use_nvenc": False}
+                        if vf_override:
+                            run_kwargs["vf_override"] = vf_override
+                        ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, **run_kwargs)
                 if ok and not self._stop_event.is_set():
                     os.replace(tmp_target, target)
                     self._prune_compat_cache(keep=target)
@@ -751,12 +942,45 @@ class MediaPreviewServer:
                 self._failed_compat.add(fingerprint)
             return None
 
+    def compat_video(self, item, source: Path) -> Path | None:
+        """On-demand H.264/yuv420p MP4 transcode cache for HEVC/non-WebView2 codecs."""
+        stat = source.stat()
+        fingerprint = hashlib.sha256(
+            f"compat-v3:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
+        ).hexdigest()
+        return self._transcode_preview_cached(fingerprint, source)
+
+    def decomb_video(
+        self,
+        item,
+        source: Path,
+        *,
+        mode: str = "auto",
+        period_px: float = 0.0,
+    ) -> Path | None:
+        """On-demand de-combed H.264 preview stream (supports native and rescaled combing)."""
+        stat = source.stat()
+        norm_mode = normalize_decomb_mode(mode)
+        resolved_period = max(0.0, float(period_px or 0.0))
+        if norm_mode == "auto" and resolved_period <= 0.0:
+            report = self.detect_combing(item, source)
+            if report.get("detected") and report.get("kind") == "rescaled_combing":
+                resolved_period = float(report.get("period_px") or 0.0)
+        tag = decomb_cache_tag(norm_mode, resolved_period)
+        vf = build_decomb_vf(mode=norm_mode, period_px=resolved_period, max_long_edge=1440)
+        fingerprint = hashlib.sha256(
+            f"decomb-v1:{tag}:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
+        ).hexdigest()
+        return self._transcode_preview_cached(fingerprint, source, vf_override=vf)
+
     def evict(self, media_id: str) -> None:
         key_id = str(media_id)
         prefix = f"{key_id}:"
+        self.combing_cache.evict(key_id)
         with self._lock:
             for key in [k for k in self._probe_cache if k.startswith(prefix)]:
                 self._probe_cache.pop(key, None)
+            self._combing_locks.pop(key_id, None)
             for fp in self._media_fingerprints.pop(key_id, ()):
                 self._covers.pop(fp, None)
                 self._failed_covers.discard(fp)
@@ -771,6 +995,7 @@ class MediaPreviewServer:
             self._covers.clear()
             self._media_fingerprints.clear()
             self._compat_locks.clear()
+            self._combing_locks.clear()
             self._probe_cache.clear()
             self._failed_covers.clear()
             self._failed_compat.clear()
@@ -791,8 +1016,10 @@ def deinterlace_video_file(
     use_nvenc: bool = True,
     timeout: int = 600,
     cancel_check=None,
+    mode: str = "auto",
+    period_px: float | None = None,
 ) -> bool:
-    """Create a deinterlaced MP4 copy using bwdif (fixes both flagged and baked combing).
+    """Create a de-combed MP4 copy (fixes native interlaced and rescaled baked combing).
 
     Never modifies ``source``; writes atomically to a sibling temp file and
     replaces ``target`` only on clean FFmpeg exit.
@@ -807,16 +1034,28 @@ def deinterlace_video_file(
     try:
         ffmpeg = get_ffmpeg(ffmpeg_path)
     except Exception:
+        log.warning("deinterlace_video_file: ffmpeg unavailable for %s", source.name)
         return False
+
+    norm_mode = normalize_decomb_mode(mode)
+    resolved_period = 0.0 if period_px is None else max(0.0, float(period_px))
+    if norm_mode == "auto" and period_px is None:
+        report = detect_video_combing(source, ffmpeg_path=ffmpeg, cancel_check=cancel_check)
+        if callable(cancel_check) and cancel_check():
+            return False
+        if report.get("detected") and report.get("kind") == "rescaled_combing":
+            resolved_period = float(report.get("period_px") or 0.0)
 
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_target = target.parent / f".deinterlace-{target.stem[:40]}.{os.getpid()}.{threading.get_ident()}.tmp"
-    vf = "bwdif=mode=0:parity=-1:deint=0,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+    vf = build_decomb_vf(mode=norm_mode, period_px=resolved_period)
     limit = max(30, int(timeout))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    last_stderr = ""
 
     def _attempt(nvenc: bool, copy_audio: bool) -> str:
         """Return 'ok', 'failed', 'timeout', or 'cancelled'."""
+        nonlocal last_stderr
         encoder = (
             ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19"]
             if nvenc
@@ -836,49 +1075,54 @@ def deinterlace_video_file(
             "-f", "mp4",
             str(tmp_target),
         ]
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return "failed"
-        deadline = time.monotonic() + limit
-        try:
-            while proc.poll() is None:
-                if callable(cancel_check) and cancel_check():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                    return "cancelled"
-                if time.monotonic() >= deadline:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                    return "timeout"
-                time.sleep(0.15)
-            if proc.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
-                return "ok"
-            return "failed"
-        except (OSError, subprocess.SubprocessError):
+        with tempfile.TemporaryFile() as stderr_file:
             try:
-                proc.kill()
-            except Exception:
-                pass
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file,
+                    creationflags=creationflags,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_stderr = str(exc)
+                return "failed"
+            deadline = time.monotonic() + limit
             try:
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
-            return "failed"
+                while proc.poll() is None:
+                    if callable(cancel_check) and cancel_check():
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                        return "cancelled"
+                    if time.monotonic() >= deadline:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                        return "timeout"
+                    time.sleep(0.15)
+                if proc.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
+                    return "ok"
+                stderr_file.seek(0)
+                last_stderr = stderr_file.read(2048).decode("utf-8", errors="replace").strip()
+                return "failed"
+            except (OSError, subprocess.SubprocessError) as exc:
+                last_stderr = str(exc)
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                return "failed"
 
     ok = False
     try:
@@ -908,6 +1152,8 @@ def deinterlace_video_file(
                 break
             if status in ("cancelled", "timeout"):
                 nvenc_failed_all = False
+                if status == "timeout":
+                    log.warning("deinterlace_video_file timed out (%ss): %s", limit, source.name)
                 break
         if not ok and try_nvenc and nvenc_failed_all:
             with _DEINT_NVENC_LOCK:
@@ -915,8 +1161,11 @@ def deinterlace_video_file(
         if ok:
             os.replace(tmp_target, target)
             return True
+        if last_stderr:
+            log.warning("deinterlace_video_file failed (%s, vf=%s): %s", source.name, vf, last_stderr[:400])
         return False
-    except OSError:
+    except OSError as exc:
+        log.warning("deinterlace_video_file os error (%s): %s", source.name, exc)
         return False
     finally:
         try:

@@ -217,7 +217,10 @@ window.AppApi = (() => {
     downloadFromUrl: (url, title, transcribe, quality = "") => (quality
       ? call("download_from_url", url, title || "", Boolean(transcribe), quality)
       : call("download_from_url", url, title || "", Boolean(transcribe))),
-    deinterlaceVideo: (mediaId) => call("deinterlace_video", mediaId),
+    deinterlaceVideo: (mediaId, mode = "") => (mode
+      ? call("deinterlace_video", mediaId, mode)
+      : call("deinterlace_video", mediaId)),
+    detectVideoCombing: (mediaId, force = false) => call("detect_video_combing", mediaId, Boolean(force)),
     checkUpdate: () => call("check_update"),
     downloadAndLaunchUpdate: (url, sha256) => call("download_and_launch_update", url, sha256 || ""),
     batchTranscribeVideos: (ids) => call("batch_transcribe_videos", ids),

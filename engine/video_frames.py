@@ -207,11 +207,12 @@ def extract_frame_data_urls(
     if max_height is not None:
         height = max(64, int(max_height))
         scale_filter = (
+            "yadif=mode=0:parity=-1:deint=1,"
             f"scale=w='min({width},iw)':h='min({height},ih)'"
             ":force_original_aspect_ratio=decrease:force_divisible_by=2"
         )
     else:
-        scale_filter = f"scale={width}:-2"
+        scale_filter = f"yadif=mode=0:parity=-1:deint=1,scale={width}:-2"
     frames: list[dict[str, object]] = []
     for raw_timestamp in timestamps[:MAX_FRAME_COUNT]:
         try:

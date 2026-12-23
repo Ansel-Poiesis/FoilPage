@@ -2242,6 +2242,12 @@ window.Settings = (() => {
     g.appendChild(row("默认下载画质", "按平台可用档位向下就近匹配；B 站未登录上限常为 480p/720p，抖音按页面可用流保存；浏览器扩展一键下载同步遵循此项", dlQuality));
     const dlCovers = toggleEl(s().download_covers !== false, () => save({ download_covers: s().download_covers === false }), "download_covers");
     g.appendChild(row("下载封面", "下载视频时同步保存平台封面，任务列表与详情显示缩略图；封面获取失败不影响下载", dlCovers));
+    const combingPolicy = selectEl(s().video_combing_policy || "auto_repair", [
+      { value: "auto_repair", label: "检出横纹时自动导出修复副本" },
+      { value: "detect_only", label: "仅自动检测并提示（播放器可一键去横纹）" },
+      { value: "manual", label: "仅手动触发（关闭自动检测）" },
+    ], (value) => save({ video_combing_policy: value }), "video_combing_policy");
+    g.appendChild(row("视频横纹检测与修复", "下载或导入视频后自动检测隔行拉丝与缩放横纹；正常视频直接跳过无损耗，修复始终导出副本保留原片", combingPolicy));
     const rate = inputEl(String(s().download_rate_limit_kib ?? 0), (v) => {
       const n = Number(v);
       if (!Number.isInteger(n) || n < 0) { toast("限速需为非负整数", "error"); return false; }
