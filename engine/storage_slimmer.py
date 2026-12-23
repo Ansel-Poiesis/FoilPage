@@ -844,6 +844,13 @@ def slim_storage(controller, options: Mapping[str, Any] | None = None, *, previe
                     # Only prune idle compat locks; never drop a lock held by an active transcode thread.
                     for key in [k for k, lk in preview_server._compat_locks.items() if not lk.locked()]:
                         preview_server._compat_locks.pop(key, None)
+                combing_cache = getattr(preview_server, "combing_cache", None)
+                if combing_cache is not None and callable(getattr(combing_cache, "prune_missing", None)):
+                    try:
+                        valid_ids = {str(m["id"]) for m in controller.media.list_media(media_type="video")}
+                        combing_cache.prune_missing(valid_ids)
+                    except Exception:
+                        pass
             breakdown["video_compat"] = freed
 
         if do_covers:

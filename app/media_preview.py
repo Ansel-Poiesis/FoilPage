@@ -171,6 +171,19 @@ class CombingIndexCache:
                 self._entries.pop(k, None)
             self._flush_locked()
 
+    def prune_missing(self, valid_media_ids: set[str] | frozenset[str]) -> int:
+        """Drop stale cache rows whose media_id is no longer in library.db."""
+        valid = {str(mid) for mid in valid_media_ids}
+        with self._lock:
+            self._ensure_loaded()
+            stale = [k for k in self._entries if k.split(":", 1)[0] not in valid]
+            if not stale:
+                return 0
+            for k in stale:
+                self._entries.pop(k, None)
+            self._flush_locked()
+            return len(stale)
+
 
 def _iter_mp4_boxes(buf: bytes, start: int, end: int):
     pos = start
@@ -320,12 +333,20 @@ def byte_range(value: str, size: int) -> tuple[int, int]:
 class MediaPreviewServer:
     """Do not expose the extension token, filesystem paths, or arbitrary files."""
 
-    def __init__(self, media_store, cache_dir: Path, *, ffmpeg_path: str = "") -> None:
+    def __init__(
+        self,
+        media_store,
+        cache_dir: Path,
+        *,
+        ffmpeg_path: str = "",
+        on_playback_activity=None,
+    ) -> None:
         self.media = media_store
         self.cache_dir = Path(cache_dir)
         self.compat_cache_dir = self.cache_dir.parent / "video-compat"
         self.combing_cache = CombingIndexCache(self.cache_dir.parent / "combing-index.json")
         self.ffmpeg_path = ffmpeg_path
+        self._on_playback_activity = on_playback_activity
         self._token = secrets.token_urlsafe(32)
         self._lock = threading.RLock()
         self._covers: dict[str, threading.Lock] = {}
@@ -336,7 +357,12 @@ class MediaPreviewServer:
         self._failed_covers: set[str] = set()
         self._failed_compat: set[str] = set()
         self._media_fingerprints: dict[str, set[str]] = {}
+        self._media_compat_fingerprints: dict[str, set[str]] = {}
         self._nvenc_available: bool | None = None
+        self._compat_thread_state = threading.local()
+        self._active_video_streams = 0
+        self._last_video_activity = 0.0
+        self._last_activity_notify = 0.0
         # TASK-8.17 工作台平台封面 / TASK-8.18 图集网格：仅登记桌面下载落位
         # 的图片文件（id → 文件列表），handler 只按登记表取路径，不解析任何
         # 用户输入的文件名。
@@ -345,6 +371,32 @@ class MediaPreviewServer:
         self._covers_written_since_prune = 0
         self._last_cover_prune_at = 0.0
         self._server = None
+
+    def _note_video_activity(self) -> None:
+        now = time.monotonic()
+        should_notify = False
+        cb = self._on_playback_activity
+        with self._lock:
+            self._last_video_activity = now
+            if callable(cb) and (now - self._last_activity_notify) >= 30.0:
+                self._last_activity_notify = now
+                should_notify = True
+        if should_notify and callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def is_playback_active(self, *, grace_seconds: float = 90.0) -> bool:
+        """True while streaming/transcoding video or within grace window of last range read."""
+        with self._lock:
+            if self._server is None:
+                return False
+            if self._active_video_streams > 0:
+                return True
+            if self._last_video_activity <= 0.0:
+                return False
+            return (time.monotonic() - self._last_video_activity) <= max(5.0, float(grace_seconds))
 
     @property
     def running(self) -> bool:
@@ -445,73 +497,84 @@ class MediaPreviewServer:
                     if not match:
                         self.send_error(404)
                         return
+                    is_video_req = match[1] == "video"
+                    if is_video_req:
+                        with owner._lock:
+                            owner._active_video_streams += 1
+                        owner._note_video_activity()
                     try:
-                        if match[1] == "taskcover":
-                            registered = owner._task_covers.get(match[2]) or []
-                            index = parse_qs(parsed.query).get("i", ["0"])[0]
-                            path = registered[int(index)] if index.isdigit() and int(index) < len(registered) else None
-                        else:
-                            item, source = owner._source(match[2])
-                            query = parse_qs(parsed.query)
-                            if match[1] == "cover":
-                                path = owner.cover(item, source)
-                            elif query.get("decomb", [""])[0] == "1":
-                                mode = normalize_decomb_mode(query.get("mode", ["auto"])[0])
-                                raw_period = query.get("period", ["0"])[0]
-                                try:
-                                    period_px = max(0.0, min(16.0, float(raw_period)))
-                                except (TypeError, ValueError):
-                                    period_px = 0.0
-                                path = owner.decomb_video(item, source, mode=mode, period_px=period_px)
-                            elif query.get("compat", [""])[0] == "1":
-                                path = owner.compat_video(item, source)
+                        try:
+                            if match[1] == "taskcover":
+                                registered = owner._task_covers.get(match[2]) or []
+                                index = parse_qs(parsed.query).get("i", ["0"])[0]
+                                path = registered[int(index)] if index.isdigit() and int(index) < len(registered) else None
                             else:
-                                path = source
-                        if path is None:
-                            raise FileNotFoundError
-                        # Open before headers. A missing/relocated source must
-                        # not leave a seemingly successful empty video response.
-                        stream = path.open("rb")
-                    except (OSError, ValueError, LookupError):
-                        self.send_error(404)
-                        return
-                    with stream:
-                        size = path.stat().st_size
-                        start, end = 0, size - 1
-                        ranged = bool(self.headers.get("Range"))
-                        try:
+                                item, source = owner._source(match[2])
+                                query = parse_qs(parsed.query)
+                                if match[1] == "cover":
+                                    path = owner.cover(item, source)
+                                elif query.get("decomb", [""])[0] == "1":
+                                    mode = normalize_decomb_mode(query.get("mode", ["auto"])[0])
+                                    raw_period = query.get("period", ["0"])[0]
+                                    try:
+                                        period_px = max(0.0, min(16.0, float(raw_period)))
+                                    except (TypeError, ValueError):
+                                        period_px = 0.0
+                                    path = owner.decomb_video(item, source, mode=mode, period_px=period_px)
+                                elif query.get("compat", [""])[0] == "1":
+                                    path = owner.compat_video(item, source)
+                                else:
+                                    path = source
+                            if path is None:
+                                raise FileNotFoundError
+                            # Open before headers. A missing/relocated source must
+                            # not leave a seemingly successful empty video response.
+                            stream = path.open("rb")
+                        except (OSError, ValueError, LookupError):
+                            self.send_error(404)
+                            return
+                        with stream:
+                            size = path.stat().st_size
+                            start, end = 0, size - 1
+                            ranged = bool(self.headers.get("Range"))
+                            try:
+                                if ranged:
+                                    start, end = byte_range(self.headers["Range"], size)
+                            except ValueError:
+                                self.send_response(416)
+                                self.send_header("Content-Range", f"bytes */{size}")
+                                self.send_header("Content-Length", "0")
+                                self.end_headers()
+                                return
+                            self.send_response(206 if ranged else 200)
+                            content_type = _MIME_OVERRIDES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+                            self.send_header("Content-Type", content_type)
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.send_header("Content-Length", str(max(0, end - start + 1)))
+                            self.send_header("Cache-Control", "private, no-store")
+                            self.send_header("X-Content-Type-Options", "nosniff")
+                            self.send_header("Referrer-Policy", "no-referrer")
                             if ranged:
-                                start, end = byte_range(self.headers["Range"], size)
-                        except ValueError:
-                            self.send_response(416)
-                            self.send_header("Content-Range", f"bytes */{size}")
-                            self.send_header("Content-Length", "0")
+                                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                             self.end_headers()
-                            return
-                        self.send_response(206 if ranged else 200)
-                        content_type = _MIME_OVERRIDES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-                        self.send_header("Content-Type", content_type)
-                        self.send_header("Accept-Ranges", "bytes")
-                        self.send_header("Content-Length", str(max(0, end - start + 1)))
-                        self.send_header("Cache-Control", "private, no-store")
-                        self.send_header("X-Content-Type-Options", "nosniff")
-                        self.send_header("Referrer-Policy", "no-referrer")
-                        if ranged:
-                            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                        self.end_headers()
-                        if head:
-                            return
-                        stream.seek(start)
-                        remaining = end - start + 1
-                        try:
-                            while remaining > 0:
-                                chunk = stream.read(min(256 * 1024, remaining))
-                                if not chunk:
-                                    break
-                                self.wfile.write(chunk)
-                                remaining -= len(chunk)
-                        except (BrokenPipeError, ConnectionResetError):
-                            pass
+                            if head:
+                                return
+                            stream.seek(start)
+                            remaining = end - start + 1
+                            try:
+                                while remaining > 0:
+                                    chunk = stream.read(min(256 * 1024, remaining))
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                                    remaining -= len(chunk)
+                            except (BrokenPipeError, ConnectionResetError):
+                                pass
+                    finally:
+                        if is_video_req:
+                            with owner._lock:
+                                owner._active_video_streams = max(0, owner._active_video_streams - 1)
+                            owner._note_video_activity()
 
             server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
             server.daemon_threads = True
@@ -663,15 +726,28 @@ class MediaPreviewServer:
             with self._decode_slots:
                 # 缩略图仅用于视频墙卡片（列宽 ~240–320px），限制在 480×720 内，
                 # 避免竖屏 1280×2276 封面在 WebView2 GPU/渲染进程里占 ~11MB/张。
+                # 若时长未知，优先跳过 0s 片头黑帧采样 0.8s，极短片再回退 0.0s。
+                dur = float(item.get("duration_sec") or 0.0)
+                cover_ts = min(1.0, dur * 0.05) if dur > 0.0 else 0.8
                 frames = extract_frame_data_urls(
                     source,
-                    [min(1.0, float(item.get('duration_sec') or 0) * .05)],
+                    [cover_ts],
                     ffmpeg_path=self.ffmpeg_path,
                     timeout_sec=10,
                     max_width=480,
                     max_height=720,
                     quality=6,
                 )
+                if not frames and cover_ts > 0.0:
+                    frames = extract_frame_data_urls(
+                        source,
+                        [0.0],
+                        ffmpeg_path=self.ffmpeg_path,
+                        timeout_sec=10,
+                        max_width=480,
+                        max_height=720,
+                        quality=6,
+                    )
             if not frames:
                 with self._lock:
                     if len(self._failed_covers) >= 512:
@@ -774,7 +850,9 @@ class MediaPreviewServer:
         use_nvenc: bool,
         vf_override: str = "",
     ) -> bool:
+        self._compat_thread_state.outcome = "failed"
         if self._stop_event.is_set():
+            self._compat_thread_state.outcome = "cancelled"
             return False
         # 预览转码上限 1440px 长边：兼顾桌面高分屏清晰度与 4K HEVC 首播转码速度（实测 4K 40s ~5s）。
         # yadif deint=1 仅对带隔行标记的帧做反交错，正常逐行片零损耗，避免缩放把隔行拉丝焊死。
@@ -807,68 +885,93 @@ class MediaPreviewServer:
             kwargs: dict = {
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.PIPE,
-                "timeout": 120,
+                "timeout": 240,
             }
             if os.name == "nt":
                 kwargs["creationflags"] = creationflags
             try:
                 proc = subprocess.run(cmd, **kwargs)
-                return proc.returncode == 0 and target.is_file() and target.stat().st_size > 0
-            except (OSError, subprocess.SubprocessError):
+                ok = proc.returncode == 0 and target.is_file() and target.stat().st_size > 0
+                self._compat_thread_state.outcome = "ok" if ok else "failed"
+                return ok
+            except subprocess.TimeoutExpired:
+                self._compat_thread_state.outcome = "timeout"
                 return False
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=creationflags,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return False
-        deadline = time.monotonic() + 120.0
-        try:
-            while True:
-                if self._stop_event.is_set() or time.monotonic() >= deadline:
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
-                    try:
-                        proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
+            except (OSError, subprocess.SubprocessError):
+                self._compat_thread_state.outcome = "failed"
+                return False
+        with tempfile.TemporaryFile() as stderr_file:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file,
+                    creationflags=creationflags,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                log.warning("preview transcode spawn failed (%s): %s", source.name, exc)
+                self._compat_thread_state.outcome = "failed"
+                return False
+            deadline = time.monotonic() + 240.0
+            try:
+                while True:
+                    stopped = self._stop_event.is_set()
+                    timed_out = time.monotonic() >= deadline
+                    if stopped or timed_out:
+                        self._compat_thread_state.outcome = "cancelled" if stopped else "timeout"
                         try:
-                            proc.kill()
+                            proc.terminate()
                         except OSError:
                             pass
                         try:
                             proc.wait(timeout=2.0)
-                        except Exception:
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                            except OSError:
+                                pass
+                            try:
+                                proc.wait(timeout=2.0)
+                            except Exception:
+                                pass
+                        try:
+                            target.unlink(missing_ok=True)
+                        except OSError:
                             pass
+                        if timed_out and not stopped:
+                            log.warning("preview transcode timed out (240s): %s", source.name)
+                        return False
                     try:
-                        target.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    return False
+                        returncode = proc.wait(timeout=0.15)
+                        ok = returncode == 0 and target.is_file() and target.stat().st_size > 0
+                        if ok:
+                            self._compat_thread_state.outcome = "ok"
+                            return True
+                        self._compat_thread_state.outcome = "failed"
+                        stderr_file.seek(0)
+                        err_txt = stderr_file.read(1024).decode("utf-8", errors="replace").strip()
+                        if err_txt and not use_nvenc:
+                            log.warning("preview transcode failed (%s): %s", source.name, err_txt[:300])
+                        return False
+                    except subprocess.TimeoutExpired:
+                        continue
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._compat_thread_state.outcome = "failed"
+                log.warning("preview transcode error (%s): %s", source.name, exc)
                 try:
-                    returncode = proc.wait(timeout=0.15)
-                    return returncode == 0 and target.is_file() and target.stat().st_size > 0
-                except subprocess.TimeoutExpired:
-                    continue
-        except (OSError, subprocess.SubprocessError):
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
-            try:
-                target.unlink(missing_ok=True)
-            except OSError:
-                pass
-            return False
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return False
 
     def _transcode_preview_cached(
         self,
@@ -876,12 +979,15 @@ class MediaPreviewServer:
         source: Path,
         *,
         vf_override: str = "",
+        media_id: str = "",
     ) -> Path | None:
         target = self.compat_cache_dir / f"{fingerprint}.mp4"
         with self._lock:
             if fingerprint not in self._compat_locks and len(self._compat_locks) >= 256:
                 self._compat_locks.pop(next(iter(self._compat_locks)))
             lock = self._compat_locks.setdefault(fingerprint, threading.Lock())
+            if media_id:
+                self._media_compat_fingerprints.setdefault(media_id, set()).add(fingerprint)
         with lock:
             if target.is_file() and target.stat().st_size > 0:
                 try:
@@ -898,15 +1004,18 @@ class MediaPreviewServer:
             self.compat_cache_dir.mkdir(parents=True, exist_ok=True)
             tmp_target = self.compat_cache_dir / f"{fingerprint}.{os.getpid()}.{threading.get_ident()}.tmp"
             ok = False
+            transient_failure = False
             try:
                 with self._decode_slots:
                     if self._stop_event.is_set():
                         return None
                     if self._nvenc_available is not False:
+                        self._compat_thread_state.outcome = "failed"
                         run_kwargs = {"use_nvenc": True}
                         if vf_override:
                             run_kwargs["vf_override"] = vf_override
                         ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, **run_kwargs)
+                        outcome = getattr(self._compat_thread_state, "outcome", "failed")
                         if ok:
                             self._nvenc_available = True
                         else:
@@ -914,20 +1023,26 @@ class MediaPreviewServer:
                                 tmp_target.unlink(missing_ok=True)
                             except OSError:
                                 pass
-                            if self._stop_event.is_set():
+                            if self._stop_event.is_set() or outcome == "cancelled":
                                 return None
-                            if self._nvenc_available is None:
+                            if outcome == "timeout":
+                                transient_failure = True
+                            elif self._nvenc_available is None:
                                 self._nvenc_available = False
-                    if not ok and not self._stop_event.is_set():
+                    if not ok and not transient_failure and not self._stop_event.is_set():
+                        self._compat_thread_state.outcome = "failed"
                         run_kwargs = {"use_nvenc": False}
                         if vf_override:
                             run_kwargs["vf_override"] = vf_override
                         ok = self._run_compat_ffmpeg(ffmpeg, source, tmp_target, **run_kwargs)
+                        outcome = getattr(self._compat_thread_state, "outcome", "failed")
+                        if not ok and outcome in ("timeout", "cancelled"):
+                            transient_failure = True
                 if ok and not self._stop_event.is_set():
                     os.replace(tmp_target, target)
                     self._prune_compat_cache(keep=target)
                     return target
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or transient_failure:
                     return None
             except OSError:
                 ok = False
@@ -948,7 +1063,7 @@ class MediaPreviewServer:
         fingerprint = hashlib.sha256(
             f"compat-v3:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
         ).hexdigest()
-        return self._transcode_preview_cached(fingerprint, source)
+        return self._transcode_preview_cached(fingerprint, source, media_id=str(item["id"]))
 
     def decomb_video(
         self,
@@ -969,14 +1084,15 @@ class MediaPreviewServer:
         tag = decomb_cache_tag(norm_mode, resolved_period)
         vf = build_decomb_vf(mode=norm_mode, period_px=resolved_period, max_long_edge=1440)
         fingerprint = hashlib.sha256(
-            f"decomb-v1:{tag}:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
+            f"decomb-v2:{tag}:{item['id']}:{stat.st_size}:{stat.st_mtime_ns}".encode(),
         ).hexdigest()
-        return self._transcode_preview_cached(fingerprint, source, vf_override=vf)
+        return self._transcode_preview_cached(fingerprint, source, vf_override=vf, media_id=str(item["id"]))
 
     def evict(self, media_id: str) -> None:
         key_id = str(media_id)
         prefix = f"{key_id}:"
         self.combing_cache.evict(key_id)
+        compat_fps: set[str] = set()
         with self._lock:
             for key in [k for k in self._probe_cache if k.startswith(prefix)]:
                 self._probe_cache.pop(key, None)
@@ -984,8 +1100,19 @@ class MediaPreviewServer:
             for fp in self._media_fingerprints.pop(key_id, ()):
                 self._covers.pop(fp, None)
                 self._failed_covers.discard(fp)
+            compat_fps = set(self._media_compat_fingerprints.pop(key_id, ()))
+            for fp in compat_fps:
+                self._failed_compat.discard(fp)
+                lk = self._compat_locks.get(fp)
+                if lk is not None and not lk.locked():
+                    self._compat_locks.pop(fp, None)
             self._covers.pop(key_id, None)
             self._failed_covers.discard(key_id)
+        for fp in compat_fps:
+            try:
+                (self.compat_cache_dir / f"{fp}.mp4").unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -994,11 +1121,14 @@ class MediaPreviewServer:
             self._task_covers.clear()
             self._covers.clear()
             self._media_fingerprints.clear()
+            self._media_compat_fingerprints.clear()
             self._compat_locks.clear()
             self._combing_locks.clear()
             self._probe_cache.clear()
             self._failed_covers.clear()
             self._failed_compat.clear()
+            self._active_video_streams = 0
+            self._last_video_activity = 0.0
         if server:
             server.shutdown()
             server.server_close()
@@ -1014,7 +1144,8 @@ def deinterlace_video_file(
     *,
     ffmpeg_path: str = "",
     use_nvenc: bool = True,
-    timeout: int = 600,
+    timeout: int | None = None,
+    duration_sec: float = 0.0,
     cancel_check=None,
     mode: str = "auto",
     period_px: float | None = None,
@@ -1040,7 +1171,12 @@ def deinterlace_video_file(
     norm_mode = normalize_decomb_mode(mode)
     resolved_period = 0.0 if period_px is None else max(0.0, float(period_px))
     if norm_mode == "auto" and period_px is None:
-        report = detect_video_combing(source, ffmpeg_path=ffmpeg, cancel_check=cancel_check)
+        report = detect_video_combing(
+            source,
+            ffmpeg_path=ffmpeg,
+            duration_sec=float(duration_sec or 0.0),
+            cancel_check=cancel_check,
+        )
         if callable(cancel_check) and cancel_check():
             return False
         if report.get("detected") and report.get("kind") == "rescaled_combing":
@@ -1049,7 +1185,11 @@ def deinterlace_video_file(
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_target = target.parent / f".deinterlace-{target.stem[:40]}.{os.getpid()}.{threading.get_ident()}.tmp"
     vf = build_decomb_vf(mode=norm_mode, period_px=resolved_period)
-    limit = max(30, int(timeout))
+    if timeout is None:
+        dur = max(0.0, float(duration_sec or 0.0))
+        limit = max(600, min(3600, int(dur * 2.5))) if dur > 0.0 else 600
+    else:
+        limit = max(30, int(timeout))
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     last_stderr = ""
 
@@ -1059,7 +1199,7 @@ def deinterlace_video_file(
         encoder = (
             ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19"]
             if nvenc
-            else ["-c:v", "libx264", "-preset", "medium", "-crf", "18"]
+            else ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
         )
         audio_args = ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "192k", "-ac", "2"]
         cmd = [

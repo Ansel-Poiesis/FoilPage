@@ -153,14 +153,32 @@ def _parse_idet_stderr(stderr: str, duration_hint: float = 0.0) -> dict:
     if m_dur and duration <= 0.0:
         duration = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
     flagged = False
+    input_wh: tuple[int, int] | None = None
+    output_wh: tuple[int, int] | None = None
+    rotated_90 = False
     for line in stderr.splitlines():
-        if "Video:" in line and "wrapped_avframe" not in line:
-            low = line.lower()
-            flagged = any(tok in low for tok in _FLAGGED_INTERLACE_TOKENS)
+        low = line.lower()
+        if "video:" in low:
             m_wh = re.search(r",\s*(\d{2,5})x(\d{2,5})\b", line)
-            if m_wh:
-                width, height = int(m_wh.group(1)), int(m_wh.group(2))
-            break
+            if "wrapped_avframe" in low:
+                if m_wh and output_wh is None:
+                    output_wh = (int(m_wh.group(1)), int(m_wh.group(2)))
+            elif input_wh is None:
+                flagged = any(tok in low for tok in _FLAGGED_INTERLACE_TOKENS)
+                if m_wh:
+                    input_wh = (int(m_wh.group(1)), int(m_wh.group(2)))
+        elif "displaymatrix:" in low and "rotation" in low:
+            m_rot = re.search(r"rotation of\s*([+-]?\d+(?:\.\d+)?)\s*degrees", low)
+            if m_rot:
+                deg = abs(float(m_rot.group(1))) % 180.0
+                if abs(deg - 90.0) <= 5.0:
+                    rotated_90 = True
+        elif re.match(r"^\s*rotate\s*:\s*(90|270|-90|-270)\s*$", low):
+            rotated_90 = True
+    if output_wh is not None:
+        width, height = output_wh
+    elif input_wh is not None:
+        width, height = (input_wh[1], input_wh[0]) if rotated_90 else input_wh
     tff = bff = prog = 0
     for match in re.finditer(
         r"Multi frame detection:\s*TFF:\s*(\d+)\s*BFF:\s*(\d+)\s*Progressive:\s*(\d+)",
@@ -482,7 +500,12 @@ def build_decomb_vf(
     effective, radius = resolve_decomb_plan(mode, period_px)
     parts: list[str] = []
     if effective == "rescaled":
-        parts.append(f"avgblur=sizeX=1:sizeY={radius}")
+        # Match luma and 4:2:0 half-height chroma vertical box nulls separately
+        # so stripes vanish cleanly without 2x vertical color bleeding.
+        chroma_radius = max(1, radius // 2)
+        parts.append("format=yuv420p")
+        parts.append(f"avgblur=sizeX=1:sizeY={radius}:planes=1")
+        parts.append(f"avgblur=sizeX=1:sizeY={chroma_radius}:planes=6")
         parts.append("unsharp=3:3:0.30:3:3:0.0")
     else:
         parts.append("bwdif=mode=0:parity=-1:deint=0")

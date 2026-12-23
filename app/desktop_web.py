@@ -447,6 +447,13 @@ class WebDesktopApp:
         api = self.local_api
         if api is not None and getattr(api, "pairing_active", False):
             reasons.append("browser_pairing")
+        playback_probe = getattr(self.bridge, "is_video_playback_active", None)
+        if callable(playback_probe):
+            try:
+                if playback_probe():
+                    reasons.append("video_playback")
+            except Exception:
+                pass
         return bool(reasons), reasons
 
     def _stop_worker_for_curb(self) -> None:

@@ -23,7 +23,7 @@ MAX_WINDOW_MINUTES = 480
 # A download may be waiting for the browser for hours. Only known work
 # outside the transcription process can safely overlap its idle shutdown.
 _NON_WORKER_ACTIVITY = frozenset({
-    "download", "postprocess", "model_download", "video_scan", "browser_pairing",
+    "download", "postprocess", "model_download", "video_scan", "browser_pairing", "video_playback",
 })
 
 

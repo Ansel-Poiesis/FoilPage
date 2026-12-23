@@ -579,11 +579,25 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             or getattr(self, "_distill", {}).get("running")
             or getattr(self, "_verify", {}).get("running")
             or getattr(self, "_deinterlace_active", None)
+            or getattr(self, "_combing_pending", None)
         )
 
     def media_preview_running(self) -> bool:
         preview = getattr(self, "_media_preview", None)
         return bool(preview is not None and getattr(preview, "running", False))
+
+    def is_video_playback_active(self) -> bool:
+        preview = getattr(self, "_media_preview", None)
+        probe = getattr(preview, "is_playback_active", None) if preview is not None else None
+        return bool(callable(probe) and probe())
+
+    def _note_video_playback_activity(self) -> None:
+        guard = getattr(self, "_resource_guard", None)
+        if guard is not None:
+            try:
+                guard.note_activity(wake_local_api=False, wake_worker=False)
+            except Exception:
+                pass
 
     def reclaim_postprocess_memory(self) -> None:
         store = getattr(self, "_postprocess", None)
@@ -1001,9 +1015,22 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         from app.media_preview import MediaPreviewServer
         if self._media_preview is None:
             base = Path(str(self.settings_store.base_dir))
-            self._media_preview = MediaPreviewServer(self.controller.media, base / "cache" / "video-covers",
-                                                     ffmpeg_path=str(self.controller.settings.get("ffmpeg_path") or ""))
+            self._media_preview = MediaPreviewServer(
+                self.controller.media,
+                base / "cache" / "video-covers",
+                ffmpeg_path=str(self.controller.settings.get("ffmpeg_path") or ""),
+                on_playback_activity=self._note_video_playback_activity,
+            )
         return self._media_preview
+
+    @staticmethod
+    def _video_display_title(media: dict, downloads: list[dict] | None) -> str:
+        if downloads:
+            for row in downloads:
+                title = str(row.get("title") or "").strip()
+                if title:
+                    return title
+        return os.path.splitext(str(media.get("filename") or ""))[0]
 
     def _default_managed_download_roots(self) -> tuple[Path, ...]:
         roots: list[Path] = []
@@ -1084,12 +1111,25 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 media, related, active_paths,
                 resolved_roots=resolved_roots, is_available=available, root_cache=root_cache,
             )
+            duration_sec = media.get("duration_sec")
+            if available and duration_sec is None:
+                from engine.media_store import mp4_duration_sec
+
+                probed_dur = mp4_duration_sec(Path(source))
+                if probed_dur is not None:
+                    duration_sec = probed_dur
+                    updater = getattr(self.controller.media, "update_duration_if_missing", None)
+                    if callable(updater):
+                        try:
+                            updater(media["id"], probed_dur)
+                        except Exception:
+                            pass
             combing = combing_lookup(media["id"]) if available and callable(combing_lookup) else None
             combing_detected = bool(isinstance(combing, dict) and combing.get("detected"))
-            items.append({"id": media["id"], "title": download.get("title") or os.path.splitext(media["filename"])[0],
+            items.append({"id": media["id"], "title": self._video_display_title(media, related),
                           "source": download.get("platform_hint") or "本地导入", "source_url": download.get("url") or "",
                           "downloaded_at": download.get("updated_at") or media.get("created_at"),
-                          "duration_seconds": media.get("duration_sec"), "available": available,
+                          "duration_seconds": duration_sec, "available": available,
                           "source_path": source, "task_ids": task_ids,
                           "thumbnail_url": thumbnail,
                           "combing_detected": combing_detected,
@@ -1270,7 +1310,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 sem = threading.BoundedSemaphore(1)
                 self._combing_sem = sem
             preview = self._preview_server()
-            raw_title = Path(str(media.get("filename") or source.name)).stem
+            raw_title = self._video_display_title(media, downloads) or source.stem
 
         def _probe_worker() -> None:
             try:
@@ -1349,8 +1389,9 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 sem = threading.BoundedSemaphore(1)
                 self._deinterlace_sem = sem
             ffmpeg_path = str(self.controller.settings.get("ffmpeg_path") or "")
-            raw_title = Path(str(media.get("filename") or source.name)).stem
             source_downloads = self.controller.downloads.by_media([item_key]).get(item_key, [])
+            raw_title = self._video_display_title(media, source_downloads) or source.stem
+            duration_sec = float(media.get("duration_sec") or 0.0)
             resolved_roots = self._default_managed_download_roots()
             source_managed = any(
                 self.controller.is_managed_download(source, media, row, resolved_roots=resolved_roots)
@@ -1405,6 +1446,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                         source,
                         target,
                         ffmpeg_path=ffmpeg_path,
+                        duration_sec=duration_sec,
                         cancel_check=self._postprocess_stop.is_set,
                         mode=norm_mode,
                         period_px=cached_period,
@@ -1641,6 +1683,9 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 return {"ok": False, "code": exc.code, "error": str(exc)}
             except OSError as exc:
                 return {"ok": False, "error": f"无法读取所选文件：{exc}"}
+            if self._media_preview is not None:
+                self._media_preview.evict(str(media_id))
+            self._bump_video_catalog_revision(push=False)
             result = self.get_downloaded_videos()
             return {
                 "ok": True, "media_id": str(media_id),
@@ -1774,8 +1819,14 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         with self._lock:
             try:
                 media = self.controller.media.get_media(str(media_id))
+                dl_store = getattr(self.controller, "downloads", None)
+                related = (
+                    dl_store.by_media([media["id"]]).get(media["id"], [])
+                    if dl_store is not None and callable(getattr(dl_store, "by_media", None))
+                    else []
+                )
                 urls = self._preview_server().urls(str(media_id))
-                return {"ok": True, "title": Path(media["filename"]).stem,
+                return {"ok": True, "title": self._video_display_title(media, related),
                         "mime_type": mimetypes.guess_type(media["filename"])[0] or "video/mp4", **urls}
             except (OSError, ValueError, MediaStoreError):
                 return {"ok": False, "error": "视频文件已移走或无法播放，请在任务中重新下载。"}

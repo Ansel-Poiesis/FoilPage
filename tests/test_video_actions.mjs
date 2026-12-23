@@ -405,6 +405,8 @@ test('player exposes permanent de-comb toggle, auto-enables when combing detecte
     assert.ok(hits.some(u=>u.includes('decomb=1')),'switches to live decomb stream when toggled');
     await exp.click();
     await p1.waitForFunction(()=>__fixtureCalls.includes('deinterlace_video'));
+    assert.equal(await exp.isDisabled(),true);
+    assert.equal(await exp.textContent(),'导出中…');
     assert.deepEqual(p1.errors,[]);
   }finally{await p1.close();}
 

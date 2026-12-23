@@ -203,17 +203,19 @@ window.Videos = (() => {
     } catch (_) { toast("暂时无法用系统播放器打开，请重试", "error"); }
   }
   async function deinterlaceVideo(item, mode = "") {
-    if (!item?.id || deinterlacing.has(item.id)) return;
+    if (!item?.id || deinterlacing.has(item.id)) return false;
     deinterlacing.add(item.id);
     try {
       const result = await AppApi.deinterlaceVideo(item.id, mode);
       if (result?.ok) {
         toast(result.message || "已开始去横纹修复，完成后将自动加入视频库并通知你");
-      } else {
-        toast(result?.error || "暂时无法启动去横纹修复，请重试", "error");
+        return true;
       }
+      toast(result?.error || "暂时无法启动去横纹修复，请重试", "error");
+      return false;
     } catch (_) {
       toast("暂时无法启动去横纹修复，请重试", "error");
+      return false;
     } finally {
       deinterlacing.delete(item.id);
     }
@@ -911,6 +913,8 @@ window.Videos = (() => {
         }
       };
 
+      let liveItem = item;
+      let exportPending = Boolean(item.deinterlacing || deinterlacing.has(item.id));
       let decombBtn = null, exportBtn = null;
       if (modalHead && decombBaseUrl) {
         const headActions = document.createElement("div");
@@ -931,7 +935,19 @@ window.Videos = (() => {
         exportBtn.textContent = "导出副本";
         exportBtn.title = "导出无横纹 MP4 副本（保留原视频）";
         exportBtn.hidden = !(usingDecomb || combingInfo?.detected === true);
-        exportBtn.onclick = () => deinterlaceVideo(item);
+        exportBtn.onclick = async () => {
+          if (exportPending || deinterlacing.has(liveItem.id)) return;
+          exportPending = true;
+          window.lockButtonWidth?.(exportBtn);
+          syncDecombControls();
+          const started = await deinterlaceVideo(liveItem);
+          if (!exportBtn.isConnected) return;
+          if (!started) {
+            exportPending = false;
+            window.unlockButtonWidth?.(exportBtn);
+            syncDecombControls();
+          }
+        };
 
         headActions.append(decombBtn, exportBtn);
         if (closeBtn) modalHead.insertBefore(headActions, closeBtn);
@@ -939,6 +955,7 @@ window.Videos = (() => {
       }
 
       const syncDecombControls = () => {
+        const busyExport = Boolean(exportPending || liveItem.deinterlacing || deinterlacing.has(liveItem.id));
         if (decombBtn) {
           decombBtn.classList.toggle("is-active", usingDecomb);
           decombBtn.setAttribute("aria-pressed", String(usingDecomb));
@@ -949,8 +966,10 @@ window.Videos = (() => {
             : "开启去横纹实时预览（不改动原视频）";
         }
         if (exportBtn) {
-          exportBtn.hidden = !(usingDecomb || combingInfo?.detected === true);
-          exportBtn.disabled = Boolean(item.deinterlacing || deinterlacing.has(item.id));
+          exportBtn.hidden = !(usingDecomb || combingInfo?.detected === true || busyExport);
+          exportBtn.disabled = busyExport;
+          const label = busyExport ? "导出中…" : "导出副本";
+          exportBtn.textContent = window.I18n?.t ? I18n.t(label) : label;
         }
       };
       syncDecombControls();
@@ -962,7 +981,28 @@ window.Videos = (() => {
         if (activePlayer?.node === video) activePlayer = null;
       };
       mask._onClose = cleanup;
-      activePlayer = { id: item.id, node: video };
+      activePlayer = {
+        id: item.id,
+        node: video,
+        onItemUpdate(updated) {
+          if (!updated || !video.isConnected || serial !== playRequest) return;
+          liveItem = updated;
+          if (updated.deinterlacing === true) {
+            exportPending = true;
+          } else if (exportPending && !deinterlacing.has(item.id)) {
+            exportPending = false;
+            if (exportBtn) window.unlockButtonWidth?.(exportBtn);
+          }
+          if (updated.combing_detected === true && (!combingInfo || !combingInfo.detected)) {
+            combingInfo = {
+              detected: true,
+              kind: updated.combing_kind || "interlaced",
+              period_px: Number(updated.combing_period_px) || 0,
+            };
+          }
+          syncDecombControls();
+        },
+      };
 
       const setPlayerState = (message, { alert = false, showExternal = false, action = null } = {}) => {
         if (!status.isConnected) return;
@@ -1065,7 +1105,8 @@ window.Videos = (() => {
           video.src = needsCompat ? compatUrl : url;
         }
         video.load();
-        if (pendingAutoPlay) {
+        if (pendingAutoPlay && pendingSeekTime === null) {
+          pendingAutoPlay = false;
           video.play().catch(() => {
             if (video.isConnected && !video.error) setPlayerState("点击播放开始观看");
           });
@@ -1078,6 +1119,12 @@ window.Videos = (() => {
 
       const switchToCompat = () => {
         if (usingDecomb) {
+          const resumeTime = pendingSeekTime !== null
+            ? pendingSeekTime
+            : (Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : null);
+          const resumePlay = pendingAutoPlay || (!video.paused && !video.ended);
+          pendingSeekTime = resumeTime;
+          pendingAutoPlay = resumePlay;
           usingDecomb = false;
           usingCompat = needsCompat;
           syncDecombControls();
@@ -1085,7 +1132,10 @@ window.Videos = (() => {
           video.pause();
           video.src = needsCompat ? compatUrl : url;
           video.load();
-          video.play().catch(() => {});
+          if (resumePlay && resumeTime === null) {
+            pendingAutoPlay = false;
+            video.play().catch(() => {});
+          }
           return true;
         }
         if (compatAttempted || !compatUrl || !video.isConnected || serial !== playRequest) return false;
@@ -1390,7 +1440,11 @@ window.Videos = (() => {
     listState('');
     const safeItems = items.filter(item => item && typeof item.id === "string");
     currentItems = new Map(safeItems.map(item=>[item.id,item]));
-    if (activePlayer && currentItems.get(activePlayer.id)?.available !== true) stopPlayer();
+    if (activePlayer) {
+      const latest = currentItems.get(activePlayer.id);
+      if (latest?.available !== true) stopPlayer();
+      else activePlayer.onItemUpdate?.(latest);
+    }
     const playable = safeItems.filter(item => item.available === true);
     const key = JSON.stringify(playable);
     if (key !== lastItemsKey || !document.querySelector('#videoGrid > *')) { lastItemsKey = key; cards(playable); }

@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sqlite3
+import struct
+import subprocess
 import threading
 import time
 import uuid
@@ -172,7 +175,114 @@ def _display_filename(source: Path, display_name: str) -> str:
     return f"{title[: max(1, 240 - len(suffix))]}{suffix}"
 
 
+_MP4_DURATION_EXTS = frozenset({".mp4", ".m4v", ".m4a", ".mov", ".3gp"})
+
+
+def mp4_duration_sec(path: Path) -> Optional[float]:
+    """Read MP4/MOV/M4A duration directly from ``moov -> mvhd`` without PyAV or FFmpeg."""
+    if path.suffix.lower() not in _MP4_DURATION_EXTS:
+        return None
+    try:
+        file_size = path.stat().st_size
+        if file_size < 32:
+            return None
+        with path.open("rb") as fh:
+            pos = 0
+            moov_data: bytes | None = None
+            while pos + 8 <= file_size:
+                fh.seek(pos)
+                head = fh.read(16)
+                if len(head) < 8:
+                    break
+                size, box_type = struct.unpack_from(">I4s", head, 0)
+                header = 8
+                if size == 1:
+                    if len(head) < 16:
+                        break
+                    size = struct.unpack_from(">Q", head, 8)[0]
+                    header = 16
+                elif size == 0:
+                    size = file_size - pos
+                if size < header or pos + size > file_size:
+                    break
+                if box_type == b"moov":
+                    payload = size - header
+                    if 0 < payload <= 16 * 1024 * 1024:
+                        fh.seek(pos + header)
+                        moov_data = fh.read(payload)
+                    break
+                pos += size
+        if not moov_data:
+            return None
+        cpos = 0
+        end = len(moov_data)
+        while cpos + 8 <= end:
+            csize, ctype = struct.unpack_from(">I4s", moov_data, cpos)
+            cheader = 8
+            if csize == 1:
+                if cpos + 16 > end:
+                    break
+                csize = struct.unpack_from(">Q", moov_data, cpos + 8)[0]
+                cheader = 16
+            elif csize == 0:
+                csize = end - cpos
+            if csize < cheader or cpos + csize > end:
+                break
+            if ctype == b"mvhd":
+                bstart = cpos + cheader
+                bend = cpos + csize
+                if bend - bstart < 20:
+                    return None
+                version = moov_data[bstart]
+                if version == 0 and bend - bstart >= 20:
+                    timescale, duration = struct.unpack_from(">II", moov_data, bstart + 12)
+                elif version == 1 and bend - bstart >= 32:
+                    timescale, duration = struct.unpack_from(">IQ", moov_data, bstart + 20)
+                else:
+                    return None
+                if timescale > 0 and duration > 0:
+                    sec = float(duration) / float(timescale)
+                    if 0.0 < sec < 86400.0 * 30:
+                        return round(sec, 3)
+                return None
+            cpos += csize
+    except OSError:
+        return None
+    return None
+
+
+def _ffmpeg_duration_sec(path: Path) -> Optional[float]:
+    """Bounded FFmpeg header probe fallback for non-MP4 containers in packaged Desktop."""
+    try:
+        if path.stat().st_size < 256:
+            return None
+        from .audio import get_ffmpeg
+
+        ffmpeg = get_ffmpeg()
+        proc = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-i", str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=3.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
+        match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+        if not match:
+            return None
+        sec = int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3))
+        if 0.0 < sec < 86400.0 * 30:
+            return round(sec, 3)
+    except Exception:
+        return None
+    return None
+
+
 def _duration_sec(path: Path) -> Optional[float]:
+    mp4_sec = mp4_duration_sec(path)
+    if mp4_sec is not None:
+        return mp4_sec
     try:
         import av
 
@@ -181,7 +291,8 @@ def _duration_sec(path: Path) -> Optional[float]:
                 return None
             return max(float(container.duration) / 1_000_000, 0.0)
     except Exception:
-        return None
+        pass
+    return _ffmpeg_duration_sec(path)
 
 
 def _is_memory_db(db_path: str) -> bool:
@@ -399,6 +510,17 @@ class MediaStore:
             )
             self._conn.execute("UPDATE media SET original_content_sha256=content_sha256 WHERE id=? AND original_content_sha256 IS NULL", (media_id,))
             return ImportResult(self.get_media(media_id), True)
+
+    def update_duration_if_missing(self, media_id: str, duration_sec: float) -> bool:
+        """Backfill NULL duration_sec on existing media rows without bumping content metadata."""
+        if not media_id or duration_sec is None or duration_sec <= 0:
+            return False
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE media SET duration_sec=? WHERE id=? AND duration_sec IS NULL",
+                (round(float(duration_sec), 3), str(media_id)),
+            )
+            return bool(cur.rowcount)
 
     def import_directory(self, path: str, *, recursive: bool = True) -> ImportSummary:
         root = Path(path).expanduser().resolve(strict=True)
