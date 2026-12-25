@@ -63,6 +63,8 @@ def merge_segments(
     for next_seg in segments[1:]:
         text = _clean_text(str(current.get("text") or ""))
         next_text = _clean_text(str(next_seg.get("text") or ""))
+        cur_speaker = _clean_text(str(current.get("speaker") or ""))
+        next_speaker = _clean_text(str(next_seg.get("speaker") or ""))
         start = float(current.get("start") or 0.0)
         end = float(current.get("end") or start)
         n_start = float(next_seg.get("start") or end)
@@ -71,15 +73,19 @@ def merge_segments(
         duration = max(0.0, end - start)
         merged_len = len(text) + len(next_text)
         if (
-            gap <= max_gap
+            cur_speaker == next_speaker
+            and gap <= max_gap
             and merged_len <= max_chars
             and (len(text) < short_chars or duration < min_seconds)
         ):
-            current = {
+            updated: dict[str, object] = {
                 "start": start,
                 "end": max(end, n_end),
                 "text": _join_text(text, next_text),
             }
+            if cur_speaker:
+                updated["speaker"] = cur_speaker
+            current = updated
         else:
             merged.append(_normalize(current))
             current = dict(next_seg)
@@ -90,11 +96,15 @@ def merge_segments(
 def _normalize(segment: dict) -> SubtitleSegment:
     start = max(0.0, float(segment.get("start") or 0.0))
     end = max(start, float(segment.get("end") or start))
-    return SubtitleSegment(
+    normalized: SubtitleSegment = SubtitleSegment(
         start=round(start, 3),
         end=round(end, 3),
         text=_clean_text(str(segment.get("text") or "")),
     )
+    speaker = _clean_text(str(segment.get("speaker") or ""))
+    if speaker:
+        normalized["speaker"] = speaker
+    return normalized
 
 
 def format_srt_timestamp(seconds: float) -> str:
@@ -111,10 +121,33 @@ def format_vtt_timestamp(seconds: float) -> str:
     return format_srt_timestamp(seconds).replace(",", ".")
 
 
-def segments_to_srt(segments: Sequence[SubtitleSegment]) -> str:
+def _should_prefix_speakers(rows: Sequence[SubtitleSegment], include_speakers: bool) -> bool:
+    if not include_speakers:
+        return False
+    distinct = {
+        str(seg.get("speaker") or "").strip()
+        for seg in rows
+        if str(seg.get("speaker") or "").strip()
+    }
+    return len(distinct) >= 2
+
+
+def _cue_text(seg: SubtitleSegment, show_speakers: bool) -> str:
+    speaker = str(seg.get("speaker") or "").strip() if show_speakers else ""
+    if speaker:
+        return f"[{speaker}] {seg['text']}"
+    return seg["text"]
+
+
+def segments_to_srt(
+    segments: Sequence[SubtitleSegment],
+    *,
+    include_speakers: bool = True,
+) -> str:
     rows = merge_segments(segments)
     if not rows:
         raise ValueError("无字幕段可导出")
+    show_speakers = _should_prefix_speakers(rows, include_speakers)
     lines: list[str] = []
     for index, seg in enumerate(rows, start=1):
         lines.append(str(index))
@@ -122,22 +155,27 @@ def segments_to_srt(segments: Sequence[SubtitleSegment]) -> str:
             f"{format_srt_timestamp(seg['start'])} --> "
             f"{format_srt_timestamp(seg['end'])}"
         )
-        lines.append(seg["text"])
+        lines.append(_cue_text(seg, show_speakers))
         lines.append("")
     return "\n".join(lines)
 
 
-def segments_to_vtt(segments: Sequence[SubtitleSegment]) -> str:
+def segments_to_vtt(
+    segments: Sequence[SubtitleSegment],
+    *,
+    include_speakers: bool = True,
+) -> str:
     rows = merge_segments(segments)
     if not rows:
         raise ValueError("无字幕段可导出")
+    show_speakers = _should_prefix_speakers(rows, include_speakers)
     lines: list[str] = ["WEBVTT", ""]
     for seg in rows:
         lines.append(
             f"{format_vtt_timestamp(seg['start'])} --> "
             f"{format_vtt_timestamp(seg['end'])}"
         )
-        lines.append(seg["text"])
+        lines.append(_cue_text(seg, show_speakers))
         lines.append("")
     return "\n".join(lines)
 
@@ -145,13 +183,15 @@ def segments_to_vtt(segments: Sequence[SubtitleSegment]) -> str:
 def build_subtitles(
     segments: Sequence[SubtitleSegment],
     fmt: str,
+    *,
+    include_speakers: bool = True,
 ) -> tuple[str, str]:
     """按格式生成字幕文本与扩展名。fmt: 'srt' | 'vtt'。"""
     fmt = (fmt or "").lower().lstrip(".")
     if fmt == "srt":
-        return segments_to_srt(segments), "srt"
+        return segments_to_srt(segments, include_speakers=include_speakers), "srt"
     if fmt == "vtt":
-        return segments_to_vtt(segments), "vtt"
+        return segments_to_vtt(segments, include_speakers=include_speakers), "vtt"
     raise ValueError(f"不支持的字幕格式: {fmt!r}")
 
 

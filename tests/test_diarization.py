@@ -105,3 +105,50 @@ def test_timestamped_source_and_writer_prompt_include_speaker_turns():
     assert "对话轮次标注" in prompt_multi
     prompt_mono = _writer_prompt("[0:00-0:03] 单人发言", "单人口播")
     assert "对话轮次标注" not in prompt_mono
+
+
+def test_diarization_large_segment_count_fast_and_accurate():
+    import time
+
+    from engine.diarization import _agglomerative_cluster
+
+    rng = np.random.default_rng(42)
+    n = 600
+    dim = 26
+    base_a = np.zeros(dim, dtype=np.float32)
+    base_a[:13] = 1.0
+    base_b = np.zeros(dim, dtype=np.float32)
+    base_b[13:] = 1.0
+    truth = np.array([0 if (i // 3) % 2 == 0 else 1 for i in range(n)], dtype=int)
+    rows = []
+    for who in truth:
+        vec = (base_a if who == 0 else base_b) + 0.08 * rng.standard_normal(dim).astype(np.float32)
+        rows.append(vec / np.linalg.norm(vec))
+    embeddings = np.stack(rows, axis=0).astype(np.float32)
+    durations = np.full(n, 3.0, dtype=np.float32)
+
+    t0 = time.monotonic()
+    labels, count = _agglomerative_cluster(embeddings, durations, max_speakers=4)
+    elapsed = time.monotonic() - t0
+
+    assert count == 2
+    assert elapsed < 2.0
+    pred = np.array(labels, dtype=int)
+    accuracy = max(float(np.mean(pred == truth)), float(np.mean(pred != truth)))
+    assert accuracy >= 0.98
+
+
+def test_segment_embedding_accepts_int16_directly():
+    from engine.diarization import _mel_filterbank, _segment_embedding
+
+    sr = 16000
+    fb = _mel_filterbank(512, sr, n_mels=16)
+    f32 = np.clip(_synth_voice(2.0, sr, (220.0, 440.0, 880.0), seed=7), -1.0, 1.0)
+    i16 = (f32 * 32767.0).astype(np.int16)
+
+    emb_f32 = _segment_embedding(f32, sr, fb)
+    emb_i16 = _segment_embedding(i16, sr, fb)
+    assert emb_f32 is not None and emb_i16 is not None
+    assert emb_i16.dtype == np.float32
+    assert emb_i16.shape == (26,)
+    assert np.allclose(emb_f32, emb_i16, atol=1e-4)

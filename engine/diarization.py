@@ -20,6 +20,7 @@ import numpy as np
 _MIN_AUDIO_SECONDS = 15.0
 _MIN_SEGMENTS_FOR_DIARIZATION = 4
 _MIN_VOICED_SEG_SECONDS = 0.6
+_MAX_CLUSTER_SEGMENTS = 400
 _SPEAKER_LABELS = ("说话人 A", "说话人 B", "说话人 C", "说话人 D")
 
 
@@ -55,14 +56,14 @@ def _decode_audio_via_ffmpeg(audio_path: Path) -> tuple[np.ndarray, int] | None:
     usable = (len(completed.stdout) // 2) * 2
     if usable <= 0:
         return None
-    data = np.frombuffer(completed.stdout[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+    data = np.frombuffer(completed.stdout[:usable], dtype=np.int16)
     if (data.size / 16000.0) < _MIN_AUDIO_SECONDS:
         return None
     return data, 16000
 
 
 def _read_mono_wav(wav_path: Path) -> tuple[np.ndarray, int] | None:
-    """Read PCM WAV (or decode compressed podcast audio via FFmpeg) into mono float32."""
+    """Read PCM WAV (or decode compressed podcast audio via FFmpeg) compactly."""
     if wav_path.suffix.casefold() != ".wav":
         return _decode_audio_via_ffmpeg(wav_path)
     try:
@@ -79,16 +80,19 @@ def _read_mono_wav(wav_path: Path) -> tuple[np.ndarray, int] | None:
     except (OSError, wave.Error, EOFError):
         return None
 
-    if sample_width == 2:
-        data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-    elif sample_width == 1:
-        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    if sample_width == 2 and channels == 1:
+        data: np.ndarray = np.frombuffer(raw, dtype=np.int16)
     else:
-        data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
+        if sample_width == 2:
+            data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sample_width == 1:
+            data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        else:
+            data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
 
-    if channels > 1:
-        usable = (data.size // channels) * channels
-        data = data[:usable].reshape(-1, channels).mean(axis=1)
+        if channels > 1:
+            usable = (data.size // channels) * channels
+            data = data[:usable].reshape(-1, channels).mean(axis=1)
 
     # Decimate high sample rates cleanly to <= 16 kHz for fast Mel extraction.
     if sr > 16000:
@@ -133,6 +137,11 @@ def _segment_embedding(
     """Compute a 26-dim L2-normalized spectral voiceprint for one speech segment."""
     if samples.size < n_fft:
         return None
+    if samples.dtype != np.float32:
+        if np.issubdtype(samples.dtype, np.integer):
+            samples = samples.astype(np.float32) / 32768.0
+        else:
+            samples = samples.astype(np.float32)
     rms = float(np.sqrt(np.mean(samples * samples)))
     if rms < 1e-4:
         return None
@@ -170,44 +179,52 @@ def _segment_embedding(
     return (vec / norm).astype(np.float32)
 
 
-def _agglomerative_cluster(
+def _upgma_cluster_core(
     embeddings: np.ndarray,
     durations: np.ndarray,
     max_speakers: int,
 ) -> tuple[list[int], int]:
-    """Conservative average-linkage cosine clustering with monologue protection."""
-    n = embeddings.shape[0]
-    if n < _MIN_SEGMENTS_FOR_DIARIZATION:
-        return [0] * n, 1
+    """Exact Lance-Williams UPGMA (average-linkage) clustering with monologue protection."""
+    m = embeddings.shape[0]
+    if m < _MIN_SEGMENTS_FOR_DIARIZATION:
+        return [0] * m, 1
 
-    # Cosine distance matrix in [0, 2].
-    sim = np.clip(embeddings @ embeddings.T, -1.0, 1.0)
-    dist = 1.0 - sim
+    dist = (1.0 - np.clip(embeddings @ embeddings.T, -1.0, 1.0)).astype(np.float32)
+    d_mat = dist.copy()
+    np.fill_diagonal(d_mat, np.inf)
 
-    # Build full merge hierarchy from n clusters down to 1, tracking merge distances.
-    clusters: dict[int, list[int]] = {i: [i] for i in range(n)}
+    active = np.ones(m, dtype=bool)
+    sizes = np.ones(m, dtype=np.float32)
+    members: list[list[int]] = [[i] for i in range(m)]
+    active_count = m
     history: list[tuple[float, list[list[int]]]] = []
-    next_id = n
-    while len(clusters) > 1:
-        keys = list(clusters.keys())
-        best_d = 10.0
-        best_pair = (keys[0], keys[1])
-        for i in range(len(keys)):
-            ci = clusters[keys[i]]
-            for j in range(i + 1, len(keys)):
-                cj = clusters[keys[j]]
-                d = float(dist[np.ix_(ci, cj)].mean())
-                if d < best_d:
-                    best_d = d
-                    best_pair = (keys[i], keys[j])
-        if len(clusters) <= max_speakers:
-            history.append((best_d, [list(v) for v in clusters.values()]))
-        a, b = best_pair
-        clusters[next_id] = clusters.pop(a) + clusters.pop(b)
-        next_id += 1
+
+    while active_count > 1:
+        flat_idx = int(np.argmin(d_mat))
+        a, b = divmod(flat_idx, m)
+        best_d = float(d_mat[a, b])
+        if not math.isfinite(best_d):
+            break
+        if a > b:
+            a, b = b, a
+        if active_count <= max_speakers:
+            history.append((best_d, [list(members[k]) for k in range(m) if active[k]]))
+        sa = float(sizes[a])
+        sb = float(sizes[b])
+        new_row = (d_mat[a] * sa + d_mat[b] * sb) / (sa + sb)
+        d_mat[a, :] = new_row
+        d_mat[:, a] = new_row
+        d_mat[a, a] = np.inf
+        d_mat[b, :] = np.inf
+        d_mat[:, b] = np.inf
+        members[a].extend(members[b])
+        members[b] = []
+        sizes[a] = sa + sb
+        active[b] = False
+        active_count -= 1
 
     if not history:
-        return [0] * n, 1
+        return [0] * m, 1
 
     total_dur = float(durations.sum()) or 1.0
     best_choice: tuple[float, list[list[int]]] | None = None
@@ -228,16 +245,57 @@ def _agglomerative_cluster(
                 best_choice = (score, groups)
 
     if best_choice is None:
-        return [0] * n, 1
+        return [0] * m, 1
 
     chosen_groups = best_choice[1]
     # Order clusters by earliest segment appearance for stable A/B/C naming.
     chosen_groups.sort(key=lambda g: min(g))
-    labels = [0] * n
-    for cid, members in enumerate(chosen_groups):
-        for idx in members:
+    labels = [0] * m
+    for cid, grp in enumerate(chosen_groups):
+        for idx in grp:
             labels[idx] = cid
     return labels, len(chosen_groups)
+
+
+def _agglomerative_cluster(
+    embeddings: np.ndarray,
+    durations: np.ndarray,
+    max_speakers: int,
+) -> tuple[list[int], int]:
+    """Conservative average-linkage cosine clustering with bounded long-audio scaling."""
+    n = embeddings.shape[0]
+    if n < _MIN_SEGMENTS_FOR_DIARIZATION:
+        return [0] * n, 1
+    if n <= _MAX_CLUSTER_SEGMENTS:
+        return _upgma_cluster_core(embeddings, durations, max_speakers)
+
+    # For very long podcasts (thousands of word-split segments), cluster the top
+    # longest voiced segments via exact UPGMA and assign the rest by centroid cosine.
+    sub_idx = np.sort(np.argsort(-durations)[:_MAX_CLUSTER_SEGMENTS])
+    sub_labels, speaker_count = _upgma_cluster_core(
+        embeddings[sub_idx], durations[sub_idx], max_speakers,
+    )
+    if speaker_count < 2:
+        return [0] * n, 1
+
+    centroids: list[np.ndarray] = []
+    for cid in range(speaker_count):
+        sel = [pos for pos, lbl in enumerate(sub_labels) if lbl == cid]
+        vec = embeddings[sub_idx[sel]].mean(axis=0).astype(np.float32)
+        norm = float(np.linalg.norm(vec))
+        if math.isfinite(norm) and norm > 1e-6:
+            vec = vec / norm
+        centroids.append(vec)
+    centroid_mat = np.stack(centroids, axis=0)
+    raw_labels = np.argmax(embeddings @ centroid_mat.T, axis=1).tolist()
+
+    seen_order: dict[int, int] = {}
+    for lbl in raw_labels:
+        if lbl not in seen_order:
+            seen_order[lbl] = len(seen_order)
+    if len(seen_order) < 2:
+        return [0] * n, 1
+    return [seen_order[lbl] for lbl in raw_labels], len(seen_order)
 
 
 def diarize_segments(

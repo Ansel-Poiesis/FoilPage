@@ -44,6 +44,101 @@ _NOISE_NO_SPEECH = 0.85
 _LOW_CONFIDENCE_LOGPROB = -0.9
 _LOW_CONFIDENCE_NO_SPEECH = 0.6
 
+# Whisper 训练语料常见"幽灵字幕"与局部低置信复读裁剪阈值（仅在整段门放行后运行）。
+_UNCONDITIONAL_GHOST_SUBSTRINGS = (
+    "请不吝点赞订阅转发打赏支持明镜与点点栏目",
+    "amaraorg",
+    "subtitlesbytheamara",
+    "字幕由amara",
+    "由amaraorg社群提供",
+)
+_LOW_CONF_GHOST_LINES = frozenset({
+    "谢谢观看",
+    "感谢观看",
+    "谢谢收看",
+    "感谢收看",
+    "字幕制作",
+    "字幕提供",
+    "字幕校对",
+    "字幕志愿者",
+    "thankyouforwatching",
+    "thanksforwatching",
+    "subtitlesby",
+})
+
+
+def _seg_poor_confidence(seg: object, *, logprob_cut: float, no_speech_cut: float) -> bool:
+    no_speech = getattr(seg, "no_speech_prob", None)
+    avg_logprob = getattr(seg, "avg_logprob", None)
+    return (
+        (no_speech is not None and float(no_speech) >= no_speech_cut)
+        or (avg_logprob is not None and float(avg_logprob) < logprob_cut)
+    )
+
+
+def _prune_hallucination_segments(seg_list: list) -> list:
+    """Remove indisputable Whisper ghost captions and localized low-confidence stutter loops.
+
+    Runs AFTER ``_detect_invalid_transcription`` so whole-file music/noise gates
+    keep their exact error classification. Never empties a non-empty transcript.
+    """
+    if not seg_list:
+        return seg_list
+
+    # Pass 1: Drop unmistakable dataset ghost captions (or low-confidence outro credits).
+    filtered: list = []
+    for seg in seg_list:
+        raw_text = str(getattr(seg, "text", "") or "").strip()
+        norm = _normalize_line(raw_text)
+        if norm and any(marker in norm for marker in _UNCONDITIONAL_GHOST_SUBSTRINGS):
+            continue
+        if (
+            norm in _LOW_CONF_GHOST_LINES
+            and _seg_poor_confidence(seg, logprob_cut=-1.0, no_speech_cut=0.72)
+        ):
+            continue
+        filtered.append(seg)
+
+    # Pass 2: Collapse localized consecutive stutter runs (>=3 identical lines)
+    # when trailing repeats show poor acoustic confidence. Good-confidence real
+    # repetition (chants, drills, emphasis) is preserved intact.
+    collapsed: list = []
+    idx = 0
+    total = len(filtered)
+    while idx < total:
+        seg = filtered[idx]
+        norm = _normalize_line(str(getattr(seg, "text", "") or ""))
+        if _effective_char_count(norm) < 3:
+            collapsed.append(seg)
+            idx += 1
+            continue
+        end = idx + 1
+        while end < total and _normalize_line(str(getattr(filtered[end], "text", "") or "")) == norm:
+            end += 1
+        run = filtered[idx:end]
+        if len(run) >= 3:
+            trailing = run[1:]
+            poor_trailing = sum(
+                1 for item in trailing
+                if _seg_poor_confidence(item, logprob_cut=-0.60, no_speech_cut=0.50)
+            )
+            if poor_trailing * 2 >= len(trailing):
+                all_silent = all(
+                    getattr(item, "no_speech_prob", None) is not None
+                    and float(getattr(item, "no_speech_prob")) >= 0.75
+                    for item in run
+                )
+                if not all_silent:
+                    collapsed.append(run[0])
+                idx = end
+                continue
+        collapsed.extend(run)
+        idx = end
+
+    if not any(str(getattr(s, "text", "") or "").strip() for s in collapsed):
+        return seg_list
+    return collapsed
+
 
 def _effective_char_count(text: str) -> int:
     """字母/数字/汉字计数（剔除标点与空白），用于过短与密度判定。"""
@@ -534,10 +629,20 @@ def transcribe_audio(
     )
     if invalid is not None:
         raise EngineError(invalid[0], invalid[1])
+
+    # 在整段质检通过后，裁剪局部静音/BGM 段的幽灵字幕与低置信复读循环。
+    pruned_segs = _prune_hallucination_segments(seg_list)
+    if len(pruned_segs) != len(seg_list):
+        texts = [seg.text.strip() for seg in pruned_segs]
+        if lang in ("zh", "ja", "ko"):
+            joined_text = "".join(texts)
+        else:
+            joined_text = re.sub(r"\s+", " ", " ".join(texts)).strip()
+
     # 保留带时间轴的分段（词级时间戳开启时自动按停顿/标点切细至 2-6 秒），
     # 供视觉抽帧定位、字幕导出（SRT/VTT）与说话人区分使用。
     segments = _split_segments_by_words(
-        seg_list, is_cjk=(lang in ("zh", "ja", "ko")),
+        pruned_segs, is_cjk=(lang in ("zh", "ja", "ko")),
     )
 
     return TranscriptionResult(

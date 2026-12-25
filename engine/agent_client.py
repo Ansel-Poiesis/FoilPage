@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -1506,6 +1507,46 @@ HOSTED_BODY_CALL_LIMIT = 3
 BYOK_CHUNK_CHARS = 5500
 BYOK_CHUNK_WORKERS = 4
 
+_RATE_LIMIT_LOCK = threading.Lock()
+_RATE_LIMIT_UNTIL: float = 0.0
+
+
+def _sleep_cancelable(seconds: float, cancel_check: Callable[[], bool] | None) -> None:
+    """Sleep in short slices so user cancel / worker shutdown interrupts promptly."""
+    _check_cancel(cancel_check)
+    remaining = float(seconds)
+    if remaining <= 0.0:
+        return
+    deadline = time.monotonic() + remaining
+    while True:
+        _check_cancel(cancel_check)
+        left = deadline - time.monotonic()
+        if left <= 0.0:
+            break
+        time.sleep(min(0.1, left))
+
+
+def _wait_rate_limit_cooldown(cancel_check: Callable[[], bool] | None) -> None:
+    with _RATE_LIMIT_LOCK:
+        remaining = _RATE_LIMIT_UNTIL - time.monotonic()
+    if remaining > 0.0:
+        _sleep_cancelable(min(remaining, 15.0), cancel_check)
+
+
+def _note_rate_limit_cooldown(delay: float) -> None:
+    global _RATE_LIMIT_UNTIL
+    bounded = min(max(0.0, float(delay)), 15.0)
+    if bounded <= 0.0:
+        return
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_UNTIL = max(_RATE_LIMIT_UNTIL, time.monotonic() + bounded)
+
+
+def _reset_rate_limit_cooldown() -> None:
+    global _RATE_LIMIT_UNTIL
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_UNTIL = 0.0
+
 
 def _chat_with_retry(
     settings: Mapping[str, object],
@@ -1515,10 +1556,15 @@ def _chat_with_retry(
     cancel_check: Callable[[], bool] | None,
     json_mode: bool = False,
     reasoning_effort: str | None = None,
-    retries: int = 1,
+    retries: int = 2,
 ) -> str:
-    """Retry transient network/5xx/rate-limit errors once for parallel chunk stability."""
-    for attempt in range(max(0, int(retries)) + 1):
+    """Retry transient network/5xx/rate-limit errors with cancelable adaptive backoff."""
+    max_retries = max(0, int(retries))
+    rate_limit_retries = max(max_retries, 3) if max_retries > 0 else 0
+    is_hosted = settings.get("agent_billing_mode") == "hosted"
+    for attempt in range(max(max_retries, rate_limit_retries) + 1):
+        if not is_hosted:
+            _wait_rate_limit_cooldown(cancel_check)
         try:
             return _chat(
                 settings,
@@ -1529,10 +1575,21 @@ def _chat_with_retry(
                 reasoning_effort=reasoning_effort,
             )
         except AgentError as exc:
-            if attempt >= retries or not getattr(exc, "retryable", False):
+            is_rate_limited = getattr(exc, "code", "") == "agent_rate_limited"
+            allowed = rate_limit_retries if is_rate_limited else max_retries
+            if attempt >= allowed or not getattr(exc, "retryable", False):
                 raise
-            _check_cancel(cancel_check)
-            time.sleep(0.8 * (attempt + 1))
+            if is_rate_limited:
+                retry_after = getattr(exc, "retry_after", None)
+                if isinstance(retry_after, (int, float)) and retry_after > 0:
+                    delay = min(15.0, max(0.5, float(retry_after)))
+                else:
+                    delay = min(10.0, 1.5 * (2 ** attempt))
+                if not is_hosted:
+                    _note_rate_limit_cooldown(min(delay, 6.0))
+            else:
+                delay = min(6.0, 0.8 * (2 ** attempt))
+            _sleep_cancelable(delay, cancel_check)
     raise AgentError("Agent 服务连接失败")
 
 
@@ -3101,6 +3158,7 @@ def _chat(
             error = AgentError("Agent 服务连接失败")
             error.code = "agent_network_error"
         error.retryable = exc.retryable
+        error.retry_after = exc.retry_after
         error.diagnostic = exc.diagnostic
         raise error from None
     _check_cancel(cancel_check)
