@@ -9,24 +9,62 @@ window.Videos = (() => {
   const deleting = new Set();
   const deinterlacing = new Set();
   const transcribing = new Set();
+  const expandedGroups = new Set();
   let cleaningMissing = false;
   let currentItems = new Map();
   let savedScroll = 0, pendingContext = null;
   let locatedVideoId = null, locateFrame = 0;
   let catalogLoaded = false;
   const playIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7Z"/></svg>';
+  const stackIcon = '<svg class="video-stack-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/></svg>';
+  const chevronIcon = '<svg class="video-stack-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
   function stopLocating() {
     locatedVideoId = null;
     cancelAnimationFrame(locateFrame); locateFrame = 0;
+  }
+  function findVideoNode(grid, videoId) {
+    if (!grid || !videoId) return null;
+    const card = [...grid.querySelectorAll('.video-card')].find(node => node.dataset.videoId === videoId);
+    if (card) return { card, stackItem: null };
+    const stackItem = [...grid.querySelectorAll('.video-stack-item')].find(node => node.dataset.videoId === videoId);
+    if (stackItem) return { card: stackItem.closest('.video-card'), stackItem };
+    return null;
+  }
+  function setCardGroupExpanded(card, expanded) {
+    if (!card?.classList?.contains('is-repair-group')) return;
+    const key = card.dataset.groupKey || "";
+    const next = Boolean(expanded);
+    if (key) {
+      if (next) expandedGroups.add(key);
+      else expandedGroups.delete(key);
+    }
+    card.classList.toggle('is-expanded', next);
+    const toggle = card.querySelector('.video-stack-toggle');
+    const drawer = card.querySelector('.video-stack-drawer');
+    if (toggle) {
+      toggle.setAttribute('aria-expanded', String(next));
+      const labelNode = toggle.querySelector('.video-stack-toggle-text');
+      const copy = next ? toggle.dataset.labelExpanded : toggle.dataset.labelCollapsed;
+      if (labelNode && copy) labelNode.textContent = window.I18n?.t ? I18n.t(copy) : copy;
+    }
+    if (drawer) drawer.hidden = !next;
   }
   function settleLocatedVideo() {
     if (!locatedVideoId || locateFrame) return;
     locateFrame = requestAnimationFrame(() => {
       locateFrame = 0;
       if (AppState.currentView !== 'videos' || !locatedVideoId) return;
-      const card = [...document.querySelectorAll('#videoGrid .video-card')].find(node => node.dataset.videoId === locatedVideoId);
-      card?.classList.add('is-located');
-      card?.scrollIntoView({block: 'center'});
+      const grid = document.getElementById('videoGrid');
+      const hit = findVideoNode(grid, locatedVideoId);
+      if (!hit) return;
+      if (hit.stackItem) {
+        setCardGroupExpanded(hit.card, true);
+        hit.stackItem.classList.add('is-located');
+        hit.stackItem.scrollIntoView({block: 'center'});
+      } else if (hit.card) {
+        hit.card.classList.add('is-located');
+        hit.card.scrollIntoView({block: 'center'});
+      }
     });
   }
   function mediaUrl(value) {
@@ -239,19 +277,138 @@ window.Videos = (() => {
       deinterlacing.delete(item.id);
     }
   }
-  function cardHealthBadge(item) {
-    if (item.deinterlacing === true) {
-      return { text: "修复中…", busy: true };
+  function parsePathParts(sourcePath) {
+    if (typeof sourcePath !== "string" || !sourcePath.trim()) return { dir: "", stem: "" };
+    const normalized = sourcePath.trim().replace(/\\/g, "/");
+    const slash = normalized.lastIndexOf("/");
+    const dir = (slash >= 0 ? normalized.slice(0, slash) : "").toLowerCase();
+    const base = slash >= 0 ? normalized.slice(slash + 1) : normalized;
+    const dot = base.lastIndexOf(".");
+    const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
+    return { dir, stem };
+  }
+  function stripRepairStemSuffix(stem) {
+    if (typeof stem !== "string" || !stem) return "";
+    const match = stem.match(/^(.+?)-(?:去拉丝|去横纹|已修复)(?:-(?:\d+|[a-f0-9]{8}))?$/i);
+    return match ? match[1] : "";
+  }
+  function isRepairedItem(item) {
+    if (!item || typeof item !== "object") return false;
+    if (item.is_repaired_copy === true) return true;
+    if (typeof item.repair_source_id === "string" && item.repair_source_id.trim()) return true;
+    return Boolean(stripRepairStemSuffix(parsePathParts(item.source_path).stem));
+  }
+  function repairedLabelOf(item) {
+    const explicit = typeof item?.repair_label === "string" ? item.repair_label.trim() : "";
+    if (explicit) return explicit;
+    const stem = parsePathParts(item?.source_path).stem;
+    const title = typeof item?.title === "string" ? item.title : "";
+    if (/-(?:去拉丝|去横纹)(?:-(?:\d+|[a-f0-9]{8}))?$/i.test(stem) || /（(?:去横纹|去拉丝)）$/.test(title)) {
+      return "已去横纹";
+    }
+    return "已修复";
+  }
+  function groupPlayableVideos(items) {
+    const byId = new Map();
+    const indexById = new Map();
+    const originByDirStem = new Map();
+    items.forEach((item, idx) => {
+      byId.set(item.id, item);
+      indexById.set(item.id, idx);
+      if (!isRepairedItem(item)) {
+        const parts = parsePathParts(item.source_path);
+        if (parts.stem) {
+          const key = `${parts.dir}\0${parts.stem}`;
+          if (!originByDirStem.has(key)) originByDirStem.set(key, item.id);
+        }
+      }
+    });
+    const parentMap = new Map();
+    items.forEach(item => {
+      const explicit = typeof item.repair_source_id === "string" ? item.repair_source_id.trim() : "";
+      if (explicit && explicit !== item.id && byId.has(explicit)) {
+        parentMap.set(item.id, explicit);
+        return;
+      }
+      const parts = parsePathParts(item.source_path);
+      const baseStem = stripRepairStemSuffix(parts.stem);
+      if (baseStem) {
+        const candidate = originByDirStem.get(`${parts.dir}\0${baseStem}`);
+        if (candidate && candidate !== item.id) {
+          parentMap.set(item.id, candidate);
+        }
+      }
+    });
+    const rootOf = (id) => {
+      let cur = id;
+      const seen = new Set([cur]);
+      while (parentMap.has(cur)) {
+        const next = parentMap.get(cur);
+        if (!next || seen.has(next)) break;
+        seen.add(next);
+        cur = next;
+      }
+      return cur;
+    };
+    const buckets = new Map();
+    items.forEach((item, idx) => {
+      const rootId = rootOf(item.id);
+      let bucket = buckets.get(rootId);
+      if (!bucket) {
+        bucket = { key: rootId, members: [], firstIndex: idx };
+        buckets.set(rootId, bucket);
+      }
+      bucket.members.push(item);
+      if (idx < bucket.firstIndex) bucket.firstIndex = idx;
+    });
+    const compareNewest = (a, b) => {
+      const ta = String(a.downloaded_at || "");
+      const tb = String(b.downloaded_at || "");
+      if (ta !== tb) return ta > tb ? -1 : 1;
+      return (indexById.get(a.id) ?? 0) - (indexById.get(b.id) ?? 0);
+    };
+    const groups = [];
+    for (const bucket of buckets.values()) {
+      if (bucket.members.length === 1) {
+        groups.push({ key: bucket.key, primary: bucket.members[0], folded: [], firstIndex: bucket.firstIndex });
+        continue;
+      }
+      const repaired = bucket.members.filter(m => isRepairedItem(m) || parentMap.has(m.id)).sort(compareNewest);
+      const originals = bucket.members.filter(m => !repaired.includes(m)).sort(compareNewest);
+      const primary = repaired[0] || originals[0] || bucket.members[0];
+      const folded = [...repaired.slice(repaired[0] === primary ? 1 : 0), ...originals.filter(m => m !== primary)];
+      groups.push({ key: bucket.key, primary, folded, firstIndex: bucket.firstIndex });
+    }
+    groups.sort((a, b) => a.firstIndex - b.firstIndex);
+    return groups;
+  }
+  function stackToggleCopy(folded, expanded) {
+    const count = folded.length;
+    const hasOriginal = folded.some(sub => !isRepairedItem(sub));
+    if (count === 1 && hasOriginal) {
+      return expanded ? "收起原片" : "原片已折叠";
+    }
+    if (hasOriginal) {
+      return expanded ? "收起旧版本" : `原片等 ${count} 个版本`;
+    }
+    return expanded ? "收起旧版本" : `${count} 个旧版本已折叠`;
+  }
+  function cardHealthBadge(item, group = null) {
+    if (item.deinterlacing === true || group?.folded?.some(sub => sub.deinterlacing === true)) {
+      return { text: "修复中…", busy: true, repaired: false };
     }
     if (item.combing_detected === true) {
-      return { text: "检测到横纹", busy: false };
+      return { text: "检测到横纹", busy: false, repaired: false };
     }
     const h = item.video_health && typeof item.video_health === "object" ? item.video_health : {};
     const issues = Array.isArray(item.video_issues) ? item.video_issues : [];
-    if (h.hdr || issues.includes("hdr")) return { text: "HDR 泛白", busy: false };
-    if (h.audio_one_sided || issues.includes("audio_one_sided")) return { text: "单边声道", busy: false };
-    if (h.audio_low_volume || issues.includes("audio_low_volume")) return { text: "音量偏小", busy: false };
-    if (h.black_bars || issues.includes("black_bars")) return { text: "检测到黑边", busy: false };
+    if (h.hdr || issues.includes("hdr")) return { text: "HDR 泛白", busy: false, repaired: false };
+    if (h.audio_one_sided || issues.includes("audio_one_sided")) return { text: "单边声道", busy: false, repaired: false };
+    if (h.audio_low_volume || issues.includes("audio_low_volume")) return { text: "音量偏小", busy: false, repaired: false };
+    if (h.black_bars || issues.includes("black_bars")) return { text: "检测到黑边", busy: false, repaired: false };
+    if (isRepairedItem(item)) {
+      return { text: repairedLabelOf(item), busy: false, repaired: true };
+    }
     return null;
   }
   async function startTranscribe(item) {
@@ -690,7 +847,10 @@ window.Videos = (() => {
     confirm.onclick = async () => {
       if (deleting.has(item.id)) return;
       deleting.add(item.id); confirm.disabled = true; cancel.disabled = true; error.textContent = "";
-      const index = [...document.querySelectorAll(".video-card")].findIndex(card => card.dataset.videoId === item.id);
+      const index = [...document.querySelectorAll(".video-card")].findIndex(
+        card => card.dataset.videoId === item.id
+          || [...card.querySelectorAll(".video-stack-item")].some(node => node.dataset.videoId === item.id)
+      );
       try {
         const result = await AppApi.deleteVideo(item.id);
         if (!result?.ok) throw new Error(result?.error || result?.message || "视频未删除，请重试");
@@ -726,7 +886,8 @@ window.Videos = (() => {
     const taskIds = Array.isArray(item.task_ids) ? item.task_ids : [];
     const jobIds = taskIds.filter(id => id.startsWith('job:'));
     const visibleTasks = taskIds.filter(id => AppState.tasks.some(task => task.task_id === id));
-    const coverButton = anchor.closest('.video-card')?.querySelector('.video-cover');
+    const coverButton = anchor.closest('.video-stack-item')?.querySelector('.video-stack-play')
+      || anchor.closest('.video-card')?.querySelector('.video-cover');
     const sourceUrl = typeof item.source_url === 'string' ? item.source_url.trim() : '';
     const httpSourceUrl = /^https?:\/\//i.test(sourceUrl) ? sourceUrl : '';
     const groups = [];
@@ -1824,12 +1985,18 @@ window.Videos = (() => {
     const grid = document.getElementById("videoGrid");
     if (!grid) return;
     const active = contextMenu?.contains(document.activeElement) ? menuAnchor : document.activeElement;
-    const previous = active?.closest?.('.video-card'), focusId = previous?.dataset.videoId;
+    const previousStack = active?.closest?.('.video-stack-item');
+    const previous = active?.closest?.('.video-card');
+    const focusId = previousStack?.dataset.videoId || previous?.dataset.videoId;
+    const focusGroupKey = previous?.dataset.groupKey || "";
     const focusCover = active?.classList.contains('video-cover');
+    const focusStackPlay = active?.classList.contains('video-stack-play');
+    const focusToggle = active?.classList.contains('video-stack-toggle');
     const allCards = () => [...grid.querySelectorAll('.video-card')];
     const oldIndex = allCards().indexOf(previous), scroll = grid.scrollTop;
     closeMenu(); grid.replaceChildren();
     if (!items.length) {
+      expandedGroups.clear();
       const missingCount = [...currentItems.values()].filter(item => item.available !== true && item.deletable !== false).length;
       if (missingCount > 0) {
         grid.innerHTML = `<div class="empty"><span class="empty-symbol" aria-hidden="true">${playIcon}</span><div class="big">视频会留在这里</div><div class="sub">当前没有可播放的本地视频；另有 ${missingCount} 条原文件已移走的失效索引。</div><div class="empty-actions"><button class="btn primary small" type="button" data-act="download">下载视频</button><button class="btn ghost small" type="button" data-act="clean">清理失效记录</button></div></div>`;
@@ -1841,10 +2008,21 @@ window.Videos = (() => {
       grid.querySelector("button").onclick = () => switchView("links");
       return;
     }
+    const groups = groupPlayableVideos(items);
+    const activeGroupKeys = new Set(groups.filter(g => g.folded.length > 0).map(g => g.key));
+    for (const key of [...expandedGroups]) {
+      if (!activeGroupKeys.has(key)) expandedGroups.delete(key);
+    }
     const built = [];
-    items.forEach(item => {
+    groups.forEach(group => {
+      const item = group.primary;
+      const folded = group.folded;
       const card = document.createElement("article"); card.className = "video-card"; card.dataset.videoId = item.id;
       card.classList.toggle("is-unavailable", item.available !== true);
+      if (folded.length > 0) {
+        card.classList.add("is-repair-group");
+        card.dataset.groupKey = group.key;
+      }
       // 封面区：图片自然比例撑高（先生 2026-10-23：混合比例瀑布流），
       // 标题/来源/日期收进悬停信息层。
       const wrap = document.createElement("div"); wrap.className = "video-cover-wrap";
@@ -1876,10 +2054,12 @@ window.Videos = (() => {
       button.append(glyph, coverNote);
       const time = duration(item.duration_seconds);
       if (time) { const badge = document.createElement("span"); badge.className = "video-duration"; badge.textContent = time; button.append(badge); }
-      const badgeInfo = cardHealthBadge(item);
+      const badgeInfo = cardHealthBadge(item, group);
       if (badgeInfo) {
         const combBadge = document.createElement("span");
-        combBadge.className = "video-combing-badge" + (badgeInfo.busy ? " is-busy" : "");
+        combBadge.className = "video-combing-badge"
+          + (badgeInfo.busy ? " is-busy" : "")
+          + (badgeInfo.repaired ? " is-repaired" : "");
         combBadge.textContent = badgeInfo.text;
         button.append(combBadge);
       }
@@ -1887,8 +2067,8 @@ window.Videos = (() => {
       const more = document.createElement("button"); more.type = "button"; more.className = "icon-btn video-menu-trigger"; more.setAttribute("aria-label", "视频操作 " + (item.title || "未命名视频")); more.setAttribute("aria-haspopup","menu"); more.setAttribute("aria-expanded","false");
       more.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
       more.onclick = () => contextMenu && menuAnchor === more ? closeMenu(true) : showMenu(item,more);
-      card.oncontextmenu = event => { event.preventDefault(); showMenu(item,more,{x:event.clientX,y:event.clientY}); };
-      card.onkeydown = event => {
+      wrap.oncontextmenu = event => { event.preventDefault(); showMenu(item,more,{x:event.clientX,y:event.clientY}); };
+      wrap.onkeydown = event => {
         if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); event.stopPropagation(); showMenu(item,more); }
       };
       const info = document.createElement("div"); info.className = "video-info";
@@ -1903,16 +2083,146 @@ window.Videos = (() => {
         const path = document.createElement('div'); path.className = 'video-path';
         path.textContent = item.source_path; path.title = item.source_path; info.append(path);
       }
-      wrap.append(button, more, info); card.append(wrap); built.push(card);
+      wrap.append(button, more, info); card.append(wrap);
+
+      if (folded.length > 0) {
+        const isExpanded = expandedGroups.has(group.key);
+        card.classList.toggle("is-expanded", isExpanded);
+        const shell = document.createElement("div");
+        shell.className = "video-stack-shell";
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "video-stack-toggle";
+        toggle.setAttribute("aria-expanded", String(isExpanded));
+        const collapsedCopy = stackToggleCopy(folded, false);
+        const expandedCopy = stackToggleCopy(folded, true);
+        toggle.dataset.labelCollapsed = collapsedCopy;
+        toggle.dataset.labelExpanded = expandedCopy;
+        toggle.innerHTML = `<span class="video-stack-toggle-label">${stackIcon}<span class="video-stack-toggle-text"></span></span>${chevronIcon}`;
+        const labelSpan = toggle.querySelector(".video-stack-toggle-text");
+        labelSpan.textContent = isExpanded ? expandedCopy : collapsedCopy;
+        const drawer = document.createElement("div");
+        drawer.className = "video-stack-drawer";
+        drawer.setAttribute("role", "list");
+        drawer.setAttribute("aria-label", "已折叠的旧版本");
+        drawer.hidden = !isExpanded;
+        toggle.onclick = () => {
+          closeMenu();
+          setCardGroupExpanded(card, drawer.hidden);
+        };
+        folded.forEach(sub => {
+          const subRow = document.createElement("div");
+          subRow.className = "video-stack-item";
+          subRow.setAttribute("role", "listitem");
+          subRow.dataset.videoId = sub.id;
+          const subIsRepaired = isRepairedItem(sub);
+          const roleText = subIsRepaired ? repairedLabelOf(sub) : "原片";
+          const subPlay = document.createElement("button");
+          subPlay.type = "button";
+          subPlay.className = "video-stack-play";
+          subPlay.disabled = sub.available !== true || deleting.has(sub.id);
+          subPlay.setAttribute("aria-label", `播放 ${roleText} ${sub.title || "未命名视频"}`);
+          const subThumbWrap = document.createElement("span");
+          subThumbWrap.className = "video-stack-thumb";
+          const subThumbUrl = mediaUrl(sub.thumbnail_url);
+          if (subThumbUrl) {
+            const subImg = document.createElement("img");
+            subImg.src = subThumbUrl;
+            subImg.alt = "";
+            subImg.loading = "lazy";
+            subImg.decoding = "async";
+            subImg.onerror = () => subImg.remove();
+            subThumbWrap.append(subImg);
+          }
+          const subPlayGlyph = document.createElement("span");
+          subPlayGlyph.className = "video-stack-play-icon";
+          subPlayGlyph.innerHTML = playIcon;
+          subThumbWrap.append(subPlayGlyph);
+
+          const subCopy = document.createElement("span");
+          subCopy.className = "video-stack-copy";
+          const subTop = document.createElement("span");
+          subTop.className = "video-stack-top";
+          const subRole = document.createElement("span");
+          subRole.className = "video-stack-role";
+          subRole.textContent = roleText;
+          subTop.append(subRole);
+          const subBadge = cardHealthBadge(sub);
+          if (subBadge && !subBadge.repaired) {
+            const subIssue = document.createElement("span");
+            subIssue.className = "video-stack-issue" + (subBadge.busy ? " is-busy" : "");
+            subIssue.textContent = subBadge.text;
+            subTop.append(subIssue);
+          }
+          const subTime = duration(sub.duration_seconds);
+          if (subTime) {
+            const subDur = document.createElement("span");
+            subDur.className = "video-stack-dur";
+            subDur.textContent = subTime;
+            subTop.append(subDur);
+          }
+          const subTitle = document.createElement("span");
+          subTitle.className = "video-stack-title";
+          subTitle.textContent = sub.title || "未命名视频";
+          subTitle.title = subTitle.textContent;
+          subCopy.append(subTop, subTitle);
+          subPlay.append(subThumbWrap, subCopy);
+          subPlay.onclick = () => play(sub, subPlay);
+
+          const subMore = document.createElement("button");
+          subMore.type = "button";
+          subMore.className = "icon-btn video-stack-menu-trigger";
+          subMore.setAttribute("aria-label", "视频操作 " + (sub.title || "未命名视频"));
+          subMore.setAttribute("aria-haspopup", "menu");
+          subMore.setAttribute("aria-expanded", "false");
+          subMore.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
+          subMore.onclick = (e) => {
+            e.stopPropagation();
+            if (contextMenu && menuAnchor === subMore) closeMenu(true);
+            else showMenu(sub, subMore);
+          };
+          subRow.oncontextmenu = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            showMenu(sub, subMore, { x: event.clientX, y: event.clientY });
+          };
+          subRow.onkeydown = (event) => {
+            if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+              event.preventDefault();
+              event.stopPropagation();
+              showMenu(sub, subMore);
+            }
+          };
+          subRow.append(subPlay, subMore);
+          drawer.append(subRow);
+        });
+        shell.append(toggle, drawer);
+        card.append(shell);
+      }
+
+      built.push(card);
     });
     layoutMasonry(grid, built);
     watchGrid(grid);
     grid.scrollTop = scroll;
     if (focusId) {
-      const rows = allCards();
-      const row = rows.find(card => card.dataset.videoId === focusId) || rows[Math.min(Math.max(oldIndex,0),rows.length-1)];
-      const control = row?.querySelector(focusCover ? '.video-cover:not(:disabled)' : '.video-menu-trigger') || row?.querySelector('.video-menu-trigger') || document.getElementById('refreshVideos');
-      control?.focus({preventScroll:true});
+      const hit = findVideoNode(grid, focusId);
+      if (hit?.stackItem) {
+        const control = hit.stackItem.querySelector(focusStackPlay ? '.video-stack-play:not(:disabled)' : '.video-stack-menu-trigger')
+          || hit.stackItem.querySelector('.video-stack-menu-trigger');
+        control?.focus({preventScroll:true});
+      } else if (hit?.card) {
+        const control = focusToggle
+          ? hit.card.querySelector('.video-stack-toggle')
+          : hit.card.querySelector(focusCover ? '.video-cover:not(:disabled)' : '.video-menu-trigger');
+        (control || hit.card.querySelector('.video-menu-trigger'))?.focus({preventScroll:true});
+      } else {
+        const rows = allCards();
+        const sameGroup = focusGroupKey ? rows.find(card => card.dataset.groupKey === focusGroupKey) : null;
+        const row = sameGroup || rows[Math.min(Math.max(oldIndex,0),rows.length-1)];
+        const control = row?.querySelector(focusCover ? '.video-cover:not(:disabled)' : '.video-menu-trigger') || row?.querySelector('.video-menu-trigger') || document.getElementById('refreshVideos');
+        control?.focus({preventScroll:true});
+      }
     }
   }
   // 瀑布流改列分配：CSS 多列在定高容器里会向右溢出成横向滚动（先生 2026-10-25
@@ -1955,7 +2265,10 @@ window.Videos = (() => {
       columns[index].append(card);
       const image = card.querySelector(".video-cover img");
       const ratio = image?.naturalWidth && image?.naturalHeight ? image.naturalHeight / image.naturalWidth : 9 / 16;
-      heights[index] += colWidth * ratio + 24;
+      const stackExtra = card.classList.contains("is-repair-group")
+        ? (card.classList.contains("is-expanded") ? 36 + card.querySelectorAll(".video-stack-item").length * 52 : 36)
+        : 0;
+      heights[index] += colWidth * ratio + 24 + stackExtra;
     });
     grid.replaceChildren(...columns);
     // 换列时恢复可见卡片的相对位置，避免整列替换把长列表送回顶部。
@@ -1992,11 +2305,17 @@ window.Videos = (() => {
       const grid = document.getElementById('videoGrid');
       grid.scrollTop = target.scrollTop || 0;
       if (target.videoId) {
-        const card = [...grid.querySelectorAll('.video-card')].find(node => node.dataset.videoId === target.videoId);
-        if (card) {
+        const hit = findVideoNode(grid, target.videoId);
+        if (hit?.stackItem) {
           locatedVideoId = target.videoId;
-          card.classList.add('is-located'); card.scrollIntoView({block: 'center'});
-          (card.querySelector('.video-cover:not(:disabled)') || card.querySelector('.video-menu-trigger')).focus({preventScroll: true});
+          setCardGroupExpanded(hit.card, true);
+          hit.stackItem.classList.add('is-located');
+          hit.stackItem.scrollIntoView({block: 'center'});
+          (hit.stackItem.querySelector('.video-stack-play:not(:disabled)') || hit.stackItem.querySelector('.video-stack-menu-trigger'))?.focus({preventScroll: true});
+        } else if (hit?.card) {
+          locatedVideoId = target.videoId;
+          hit.card.classList.add('is-located'); hit.card.scrollIntoView({block: 'center'});
+          (hit.card.querySelector('.video-cover:not(:disabled)') || hit.card.querySelector('.video-menu-trigger')).focus({preventScroll: true});
         } else if (currentItems.has(target.videoId)) {
           toast('该视频原文件已移走或不可用', 'error');
         } else {
@@ -2094,6 +2413,7 @@ window.Videos = (() => {
     cancelAnimationFrame(masonryFrame); masonryFrame = 0;
     masonryCards = [];
     currentItems = new Map();
+    expandedGroups.clear();
     lastItemsKey = '';
     catalogLoaded = false;
     document.getElementById("videoGrid")?.replaceChildren();

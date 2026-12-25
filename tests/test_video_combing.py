@@ -217,6 +217,11 @@ def test_bridge_auto_detect_and_manual_policy_and_video_revision(tmp_path: Path,
         repaired = next(v for v in vids if v["id"] != imp.item["id"])
         assert "去横纹" in repaired["title"]
         assert repaired["combing_detected"] is False
+        assert repaired["is_repaired_copy"] is True
+        assert repaired["repair_source_id"] == imp.item["id"]
+        assert repaired["repair_label"] == "已去横纹"
+        assert by_id[imp.item["id"]]["is_repaired_copy"] is False
+        assert by_id[imp.item["id"]]["repair_source_id"] == ""
         assert Path(combed_src).is_file()  # original preserved
 
         # Scheduling check on derived copy is a no-op (never loops).
@@ -455,3 +460,92 @@ def test_repair_video_file_lossless_copy_combined_and_preview_endpoint(tmp_path:
     finally:
         server.stop()
         media.close()
+
+
+def test_bridge_repair_lineage_inherits_source_url_and_pairs_legacy_copies(tmp_path: Path, monkeypatch) -> None:
+    ffmpeg = get_ffmpeg()
+    monkeypatch.setattr("engine.settings._protect_secret", lambda v: v)
+    monkeypatch.setattr("engine.settings._unprotect_secret", lambda v: v)
+    monkeypatch.setattr("app.media_preview._DEINT_NVENC_AVAILABLE", False)
+
+    store = SettingsStore(base_dir=tmp_path)
+    ctrl = AppController(store)
+    dl_dir = tmp_path / "downloads"
+    dl_dir.mkdir(exist_ok=True)
+    ctrl.save_settings({
+        "ffmpeg_path": ffmpeg,
+        "download_dir": str(dl_dir),
+        "video_combing_policy": "manual",
+    })
+    bridge = Bridge(
+        ctrl,
+        worker=None,
+        window_provider=lambda: None,
+        on_quit=lambda: None,
+        settings_store=store,
+    )
+    try:
+        # 1) Managed download + audio repair -> preserves original https URL, sets repair_source_id & label.
+        src_clip = dl_dir / "managed_left.mp4"
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=size=160x120:rate=25:duration=0.8",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=0.8,volume=-14dB,pan=stereo|c0=c0|c1=0*c0",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(src_clip),
+            ],
+            check=True,
+        )
+        imp = ctrl.media.import_file(str(src_clip), display_name="单边音频样片")
+        orig_url = "https://www.douyin.com/video/7690956845413862702"
+        dl = ctrl.downloads.create(
+            orig_url,
+            "单边音频样片",
+            "douyin",
+            {
+                "managed_download_root": str(dl_dir),
+                "download_content_sha256": imp.item["content_sha256"],
+            },
+        )
+        ctrl.downloads.transition(dl["id"], "resolving")
+        ctrl.downloads.transition(dl["id"], "downloading")
+        ctrl.downloads.transition(dl["id"], "imported", downloaded_path=str(src_clip), media_id=imp.item["id"])
+        ctrl.downloads.transition(dl["id"], "done", downloaded_path=str(src_clip), media_id=imp.item["id"])
+
+        res = bridge.repair_video(imp.item["id"], {"audio_mono_fix": True, "audio_channel": "left"})
+        assert res["ok"] is True
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            vids = bridge.get_downloaded_videos()["items"]
+            if len(vids) >= 2 and not bridge.active_deinterlace_media_ids():
+                break
+            time.sleep(0.1)
+
+        vids = bridge.get_downloaded_videos()["items"]
+        repaired = next(v for v in vids if v["id"] != imp.item["id"])
+        assert repaired["is_repaired_copy"] is True
+        assert repaired["repair_source_id"] == imp.item["id"]
+        assert repaired["repair_label"] == "已修音频"
+        assert repaired["source_url"] == orig_url
+
+        # 2) Legacy / externally-placed repaired copy without explicit options pairs via dir+stem fallback.
+        legacy_orig = _make_clip(
+            ffmpeg, tmp_path / "legacy_clip.mp4",
+            src="testsrc=size=160x120:rate=25:duration=0.5",
+        )
+        legacy_rep = _make_clip(
+            ffmpeg, tmp_path / "legacy_clip-已修复.mp4",
+            src="mandelbrot=size=160x120:rate=25",
+            extra=["-t", "0.5"],
+        )
+        orig_item = ctrl.media.import_file(str(legacy_orig)).item
+        rep_item = ctrl.media.import_file(str(legacy_rep)).item
+        by_id = {v["id"]: v for v in bridge.get_downloaded_videos()["items"]}
+        assert by_id[rep_item["id"]]["is_repaired_copy"] is True
+        assert by_id[rep_item["id"]]["repair_source_id"] == orig_item["id"]
+        assert by_id[rep_item["id"]]["repair_label"] == "已修复"
+        assert by_id[orig_item["id"]]["is_repaired_copy"] is False
+    finally:
+        bridge.close_postprocessing()
+        bridge.close_media_preview()
+        ctrl.close()

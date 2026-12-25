@@ -507,3 +507,88 @@ test('player repair popover exposes HDR, black-bar crop, audio, geometry control
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
+
+test('repaired videos fold originals by default, surface newest repaired copy first, expand cleanly, and locate folded originals',async()=>{
+  const vertical='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADwAAABpCAAAAABD1B/qAAAAf0lEQVR4nGNgYOHgERSVlFNS09Y3trBxcPX0DQqLik9OzykoqaxtbO3qmzR99vwlK9Zs3Lpz36Fjp89fvnHnwdOXbz99+/WfYVTzqOZRzaOaRzWPah7VPKp5VPOo5lHNo5pHNY9qHtU8qnlU86jmUc2jmkc1j2oe1TyqeZBqBgBmATaCT64IVgAAAABJRU5ErkJggg==';
+  const horizontal='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABaCAAAAAAarQKOAAABKElEQVR4nO3O4SpDAQCA0SvSRIsmTZOIRLSsSUSLSEQiWSSytEUiEk1rskS0iEQkIpGIRCSaRJZoWhOJSDSJSDStSbyGH995giMIXt4+viI//wBxYJAkOEQaKgsLj4iMio6JjYtPkCcqlEnJKalp6aqMzKzsnNy8/ILCouKSUnVZeUVlVbWmRqurratvaGxqbmlt07cbjB2dpq7unt4+c//A4NDwyOjY+MTk1PTM7Nz8wuLS8srq2vrG5tb2jmV3b//g0Hp0fGI7tTvOzi8ur65vbu/uH5yPT88vr2/vH5+uL7fn++dXIEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAn+n+AfV/rqCpmW7FgAAAAASUVORK5CYII=';
+  const items=[
+    {id:'rep:comb',title:'老剧横纹样片（去横纹）',source:'douyin',downloaded_at:'2026-12-25T12:47:34',duration_seconds:125,available:true,deletable:true,delete_label:'删除视频',thumbnail_url:vertical,source_path:'C:\\fixture\\downloads\\clip-a-去横纹.mp4',is_repaired_copy:true,repair_source_id:'orig:comb',repair_label:'已去横纹'},
+    {id:'orig:comb',title:'老剧横纹样片',source:'douyin',downloaded_at:'2026-12-25T12:47:15',duration_seconds:125,available:true,deletable:true,delete_label:'删除视频',thumbnail_url:vertical,source_path:'C:\\fixture\\downloads\\clip-a.mp4',combing_detected:true,video_issues:['combing'],is_repaired_copy:false,repair_source_id:'',repair_label:''},
+    {id:'rep:hdr2',title:'HDR 访谈（已修复）',source:'本地导入',downloaded_at:'2026-12-25T11:20:00',duration_seconds:320,available:true,deletable:true,delete_label:'从视频库移除',thumbnail_url:horizontal,source_path:'C:\\fixture\\local\\hdr-已修复-2.mp4',is_repaired_copy:true,repair_source_id:'orig:hdr',repair_label:'已修复'},
+    {id:'rep:hdr1',title:'HDR 访谈（已修复）',source:'本地导入',downloaded_at:'2026-12-25T11:10:00',duration_seconds:320,available:true,deletable:true,delete_label:'从视频库移除',thumbnail_url:horizontal,source_path:'C:\\fixture\\local\\hdr-已修复.mp4',is_repaired_copy:true,repair_source_id:'orig:hdr',repair_label:'已转 SDR'},
+    {id:'orig:hdr',title:'HDR 访谈',source:'本地导入',downloaded_at:'2026-12-25T11:00:00',duration_seconds:320,available:true,deletable:true,delete_label:'从视频库移除',thumbnail_url:horizontal,source_path:'C:\\fixture\\local\\hdr.mp4',video_issues:['hdr'],video_health:{checked:true,hdr:true},is_repaired_copy:false,repair_source_id:'',repair_label:''},
+    {id:'legacy:rep',title:'历史去横纹（去横纹）',source:'本地导入',downloaded_at:'2026-12-24T09:05:00',duration_seconds:90,available:true,deletable:true,thumbnail_url:horizontal,source_path:'C:\\fixture\\legacy\\old-去横纹.mp4'},
+    {id:'legacy:orig',title:'历史去横纹',source:'本地导入',downloaded_at:'2026-12-24T09:00:00',duration_seconds:90,available:true,deletable:true,thumbnail_url:horizontal,source_path:'C:\\fixture\\legacy\\old.mp4',combing_detected:true},
+    {id:'plain:one',title:'正常视频',source:'B站',downloaded_at:'2026-12-23T08:00:00',duration_seconds:60,available:true,deletable:true,thumbnail_url:horizontal,source_path:'C:\\fixture\\downloads\\clean.mp4'},
+  ];
+  const page=await open({videoItems:items},{width:1280,height:800});
+  try{
+    // 8 raw media items collapse cleanly into 4 top-level cards, each surfacing the latest repaired version.
+    assert.equal(await page.locator('#videoGrid .video-card').count(),4);
+    const topIds=await page.locator('#videoGrid .video-card').evaluateAll(nodes=>nodes.map(n=>n.dataset.videoId));
+    assert.deepEqual(new Set(topIds),new Set(['rep:comb','rep:hdr2','legacy:rep','plain:one']));
+
+    const combCard=page.locator('.video-card[data-video-id="rep:comb"]');
+    assert.equal(await combCard.locator('.video-combing-badge.is-repaired').textContent(),'已去横纹');
+    assert.equal(await combCard.locator('.video-stack-toggle').getAttribute('aria-expanded'),'false');
+    assert.equal(await combCard.locator('.video-stack-toggle-text').textContent(),'原片已折叠');
+    assert.equal(await combCard.locator('.video-stack-drawer').isHidden(),true);
+
+    const hdrCard=page.locator('.video-card[data-video-id="rep:hdr2"]');
+    assert.equal(await hdrCard.locator('.video-combing-badge.is-repaired').textContent(),'已修复');
+    assert.equal(await hdrCard.locator('.video-stack-toggle-text').textContent(),'原片等 2 个版本');
+
+    // Zero middot (U+00B7) anywhere in the video wall (FE-08.7).
+    const middots=await page.locator('#videoGrid').evaluate(root=>root.innerText.includes('\u00b7'));
+    assert.equal(middots,false,'video wall must not use middot separators');
+
+    // Clicking the main card plays the repaired copy directly.
+    await combCard.locator('.video-cover').click();
+    await page.waitForFunction(()=>__fixtureCallArgs.some(a=>a[0]==='get_video_preview' && a[1]==='rep:comb'));
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(()=>!document.querySelector('.modal'));
+
+    // Expand single-original group -> reveals original row with issue tag and independent play/menu actions.
+    await combCard.locator('.video-stack-toggle').click();
+    assert.equal(await combCard.locator('.video-stack-toggle').getAttribute('aria-expanded'),'true');
+    assert.equal(await combCard.locator('.video-stack-toggle-text').textContent(),'收起原片');
+    const origRow=combCard.locator('.video-stack-item[data-video-id="orig:comb"]');
+    assert.equal(await origRow.isVisible(),true);
+    assert.equal(await origRow.locator('.video-stack-role').textContent(),'原片');
+    assert.equal(await origRow.locator('.video-stack-issue').textContent(),'检测到横纹');
+
+    await origRow.locator('.video-stack-play').click();
+    await page.waitForFunction(()=>__fixtureCallArgs.some(a=>a[0]==='get_video_preview' && a[1]==='orig:comb'));
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(()=>!document.querySelector('.modal'));
+
+    // Delete folded original via its own menu -> repaired card stays intact and loses fold shell.
+    await origRow.locator('.video-stack-menu-trigger').click();
+    await page.getByRole('menuitem',{name:'删除视频',exact:true}).click();
+    await page.locator('#videoDeleteConfirm').click();
+    await page.waitForFunction(()=>document.querySelectorAll('.video-card[data-video-id="rep:comb"] .video-stack-shell').length===0);
+    assert.equal(await page.locator('.video-card[data-video-id="rep:comb"]').isVisible(),true);
+
+    // Multi-version group expands with older repaired copy first and original last.
+    await hdrCard.locator('.video-stack-toggle').click();
+    const hdrSubIds=await hdrCard.locator('.video-stack-item').evaluateAll(nodes=>nodes.map(n=>n.dataset.videoId));
+    assert.deepEqual(hdrSubIds,['rep:hdr1','orig:hdr']);
+    assert.equal(await hdrCard.locator('.video-stack-item[data-video-id="rep:hdr1"] .video-stack-role').textContent(),'已转 SDR');
+    assert.equal(await hdrCard.locator('.video-stack-item[data-video-id="orig:hdr"] .video-stack-role').textContent(),'原片');
+    assert.equal(await hdrCard.locator('.video-stack-item[data-video-id="orig:hdr"] .video-stack-issue').textContent(),'HDR 泛白');
+
+    // Collapse back, then locate folded original via MaterialNavigation -> auto-expands and highlights it.
+    await hdrCard.locator('.video-stack-toggle').click();
+    assert.equal(await hdrCard.locator('.video-stack-drawer').isHidden(),true);
+    await page.evaluate(()=>MaterialNavigation.go('videos',{videoId:'orig:hdr'}));
+    await page.waitForSelector('.video-stack-item[data-video-id="orig:hdr"].is-located');
+    assert.equal(await page.locator('.video-card[data-video-id="rep:hdr2"] .video-stack-drawer').isVisible(),true);
+
+    // i18n check in English mode.
+    await page.evaluate(()=>I18n.setLanguage('en'));
+    await page.waitForFunction(()=>document.querySelector('.video-card[data-video-id="rep:comb"] .video-combing-badge')?.textContent==='De-combed');
+    assert.equal(await page.locator('.video-card[data-video-id="legacy:rep"] .video-stack-toggle-text').textContent(),'Original folded');
+    await page.evaluate(()=>I18n.setLanguage('zh-CN'));
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});

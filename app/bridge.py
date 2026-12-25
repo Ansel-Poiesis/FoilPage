@@ -1077,6 +1077,20 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         combing_lookup = getattr(preview, "combing_status", None)
         running_deint = getattr(self, "_deinterlace_active", None)
         active_deint = running_deint if isinstance(running_deint, set) else set()
+        # Index non-derived videos by (parent_dir, stem) so legacy or unmanaged
+        # repaired copies without explicit source_media_id can still pair cleanly.
+        origin_by_dir_stem: dict[tuple[str, str], str] = {}
+        for media in videos:
+            rel_rows = grouped.get(media["id"], [])
+            if self._is_derived_decomb_media(media, rel_rows):
+                continue
+            src_path = str(media.get("source_path") or "")
+            if not src_path:
+                continue
+            dir_key = os.path.normcase(os.path.dirname(src_path))
+            stem_key = Path(src_path).stem.casefold()
+            if stem_key:
+                origin_by_dir_stem.setdefault((dir_key, stem_key), media["id"])
         items = []
         for media in videos:
             related = grouped.get(media["id"], [])
@@ -1148,8 +1162,52 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 "audio_low_volume": bool(aud_info.get("low_volume")),
                 "lufs": aud_info.get("lufs"),
             }
-            items.append({"id": media["id"], "title": self._video_display_title(media, related),
-                          "source": download.get("platform_hint") or "本地导入", "source_url": download.get("url") or "",
+            display_title = self._video_display_title(media, related)
+            explicit_source_id = ""
+            explicit_repair_label = ""
+            preserved_source_url = ""
+            for row in related:
+                opts = row.get("options") if isinstance(row.get("options"), dict) else {}
+                if not explicit_source_id and opts.get("source_media_id"):
+                    explicit_source_id = str(opts.get("source_media_id") or "").strip()
+                if not explicit_repair_label and opts.get("repair_label"):
+                    explicit_repair_label = str(opts.get("repair_label") or "").strip()
+                if not preserved_source_url and opts.get("original_source_url"):
+                    preserved_source_url = str(opts.get("original_source_url") or "").strip()
+            if isinstance(combing, dict):
+                if not explicit_source_id and combing.get("source_media_id"):
+                    explicit_source_id = str(combing.get("source_media_id") or "").strip()
+                if not explicit_repair_label and combing.get("repair_label"):
+                    explicit_repair_label = str(combing.get("repair_label") or "").strip()
+            if explicit_source_id == media["id"]:
+                explicit_source_id = ""
+            is_repaired_copy = bool(
+                self._is_derived_decomb_media(media, related)
+                or (isinstance(combing, dict) and combing.get("derived_from_repair"))
+                or explicit_source_id
+            )
+            repair_source_id = explicit_source_id
+            if is_repaired_copy and not repair_source_id:
+                base_stem = self._strip_repair_stem_suffix(Path(source).stem)
+                if base_stem:
+                    candidate_id = origin_by_dir_stem.get(
+                        (os.path.normcase(parent), base_stem.casefold()),
+                        "",
+                    )
+                    if candidate_id and candidate_id != media["id"]:
+                        repair_source_id = candidate_id
+            repair_label = (
+                explicit_repair_label or self._infer_repair_label(source, display_title)
+                if is_repaired_copy
+                else ""
+            )
+            raw_source_url = str(download.get("url") or "")
+            if raw_source_url.startswith(("foilpage://repair/", "foilpage://deinterlace/")):
+                effective_source_url = preserved_source_url
+            else:
+                effective_source_url = raw_source_url
+            items.append({"id": media["id"], "title": display_title,
+                          "source": download.get("platform_hint") or "本地导入", "source_url": effective_source_url,
                           "downloaded_at": download.get("updated_at") or media.get("created_at"),
                           "duration_seconds": duration_sec, "available": available,
                           "source_path": source, "task_ids": task_ids,
@@ -1160,7 +1218,27 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                           "video_issues": video_issues,
                           "video_health": video_health,
                           "deinterlacing": media["id"] in active_deint,
+                          "is_repaired_copy": is_repaired_copy,
+                          "repair_source_id": repair_source_id,
+                          "repair_label": repair_label,
                           **action})
+        # Inherit original webpage URL onto repaired copies when their own download
+        # record only carries an internal foilpage://repair/... URI.
+        items_by_id = {entry["id"]: entry for entry in items}
+        for entry in items:
+            if not entry["is_repaired_copy"] or entry["source_url"]:
+                continue
+            cursor = entry["repair_source_id"]
+            seen: set[str] = {entry["id"]}
+            while cursor and cursor not in seen:
+                seen.add(cursor)
+                ancestor = items_by_id.get(cursor)
+                if ancestor is None:
+                    break
+                if ancestor.get("source_url"):
+                    entry["source_url"] = ancestor["source_url"]
+                    break
+                cursor = ancestor.get("repair_source_id") or ""
         return {"ok": True, "items": items, "total": len(items), "scan": scan}
 
     def get_downloaded_videos(self, force_scan: bool = False) -> dict:
@@ -1260,6 +1338,62 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         if push and self._window() is not None and not self._postprocess_stop.is_set():
             threading.Thread(target=self.push_state, name="foilpage-video-rev-push", daemon=True).start()
         return rev
+
+    @staticmethod
+    def _strip_repair_stem_suffix(stem: str) -> str:
+        match = re.match(
+            r"^(?P<base>.+?)-(?:去拉丝|去横纹|已修复)(?:-(?:\d+|[a-f0-9]{8}))?$",
+            str(stem or ""),
+        )
+        return match.group("base") if match else ""
+
+    @staticmethod
+    def _repair_actions_from_options(opts: dict | None) -> list[str]:
+        if not isinstance(opts, dict):
+            return []
+        actions: list[str] = []
+        if opts.get("decomb"):
+            actions.append("combing")
+        if opts.get("hdr_to_sdr"):
+            actions.append("hdr")
+        if opts.get("crop_bars") and opts.get("crop_rect"):
+            actions.append("black_bars")
+        if opts.get("audio_mono_fix"):
+            actions.append("audio_one_sided")
+        if opts.get("audio_loudnorm"):
+            actions.append("audio_low_volume")
+        if int(opts.get("rotate") or 0) in (90, 180, 270) or opts.get("flip_h") or opts.get("aspect"):
+            actions.append("geometry")
+        return actions
+
+    @classmethod
+    def _repair_label_from_options(cls, opts: dict | None) -> str:
+        actions = cls._repair_actions_from_options(opts)
+        if not actions:
+            return "已修复"
+        action_set = set(actions)
+        if action_set == {"combing"}:
+            return "已去横纹"
+        if action_set == {"hdr"}:
+            return "已转 SDR"
+        if action_set == {"black_bars"}:
+            return "已裁黑边"
+        if action_set <= {"audio_one_sided", "audio_low_volume"}:
+            return "已修音频"
+        if action_set == {"geometry"}:
+            return "已调画面"
+        return "已修复"
+
+    @staticmethod
+    def _infer_repair_label(source_path: str, title: str = "") -> str:
+        stem = Path(str(source_path or "")).stem
+        if stem.endswith(("-去拉丝", "-去横纹")) or re.search(
+            r"-(?:去拉丝|去横纹)-(?:\d+|[a-f0-9]{8})$", stem,
+        ):
+            return "已去横纹"
+        if str(title or "").endswith(("（去横纹）", "（去拉丝）")):
+            return "已去横纹"
+        return "已修复"
 
     @staticmethod
     def _is_derived_decomb_media(media: dict, downloads: list[dict]) -> bool:
@@ -1489,6 +1623,17 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 for row in source_downloads
             )
             source_platform = str(source_downloads[0].get("platform_hint") or "generic") if source_downloads else "generic"
+            original_source_url = ""
+            for row in source_downloads:
+                row_url = str(row.get("url") or "").strip()
+                if row_url.startswith(("http://", "https://")):
+                    original_source_url = row_url
+                    break
+                row_opts = row.get("options") if isinstance(row.get("options"), dict) else {}
+                opt_url = str(row_opts.get("original_source_url") or "").strip()
+                if opt_url.startswith(("http://", "https://")):
+                    original_source_url = opt_url
+                    break
 
             plan_preview = build_repair_plan(norm_opts, source_suffix=source.suffix, existing_rotation=existing_rotation)
             file_suffix = plan_preview["suffix"]
@@ -1553,26 +1698,40 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                         cancel_check=self._postprocess_stop.is_set,
                     )
                 if ok and target.is_file() and not self._postprocess_stop.is_set():
+                    repair_actions = self._repair_actions_from_options(effective_opts)
+                    repair_label = self._repair_label_from_options(effective_opts)
                     with self._lock, self.controller.media_action_lock:
                         repaired = self.controller.media.import_file(str(target), display_name=display_stem)
                         imported_ok = True
                         cache_obj = getattr(preview, "combing_cache", None)
                         if cache_obj is not None:
-                            cache_obj.put(repaired.item["id"], target, empty_combing_report("derived_repaired"))
+                            derived_report = empty_combing_report("derived_repaired")
+                            derived_report.update({
+                                "derived_from_repair": True,
+                                "source_media_id": item_key,
+                                "repair_label": repair_label,
+                                "repair_actions": repair_actions,
+                            })
+                            cache_obj.put(repaired.item["id"], target, derived_report)
                         if source_managed:
+                            dl_opts = {
+                                "quality": "best-available",
+                                "audio_only": False,
+                                "transcribe_after_download": False,
+                                "derived_from_deinterlace": True,
+                                "derived_from_repair": True,
+                                "source_media_id": item_key,
+                                "repair_label": repair_label,
+                                "repair_actions": repair_actions,
+                                "managed_download_root": str(target.parent),
+                            }
+                            if original_source_url:
+                                dl_opts["original_source_url"] = original_source_url
                             dl_row = self.controller.downloads.create(
                                 f"foilpage://repair/{repaired.item['id']}",
                                 display_stem,
                                 source_platform,
-                                {
-                                    "quality": "best-available",
-                                    "audio_only": False,
-                                    "transcribe_after_download": False,
-                                    "derived_from_deinterlace": True,
-                                    "derived_from_repair": True,
-                                    "source_media_id": item_key,
-                                    "managed_download_root": str(target.parent),
-                                },
+                                dl_opts,
                             )
                             self.controller.downloads.transition(dl_row["id"], "resolving")
                             self.controller.downloads.transition(dl_row["id"], "downloading")

@@ -185,6 +185,17 @@ class CombingIndexCache:
             "auto_repair_issues": [str(x) for x in raw_auto[:8]],
             "checked_at": round(time.time(), 3),
         }
+        if report.get("derived_from_repair") or report.get("source_media_id"):
+            record["derived_from_repair"] = True
+            source_mid = str(report.get("source_media_id") or "").strip()
+            if source_mid:
+                record["source_media_id"] = source_mid[:64]
+            rep_label = str(report.get("repair_label") or "").strip()
+            if rep_label:
+                record["repair_label"] = rep_label[:32]
+            raw_actions = report.get("repair_actions") if isinstance(report.get("repair_actions"), list) else []
+            if raw_actions:
+                record["repair_actions"] = [str(x) for x in raw_actions[:8]]
         with self._lock:
             self._ensure_loaded()
             prefix = f"{media_id}:"
