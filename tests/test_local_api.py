@@ -913,6 +913,59 @@ def test_pairing_switch_disconnects_only_the_previous_extension(tmp_path) -> Non
         controller.close()
 
 
+def test_same_origin_repair_tracks_version_and_multi_client_count(tmp_path) -> None:
+    controller = logged_in_controller(SettingsStore(base_dir=tmp_path / "data"))
+    server = LocalApiServer(controller, StubCoordinator(), port=0)
+    server.start()
+    token = controller.settings["local_api_token"]
+    registered_count = 0
+    registered = threading.Event()
+    register = server._register_extension_client
+
+    def track_registration(*args):
+        nonlocal registered_count
+        write_lock = register(*args)
+        if write_lock is not None:
+            registered_count += 1
+            registered.set()
+        return write_lock
+
+    try:
+        assert server.pairing_version == 0
+        assert server.pairing_remaining_seconds == 0
+        assert server.connected_extension_count == 0
+        assert server.origin_policy.authorize(ORIGIN)
+        with (mock.patch.object(server, "_register_extension_client", track_registration),
+              socket.create_connection(server.address, timeout=3) as client1,
+              client1.makefile("rb") as reader1):
+            assert upgrade_extension_events(server, client1, reader1, ORIGIN, token)[0].startswith(b"HTTP/1.0 101")
+            assert registered.wait(2)
+            assert server.connected_extension_count == 1
+
+            assert server.begin_pairing(60) == 60
+            assert server.pairing_active is True
+            assert 1 <= server.pairing_remaining_seconds <= 60
+            assert server.pairing_version == 0
+
+            # Second browser profile loading the same extension directory pairs without kicking client1.
+            assert call(server, "POST", "/v1/pair", origin=ORIGIN, body={})[0] == 200
+            assert server.pairing_version == 1
+            assert server.pairing_active is False
+            assert server.pairing_remaining_seconds == 0
+            assert server.connected_extension_count == 1
+
+            registered.clear()
+            with (socket.create_connection(server.address, timeout=3) as client2,
+                  client2.makefile("rb") as reader2):
+                assert upgrade_extension_events(server, client2, reader2, ORIGIN, token)[0].startswith(b"HTTP/1.0 101")
+                assert registered.wait(2)
+                assert server.connected_extension_count == 2
+                assert server._notify_extension_clients({"type": "fixture"}) == 2
+    finally:
+        server.stop()
+        controller.close()
+
+
 def test_pairing_window_expires() -> None:
     with tempfile.TemporaryDirectory(prefix="local_api_pairing_expiry_") as temp:
         controller = logged_in_controller(SettingsStore(base_dir=Path(temp) / "data"))

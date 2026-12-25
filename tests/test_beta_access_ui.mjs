@@ -243,6 +243,59 @@ test('browser single-page checklist exposes both steps without pagination and sy
   }finally{await page.close();}
 });
 
+test('re-pairing an already paired browser keeps countdown active until pairing_version advances and shows multi-window count',async()=>{
+  const page=await open();try{
+    await page.evaluate(()=>{
+      window.__repairToasts=[];
+      const origToast=window.toast;
+      window.toast=(msg,kind)=>{window.__repairToasts.push({msg,kind});return origToast(msg,kind);};
+      window.__repairState={
+        ok:true,running:true,configured:true,
+        extension_dir:'C:\\Programs\\ShengJian\\browser-extension',
+        pairing_active:false,pairing_remaining_seconds:0,pairing_version:1,connected_clients:1,
+      };
+      __MOCK__.browser_status=()=>({...window.__repairState});
+      __MOCK__.begin_browser_pairing=()=>{
+        window.__repairState.pairing_active=true;
+        window.__repairState.pairing_remaining_seconds=300;
+        return {ok:true,seconds:300,pairing_version:window.__repairState.pairing_version};
+      };
+    });
+    await page.locator('[data-page=browser]').click();
+    await page.waitForFunction(()=>document.querySelector('#browserStatus').textContent==='浏览器已配对');
+    await page.locator('#pairBrowser').click();
+    await page.waitForFunction(()=>document.querySelector('#browserHint').textContent.includes('配对窗口已开启'));
+    // Wait past the 2.5s poll tick: an already-paired browser must NOT trigger a false completion toast.
+    await page.waitForTimeout(3200);
+    assert.match(await page.locator('#browserHint').textContent(),/配对窗口已开启（剩余/);
+    assert.equal(await page.evaluate(()=>window.__repairToasts.some(t=>t.msg==='浏览器已配对完成')),false);
+    await page.screenshot({path:path.join(shots,'browser-repair-countdown.png')});
+
+    // Simulate second browser profile claiming /v1/pair with same extension ID.
+    await page.evaluate(()=>{
+      window.__repairState.pairing_active=false;
+      window.__repairState.pairing_remaining_seconds=0;
+      window.__repairState.pairing_version=2;
+      window.__repairState.connected_clients=2;
+    });
+    await page.waitForFunction(()=>document.querySelector('#browserHint').textContent.includes('当前已同时连接 2 个浏览器窗口'),{timeout:6000});
+    assert.equal(await page.evaluate(()=>window.__repairToasts.some(t=>t.msg==='浏览器已配对完成')),true);
+    await page.screenshot({path:path.join(shots,'browser-repair-dual-connected.png')});
+
+    // Simulate a re-pair window expiring without a new claim: honest expiry message, no completion toast.
+    await page.evaluate(()=>{window.__repairToasts=[];});
+    await page.locator('#pairBrowser').click();
+    await page.waitForFunction(()=>document.querySelector('#browserHint').textContent.includes('配对窗口已开启'));
+    await page.evaluate(()=>{
+      window.__repairState.pairing_active=false;
+      window.__repairState.pairing_remaining_seconds=0;
+    });
+    await page.waitForFunction(()=>document.querySelector('#browserHint').textContent.includes('原有配对仍有效'),{timeout:6000});
+    assert.equal(await page.evaluate(()=>window.__repairToasts.some(t=>t.msg==='浏览器已配对完成')),false);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
 test('all ten themes keep browser checklist and card redeem UI readable and bounded at a narrow 560px window',async()=>{
   for(const theme of ['dark','paper','dracula','tokyo-night','nord','mocha','gruvbox','rose-pine','latte','nord-light']){
     const page=await open({theme,scale:1.25,nativeChrome:true},{width:560,height:620});try{

@@ -19,11 +19,14 @@ window.Tools = (() => {
   }
   let browserPollTimer = null, browserCountdownTimer = null, browserPairingDeadline = 0;
   let browserVisibilityHandler = null, browserPollGeneration = 0;
+  let browserPairingBaselineVersion = null, browserPairingHadConfigured = false;
   function stopBrowserTimers() {
     ++browserPollGeneration;
     clearTimeout(browserPollTimer); browserPollTimer = null;
     clearInterval(browserCountdownTimer); browserCountdownTimer = null;
     browserPairingDeadline = 0;
+    browserPairingBaselineVersion = null;
+    browserPairingHadConfigured = false;
     if (browserVisibilityHandler) {
       document.removeEventListener('visibilitychange', browserVisibilityHandler);
       browserVisibilityHandler = null;
@@ -290,6 +293,7 @@ window.Tools = (() => {
             <summary>首次安装与后续更新</summary>
             <p>首次选择「加载已解压的扩展」（或拖入文件夹）加载上方固定目录；以后保留此路径，无需重复安装。</p>
             <p>桌面升级会自动更新目录内的扩展文件；任务完成、弹窗关闭后，插件空闲重载。已打开的视频页请按 F5 刷新。</p>
+            <p>如需在多个浏览器或隔离窗口同时使用，在各窗口加载同一扩展目录并依次点「重新配对」即可共存。</p>
             <p>若版本仍不一致，请重新加载本页目录并配对。</p>
           </details>
         </div>
@@ -311,30 +315,44 @@ window.Tools = (() => {
         const min = Math.floor(total / 60), sec = total % 60;
         return `${min}:${String(sec).padStart(2, '0')}`;
       };
+      const pairingExpiredHint = configured => configured
+        ? '配对窗口已结束，原有配对仍有效；如需继续配对，请再点击「重新配对」。'
+        : '配对窗口已结束，请重新点击「允许连接」，再到扩展弹窗点击「连接 FoilPage」。';
+      const idleBrowserHint = current => {
+        if (!current?.running) return '开启本地服务后，再打开浏览器中的 FoilPage 扩展。';
+        if (!current.configured) return '点击下方「允许连接」，再点击浏览器右上角 FoilPage 图标 → 点击「连接 FoilPage」。';
+        const clients = Number(current.connected_clients || 0);
+        if (clients >= 2) return `当前已同时连接 ${clients} 个浏览器窗口；在视频页提交下载与转写，升级后刷新已打开的视频页。`;
+        return '在视频页提交下载与转写；升级后刷新已打开的视频页。';
+      };
       const updatePairingHint = () => {
         if (AppState.currentView !== 'browser' || !panel.isConnected) { stopBrowserTimers(); return; }
         const left = browserPairingDeadline - Date.now();
         if (left <= 0) {
+          const hadConfigured = !!status?.configured;
           stopBrowserTimers();
-          browserPairingDeadline = 0;
-          if (!status?.configured) {
-            host.querySelector('#browserHint').textContent = '配对窗口已结束，请重新点击「允许连接」，再到扩展弹窗点击「连接 FoilPage」。';
-          }
+          host.querySelector('#browserHint').textContent = pairingExpiredHint(hadConfigured);
           return;
         }
         host.querySelector('#browserHint').textContent =
           `配对窗口已开启（剩余 ${formatCountdown(left)}）：点击浏览器右上角 FoilPage 图标 → 点击「连接 FoilPage」，完成后此处自动刷新。`;
       };
-      const startPairingWatch = (seconds = 300) => {
+      const startPairingWatch = (seconds = 300, baselineVersion = null, hadConfigured = false) => {
         stopBrowserTimers();
         const generation = browserPollGeneration;
         let pollInFlight = false;
-        browserPairingDeadline = Date.now() + Math.max(15, Number(seconds) || 300) * 1000;
+        browserPairingBaselineVersion = typeof baselineVersion === 'number' ? baselineVersion : null;
+        browserPairingHadConfigured = !!hadConfigured;
+        browserPairingDeadline = Date.now() + Math.max(1, Number(seconds) || 300) * 1000;
         const poll = async () => {
           clearTimeout(browserPollTimer); browserPollTimer = null;
           if (pollInFlight || generation !== browserPollGeneration) return;
           if (AppState.currentView !== 'browser' || !panel.isConnected || Date.now() >= browserPairingDeadline) {
+            const hadCfg = !!status?.configured;
             stopBrowserTimers();
+            if (AppState.currentView === 'browser' && panel.isConnected) {
+              host.querySelector('#browserHint').textContent = pairingExpiredHint(hadCfg);
+            }
             return;
           }
           if (document.hidden) return;
@@ -346,10 +364,33 @@ window.Tools = (() => {
                 if (generation === browserPollGeneration) stopBrowserTimers();
                 return;
               }
-              if (res?.ok && res.running && res.configured) {
+              if (res?.ok && res.running) {
+                const hasVersion = typeof res.pairing_version === 'number' && typeof browserPairingBaselineVersion === 'number';
+                const completed = hasVersion
+                  ? res.pairing_version > browserPairingBaselineVersion
+                  : ((!browserPairingHadConfigured && !!res.configured) || (res.pairing_active === false && !!res.configured));
+                if (completed) {
+                  stopBrowserTimers();
+                  await check();
+                  toast('浏览器已配对完成');
+                  return;
+                }
+                if (res.pairing_active === false) {
+                  const hadCfg = !!res.configured;
+                  stopBrowserTimers();
+                  await check();
+                  if (AppState.currentView === 'browser' && panel.isConnected) {
+                    host.querySelector('#browserHint').textContent = pairingExpiredHint(hadCfg);
+                  }
+                  return;
+                }
+                if (res.pairing_active === true && typeof res.pairing_remaining_seconds === 'number' && res.pairing_remaining_seconds > 0) {
+                  browserPairingDeadline = Date.now() + res.pairing_remaining_seconds * 1000;
+                  updatePairingHint();
+                }
+              } else if (res?.ok && !res.running) {
                 stopBrowserTimers();
                 await check();
-                toast('浏览器已配对完成');
                 return;
               }
             } catch (_) { /* Keep polling while window is open. */ }
@@ -396,17 +437,24 @@ window.Tools = (() => {
           if (!result?.ok) throw new Error('browser status unavailable');
           status = result;
           const paired = !!status.running && !!status.configured;
+          const pairingActive = !!status.running && status.pairing_active === true;
           host.querySelector('#browserStatus').textContent = !status.running ? '本地服务未运行' : status.configured ? '浏览器已配对' : '等待浏览器配对';
-          if (paired) {
-            stopBrowserTimers();
-            browserPairingDeadline = 0;
-          }
-          if (!browserPairingDeadline) {
-            host.querySelector('#browserHint').textContent = !status.running
-              ? '开启本地服务后，再打开浏览器中的 FoilPage 扩展。'
-              : status.configured
-                ? '在视频页提交下载与转写；升级后刷新已打开的视频页。'
-                : '点击下方「允许连接」，再点击浏览器右上角 FoilPage 图标 → 点击「连接 FoilPage」。';
+          if (pairingActive) {
+            const remaining = Math.max(1, Number(status.pairing_remaining_seconds || 300));
+            if (browserPairingDeadline) {
+              browserPairingDeadline = Date.now() + remaining * 1000;
+              updatePairingHint();
+            } else {
+              const baseline = typeof status.pairing_version === 'number' ? status.pairing_version : null;
+              startPairingWatch(remaining, baseline, !!status.configured);
+            }
+          } else {
+            if (paired) {
+              stopBrowserTimers();
+            }
+            if (!browserPairingDeadline) {
+              host.querySelector('#browserHint').textContent = idleBrowserHint(status);
+            }
           }
           host.querySelector('#browserDot').classList.toggle('on', paired);
           step2Card?.classList.toggle('is-complete', paired);
@@ -479,7 +527,10 @@ window.Tools = (() => {
           const res = await AppApi.beginBrowserPairing();
           if (!res?.ok) throw new Error(res?.error || '连接失败');
           if (AppState.currentView !== 'browser' || !panel.isConnected) return;
-          startPairingWatch(res.expires_in || 300);
+          const baseline = typeof res.pairing_version === 'number'
+            ? res.pairing_version
+            : (typeof status?.pairing_version === 'number' ? status.pairing_version : null);
+          startPairingWatch(res.seconds || res.expires_in || 300, baseline, !!status?.configured);
           toast('已允许浏览器连接，请到浏览器扩展点击「连接 FoilPage」');
         } catch (e) {
           if (AppState.currentView === 'browser' && panel.isConnected) toast(e.message, 'error');

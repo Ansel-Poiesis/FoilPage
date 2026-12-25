@@ -5165,6 +5165,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         """Browser extension pairing status (local API running / extension pinned)."""
         api = self._local_api()
         running = bool(api is not None and api.running)
+        pairing_active = bool(running and getattr(api, "pairing_active", False))
+        pairing_remaining = int(getattr(api, "pairing_remaining_seconds", 0) or 0) if pairing_active else 0
+        pairing_version = int(getattr(api, "pairing_version", 0) or 0) if api is not None else 0
+        connected_clients = int(getattr(api, "connected_extension_count", 0) or 0) if running else 0
         return {
             "ok": True,
             "running": running,
@@ -5172,6 +5176,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             "origin": (getattr(getattr(api, "origin_policy", None), "origin", "") if api is not None else "") or "",
             "port": (api.port if api is not None else self.controller.settings.get("local_api_port", 18765)),
             "extension_dir": str(_browser_extension_dir()),
+            "pairing_active": pairing_active,
+            "pairing_remaining_seconds": pairing_remaining,
+            "pairing_version": pairing_version,
+            "connected_clients": connected_clients,
         }
 
     def begin_browser_pairing(self) -> dict:
@@ -5190,6 +5198,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             "seconds": seconds,
             "port": api.port,
             "extension_dir": str(_browser_extension_dir()),
+            "pairing_version": int(getattr(api, "pairing_version", 0) or 0),
         }
 
     # --------------------------------------------------------------- files

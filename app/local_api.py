@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import select
@@ -632,6 +633,7 @@ class LocalApiServer:
         self._next_recovery = 0.0
         self._pairing_lock = threading.Lock()
         self._pairing_until = 0.0
+        self._pairing_version = 0
         self._extension_lock = threading.Lock()
         self._extension_clients: dict[socket.socket, threading.Lock] = {}
         self._desktop_request_lock = threading.Lock()
@@ -757,6 +759,20 @@ class LocalApiServer:
         finally:
             self._pairing_lock.release()
 
+    @property
+    def pairing_remaining_seconds(self) -> int:
+        remaining = self._pairing_until - time.monotonic()
+        return max(0, int(math.ceil(remaining))) if remaining > 0 else 0
+
+    @property
+    def pairing_version(self) -> int:
+        return int(self._pairing_version)
+
+    @property
+    def connected_extension_count(self) -> int:
+        with self._extension_lock:
+            return len(self._extension_clients)
+
     def begin_pairing(self, seconds: int = PAIRING_WINDOW_SECONDS) -> int:
         duration = max(1, min(int(seconds), PAIRING_WINDOW_SECONDS))
         with self._pairing_lock, self._extension_lock:
@@ -784,6 +800,7 @@ class LocalApiServer:
                     stale_clients = list(self._extension_clients)
                     self._extension_clients.clear()
                 self._pairing_until = 0.0
+                self._pairing_version += 1
             self._close_extension_clients(stale_clients)
         return True
 

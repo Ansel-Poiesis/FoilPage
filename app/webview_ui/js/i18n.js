@@ -629,6 +629,8 @@ window.I18n = (() => {
     '首次选择「加载已解压的扩展」，加载下方固定目录；以后保留此路径。':'Choose Load unpacked and select the folder below. Keep this folder for future updates.',
     '以后随桌面升级更新扩展文件；任务完成、弹窗关闭后，插件空闲重载。已打开的视频页请刷新。':'Desktop updates replace the extension files. The extension reloads when idle, after tasks finish and its popup closes. Refresh open video pages.',
     '若版本仍不一致，请重新加载本页目录并配对。':'If the versions still differ, reload the extension from this folder and pair again.',
+    '如需在多个浏览器或隔离窗口同时使用，在各窗口加载同一扩展目录并依次点「重新配对」即可共存。':'To use FoilPage across multiple browsers or isolated profiles simultaneously, load the same extension folder in each window and click Pair again.',
+    '配对窗口已结束，原有配对仍有效；如需继续配对，请再点击「重新配对」。':'Pairing window ended; your existing browser connection remains active. Click Pair again to add or re-pair another browser.',
     '本地服务与资源收束':'Local services & resource curbing',
     '资源状态':'Resource status',
     '本地连接服务':'Local API',
@@ -947,6 +949,8 @@ window.I18n = (() => {
     }
     const foundDocs = trimmed.match(/^匹配 (\d+) 篇文稿$/);
     if (foundDocs) return foundDocs[1] + (foundDocs[1] === '1' ? ' document found' : ' documents found');
+    const multiBrowser = trimmed.match(/^当前已同时连接 (\d+) 个浏览器窗口；在视频页提交下载与转写，升级后刷新已打开的视频页。$/);
+    if (multiBrowser) return `${multiBrowser[1]} browser windows currently connected. Submit downloads and transcription from a video page; refresh open video pages after an update.`;
     const scanProgress=trimmed.match(/^正在(扫描|取消扫描)（已读取 (\d+) 个视频）$/);
     if(scanProgress)return scanProgress[1]==='扫描'
       ? `Scanning videos (${scanProgress[2]} visited)`
