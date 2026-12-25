@@ -121,6 +121,14 @@ OPERATIONS: dict[str, Operation] = {
     "documents.verify": _op("verify_transcript_text", "documents", "对已完成文稿执行 Agent 二次核验，排查幻听、错词、漏段与编造，不修改原文", {"task_id": NAME}, processing=True, external=True),
     "documents.verify_status": _op("get_verify_status", "documents", "读取指定文稿的转写核验进度与结果", {"task_id": NAME}, read_only=True),
     "documents.export_subtitles": _op("export_subtitles", "documents", "导出指定文稿字幕，目标同名文件会被替换", {"task_id": NAME, "fmt": NAME, "dest_path": STR}, destructive=True),
+    "documents.archive_corpus": _op("archive_document_to_corpus", "documents", "将指定已完成文稿附带 YAML 头信息归档到已配置的语料目录", {"task_id": NAME}),
+    "documents.batch_archive_corpus": _op("batch_archive_to_corpus", "documents", "批量将指定已完成文稿归档到已配置的语料目录", {"task_ids": IDS}),
+    "documents.synthesize": _op("synthesize_documents", "documents", "对 2 至 10 篇已完成文稿执行跨篇联合提炼或跨篇问答", {
+        "task_ids": IDS, "mode": _field("string", required=False, maximum=24), "question": _field("string", required=False, maximum=1000)}, processing=True, external=True),
+    "documents.synthesis_status": _op("get_synthesis_status", "documents", "读取跨文稿联合提炼的当前进度与 Markdown 结果", read_only=True),
+    "glossary.read": _op("get_glossary", "settings", "读取个人易错词库及自学习开关", read_only=True),
+    "glossary.save": _op("save_glossary_entry", "settings", "向个人易错词库添加或更新一条手动纠错词条", {"wrong": NAME, "right": NAME}),
+    "glossary.delete": _op("delete_glossary_entry", "settings", "从个人易错词库删除指定误听词条", {"wrong": NAME}),
     "account.status": _op("get_subscription_status", "account", "当前账户与订阅状态，不返回会话或许可证", read_only=True),
     "account.email_start": _op("email_login_start", "account", "向用户指定邮箱请求验证码", {"email": NAME}, external=True),
     "account.email_verify": _op("email_login_verify", "account", "提交用户输入验证码完成登录或绑定", {

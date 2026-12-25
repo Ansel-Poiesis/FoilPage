@@ -2723,7 +2723,9 @@ window.Library = (() => {
       <div class="lib-dock-actions">
         <button class="dock-btn${state.batchPopover === 'tags' ? ' is-active' : ''}" id="libDockTagsBtn" type="button" aria-expanded="${state.batchPopover === 'tags'}" title="${I18n.t('批量添加、移除或替换标签')}">${ICONS.tag}<span>${I18n.t('标签')}</span></button>
         <button class="dock-btn" id="libBatchAgentBtn" type="button"${state.batchBusy || batchAgentStarting || state.batchAgentReceipt?.running ? ' disabled' : ''} title="${I18n.t('批量 AI 整理所选文稿')}">${ICONS.spark}<span>${I18n.t('AI 整理')}</span></button>
+        <button class="dock-btn" id="libBatchSynthesizeBtn" type="button"${state.batchBusy || total < 2 || total > 10 ? ' disabled' : ''} title="${I18n.t(total < 2 || total > 10 ? '请选择 2–10 篇文稿进行跨篇联合提炼' : `对所选 ${total} 篇执行跨篇对比、选题素材卡或跨篇问答`)}">${ICONS.spark}<span>${I18n.t('联合提炼')}</span></button>
         <button class="dock-btn" id="libBatchClearDoubtsBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(doubtCount ? `一键消除 ${doubtCount} 篇存疑` : '批量清除文末存疑清单')}">${ICONS.verify}<span>${I18n.t(doubtCount ? `消存疑 (${doubtCount})` : '清存疑')}</span></button>
+        <button class="dock-btn" id="libBatchArchiveBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(`将所选 ${total} 篇批量归档到语料目录`)}">${ICONS.folder}<span>${I18n.t('归档语料')}</span></button>
         <button class="dock-btn" id="libBatchExportBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(`导出所选 ${total} 篇为 ZIP`)}">${ICONS.folder}<span>${I18n.t('导出')}</span></button>
         <button class="dock-btn" id="libBatchRetranscribeBtn" type="button"${state.batchBusy || !sourceCount ? ' disabled' : ''} title="${I18n.t(sourceCount ? `批量重新转写（${sourceCount} 篇含源文件）` : '所选文稿均缺少本机源文件')}">${AppIcons('retry')}<span>${I18n.t('重转写')}</span></button>
       </div>
@@ -2738,9 +2740,17 @@ window.Library = (() => {
       setBatchPopover(null);
       pickBatchEditingLevel(level => startLibraryBatchAgent(selected.map(d => d.task_id), level));
     };
+    dock.querySelector('#libBatchSynthesizeBtn').onclick = () => {
+      setBatchPopover(null);
+      openBatchSynthesisModal(selected);
+    };
     dock.querySelector('#libBatchClearDoubtsBtn').onclick = () => {
       setBatchPopover(null);
       runBatchClearDoubts();
+    };
+    dock.querySelector('#libBatchArchiveBtn').onclick = () => {
+      setBatchPopover(null);
+      runBatchArchiveCorpus(selected.map(d => d.task_id));
     };
     dock.querySelector('#libBatchExportBtn').onclick = () => {
       setBatchPopover(null);
@@ -2754,6 +2764,178 @@ window.Library = (() => {
     dock.querySelector('#libDockClearBtn').onclick = () => clearLibrarySelection();
 
     renderBatchPopover(popover, selected);
+  }
+
+  async function runBatchArchiveCorpus(ids) {
+    if (state.batchBusy || !ids.length) return;
+    state.batchBusy = true;
+    renderBatchDock(true);
+    try {
+      const res = await AppApi.batchArchiveToCorpus(ids);
+      if (!res?.ok) {
+        toast(res?.error || '批量归档语料失败', 'error');
+        return;
+      }
+      const n = Number(res.archived) || 0;
+      const skipped = Number(res.skipped) || 0;
+      const failed = Number(res.failed) || 0;
+      const extra = [];
+      if (skipped) extra.push(`跳过 ${skipped}`);
+      if (failed) extra.push(`失败 ${failed}`);
+      toast(I18n.t(`已归档 ${n} 篇语料`) + (extra.length ? `（${extra.join('，')}）` : ''));
+    } catch (error) {
+      toast(error?.message || '批量归档语料失败', 'error');
+    } finally {
+      state.batchBusy = false;
+      renderBatchDock(true);
+    }
+  }
+
+  function openBatchSynthesisModal(selectedDocs) {
+    const docs = (selectedDocs || []).slice(0, 10);
+    if (docs.length < 2) {
+      toast('请至少选择 2 篇文稿进行联合提炼', 'error');
+      return;
+    }
+    const ids = docs.map(d => d.task_id);
+    let chosenMode = 'compare';
+    let pollTimer = null;
+    let lastResult = null;
+    const mask = openModal(
+      I18n.t(`跨篇联合提炼（${docs.length} 篇）`),
+      `<div class="synth-dialog">
+        <div class="synth-mode-bar" role="radiogroup" aria-label="联合提炼模式">
+          <button type="button" class="btn ghost small synth-mode-btn is-active" data-synth-mode="compare" aria-checked="true">${I18n.t('跨篇对比')}</button>
+          <button type="button" class="btn ghost small synth-mode-btn" data-synth-mode="brief" aria-checked="false">${I18n.t('选题素材卡')}</button>
+          <button type="button" class="btn ghost small synth-mode-btn" data-synth-mode="qa" aria-checked="false">${I18n.t('跨篇问答')}</button>
+        </div>
+        <div class="modal-field">
+          <label for="synthQuestionInput" id="synthQuestionLabel">${I18n.t('补充聚焦方向（可选）')}</label>
+          <textarea id="synthQuestionInput" class="ctrl synth-question" rows="2" maxlength="1000" placeholder="${I18n.t('例如：各视频对成本与落地难度的观点有何分歧？')}"></textarea>
+        </div>
+        <div class="synth-status" id="synthStatus" role="status" hidden></div>
+        <article class="reader-body guide-markdown-view synth-result" id="synthResult" hidden></article>
+      </div>`,
+      `<button class="btn ghost" id="synthCloseBtn" type="button">${I18n.t('关闭')}</button>`
+      + `<button class="btn ghost" id="synthCopyBtn" type="button" hidden>${I18n.t('复制结果')}</button>`
+      + `<button class="btn ghost" id="synthArchiveBtn" type="button" hidden>${I18n.t('归档语料')}</button>`
+      + `<button class="btn primary" id="synthStartBtn" type="button">${I18n.t('开始提炼')}</button>`,
+    );
+    const modeBtns = [...mask.querySelectorAll('[data-synth-mode]')];
+    const qLabel = mask.querySelector('#synthQuestionLabel');
+    const qInput = mask.querySelector('#synthQuestionInput');
+    const statusEl = mask.querySelector('#synthStatus');
+    const resultEl = mask.querySelector('#synthResult');
+    const startBtn = mask.querySelector('#synthStartBtn');
+    const copyBtn = mask.querySelector('#synthCopyBtn');
+    const archiveBtn = mask.querySelector('#synthArchiveBtn');
+    const closeBtn = mask.querySelector('#synthCloseBtn');
+
+    const cleanup = () => {
+      if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    };
+    const syncMode = (nextMode) => {
+      chosenMode = nextMode;
+      modeBtns.forEach(btn => {
+        const active = btn.dataset.synthMode === chosenMode;
+        btn.classList.toggle('is-active', active);
+        btn.setAttribute('aria-checked', String(active));
+      });
+      qLabel.textContent = I18n.t(chosenMode === 'qa' ? '请输入跨篇问题（必填）' : '补充聚焦方向（可选）');
+    };
+    modeBtns.forEach(btn => { btn.onclick = () => syncMode(btn.dataset.synthMode); });
+
+    const setRunning = (running, msg = '') => {
+      startBtn.disabled = running;
+      modeBtns.forEach(b => { b.disabled = running; });
+      qInput.disabled = running;
+      statusEl.hidden = !msg;
+      statusEl.textContent = msg;
+    };
+
+    const runStart = async () => {
+      const q = qInput.value.trim();
+      if (chosenMode === 'qa' && !q) {
+        toast('跨篇问答需要输入具体问题', 'error');
+        qInput.focus();
+        return;
+      }
+      lastResult = null;
+      resultEl.hidden = true;
+      copyBtn.hidden = true;
+      archiveBtn.hidden = true;
+      setRunning(true, I18n.t(`正在联合提炼 ${docs.length} 篇文稿…`));
+      try {
+        const res = await AppApi.synthesizeDocuments(ids, chosenMode, q);
+        if (!res?.ok) {
+          setRunning(false, res?.error || '联合提炼启动失败');
+          return;
+        }
+        const runId = res.run_id || '';
+        const poll = async () => {
+          if (!mask.isConnected) { cleanup(); return; }
+          try {
+            const st = await AppApi.synthesisStatus();
+            if (!mask.isConnected) { cleanup(); return; }
+            if (st?.running && (!runId || st.run_id === runId)) {
+              pollTimer = setTimeout(poll, 1400);
+              return;
+            }
+            if (st?.status === 'done' && st.markdown) {
+              lastResult = st;
+              resultEl.innerHTML = Markdown.render(st.markdown);
+              resultEl.hidden = false;
+              copyBtn.hidden = false;
+              archiveBtn.hidden = false;
+              setRunning(false, '');
+              return;
+            }
+            setRunning(false, st?.error || '联合提炼未完成，请重试');
+          } catch (err) {
+            if (mask.isConnected) setRunning(false, err?.message || '读取联合提炼状态失败');
+          }
+        };
+        poll();
+      } catch (err) {
+        setRunning(false, err?.message || '联合提炼启动失败');
+      }
+    };
+
+    startBtn.onclick = runStart;
+    qInput.onkeydown = (e) => {
+      if (window.isImeEnter?.(e) || e.key !== 'Enter' || e.shiftKey) return;
+      if (e.ctrlKey || e.metaKey) { e.preventDefault(); runStart(); }
+    };
+    copyBtn.onclick = async () => {
+      if (!lastResult?.markdown) return;
+      try {
+        await navigator.clipboard.writeText(lastResult.markdown);
+        toast('已复制联合提炼结果');
+      } catch (_) {
+        toast('复制失败，请手动选中复制', 'error');
+      }
+    };
+    archiveBtn.onclick = async () => {
+      if (!lastResult?.markdown || archiveBtn.disabled) return;
+      archiveBtn.disabled = true;
+      try {
+        const res = await AppApi.archiveSynthesisToCorpus(
+          lastResult.title || '跨篇联合提炼',
+          lastResult.markdown,
+          lastResult.source_titles || [],
+        );
+        if (!res?.ok) {
+          toast(res?.error || '归档语料失败', 'error');
+          return;
+        }
+        toast(I18n.t(`已归档语料：${res.filename || ''}`));
+      } catch (err) {
+        toast(err?.message || '归档语料失败', 'error');
+      } finally {
+        archiveBtn.disabled = false;
+      }
+    };
+    closeBtn.onclick = () => { cleanup(); closeModal(); };
   }
 
   function renderTabs(task) {

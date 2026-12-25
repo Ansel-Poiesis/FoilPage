@@ -97,6 +97,15 @@ class PostprocessBridgeMixin:
         with self._get_busy_docs_lock():
             self.__dict__["_verify_state"] = value
 
+    @property
+    def _synthesis(self) -> dict:
+        return self.__dict__.get("_synthesis_state", {})
+
+    @_synthesis.setter
+    def _synthesis(self, value: dict) -> None:
+        with self._get_busy_docs_lock():
+            self.__dict__["_synthesis_state"] = value
+
     def _publish_result(self, updated: dict, prefix: str) -> None:
         # Caller holds both publication locks. Model work runs outside those
         # locks, so another tab may already have published a newer result.
@@ -132,6 +141,10 @@ class PostprocessBridgeMixin:
             "running": False, "task_id": "", "status": "", "error": "", "verdict": "", "score": 0,
         }
         self._verify_failures: dict[str, str] = {}
+        self._synthesis: dict = {
+            "running": False, "run_id": "", "status": "", "mode": "", "doc_count": 0,
+            "title": "", "markdown": "", "source_titles": [], "model": "", "error": "",
+        }
 
     def _recover_postprocess(self) -> None:
         # Publishing the manifest can finish just before the desktop exits.
@@ -184,6 +197,7 @@ class PostprocessBridgeMixin:
                 or self._batch_agent.get("running")
                 or self._distill.get("running")
                 or self._verify.get("running")
+                or self._synthesis.get("running")
             )
         for thread in threads:
             if thread is not threading.current_thread():
@@ -1157,4 +1171,154 @@ class PostprocessBridgeMixin:
             if isinstance(state, dict) and state.get("running") and state.get("task_id") == bare:
                 return True
         return False
+
+    def synthesize_documents(
+        self,
+        task_ids: list[str],
+        mode: str = "compare",
+        question: str = "",
+    ) -> dict:
+        """Start an asynchronous cross-document synthesis over 2..10 completed transcripts."""
+        from app.synthesis_service import MAX_SYNTHESIS_DOCS, MIN_SYNTHESIS_DOCS, SYNTHESIS_MODES
+        import uuid as _uuid
+
+        chosen_mode = str(mode or "compare").strip().lower()
+        if chosen_mode not in SYNTHESIS_MODES:
+            return {"ok": False, "error": "不支持的联合提炼模式"}
+        clean_question = " ".join(str(question or "").split()).strip()[:1000]
+        if chosen_mode == "qa" and not clean_question:
+            return {"ok": False, "error": "跨篇问答需要输入具体问题"}
+        if not isinstance(task_ids, list) or not (MIN_SYNTHESIS_DOCS <= len(task_ids) <= MAX_SYNTHESIS_DOCS):
+            return {"ok": False, "error": f"请选择 {MIN_SYNTHESIS_DOCS}–{MAX_SYNTHESIS_DOCS} 篇已完成文稿进行联合提炼"}
+
+        with self._lock:
+            if error := self._restore_entry_error():
+                return error
+            if self._postprocess_stop.is_set():
+                return {"ok": False, "error": "应用正在退出，请重新打开后再操作"}
+            if self._synthesis.get("running"):
+                return {"ok": False, "error": "正在执行联合提炼，请稍候完成"}
+            settings = dict(self.controller.settings)
+            if settings.get("agent_billing_mode") != "hosted" and not str(settings.get("agent_api_key") or "").strip():
+                return {"ok": False, "error": "请先在「设置 → 整理与转译」配置 AI API Key"}
+
+            docs_payload: list[dict[str, object]] = []
+            seen: set[str] = set()
+            for raw_id in task_ids:
+                if not isinstance(raw_id, str):
+                    continue
+                bare = raw_id[4:] if raw_id.startswith("job:") else ("" if raw_id.startswith("dl:") else raw_id.strip())
+                if not bare or bare in seen:
+                    continue
+                seen.add(bare)
+                job = self.controller.queue.get_job(bare)
+                if not job or job.get("status") != "done":
+                    continue
+                manifest = self.controller.queue.get_manifest(bare) or {}
+                body_text = ""
+                for tab in ("final", "raw"):
+                    try:
+                        res = self.controller.read_document_text(bare, tab)
+                        body_text = str(res.get("text") or "")
+                        if body_text.strip():
+                            break
+                    except Exception:
+                        continue
+                if not body_text.strip():
+                    continue
+                title = str(
+                    job.get("source_title")
+                    or manifest.get("source_title")
+                    or manifest.get("original_source_title")
+                    or bare
+                ).strip()
+                docs_payload.append({
+                    "task_id": f"job:{bare}",
+                    "title": title,
+                    "tags": list(job.get("tags") or manifest.get("agent_tags") or []),
+                    "duration_sec": manifest.get("duration_sec") or 0,
+                    "text": body_text,
+                })
+            if len(docs_payload) < MIN_SYNTHESIS_DOCS:
+                return {"ok": False, "error": f"所选文稿中不足 {MIN_SYNTHESIS_DOCS} 篇有效已完成正文"}
+
+            run_id = _uuid.uuid4().hex
+            if settings.get("agent_billing_mode") == "hosted":
+                from engine.device import device_id
+                settings["_agent_device_id"] = device_id(str(self.settings_store.base_dir))
+            settings["_synthesis_operation_id"] = f"synthesis:{run_id}"
+            self._synthesis = {
+                "running": True,
+                "run_id": run_id,
+                "status": "running",
+                "mode": chosen_mode,
+                "doc_count": len(docs_payload),
+                "title": "",
+                "markdown": "",
+                "source_titles": [str(d["title"]) for d in docs_payload],
+                "model": "",
+                "error": "",
+            }
+            thread = threading.Thread(
+                target=self._synthesis_worker,
+                args=(run_id, docs_payload, settings, chosen_mode, clean_question),
+                name=f"foilpage-synth-{run_id[:8]}",
+                daemon=True,
+            )
+            self._register_postprocess_thread(thread)
+            thread.start()
+            return {"ok": True, "run_id": run_id, "count": len(docs_payload), "mode": chosen_mode}
+
+    def get_synthesis_status(self) -> dict:
+        with self._lock:
+            return dict(self._synthesis)
+
+    def _synthesis_worker(
+        self,
+        run_id: str,
+        docs_payload: list[dict[str, object]],
+        settings: dict[str, object],
+        mode: str,
+        question: str,
+    ) -> None:
+        from app.synthesis_service import synthesize_documents as run_synthesis
+        from engine.agent_client import agent_failure_metadata
+
+        try:
+            result = run_synthesis(
+                docs_payload,
+                settings,
+                mode=mode,
+                question=question,
+                cancel_check=self._postprocess_stop.is_set,
+            )
+            with self._lock:
+                if self._synthesis.get("run_id") == run_id:
+                    self._synthesis = {
+                        "running": False,
+                        "run_id": run_id,
+                        "status": "done",
+                        "mode": str(result.get("mode") or mode),
+                        "doc_count": int(result.get("doc_count") or len(docs_payload)),
+                        "title": str(result.get("title") or ""),
+                        "markdown": str(result.get("markdown") or ""),
+                        "source_titles": list(result.get("source_titles") or []),
+                        "model": str(result.get("model") or ""),
+                        "error": "",
+                    }
+        except Exception as exc:
+            failure = agent_failure_metadata(exc, "synthesis")
+            err_msg = (
+                "操作已中断，请重新发起联合提炼"
+                if self._postprocess_stop.is_set()
+                else (failure.get("synthesis_error") or str(exc) or "联合提炼未完成，请稍后重试")
+            )
+            with self._lock:
+                if self._synthesis.get("run_id") == run_id:
+                    self._synthesis = {
+                        **self._synthesis,
+                        "running": False,
+                        "status": "failed",
+                        "error": err_msg,
+                    }
 

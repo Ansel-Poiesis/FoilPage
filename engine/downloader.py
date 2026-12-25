@@ -23,7 +23,7 @@ from .dns_fallback import install_dns_fallback
 
 SUPPORTED_HOSTS = (
   "bilibili.com", "b23.tv", "douyin.com", "youtube.com", "youtu.be",
-  "x.com", "twitter.com",
+  "x.com", "twitter.com", "xiaoyuzhoufm.com",
   "douyinvod.com", "douyinpic.com", "byteimg.com", "bytecdn.cn",
   "ibytedtos.com", "pstatp.com", "snssdk.com", "amemv.com",
 )
@@ -848,13 +848,15 @@ def detect_platform(url: str) -> str:
         return "youtube"
     if host == "x.com" or host.endswith(".x.com") or host == "twitter.com" or host.endswith(".twitter.com"):
         return "x"
+    if host == "xiaoyuzhoufm.com" or host.endswith(".xiaoyuzhoufm.com"):
+        return "xiaoyuzhou"
     return "unknown"
 
 
 # 国内平台的媒体/解析端点本土直连即可达；经系统代理（尤其 VPN 境外出口）
 # 反而是故障面——B 站会以 412 风控拒绝境外出口，VPN 的 DNS 黑洞另由
 # dns_fallback 兜底。境外平台（YouTube）默认尊重系统代理。
-DOMESTIC_PLATFORMS = frozenset({"bilibili", "douyin"})
+DOMESTIC_PLATFORMS = frozenset({"bilibili", "douyin", "xiaoyuzhou"})
 
 _PROXY_URL_RE = re.compile(
     r"^(?:http|https|socks4|socks5|socks5h)://[A-Za-z0-9._~!$&*()\',;=:@%-]+(?::\d{1,5})?(?:/[!-~]*)?$"
@@ -1234,6 +1236,22 @@ class YtDlpAdapter:
 
         url = normalize_platform_url(url)
         platform = detect_platform(url)
+        if platform == "xiaoyuzhou":
+            from .podcast import resolve_xiaoyuzhou_episode
+            proxy_route = proxy_route_for_platform(platform, policy=proxy_policy, custom_url=proxy_url)
+            try:
+                ep = resolve_xiaoyuzhou_episode(url, proxy_route=proxy_route)
+            except Exception as exc:
+                raise DownloadAdapterError(
+                    "source_unavailable",
+                    f"小宇宙播客解析失败：{exc}",
+                    retryable=False,
+                ) from exc
+            return {
+                "media_url": ep["audio_url"],
+                "title": ep.get("title") or "",
+                "filename": sanitize_download_filename(ep.get("title") or "podcast", ".m4a"),
+            }
         if platform == "bilibili":
             install_bilibili_cdn_fallback()
         staging = Path(tempfile.mkdtemp(prefix=".resolve-"))
@@ -1372,6 +1390,42 @@ class YtDlpAdapter:
 
         url = normalize_platform_url(url)
         platform = detect_platform(url)
+        if platform == "xiaoyuzhou":
+            from .podcast import download_podcast_audio, resolve_xiaoyuzhou_episode
+            proxy_route = proxy_route_for_platform(platform, policy=proxy_policy, custom_url=proxy_url)
+            try:
+                ep = resolve_xiaoyuzhou_episode(url, proxy_route=proxy_route)
+                target = download_podcast_audio(
+                    ep["audio_url"],
+                    destination,
+                    title=ep.get("title") or "",
+                    referer=referer or url,
+                    user_agent=user_agent,
+                    rate_limit_bps=rate_limit_bps,
+                    progress=progress,
+                    cancel_check=cancel_check,
+                    proxy_route=proxy_route,
+                )
+            except DownloadCancelled:
+                raise
+            except RuntimeError as exc:
+                if str(exc) == "cancelled":
+                    raise DownloadCancelled() from None
+                raise DownloadAdapterError("download_failed", f"小宇宙播客下载失败：{exc}", retryable=True) from exc
+            except Exception as exc:
+                raise DownloadAdapterError("source_unavailable", f"小宇宙播客下载失败：{exc}", retryable=False) from exc
+            if with_cover and ep.get("cover_url"):
+                try:
+                    download_cover_image(
+                        ep["cover_url"],
+                        destination / f"{target.stem}.jpg",
+                        referer=referer or url,
+                        user_agent=user_agent,
+                        proxy_route=proxy_route,
+                    )
+                except Exception:
+                    pass
+            return target
         if platform == "bilibili":
             install_bilibili_cdn_fallback()
         destination = destination.resolve()

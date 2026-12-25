@@ -156,6 +156,22 @@ module.exports = function installMock(options = {}) {
           const fname=`2026-09-19-${String(taskId||'doc').replace(/[^a-zA-Z0-9_-]/g,'-')}.md`;
           return {ok:true,path:settings.knowledge_archive_dir+'\\'+fname,filename:fname};
         },
+        batch_archive_to_corpus:(ids)=>{
+          if(!settings.knowledge_archive_dir)return {ok:false,code:'archive_dir_unconfigured',error:'请先在「设置 → 数据」配置语料归档目录'};
+          const count=Array.isArray(ids)?ids.length:0;
+          return {ok:true,archived:count,skipped:0,failed:0,errors:[],target_dir:settings.knowledge_archive_dir};
+        },
+        archive_synthesis_to_corpus:(title,markdown)=>{
+          if(!settings.knowledge_archive_dir)return {ok:false,code:'archive_dir_unconfigured',error:'请先在「设置 → 数据」配置语料归档目录'};
+          return {ok:true,path:settings.knowledge_archive_dir+'\\2026-09-19-synth.md',filename:'2026-09-19-synth.md'};
+        },
+        synthesize_documents:(ids,mode='compare',question='')=>{
+          if(!Array.isArray(ids)||ids.length<2||ids.length>10)return {ok:false,error:'请选择 2–10 篇已完成文稿进行联合提炼'};
+          if(mode==='qa'&&!String(question||'').trim())return {ok:false,error:'跨篇问答需要输入具体问题'};
+          window.__synthState={running:false,run_id:'synth-fixture',status:'done',mode,doc_count:ids.length,title:'跨篇联合提炼示例',markdown:'# 跨篇联合提炼示例\n\n## 核心共识\n\n来自所选文稿的综合摘要。\n',source_titles:ids.map(String),model:'fixture-model',error:''};
+          return {ok:true,run_id:'synth-fixture',count:ids.length,mode};
+        },
+        get_synthesis_status:()=>window.__synthState||{running:false,run_id:'',status:'',mode:'',doc_count:0,title:'',markdown:'',source_titles:[],model:'',error:''},
         get_agent_activity:()=>options.agentActivity || {ok:true,enabled:true,last_saved_at:null,last_revision:'fixture',records:[]},
         get_video_scan_status:()=>({ok:true,scan:options.videoScan || {running:false,state:'ready',revision:1}}),
         get_failed_task_retention:()=>({ok:true,enabled:false,retention_days:0,jobs:[],downloads:[],files_deleted:0}),

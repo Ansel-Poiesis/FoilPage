@@ -910,6 +910,15 @@ window.I18n = (() => {
     '已删除词条':'Glossary entry deleted',
     '将当前文稿附带 YAML 头信息一键归档到语料目录':'Archive this document as YAML-frontmatter Markdown to the corpus folder',
     '并行重新整理所有存在核验存疑、低置信度或保真降级的文稿':'Re-organize all flagged, low-confidence, or fallback documents in parallel',
+    '联合提炼':'Synthesize',
+    '跨篇对比':'Compare',
+    '选题素材卡':'Research brief',
+    '跨篇问答':'Cross-doc Q&A',
+    '开始提炼':'Run synthesis',
+    '复制结果':'Copy result',
+    '补充聚焦方向（可选）':'Optional focus prompt',
+    '请输入跨篇问题（必填）':'Question across selected documents (required)',
+    '请选择 2–10 篇文稿进行跨篇联合提炼':'Select 2–10 documents to synthesize',
   }))en.set(source,value);
   const skip = 'script,style,[contenteditable],.reader-body > :not(.reader-heading,.reader-retry,.reader-edit-feedback),.doc-title,.job-title,.video-title,.video-card h3,.video-delete-title,.cleaner-row-title,#libTagFilter option:not([value=""]),[data-i18n-skip]';
   const textState = new WeakMap(), attrState = new WeakMap();
@@ -992,6 +1001,12 @@ window.I18n = (() => {
     if(archivedCorpus)return `Archived to corpus: ${archivedCorpus[1]}`;
     const glossaryCount=trimmed.match(/^个人易错词库（(\d+) 条）$/);
     if(glossaryCount)return `Personal correction glossary (${glossaryCount[1]})`;
+    const batchArchived=trimmed.match(/^已归档 (\d+) 篇语料$/);
+    if(batchArchived)return `Archived ${batchArchived[1]} documents to corpus`;
+    const synthTitle=trimmed.match(/^跨篇联合提炼（(\d+) 篇）$/);
+    if(synthTitle)return `Synthesize (${synthTitle[1]} docs)`;
+    const synthRunning=trimmed.match(/^正在联合提炼 (\d+) 篇文稿…$/);
+    if(synthRunning)return `Synthesizing ${synthRunning[1]} documents…`;
     const scorePts=trimmed.match(/^(\d+) 分$/);
     if(scorePts)return `${scorePts[1]} pts`;
     const remainVerify=trimmed.match(/^剩余 (\d+) 处待确认问题，建议重点抽查。$/);

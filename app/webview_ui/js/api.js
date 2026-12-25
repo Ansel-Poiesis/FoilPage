@@ -89,6 +89,12 @@ window.AppApi = (() => {
     saveGlossaryEntry: (wrong, right) => call("save_glossary_entry", wrong, right),
     deleteGlossaryEntry: (wrong) => call("delete_glossary_entry", wrong),
     archiveDocumentToCorpus: (taskId) => call("archive_document_to_corpus", taskId),
+    batchArchiveToCorpus: (ids) => call("batch_archive_to_corpus", ids),
+    archiveSynthesisToCorpus: (title, markdown, sourceTitles = []) =>
+      call("archive_synthesis_to_corpus", title, markdown, sourceTitles || []),
+    synthesizeDocuments: (ids, mode = "compare", question = "") =>
+      call("synthesize_documents", ids, mode, question),
+    synthesisStatus: () => call("get_synthesis_status"),
     agentSetupGuide: () => call("get_agent_setup_guide"),
     agentControlConfig: (allowWrite = false) => call("get_agent_control_config", allowWrite),
     worker: () => call("get_worker"),

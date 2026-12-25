@@ -10,6 +10,7 @@ while multi-speaker podcasts/interviews get labeled ``说话人 A / B / ...``.
 from __future__ import annotations
 
 import math
+import subprocess
 import wave
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -22,8 +23,48 @@ _MIN_VOICED_SEG_SECONDS = 0.6
 _SPEAKER_LABELS = ("说话人 A", "说话人 B", "说话人 C", "说话人 D")
 
 
+def _decode_audio_via_ffmpeg(audio_path: Path) -> tuple[np.ndarray, int] | None:
+    """Decode compressed audio (.m4a/.mp3/.opus/...) to mono 16kHz float32 via FFmpeg."""
+    if not audio_path.is_file():
+        return None
+    try:
+        from .audio import get_ffmpeg
+        ffmpeg = get_ffmpeg()
+    except Exception:
+        return None
+    cmd = [
+        ffmpeg,
+        "-hide_banner", "-loglevel", "error",
+        "-i", str(audio_path),
+        "-vn", "-ac", "1", "-ar", "16000",
+        "-f", "s16le", "pipe:1",
+    ]
+    try:
+        completed = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60.0,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0 or not completed.stdout:
+        return None
+    usable = (len(completed.stdout) // 2) * 2
+    if usable <= 0:
+        return None
+    data = np.frombuffer(completed.stdout[:usable], dtype=np.int16).astype(np.float32) / 32768.0
+    if (data.size / 16000.0) < _MIN_AUDIO_SECONDS:
+        return None
+    return data, 16000
+
+
 def _read_mono_wav(wav_path: Path) -> tuple[np.ndarray, int] | None:
-    """Read uncompressed PCM WAV into mono float32 array in [-1, 1]."""
+    """Read PCM WAV (or decode compressed podcast audio via FFmpeg) into mono float32."""
+    if wav_path.suffix.casefold() != ".wav":
+        return _decode_audio_via_ffmpeg(wav_path)
     try:
         with wave.open(str(wav_path), "rb") as wf:
             channels = wf.getnchannels()

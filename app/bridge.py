@@ -578,6 +578,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             or getattr(self, "_translation", {}).get("running")
             or getattr(self, "_distill", {}).get("running")
             or getattr(self, "_verify", {}).get("running")
+            or getattr(self, "_synthesis", {}).get("running")
             or getattr(self, "_deinterlace_active", None)
             or getattr(self, "_combing_pending", None)
         )
@@ -5299,9 +5300,62 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 self.controller.save_settings({"asr_glossary": kept})
             return {"ok": True, "entries": kept, "removed": removed}
 
+    def _archive_one_document(self, bare: str, archive_dir: str, *, dl_url_map: dict[str, str] | None = None) -> tuple[Path, str]:
+        """Export one bare job_id into ``archive_dir``; caller holds ``self._lock``."""
+        from app.corpus_export import export_document_to_corpus
+        job = self.controller.queue.get_job(bare)
+        manifest = self.controller.queue.get_manifest(bare) or {}
+        if not job:
+            raise ValueError("文稿不存在")
+        doc_text = ""
+        for tab in ("final", "raw"):
+            try:
+                read_res = self.controller.read_document_text(bare, tab)
+                doc_text = str(read_res.get("text") or "")
+                if doc_text.strip():
+                    break
+            except Exception:
+                continue
+        if not doc_text.strip():
+            raise ValueError("当前文稿内容为空，无法归档")
+        title = str(
+            job.get("source_title")
+            or manifest.get("source_title")
+            or manifest.get("original_source_title")
+            or Path(str(job.get("source_path") or bare)).stem
+        ).strip()
+        source_url = ""
+        if dl_url_map is not None:
+            source_url = dl_url_map.get(bare, "")
+        else:
+            try:
+                dl_store = getattr(self.controller, "downloads", None)
+                if dl_store is not None and hasattr(dl_store, "list"):
+                    for row in dl_store.list(limit=500):
+                        if row.get("job_id") == bare and row.get("url"):
+                            source_url = str(row["url"])
+                            break
+            except Exception:
+                source_url = ""
+        metadata = {
+            "job_id": bare,
+            "created_at": str(manifest.get("created_at") or job.get("created_at") or ""),
+            "source_title": str(manifest.get("source_title") or job.get("source_title") or ""),
+            "original_source_title": str(manifest.get("original_source_title") or ""),
+            "source_url": source_url,
+            "duration_sec": manifest.get("duration_sec"),
+            "tags": list(job.get("tags") or manifest.get("agent_tags") or []),
+            "verify_verdict": str(manifest.get("verify_verdict") or ""),
+            "verify_score": manifest.get("verify_score"),
+            "speaker_count": manifest.get("speaker_count"),
+        }
+        dest = export_document_to_corpus(
+            archive_dir, title=title, markdown=doc_text, metadata=metadata,
+        )
+        return dest, dest.name
+
     def archive_document_to_corpus(self, task_id: str) -> dict:
         """Export one completed Markdown document with YAML frontmatter into knowledge_archive_dir."""
-        from app.corpus_export import export_document_to_corpus
         bare = task_id[4:] if isinstance(task_id, str) and task_id.startswith("job:") else str(task_id or "").strip()
         if not bare:
             return {"ok": False, "error": "任务不存在"}
@@ -5313,52 +5367,101 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "code": "archive_dir_unconfigured",
                     "error": "请先在「设置 → 数据」配置语料归档目录",
                 }
-            job = self.controller.queue.get_job(bare)
-            manifest = self.controller.queue.get_manifest(bare) or {}
-            if not job:
-                return {"ok": False, "error": "文稿不存在"}
-            doc_text = ""
-            for tab in ("final", "raw"):
-                try:
-                    read_res = self.controller.read_document_text(bare, tab)
-                    doc_text = str(read_res.get("text") or "")
-                    if doc_text.strip():
-                        break
-                except Exception:
-                    continue
-            if not doc_text.strip():
-                return {"ok": False, "error": "当前文稿内容为空，无法归档"}
-            title = str(
-                job.get("source_title")
-                or manifest.get("source_title")
-                or manifest.get("original_source_title")
-                or Path(str(job.get("source_path") or bare)).stem
-            ).strip()
-            source_url = ""
+            try:
+                dest, filename = self._archive_one_document(bare, archive_dir)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "path": str(dest), "filename": filename}
+
+    def batch_archive_to_corpus(self, task_ids: list[str]) -> dict:
+        """Export up to 500 completed Markdown documents into knowledge_archive_dir."""
+        if not isinstance(task_ids, list) or not task_ids or len(task_ids) > 500:
+            return {"ok": False, "error": "请选择要归档的文稿（单次最多 500 篇）"}
+        bare_ids: list[str] = []
+        seen: set[str] = set()
+        for raw in task_ids:
+            if not isinstance(raw, str):
+                continue
+            cleaned = raw[4:] if raw.startswith("job:") else ("" if raw.startswith("dl:") else raw.strip())
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                bare_ids.append(cleaned)
+        if not bare_ids:
+            return {"ok": False, "error": "请选择要归档的文稿"}
+        with self._lock:
+            archive_dir = str(self.controller.settings.get("knowledge_archive_dir") or "").strip()
+            if not archive_dir:
+                return {
+                    "ok": False,
+                    "code": "archive_dir_unconfigured",
+                    "error": "请先在「设置 → 数据」配置语料归档目录",
+                }
+            dl_url_map: dict[str, str] = {}
             try:
                 dl_store = getattr(self.controller, "downloads", None)
                 if dl_store is not None and hasattr(dl_store, "list"):
-                    for row in dl_store.list(limit=500):
-                        if row.get("job_id") == bare and row.get("url"):
-                            source_url = str(row["url"])
-                            break
+                    for row in dl_store.list(limit=2000):
+                        jid = row.get("job_id")
+                        if jid and row.get("url") and jid not in dl_url_map:
+                            dl_url_map[str(jid)] = str(row["url"])
             except Exception:
-                source_url = ""
-            metadata = {
-                "job_id": bare,
-                "created_at": str(manifest.get("created_at") or job.get("created_at") or ""),
-                "source_title": str(manifest.get("source_title") or job.get("source_title") or ""),
-                "original_source_title": str(manifest.get("original_source_title") or ""),
-                "source_url": source_url,
-                "duration_sec": manifest.get("duration_sec"),
-                "tags": list(job.get("tags") or manifest.get("agent_tags") or []),
-                "verify_verdict": str(manifest.get("verify_verdict") or ""),
-                "verify_score": manifest.get("verify_score"),
-                "speaker_count": manifest.get("speaker_count"),
+                dl_url_map = {}
+            archived = skipped = failed = 0
+            errors: list[str] = []
+            for bare in bare_ids:
+                job = self.controller.queue.get_job(bare)
+                if not job or job.get("status") != "done":
+                    skipped += 1
+                    continue
+                try:
+                    self._archive_one_document(bare, archive_dir, dl_url_map=dl_url_map)
+                    archived += 1
+                except Exception as exc:
+                    failed += 1
+                    if len(errors) < 10:
+                        errors.append(f"{bare}: {exc}")
+            return {
+                "ok": True,
+                "archived": archived,
+                "skipped": skipped,
+                "failed": failed,
+                "errors": errors,
+                "target_dir": archive_dir,
+            }
+
+    def archive_synthesis_to_corpus(
+        self,
+        title: str,
+        markdown: str,
+        source_titles: list[str] | None = None,
+    ) -> dict:
+        """Archive a cross-document synthesis Markdown report into knowledge_archive_dir."""
+        from app.corpus_export import export_document_to_corpus
+        clean_md = str(markdown or "").strip()
+        if not clean_md:
+            return {"ok": False, "error": "联合提炼内容为空，无法归档"}
+        clean_title = " ".join(str(title or "跨篇联合提炼").split()).strip()[:120] or "跨篇联合提炼"
+        sources = [
+            " ".join(str(s).split()).strip()[:80]
+            for s in (source_titles or [])
+            if isinstance(s, str) and str(s).strip()
+        ][:10]
+        with self._lock:
+            archive_dir = str(self.controller.settings.get("knowledge_archive_dir") or "").strip()
+            if not archive_dir:
+                return {
+                    "ok": False,
+                    "code": "archive_dir_unconfigured",
+                    "error": "请先在「设置 → 数据」配置语料归档目录",
+                }
+            meta = {
+                "job_id": "synth-" + hashlib.sha256((clean_title + "\n" + clean_md[:500]).encode("utf-8")).hexdigest()[:10],
+                "source_title": " / ".join(sources[:5]) if sources else clean_title,
+                "tags": ["联合提炼"],
             }
             try:
                 dest = export_document_to_corpus(
-                    archive_dir, title=title, markdown=doc_text, metadata=metadata,
+                    archive_dir, title=clean_title, markdown=clean_md, metadata=meta,
                 )
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}

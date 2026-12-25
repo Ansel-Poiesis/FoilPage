@@ -1489,6 +1489,23 @@ body[data-keyboard-navigation="true"] .nav-row, body[data-keyboard-navigation="t
 }
 .glossary-pair { flex: 1 1 auto; color: var(--text); font-weight: 520; word-break: break-word; }
 .glossary-meta { flex: none; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.synth-dialog { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.synth-mode-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+.synth-mode-btn.is-active {
+  border-color: color-mix(in srgb, var(--primary) 42%, var(--border));
+  background: var(--primary-dim);
+  color: var(--primary);
+}
+.synth-question { width: 100%; resize: vertical; font: inherit; }
+.synth-status { font-size: 13px; color: var(--muted); padding: 4px 0; }
+.synth-result {
+  max-height: 46vh;
+  overflow-y: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--lib-catalog);
+}
 .reader-verify-panel {
   margin-block-start: 10px;
   padding: 12px 14px;
