@@ -1738,6 +1738,8 @@ class DownloadCoordinator:
                     dl_kwargs["quality"] = str(item["options"].get("quality") or "best-available")
                 if isinstance(self.adapter, YtDlpAdapter) or "ffmpeg_path" in params:
                     dl_kwargs["ffmpeg_path"] = str(settings.get("ffmpeg_path") or "")
+                if isinstance(self.adapter, YtDlpAdapter) or "with_subtitles" in params:
+                    dl_kwargs["with_subtitles"] = bool(settings.get("subtitle_anchor_enabled", True))
                 return self.adapter.download(target_url, download_dir, **dl_kwargs)
 
             if media_hints:

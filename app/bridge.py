@@ -3617,6 +3617,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     if isinstance(raw_open_count, int) and not isinstance(raw_open_count, bool) and raw_open_count >= 0
                     else 0
                 )
+                def _nonneg_int(val: object) -> int:
+                    return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else 0
                 src_expanded = (
                     os.path.expanduser(source_path) if "~" in source_path else source_path
                 ) if source_path else ""
@@ -3648,9 +3650,18 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "verify_status": str(manifest.get("verify_status") or ""),
                     "verify_verdict": str(manifest.get("verify_verdict") or ""),
                     "verify_score": verify_score,
+                    "verify_auto_fixed_count": _nonneg_int(manifest.get("verify_auto_fixed_count")),
+                    "verify_vision_used": manifest.get("verify_vision_used") is True,
+                    "verify_vision_frames": _nonneg_int(manifest.get("verify_vision_frames")),
                     "verify_summary": str(manifest.get("verify_summary") or ""),
                     "verify_issue_count": verify_issue_count,
                     "verify_checked_at": str(manifest.get("verify_checked_at") or ""),
+                    "agent_doubts_resolved": _nonneg_int(manifest.get("agent_doubts_resolved")),
+                    "agent_vision_notes_count": _nonneg_int(manifest.get("agent_vision_notes_count")),
+                    "agent_calibration_used": manifest.get("agent_calibration_used") is True,
+                    "agent_fidelity_fallback": manifest.get("agent_fidelity_fallback") is True,
+                    "speaker_count": _nonneg_int(manifest.get("speaker_count")),
+                    "subtitle_anchor_used": manifest.get("subtitle_anchor_used") is True,
                     "asr_low_confidence": manifest.get("asr_low_confidence") is True,
                     "open_count": open_count,
                     "source_path": source_path,
@@ -3968,6 +3979,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             from app.transcript_replay import replay_info, timeline_path
             timeline = self._subtitle_segments_path(task)
             replay_timeline = timeline_path(task, manifest, self.controller.settings.get("output_dir")) if tab == "raw" else None
+            def _nonneg_reader_int(val: object) -> int:
+                return val if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else 0
             return {
                 "ok": True,
                 "task_id": task_id,
@@ -3986,11 +3999,20 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 "verify_status": str(manifest.get("verify_status") or ""),
                 "verify_verdict": str(manifest.get("verify_verdict") or ""),
                 "verify_score": verify_score,
+                "verify_auto_fixed_count": _nonneg_reader_int(manifest.get("verify_auto_fixed_count")),
+                "verify_vision_used": manifest.get("verify_vision_used") is True,
+                "verify_vision_frames": _nonneg_reader_int(manifest.get("verify_vision_frames")),
                 "verify_summary": str(manifest.get("verify_summary") or ""),
                 "verify_issues": verify_issues,
                 "verify_model": str(manifest.get("verify_model") or ""),
                 "verify_checked_at": str(manifest.get("verify_checked_at") or ""),
                 "verify_error": str(manifest.get("verify_error") or ""),
+                "agent_doubts_resolved": _nonneg_reader_int(manifest.get("agent_doubts_resolved")),
+                "agent_vision_notes_count": _nonneg_reader_int(manifest.get("agent_vision_notes_count")),
+                "agent_calibration_used": manifest.get("agent_calibration_used") is True,
+                "agent_fidelity_fallback": manifest.get("agent_fidelity_fallback") is True,
+                "speaker_count": _nonneg_reader_int(manifest.get("speaker_count")),
+                "subtitle_anchor_used": manifest.get("subtitle_anchor_used") is True,
                 "asr_low_confidence": manifest.get("asr_low_confidence") is True,
                 **distill_meta,
             }
@@ -5236,7 +5258,111 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
 
     _PICKABLE_DIR_KEYS = frozenset({
         "output_dir", "download_dir", "browser_download_dir", "model_dir",
+        "knowledge_archive_dir",
     })
+
+    def get_glossary(self) -> dict:
+        """Return the personal ASR/Agent correction glossary from local settings."""
+        from engine.glossary import normalize_glossary
+        with self._lock:
+            settings = self.controller.settings
+            return {
+                "ok": True,
+                "enabled": bool(settings.get("asr_glossary_enabled", True)),
+                "entries": normalize_glossary(settings.get("asr_glossary")),
+            }
+
+    def save_glossary_entry(self, wrong: str, right: str) -> dict:
+        """Add or update a single manual correction pair in the personal glossary."""
+        from engine.glossary import record_glossary_corrections
+        w = " ".join(str(wrong or "").split()).strip()
+        r = " ".join(str(right or "").split()).strip()
+        if not (2 <= len(w) <= 24) or not (2 <= len(r) <= 24):
+            return {"ok": False, "error": "原词与正确词须为 2–24 个字符"}
+        if w.casefold() == r.casefold():
+            return {"ok": False, "error": "原词与正确词不能相同"}
+        with self._lock:
+            current = self.controller.settings.get("asr_glossary")
+            merged, changed = record_glossary_corrections(current, [(w, r)], source="manual")
+            if not changed:
+                return {"ok": False, "error": "词条格式不符合要求（不能为纯数字）"}
+            self.controller.save_settings({"asr_glossary": merged})
+            return {"ok": True, "entries": merged, "changed": changed}
+
+    def delete_glossary_entry(self, wrong: str) -> dict:
+        """Delete one entry from the personal glossary by its wrong term."""
+        from engine.glossary import delete_glossary_entry as _remove_entry
+        with self._lock:
+            current = self.controller.settings.get("asr_glossary")
+            kept, removed = _remove_entry(current, str(wrong or ""))
+            if removed:
+                self.controller.save_settings({"asr_glossary": kept})
+            return {"ok": True, "entries": kept, "removed": removed}
+
+    def archive_document_to_corpus(self, task_id: str) -> dict:
+        """Export one completed Markdown document with YAML frontmatter into knowledge_archive_dir."""
+        from app.corpus_export import export_document_to_corpus
+        bare = task_id[4:] if isinstance(task_id, str) and task_id.startswith("job:") else str(task_id or "").strip()
+        if not bare:
+            return {"ok": False, "error": "任务不存在"}
+        with self._lock:
+            archive_dir = str(self.controller.settings.get("knowledge_archive_dir") or "").strip()
+            if not archive_dir:
+                return {
+                    "ok": False,
+                    "code": "archive_dir_unconfigured",
+                    "error": "请先在「设置 → 数据」配置语料归档目录",
+                }
+            job = self.controller.queue.get_job(bare)
+            manifest = self.controller.queue.get_manifest(bare) or {}
+            if not job:
+                return {"ok": False, "error": "文稿不存在"}
+            doc_text = ""
+            for tab in ("final", "raw"):
+                try:
+                    read_res = self.controller.read_document_text(bare, tab)
+                    doc_text = str(read_res.get("text") or "")
+                    if doc_text.strip():
+                        break
+                except Exception:
+                    continue
+            if not doc_text.strip():
+                return {"ok": False, "error": "当前文稿内容为空，无法归档"}
+            title = str(
+                job.get("source_title")
+                or manifest.get("source_title")
+                or manifest.get("original_source_title")
+                or Path(str(job.get("source_path") or bare)).stem
+            ).strip()
+            source_url = ""
+            try:
+                dl_store = getattr(self.controller, "downloads", None)
+                if dl_store is not None and hasattr(dl_store, "list"):
+                    for row in dl_store.list(limit=500):
+                        if row.get("job_id") == bare and row.get("url"):
+                            source_url = str(row["url"])
+                            break
+            except Exception:
+                source_url = ""
+            metadata = {
+                "job_id": bare,
+                "created_at": str(manifest.get("created_at") or job.get("created_at") or ""),
+                "source_title": str(manifest.get("source_title") or job.get("source_title") or ""),
+                "original_source_title": str(manifest.get("original_source_title") or ""),
+                "source_url": source_url,
+                "duration_sec": manifest.get("duration_sec"),
+                "tags": list(job.get("tags") or manifest.get("agent_tags") or []),
+                "verify_verdict": str(manifest.get("verify_verdict") or ""),
+                "verify_score": manifest.get("verify_score"),
+                "speaker_count": manifest.get("speaker_count"),
+            }
+            try:
+                dest = export_document_to_corpus(
+                    archive_dir, title=title, markdown=doc_text, metadata=metadata,
+                )
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "path": str(dest), "filename": dest.name}
 
     def pick_video_scan_directory(self) -> dict:
         import webview

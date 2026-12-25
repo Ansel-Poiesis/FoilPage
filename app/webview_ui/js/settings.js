@@ -518,7 +518,119 @@ window.Settings = (() => {
     g.appendChild(row("转写完成后删除视频", "转写成功后自动删除 FoilPage 下载的视频文件；手动导入的本地媒体不受影响。删除后无法再对原视频重新转写", delVideo));
     const delProc = toggleEl(!!s().delete_process_files_after_transcribe, () => save({ delete_process_files_after_transcribe: !s().delete_process_files_after_transcribe }), "delete_process_files_after_transcribe");
     g.appendChild(row("转写完成后删除过程文件", "转写成功后删除提取的中间音频与原始转写稿，只保留最终文本与元数据", delProc));
+    const subAnchor = toggleEl(s().subtitle_anchor_enabled !== false, () => save({ subtitle_anchor_enabled: s().subtitle_anchor_enabled === false }), "subtitle_anchor_enabled");
+    g.appendChild(row("启用软字幕锚点", "自动提取同目录或视频内嵌软字幕作为专有名词拼写锚点，无字幕时自动跳过", subAnchor));
+    const diarization = toggleEl(s().speaker_diarization_enabled !== false, () => save({ speaker_diarization_enabled: s().speaker_diarization_enabled === false }), "speaker_diarization_enabled");
+    g.appendChild(row("启用离线说话人区分", "纯本地声学聚类标注多人对话轮次（说话人 A/B），单人口播自动跳过", diarization));
+    const glossaryToggle = toggleEl(s().asr_glossary_enabled !== false, () => save({ asr_glossary_enabled: s().asr_glossary_enabled === false }), "asr_glossary_enabled");
+    g.appendChild(row("启用个人词库自学习", "从视觉校准、自动复核与手动采纳中沉淀易错词，自动注入转写热词与整理提示", glossaryToggle));
+
+    const glossaryDetails = document.createElement("details");
+    glossaryDetails.className = "set-advanced";
+    glossaryDetails.id = "glossaryDetails";
+    const glossarySummary = document.createElement("summary");
+    glossaryDetails.appendChild(glossarySummary);
+    const glossaryWrap = document.createElement("div");
+    glossaryWrap.className = "glossary-editor";
+    glossaryDetails.appendChild(glossaryWrap);
+
+    function renderGlossaryEditor() {
+      const entries = Array.isArray(s().asr_glossary) ? s().asr_glossary : [];
+      glossarySummary.textContent = entries.length ? `个人易错词库（${entries.length} 条）` : "个人易错词库";
+      glossaryWrap.replaceChildren();
+      const addRow = document.createElement("div");
+      addRow.className = "glossary-add-row";
+      const wrongIn = document.createElement("input");
+      wrongIn.type = "text"; wrongIn.className = "ctrl"; wrongIn.maxLength = 24;
+      wrongIn.placeholder = "常见误听词（如：地普赛克）";
+      wrongIn.setAttribute("aria-label", "误听原词");
+      const rightIn = document.createElement("input");
+      rightIn.type = "text"; rightIn.className = "ctrl"; rightIn.maxLength = 24;
+      rightIn.placeholder = "正确写法（如：DeepSeek）";
+      rightIn.setAttribute("aria-label", "正确写法");
+      const addBtn = document.createElement("button");
+      addBtn.type = "button"; addBtn.className = "btn ghost small";
+      addBtn.textContent = "添加词条";
+      const submitPair = () => runControl(addBtn, async () => {
+        const w = wrongIn.value.trim(), r = rightIn.value.trim();
+        if (w.length < 2 || r.length < 2) { toast("原词与正确词须为 2–24 个字符", "error"); return false; }
+        const res = await AppApi.saveGlossaryEntry(w, r);
+        if (!res?.ok) { toast(res?.error || "保存词条失败", "error"); return false; }
+        AppState.settings = { ...AppState.settings, asr_glossary: res.entries || [] };
+        wrongIn.value = ""; rightIn.value = "";
+        renderGlossaryEditor();
+        toast("已加入个人词库");
+        return AppState.settings;
+      });
+      addBtn.onclick = submitPair;
+      const onKey = (e) => {
+        if (window.isImeEnter?.(e) || e.key !== "Enter") return;
+        e.preventDefault();
+        submitPair();
+      };
+      wrongIn.onkeydown = onKey;
+      rightIn.onkeydown = onKey;
+      addRow.append(wrongIn, rightIn, addBtn);
+      glossaryWrap.appendChild(addRow);
+
+      if (!entries.length) {
+        const empty = document.createElement("p");
+        empty.className = "glossary-empty";
+        empty.textContent = "尚无词条；手动添加或在阅读器采纳/自动复核修正后会自动沉淀";
+        glossaryWrap.appendChild(empty);
+        return;
+      }
+      const list = document.createElement("div");
+      list.className = "glossary-list";
+      for (const entry of entries) {
+        const item = document.createElement("div");
+        item.className = "glossary-row";
+        const pair = document.createElement("span");
+        pair.className = "glossary-pair";
+        pair.textContent = `${entry.wrong} → ${entry.right}`;
+        const meta = document.createElement("span");
+        meta.className = "glossary-meta";
+        meta.textContent = `${entry.source === "manual" ? "手动" : "自动"} · ${entry.count || 1} 次`;
+        const del = document.createElement("button");
+        del.type = "button"; del.className = "btn ghost tiny";
+        del.textContent = "删除";
+        del.onclick = () => runControl(del, async () => {
+          const res = await AppApi.deleteGlossaryEntry(entry.wrong);
+          if (!res?.ok) { toast(res?.error || "删除词条失败", "error"); return false; }
+          AppState.settings = { ...AppState.settings, asr_glossary: res.entries || [] };
+          renderGlossaryEditor();
+          toast("已删除词条");
+          return AppState.settings;
+        });
+        item.append(pair, meta, del);
+        list.appendChild(item);
+      }
+      glossaryWrap.appendChild(list);
+    }
+    renderGlossaryEditor();
+    g.appendChild(glossaryDetails);
     pane.appendChild(g);
+
+    const perf = group("并发与吞吐");
+    const workerConc = inputEl(String(s().worker_concurrency ?? 0), (v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 0 || n > 16) { toast("转写总并发需为 0–16", "error"); return false; }
+      return save({ worker_concurrency: n });
+    }, { number: true });
+    perf.appendChild(row("转写总并发槽位", "0 为自动（自带密钥默认 8 路，托管按订阅档位）；修改后重启 Worker 生效", workerConc));
+    const asrConc = inputEl(String(s().asr_concurrency ?? 0), (v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 0 || n > 4) { toast("ASR 并发上限需为 0–4", "error"); return false; }
+      return save({ asr_concurrency: n });
+    }, { number: true });
+    perf.appendChild(row("ASR 并发上限", "0 为自动（默认 2 路），显存较紧时可设为 1", asrConc));
+    const dlConc = inputEl(String(s().download_concurrency ?? 3), (v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1 || n > 8) { toast("并行下载路数需为 1–8", "error"); return false; }
+      return save({ download_concurrency: n });
+    }, { number: true });
+    perf.appendChild(row("并行下载路数", "同时执行的视频下载任务数（默认 3）", dlConc));
+    pane.appendChild(perf);
     return pane;
   }
 
@@ -775,6 +887,14 @@ window.Settings = (() => {
       return save({ agent_timeout_seconds: n });
     }, { number: true });
     g.appendChild(row("超时（秒）", "", timeout));
+    const chunkChars = inputEl(String(s().agent_byok_chunk_chars ?? 5500), (v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || (n !== 0 && (n < 2000 || n > 30000))) {
+        toast("长文分段字数需为 0 或 2000–30000", "error"); return false;
+      }
+      return save({ agent_byok_chunk_chars: n });
+    }, { number: true });
+    g.appendChild(row("长文分段字数", "自带密钥长文并行分段的单段阈值（默认 5500；填 0 关闭分段）", chunkChars));
     const visionToggle = toggleEl(!!s().agent_vision_enabled, () => save({ agent_vision_enabled: !s().agent_vision_enabled }), "agent_vision_enabled");
     // 2026-11-19 托管视觉：deepseek-flash 原生多模态可开；默认档（qwen-plus）
     // 仍为纯文本，开关保持可切但运行时不生效（engine 侧按生效模型门控）。
@@ -813,14 +933,14 @@ window.Settings = (() => {
     const advanced = document.createElement('details');
     advanced.className = 'set-advanced';
     advanced.innerHTML = '<summary>模型与连接设置</summary>';
-    const advancedLabels = new Set(['服务商', '接口地址', '模型', 'API Key', '模型温度', '超时（秒）', '视觉模型', '视觉帧数']);
+    const advancedLabels = new Set(['服务商', '接口地址', '模型', 'API Key', '模型温度', '超时（秒）', '长文分段字数', '视觉模型', '视觉帧数']);
     Array.from(g.querySelectorAll('.set-row')).forEach(r => {
       if (advancedLabels.has(r.querySelector('.set-label')?.textContent)) advanced.appendChild(r);
     });
     // Configuration must be immediately discoverable on a fresh installation.
     advanced.open = !hostedMode && !s().agent_api_key;
     if (hostedMode) {
-      [provider, baseUrl, agentModel, apiKey, temp, visionModel, visionFrames].forEach(control => { control.disabled = true; });
+      [provider, baseUrl, agentModel, apiKey, temp, chunkChars, visionModel, visionFrames].forEach(control => { control.disabled = true; });
       advanced.querySelector("summary").textContent = "自带密钥模型与连接设置";
     }
     g.appendChild(advanced);
@@ -1950,6 +2070,17 @@ window.Settings = (() => {
     g.appendChild(row("下载目录", "", dirCtrl(dlDir, "download_dir", dlDir)));
     const browserDl = s().browser_download_dir || "";
     g.appendChild(row("Chrome 下载目录", "", dirCtrl(browserDl, "browser_download_dir", browserDl)));
+    const archiveDir = s().knowledge_archive_dir || "";
+    const archiveCtrl = dirCtrl(archiveDir, "knowledge_archive_dir", archiveDir);
+    if (archiveDir) {
+      const clearArchive = document.createElement("button");
+      clearArchive.type = "button";
+      clearArchive.className = "btn ghost small";
+      clearArchive.textContent = "清空";
+      clearArchive.onclick = () => runControl(clearArchive, () => save({ knowledge_archive_dir: "" }), true);
+      archiveCtrl.appendChild(clearArchive);
+    }
+    g.appendChild(row("语料归档目录", "阅读器点击「归档语料」时导出带 YAML 头信息的 Markdown 到此目录（留空则不启用）", archiveCtrl));
     pane.appendChild(g);
 
     g = group("存储与软件瘦身");

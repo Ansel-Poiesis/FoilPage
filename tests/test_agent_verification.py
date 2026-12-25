@@ -582,3 +582,104 @@ def test_apply_agent_verification_auto_apply_fixes_mutates_body_and_upgrades_ver
     finally:
         bridge.close_postprocessing()
         controller.close()
+
+
+def test_apply_agent_verification_uses_targeted_vision_when_replacement_missing(tmp_path):
+    _store, controller, bridge, job_id, raw_path, final_path, _notifier, _beeper = _make_done_job(tmp_path)
+    try:
+        video_file = tmp_path / "sample.mp4"
+        video_file.write_bytes(b"fake-mp4")
+        seg_path = raw_path.with_name("sample_segments.json")
+        seg_path.write_text(
+            json.dumps([
+                {"start": 10.0, "end": 14.0, "text": "今天我们评测地普赛克的新版本"},
+            ], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        raw_path.write_text("今天我们评测地普赛克的新版本", encoding="utf-8")
+        final_path.write_text("# 评测\n\n今天我们评测地普赛克的新版本。\n", encoding="utf-8")
+
+        manifest = controller.queue.get_manifest(job_id)
+        manifest["source_path"] = str(video_file)
+        manifest["segments_path"] = str(seg_path)
+        manifest["duration_sec"] = 30.0
+
+        verify_reply = json.dumps({
+            "verdict": "warning",
+            "score": 74,
+            "summary": "发现 1 处疑似专名误听。",
+            "issues": [
+                {
+                    "severity": "medium", "category": "homophone", "timestamp": "",
+                    "quote": "地普赛克", "replacement": "",
+                    "issue": "疑似英文模型名同音误听，缺少画面确认", "suggestion": "核对原视频字幕",
+                },
+            ],
+        }, ensure_ascii=False)
+        vision_reply = json.dumps({
+            "resolutions": [
+                {
+                    "index": 1, "quote": "地普赛克", "decision": "replace",
+                    "replacement": "DeepSeek", "confidence": "high",
+                    "visible_text": "DeepSeek 新版本评测", "reason": "字幕明确写为 DeepSeek",
+                },
+            ],
+        }, ensure_ascii=False)
+
+        settings = {
+            **controller.settings,
+            "agent_billing_mode": "byok",
+            "agent_provider": "mimo",
+            "agent_model": "mimo-v2.6-flash",
+            "agent_api_key": "test-key",
+            "agent_vision_enabled": True,
+        }
+        learned: list[tuple[str, str]] = []
+        fake_frames = [{"timestamp": 12.0, "data_url": "data:image/jpeg;base64,AAAA"}]
+        with (
+            mock.patch("engine.agent_client._chat", side_effect=[verify_reply, vision_reply]),
+            mock.patch("engine.agent_client.extract_frame_data_urls", return_value=fake_frames) as ext,
+        ):
+            updated = apply_agent_verification(
+                manifest, settings, write_manifest_file=False,
+                auto_apply_fixes=True, learned_out=learned,
+            )
+        assert ext.called
+        assert updated["verify_status"] == "done"
+        assert updated["verify_verdict"] == "pass"
+        assert updated["verify_auto_fixed_count"] == 1
+        assert updated["verify_vision_used"] is True
+        assert updated["verify_vision_frames"] == 1
+        assert updated["verify_issues"] == []
+        assert learned == [("地普赛克", "DeepSeek")]
+        assert "DeepSeek" in final_path.read_text(encoding="utf-8")
+    finally:
+        bridge.close_postprocessing()
+        controller.close()
+
+
+def test_resolve_verify_issue_apply_learns_into_personal_glossary(tmp_path):
+    _store, controller, bridge, job_id, raw_path, final_path, _notifier, _beeper = _make_done_job(tmp_path)
+    try:
+        final_path.write_text("# 标题\n\n这台机器装了英伟达显卡和地普赛克模型。\n", encoding="utf-8")
+        manifest = controller.queue.get_manifest(job_id)
+        manifest.update({
+            "verify_status": "done",
+            "verify_verdict": "warning",
+            "verify_score": 78,
+            "verify_summary": "1 处同音错词",
+            "verify_issues": [{
+                "severity": "medium", "category": "homophone", "timestamp": "00:05",
+                "quote": "地普赛克", "replacement": "DeepSeek",
+                "issue": "同音错词", "suggestion": "改为 DeepSeek",
+            }],
+        })
+        controller.queue.replace_manifest(manifest)
+
+        res = bridge.resolve_verify_issue(f"job:{job_id}", 0, "apply")
+        assert res["ok"] is True
+        glossary = controller.settings.get("asr_glossary") or []
+        assert any(e["wrong"] == "地普赛克" and e["right"] == "DeepSeek" for e in glossary)
+    finally:
+        bridge.close_postprocessing()
+        controller.close()

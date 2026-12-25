@@ -13,21 +13,64 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Sequence
 
 from engine.agent_client import (
     AgentStage,
     VERIFY_PROMPT_VERSION,
     _bounded_verify_excerpt,
+    _timestamped_source,
+    _vision_capable,
     agent_failure_metadata,
     apply_safe_verify_fixes,
     rewrite_transcript,
     settle_agent_stages,
+    verify_issues_with_vision,
     verify_transcript,
 )
 from engine.contracts import Manifest, EngineError
 
 _logger = logging.getLogger("shengjian.agent")
+
+
+def record_learned_glossary(
+    settings_store: object,
+    pairs: Sequence[tuple[str, str]],
+    *,
+    source: str = "auto",
+) -> int:
+    """Persist clean correction pairs into settings.json fail-soft."""
+    if settings_store is None or not pairs:
+        return 0
+    try:
+        from engine.glossary import record_glossary_corrections
+        with settings_store.write_transaction():
+            current = settings_store.load()
+            if source == "auto" and not current.get("asr_glossary_enabled", True):
+                return 0
+            merged, changed = record_glossary_corrections(
+                current.get("asr_glossary"), pairs, source=source,
+            )
+            if changed > 0:
+                settings_store.save({**current, "asr_glossary": merged})
+            return changed
+    except Exception:
+        return 0
+
+
+def _load_subtitle_anchor(manifest: Manifest, settings: Mapping[str, object]) -> str:
+    if not settings.get("subtitle_anchor_enabled", True):
+        return ""
+    anchor_path = str(manifest.get("subtitle_anchor_path") or "").strip()
+    if not anchor_path:
+        return ""
+    try:
+        path = Path(anchor_path).expanduser()
+        if path.is_file():
+            return path.read_text(encoding="utf-8-sig", errors="replace").strip()[:4000]
+    except OSError:
+        return ""
+    return ""
 
 
 def _fidelity_fallback_reason(result: object) -> str:
@@ -83,11 +126,13 @@ def apply_agent_translation(
     cancel_check: Callable[[], bool] | None = None,
     output_run_id: str = "",
     write_manifest_file: bool = True,
+    learned_out: list[tuple[str, str]] | None = None,
 ) -> Manifest:
     """Create an article beside raw text and return an updated manifest."""
     raw_path = Path(manifest["raw_path"])
     segments = _load_segments(manifest)
     raw_text = _raw_transcript_text(manifest, segments)
+    subtitle_anchor_text = _load_subtitle_anchor(manifest, settings)
     original_title = str(manifest.get("original_source_title") or source_title or manifest.get("source_title") or "").strip()
     current_title = str(source_title or manifest.get("source_title") or original_title).strip()
     stage = AgentStage(settings, "body", raw_text,
@@ -96,11 +141,22 @@ def apply_agent_translation(
     completed = False
     try:
         with stage:
-            result = rewrite_transcript(
-                raw_text, stage.settings, title=current_title,
-                source_path=str(manifest.get("source_path") or ""), segments=segments,
-                duration_sec=float(manifest.get("duration_sec") or 0.0), cancel_check=cancel_check,
-            )
+            rewrite_kwargs: dict[str, object] = {
+                "title": current_title,
+                "source_path": str(manifest.get("source_path") or ""),
+                "segments": segments,
+                "duration_sec": float(manifest.get("duration_sec") or 0.0),
+                "cancel_check": cancel_check,
+            }
+            if subtitle_anchor_text:
+                rewrite_kwargs["subtitle_anchor"] = subtitle_anchor_text
+            result = rewrite_transcript(raw_text, stage.settings, **rewrite_kwargs)
+            if learned_out is not None:
+                raw_learned = getattr(result, "learned_corrections", ())
+                if isinstance(raw_learned, (list, tuple)):
+                    for pair in raw_learned:
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                            learned_out.append((str(pair[0]), str(pair[1])))
             # Naming is a separate opt-in operation. Body AI cannot rename the H1.
             content = _with_title(result.markdown, current_title) if current_title else result.markdown
             _atomic_write(article_path, content)
@@ -216,6 +272,7 @@ def apply_agent_verification(
     cancel_check: Callable[[], bool] | None = None,
     write_manifest_file: bool = True,
     auto_apply_fixes: bool = False,
+    learned_out: list[tuple[str, str]] | None = None,
 ) -> Manifest:
     """Run secondary verification; when ``auto_apply_fixes`` is True, apply high-confidence fixes atomically."""
     updated: Manifest = dict(manifest)
@@ -275,38 +332,95 @@ def apply_agent_verification(
             summary = result.summary
             issues = [dict(item) for item in result.issues]
             auto_fixed = 0
+            verify_vision_used = False
+            verify_vision_frames = 0
+            applied_pairs: list[tuple[str, str]] = []
+            current_text = final_text
             if (
                 auto_apply_fixes
                 and final_file is not None
                 and final_file.is_file()
-                and final_text
+                and current_text
                 and issues
                 and not (cancel_check and cancel_check())
             ):
-                patched_text, remaining_issues, auto_fixed = apply_safe_verify_fixes(
-                    raw_text, final_text, issues,
+                patched_text, remaining_issues, first_fixed = apply_safe_verify_fixes(
+                    raw_text, current_text, issues, applied_pairs=applied_pairs,
                 )
-                if auto_fixed > 0 and patched_text != final_text:
-                    _atomic_write(final_file, patched_text)
-                    issues = remaining_issues
+                current_text = patched_text
+                issues = remaining_issues
+                auto_fixed += first_fixed
+
+                has_unresolved_vision_candidate = any(
+                    str(it.get("category") or "").strip().lower() in ("homophone", "garbled", "language")
+                    and not str(it.get("replacement") or "").strip()
+                    and len(str(it.get("quote") or "").strip()) >= 2
+                    for it in issues
+                )
+                source_video = str(manifest.get("source_path") or "").strip()
+                if (
+                    has_unresolved_vision_candidate
+                    and not is_hosted
+                    and source_video
+                    and settings.get("agent_vision_enabled", True)
+                    and _vision_capable(stage.settings)
+                    and not (cancel_check and cancel_check())
+                ):
+                    enriched_issues, v_frames, v_evidence = verify_issues_with_vision(
+                        issues,
+                        stage.settings,
+                        source_path=source_video,
+                        segments=segments,
+                        timestamped=_timestamped_source(raw_text, segments) if raw_text else "",
+                        body_text=current_text,
+                        duration_sec=float(manifest.get("duration_sec") or 0.0),
+                        title=title,
+                        cancel_check=cancel_check,
+                    )
+                    if v_frames > 0:
+                        verify_vision_used = True
+                        verify_vision_frames = v_frames
+                    if enriched_issues != issues or v_evidence:
+                        patched_text2, remaining_issues2, second_fixed = apply_safe_verify_fixes(
+                            raw_text,
+                            current_text,
+                            enriched_issues,
+                            extra_source_text=v_evidence,
+                            applied_pairs=applied_pairs,
+                        )
+                        current_text = patched_text2
+                        issues = remaining_issues2
+                        auto_fixed += second_fixed
+
+                if current_text != final_text:
+                    _atomic_write(final_file, current_text)
+                if auto_fixed > 0 or (verify_vision_used and len(issues) < len(result.issues)):
+                    vision_tag = "（含画面视觉复核）" if verify_vision_used else ""
                     if not issues and verdict in ("warning", "fail") and not manifest.get("asr_low_confidence"):
                         verdict = "pass"
                         score = max(score, 92)
-                        summary = f"复核已自动修正 {auto_fixed} 处同音错词/幻听，当前文稿校验通过。"
+                        if auto_fixed > 0:
+                            summary = f"复核已自动修正 {auto_fixed} 处同音错词/幻听{vision_tag}，当前文稿校验通过。"
+                        else:
+                            summary = f"复核经画面视觉核对确认原文准确{vision_tag}，当前文稿校验通过。"
                     else:
                         if verdict == "fail" and not any(it.get("severity") == "high" for it in issues):
                             verdict = "warning"
                             score = max(score, 78)
                         if issues:
-                            summary = f"复核已自动修正 {auto_fixed} 处问题，余 {len(issues)} 处待确认。"
+                            summary = f"复核已自动修正 {auto_fixed} 处问题{vision_tag}，余 {len(issues)} 处待确认。"
                         else:
-                            summary = f"复核已自动修正 {auto_fixed} 处问题，当前文稿已更新。"
+                            summary = f"复核已自动修正 {auto_fixed} 处问题{vision_tag}，当前文稿已更新。"
+            if learned_out is not None and applied_pairs:
+                learned_out.extend(applied_pairs)
             checked_at = datetime.now().isoformat(timespec="seconds")
             updated.update({
                 "verify_status": "done",
                 "verify_verdict": verdict,
                 "verify_score": score,
                 "verify_auto_fixed_count": auto_fixed,
+                "verify_vision_used": verify_vision_used,
+                "verify_vision_frames": verify_vision_frames,
                 "verify_summary": summary,
                 "verify_issues": issues,
                 "verify_model": stage.model if stage.mode == "hosted" else result.model,
@@ -316,8 +430,8 @@ def apply_agent_verification(
                 "verify_error": "",
             })
             _logger.info(
-                "[verify] 完成 job=%s verdict=%s score=%d auto_fixed=%d remaining=%d",
-                manifest.get("job_id", ""), verdict, score, auto_fixed, len(issues),
+                "[verify] 完成 job=%s verdict=%s score=%d auto_fixed=%d vision_frames=%d remaining=%d",
+                manifest.get("job_id", ""), verdict, score, auto_fixed, verify_vision_frames, len(issues),
             )
             if write_manifest_file:
                 _write_manifest_file(updated)
@@ -349,6 +463,7 @@ def batch_apply_agent_translation(
     progress: Callable[[dict], None] | None = None,
     publication_lock=None,
     max_workers: int = 0,
+    settings_store: object = None,
 ) -> dict[str, object]:
     """批量对已完成任务并发执行 Agent 整理与自动复核，按原序回写 manifest 与标题。
 
@@ -401,12 +516,20 @@ def batch_apply_agent_translation(
             })
         body_failed = None
         updated = stage_manifest
+        learned_pairs: list[tuple[str, str]] = []
         try:
             if run_body:
                 try:
+                    body_kwargs: dict[str, object] = {
+                        "source_title": job.get("source_title", ""),
+                        "cancel_check": cancel_check,
+                        "output_run_id": run_id,
+                        "write_manifest_file": False,
+                    }
+                    if settings_store is not None:
+                        body_kwargs["learned_out"] = learned_pairs
                     updated = apply_agent_translation(
-                        stage_manifest, effective, source_title=job.get("source_title", ""),
-                        cancel_check=cancel_check, output_run_id=run_id, write_manifest_file=False,
+                        stage_manifest, effective, **body_kwargs,
                     )
                     if Path(updated["final_path"]).stem.endswith(".foilpage-" + run_id):
                         outputs.add(Path(updated["final_path"]))
@@ -422,14 +545,20 @@ def batch_apply_agent_translation(
                 if Path(updated["final_path"]).stem.endswith(".foilpage-" + run_id):
                     outputs.add(Path(updated["final_path"]))
             if not retry_stage and settings.get("agent_verify_enabled") and not body_failed and not updated.get("body_quota_exceeded"):
+                ver_kwargs: dict[str, object] = {
+                    "cancel_check": cancel_check,
+                    "write_manifest_file": False,
+                    "auto_apply_fixes": True,
+                }
+                if settings_store is not None:
+                    ver_kwargs["learned_out"] = learned_pairs
                 updated = apply_agent_verification(
-                    updated, effective, cancel_check=cancel_check, write_manifest_file=False,
-                    auto_apply_fixes=True,
+                    updated, effective, **ver_kwargs,
                 )
             return {
                 "kind": "ready", "job_id": job_id, "job": job, "updated": updated,
                 "run_body": run_body, "run_title": run_title, "body_failed": body_failed,
-                "settlements": settlements, "outputs": outputs,
+                "settlements": settlements, "outputs": outputs, "learned_pairs": learned_pairs,
             }
         except Exception as exc:
             return {
@@ -456,6 +585,8 @@ def batch_apply_agent_translation(
                 skipped += 1
                 counted = True
                 record_progress(job_id)
+            if settings_store is not None and outcome.get("learned_pairs"):
+                record_learned_glossary(settings_store, outcome["learned_pairs"])  # type: ignore[arg-type]
                 return
             if kind == "cancelled":
                 raise EngineError("cancelled", "处理已中断，可重新执行未完成项")
@@ -498,6 +629,8 @@ def batch_apply_agent_translation(
                     done += 1
                 counted = True
                 record_progress(job_id)
+            if settings_store is not None and outcome.get("learned_pairs"):
+                record_learned_glossary(settings_store, outcome["learned_pairs"])  # type: ignore[arg-type]
             # Provider settlement can wait on the network; never hold the
             # desktop publication lock while waiting for it.
             billing_metadata = settle_agent_stages(settlements, success=True)

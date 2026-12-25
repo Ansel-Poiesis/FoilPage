@@ -196,6 +196,11 @@ class SettingsStore:
             "asr_initial_prompt": "",
             "asr_hotwords": "",
             "asr_batched_enabled": True,
+            "asr_glossary_enabled": True,
+            "asr_glossary": [],
+            "subtitle_anchor_enabled": True,
+            "speaker_diarization_enabled": True,
+            "knowledge_archive_dir": "",
             "js_runtime_path": "",
             "allow_any_url": False,
             "poll_seconds": 2.0,
@@ -489,6 +494,44 @@ class SettingsStore:
         for field in ("asr_batched_enabled", "allow_any_url"):
             if not isinstance(settings.get(field), bool):
                 raise SettingsValidationError(f"{field} 必须是 bool")
+        for field in ("asr_glossary_enabled", "subtitle_anchor_enabled", "speaker_diarization_enabled"):
+            if not isinstance(settings.get(field, True), bool):
+                raise SettingsValidationError(f"{field} 必须是 bool")
+        glossary = settings.get("asr_glossary", [])
+        if not isinstance(glossary, list) or len(glossary) > 200:
+            raise SettingsValidationError("asr_glossary 必须是最多 200 项的数组")
+        for item in glossary:
+            if not isinstance(item, dict):
+                raise SettingsValidationError("asr_glossary 每一项必须是对象")
+            wrong = item.get("wrong")
+            right = item.get("right")
+            if (
+                not isinstance(wrong, str)
+                or not isinstance(right, str)
+                or not (2 <= len(wrong.strip()) <= 24)
+                or not (2 <= len(right.strip()) <= 24)
+                or wrong.strip().casefold() == right.strip().casefold()
+            ):
+                raise SettingsValidationError("asr_glossary 词条的 wrong/right 须为 2–24 字且互不相同")
+            count = item.get("count", 1)
+            if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+                raise SettingsValidationError("asr_glossary 词条的 count 必须是 >= 1 的整数")
+            source = item.get("source", "manual")
+            if source not in ("auto", "manual"):
+                raise SettingsValidationError("asr_glossary 词条的 source 必须是 auto 或 manual")
+            updated_at = item.get("updated_at", "")
+            if not isinstance(updated_at, str):
+                raise SettingsValidationError("asr_glossary 词条的 updated_at 必须是字符串")
+        archive_dir = settings.get("knowledge_archive_dir", "")
+        if not isinstance(archive_dir, str):
+            raise SettingsValidationError("knowledge_archive_dir 必须是字符串")
+        if archive_dir.strip():
+            if any(part.casefold() == "poiesis" for part in Path(archive_dir).parts):
+                raise SettingsValidationError("knowledge_archive_dir 不得位于 Poiesis 目录")
+            try:
+                validate_storage_path(archive_dir)
+            except LibraryLocationError as exc:
+                raise SettingsValidationError(f"knowledge_archive_dir: {exc}") from exc
         self._positive_number(settings, "poll_seconds")
         self._positive_number(settings, "heartbeat_seconds")
         self._positive_number(settings, "lease_timeout_seconds")

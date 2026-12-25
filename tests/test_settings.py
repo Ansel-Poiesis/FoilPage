@@ -776,3 +776,37 @@ def test_v20_migration_clears_dead_mimo_names(tmp_path):
     store.path.write_text(_json.dumps(custom, ensure_ascii=False), encoding="utf-8")
     kept = store.load()
     assert kept["agent_model"] == "deepseek-v4-flash" and kept["agent_vision_model"] == "glm-4v-plus"
+
+
+def test_glossary_subtitle_diarization_and_corpus_settings_validation(tmp_path) -> None:
+    store = SettingsStore(base_dir=tmp_path / "data")
+    defaults = store.defaults()
+    assert defaults["asr_glossary_enabled"] is True
+    assert defaults["asr_glossary"] == []
+    assert defaults["subtitle_anchor_enabled"] is True
+    assert defaults["speaker_diarization_enabled"] is True
+    assert defaults["knowledge_archive_dir"] == ""
+
+    archive_dir = str(tmp_path / "corpus_notes")
+    saved = store.update(
+        asr_glossary_enabled=False,
+        subtitle_anchor_enabled=False,
+        speaker_diarization_enabled=False,
+        knowledge_archive_dir=archive_dir,
+        asr_glossary=[{"wrong": "地普赛克", "right": "DeepSeek", "count": 2, "source": "manual", "updated_at": "2026-12-25"}],
+    )
+    assert saved["knowledge_archive_dir"] == archive_dir
+    assert len(saved["asr_glossary"]) == 1
+
+    with pytest.raises(SettingsValidationError):
+        store.update(asr_glossary_enabled="yes")
+    with pytest.raises(SettingsValidationError):
+        store.update(subtitle_anchor_enabled="yes")
+    with pytest.raises(SettingsValidationError):
+        store.update(speaker_diarization_enabled=1)
+    with pytest.raises(SettingsValidationError):
+        store.update(asr_glossary=[{"wrong": "同词", "right": "同词", "count": 1, "source": "manual"}])
+    with pytest.raises(SettingsValidationError):
+        store.update(asr_glossary=[{"wrong": "错词", "right": "正词", "count": 0, "source": "manual"}])
+    with pytest.raises(SettingsValidationError):
+        store.update(knowledge_archive_dir=str(tmp_path / "Poiesis" / "notes"))

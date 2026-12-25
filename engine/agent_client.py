@@ -18,6 +18,7 @@ from urllib.request import Request
 from urllib.parse import urlsplit
 
 from engine import service_http
+from engine.glossary import glossary_prompt_block
 from engine.usage import estimate_agent_units
 from engine.video_frames import (
     MAX_FRAME_COUNT,
@@ -321,6 +322,7 @@ class AgentResult:
     vision_notes_count: int = 0
     calibration_used: bool = False
     doubts_resolved: int = 0
+    learned_corrections: tuple[tuple[str, str], ...] = ()
 
 
 def rewrite_transcript(
@@ -331,6 +333,7 @@ def rewrite_transcript(
     source_path: str = "",
     segments: Sequence[Mapping[str, object]] | None = None,
     duration_sec: float = 0.0,
+    subtitle_anchor: str = "",
     cancel_check: Callable[[], bool] | None = None,
 ) -> AgentResult:
     """Classify then preserve and lightly correct a transcript.
@@ -409,6 +412,12 @@ def rewrite_transcript(
             title=title,
         )
     pre_vision_notes_count = len(vision_notes)
+    glossary_block = (
+        glossary_prompt_block(settings.get("asr_glossary"))
+        if settings.get("asr_glossary_enabled", True)
+        else ""
+    )
+    anchor_text = str(subtitle_anchor or "").strip() if settings.get("subtitle_anchor_enabled", True) else ""
     is_hosted = str(settings.get("agent_billing_mode") or "byok") == "hosted"
     raw_byok_chunk = settings.get("agent_byok_chunk_chars", BYOK_CHUNK_CHARS)
     if raw_byok_chunk in (0, False, "0"):
@@ -430,6 +439,8 @@ def rewrite_transcript(
                 system_prompt,
                 title,
                 vision_notes,
+                glossary_block=glossary_block,
+                subtitle_anchor=anchor_text,
                 cancel_check=cancel_check,
             )
         )
@@ -440,7 +451,16 @@ def rewrite_transcript(
             api_key,
             [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": _writer_prompt(timestamped, title, vision_notes)},
+                {
+                    "role": "user",
+                    "content": _writer_prompt(
+                        timestamped,
+                        title,
+                        vision_notes,
+                        glossary_block=glossary_block,
+                        subtitle_anchor=anchor_text,
+                    ),
+                },
             ],
             cancel_check=cancel_check,
         )
@@ -453,7 +473,18 @@ def rewrite_transcript(
                 api_key,
                 [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": _writer_chunk_prompt(chunk, title, index, len(chunks), vision_notes)},
+                    {
+                        "role": "user",
+                        "content": _writer_chunk_prompt(
+                            chunk,
+                            title,
+                            index,
+                            len(chunks),
+                            vision_notes,
+                            glossary_block=glossary_block,
+                            subtitle_anchor=anchor_text,
+                        ),
+                    },
                 ],
                 cancel_check=cancel_check,
             )
@@ -582,6 +613,7 @@ def rewrite_transcript(
         vision_notes_count=total_vision_notes,
         calibration_used=cal_outcome.succeeded,
         doubts_resolved=cal_outcome.resolved_count,
+        learned_corrections=cal_outcome.learned_corrections,
         fidelity_fallback=fidelity_fallback,
         fidelity_fallback_reason=fallback_reason,
         editing_level=level,
@@ -705,6 +737,7 @@ def apply_safe_verify_fixes(
     issues: Sequence[Mapping[str, str]],
     *,
     extra_source_text: str = "",
+    applied_pairs: list[tuple[str, str]] | None = None,
 ) -> tuple[str, list[dict[str, str]], int]:
     """Deterministically apply high-confidence verification fixes to prose and prune doubts.
 
@@ -752,8 +785,220 @@ def apply_safe_verify_fixes(
             continue
         updated = prune_doubt_item(next_md, quote)
         fixed_count += 1
+        if applied_pairs is not None and replacement:
+            applied_pairs.append((quote, replacement))
 
     return updated, remaining, fixed_count
+
+
+_VERIFY_VISION_CATEGORIES = frozenset({"homophone", "garbled", "language"})
+
+
+def verify_issues_with_vision(
+    issues: Sequence[Mapping[str, str]],
+    settings: Mapping[str, object],
+    *,
+    source_path: str = "",
+    segments: Sequence[Mapping[str, object]] | None = None,
+    timestamped: str = "",
+    body_text: str = "",
+    duration_sec: float = 0.0,
+    title: str = "",
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[list[dict[str, str]], int, str]:
+    """Re-check unresolved verify issues lacking replacements using targeted video frames.
+
+    Returns ``(enriched_issues, frames_used, vision_evidence_text)``. Fail-soft on
+    extraction or model errors so verification never loses its base result.
+    """
+    copied = [dict(item) for item in issues]
+    if not copied or not source_path:
+        return copied, 0, ""
+    api_key = str(settings.get("agent_api_key") or "").strip()
+    if not api_key and settings.get("agent_billing_mode") != "hosted":
+        return copied, 0, ""
+
+    candidates: list[int] = []
+    for idx, item in enumerate(copied):
+        category = str(item.get("category") or "").strip().lower()
+        quote = str(item.get("quote") or "").strip()
+        replacement = str(item.get("replacement") or "").strip()
+        if category in _VERIFY_VISION_CATEGORIES and len(quote) >= 2 and not replacement:
+            candidates.append(idx)
+            if len(candidates) >= 6:
+                break
+    if not candidates:
+        return copied, 0, ""
+
+    body_only = _DOUBT_SECTION_RE.split(str(body_text or ""), maxsplit=1)[0]
+    located_info: dict[int, dict[str, object]] = {}
+    window_map: list[tuple[int, tuple[float, float]]] = []
+    for issue_idx in candidates:
+        item = copied[issue_idx]
+        info = _locate_doubt_window(
+            str(item.get("quote") or ""),
+            str(item.get("timestamp") or ""),
+            segments,
+            timestamped,
+            body_only,
+            duration_sec,
+        )
+        located_info[issue_idx] = info
+        win = info.get("window")
+        if isinstance(win, tuple) and len(win) == 2:
+            window_map.append((issue_idx, win))
+    if not window_map:
+        return copied, 0, ""
+
+    plan = build_targeted_timestamps(
+        [win for _, win in window_map],
+        duration_sec,
+        max_frames=min(MAX_FRAME_COUNT, 9),
+    )
+    if not plan:
+        return copied, 0, ""
+    unique_ts = [ts for _, ts in plan]
+    frames = extract_frame_data_urls(
+        source_path,
+        unique_ts,
+        max_width=1280,
+        max_height=1280,
+        quality=4,
+    )
+    if not frames:
+        return copied, 0, ""
+
+    frame_labels: list[str] = []
+    for frame in frames:
+        ts = float(frame["timestamp"])
+        matched: list[str] = []
+        for idx_pos, (issue_idx, win) in enumerate(window_map, start=1):
+            if win[0] - 1.5 <= ts <= win[1] + 1.5:
+                matched.append(f"#{idx_pos}「{copied[issue_idx].get('quote', '')}」")
+        if not matched:
+            for plan_idx, plan_ts in plan:
+                if abs(plan_ts - ts) <= 0.05:
+                    issue_idx = window_map[plan_idx][0]
+                    matched.append(f"#{plan_idx + 1}「{copied[issue_idx].get('quote', '')}」")
+                    break
+        frame_labels.append("、".join(matched) or "对应复核片段")
+
+    v_settings = dict(settings)
+    v_settings["agent_temperature"] = 0.2
+    v_model = str(settings.get("agent_vision_model") or settings.get("agent_model") or "").strip()
+    if not v_model:
+        return copied, 0, ""
+    v_settings["agent_model"] = v_model
+
+    blocks: list[str] = []
+    for pos, (issue_idx, win) in enumerate(window_map, start=1):
+        item = copied[issue_idx]
+        info = located_info[issue_idx]
+        lines = [
+            f"{pos}. 问题片段：「{item.get('quote', '')}」（类别：{item.get('category', '')}，定位：[{_fmt_mmss(win[0])}-{_fmt_mmss(win[1])}]）",
+            f"   核验说明：{item.get('issue', '')}",
+        ]
+        if info.get("asr_context"):
+            lines.append(f"   ASR 上下文：{info['asr_context']}")
+        if info.get("article_context"):
+            lines.append(f"   正文所在句：{info['article_context']}")
+        blocks.append("\n".join(lines))
+
+    header_parts: list[str] = []
+    if title.strip():
+        header_parts.append(f"素材标题：{title.strip()}")
+    header_parts.append("待视觉二检的核验存疑项：\n" + "\n".join(blocks))
+    header_parts.append(
+        "请对照画面字幕/PPT/界面文字核实每一项：\n"
+        "- 若画面清晰给出正确词句，设 decision=\"replace\"、confidence=\"high\"，填精准 replacement 与 visible_text；\n"
+        "- 若画面清晰证明当前原文写法完全正确，设 decision=\"keep_text\"、confidence=\"high\" 并填 visible_text；\n"
+        "- 若画面无相关文字或模糊，设 decision=\"uncertain\"、confidence=\"low\"。"
+    )
+    user_content: list[dict[str, object]] = [{"type": "text", "text": "\n\n".join(header_parts)}]
+    for idx, (frame, label) in enumerate(zip(frames, frame_labels), start=1):
+        ts = float(frame["timestamp"])
+        user_content.append({
+            "type": "image_url",
+            "image_url": {"url": str(frame["data_url"])},
+        })
+        user_content.append({
+            "type": "text",
+            "text": f"帧 {idx}：对应 {label}，时间 {_fmt_mmss(ts)}（{ts:.1f}s）",
+        })
+
+    system_prompt = (
+        "你是 FoilPage 复核阶段的视觉二检员。仅采信画面中清晰可见的字幕、标题或屏幕文字，"
+        "不得编造画面与原文中均不存在的事实。必须只输出严格 JSON：\n"
+        '{"resolutions":[{"index":1,"quote":"原片段","decision":"replace|keep_text|uncertain",'
+        '"replacement":"画面确认后的替换词句","confidence":"high|medium|low",'
+        '"visible_text":"画面实际看到的相关文字","reason":"简短依据"}]}'
+    )
+
+    try:
+        _check_cancel(cancel_check)
+        answer = _chat(
+            v_settings,
+            api_key,
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            cancel_check=cancel_check,
+            json_mode=True,
+            reasoning_effort="medium",
+        )
+        parsed = json.loads(_json_object(answer))
+        resolutions = parsed.get("resolutions") if isinstance(parsed, dict) else None
+        if not isinstance(resolutions, list):
+            return copied, len(frames), ""
+    except (AgentError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        logger.warning("[verify] 视觉二检失败，保留原复核结果: %s: %s", type(exc).__name__, str(exc)[:160])
+        return copied, len(frames), ""
+
+    evidence_texts: list[str] = []
+    drop_indices: set[int] = set()
+    handled: set[int] = set()
+    for entry in resolutions[:8]:
+        if not isinstance(entry, dict):
+            continue
+        raw_idx = entry.get("index")
+        target_issue_idx = -1
+        if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) and 1 <= raw_idx <= len(window_map):
+            target_issue_idx = window_map[raw_idx - 1][0]
+        else:
+            entry_quote = " ".join(str(entry.get("quote") or "").split()).strip()
+            for issue_idx, _win in window_map:
+                if copied[issue_idx].get("quote") == entry_quote:
+                    target_issue_idx = issue_idx
+                    break
+        if target_issue_idx < 0 or target_issue_idx in handled:
+            continue
+        handled.add(target_issue_idx)
+
+        decision = str(entry.get("decision") or "").strip().lower()
+        confidence = str(entry.get("confidence") or "").strip().lower()
+        replacement = " ".join(str(entry.get("replacement") or "").split()).strip()[:80]
+        visible_text = " ".join(str(entry.get("visible_text") or "").split()).strip()[:240]
+        if confidence != "high":
+            continue
+        quote = str(copied[target_issue_idx].get("quote") or "").strip()
+        if decision == "replace" and len(replacement) >= 1 and replacement != quote and "\n" not in replacement:
+            copied[target_issue_idx]["replacement"] = replacement
+            if visible_text:
+                evidence_texts.append(visible_text)
+            evidence_texts.append(replacement)
+            reason = " ".join(str(entry.get("reason") or "").split()).strip()[:100]
+            copied[target_issue_idx]["suggestion"] = f"视觉画面确认改为「{replacement}」" + (f"（{reason}）" if reason else "")
+        elif decision == "keep_text" and visible_text:
+            evidence_texts.append(visible_text)
+            drop_indices.add(target_issue_idx)
+
+    enriched = [item for idx, item in enumerate(copied) if idx not in drop_indices]
+    logger.info(
+        "[verify] 视觉二检完成 candidates=%d frames=%d confirmed_drop=%d model=%s",
+        len(window_map), len(frames), len(drop_indices), v_model,
+    )
+    return enriched, len(frames), "\n".join(evidence_texts)
 
 
 def verify_transcript(
@@ -1104,22 +1349,49 @@ def _timestamped_source(raw_text: str, segments: Sequence[Mapping[str, object]] 
     if "".join(str(s.get("text") or "") for s in segments).split() != raw_text.split():
         return raw_text
     rows = [dict(s) for s in segments if str(s.get("text") or "").strip()]
-    while len(rows) > 600:  # bound very long transcripts: merge neighbours
+    while len(rows) > 600:  # bound very long transcripts: merge neighbours (prefer same speaker)
         merged: list[dict[str, object]] = []
-        for index in range(0, len(rows) - 1, 2):
-            first, second = rows[index], rows[index + 1]
-            merged.append({
-                "start": first.get("start", 0),
-                "end": second.get("end", first.get("end", 0)),
-                "text": f"{first.get('text', '')} {second.get('text', '')}".strip(),
-            })
-        if len(rows) % 2:
-            merged.append(rows[-1])
+        idx = 0
+        while idx < len(rows):
+            if idx + 1 < len(rows):
+                first, second = rows[idx], rows[idx + 1]
+                s1 = str(first.get("speaker") or "").strip()
+                s2 = str(second.get("speaker") or "").strip()
+                if s1 == s2:
+                    item: dict[str, object] = {
+                        "start": first.get("start", 0),
+                        "end": second.get("end", first.get("end", 0)),
+                        "text": f"{first.get('text', '')} {second.get('text', '')}".strip(),
+                    }
+                    if s1:
+                        item["speaker"] = s1
+                    merged.append(item)
+                    idx += 2
+                    continue
+            merged.append(rows[idx])
+            idx += 1
+        if len(merged) == len(rows):
+            # Alternating speakers on every single line: merge pairwise unconditionally to bound length.
+            forced: list[dict[str, object]] = []
+            for index in range(0, len(rows) - 1, 2):
+                first, second = rows[index], rows[index + 1]
+                forced.append({
+                    "start": first.get("start", 0),
+                    "end": second.get("end", first.get("end", 0)),
+                    "text": f"{first.get('text', '')} {second.get('text', '')}".strip(),
+                })
+            if len(rows) % 2:
+                forced.append(rows[-1])
+            merged = forced
         rows = merged
-    return "\n".join(
-        f"[{_format_seconds(row.get('start'))}-{_format_seconds(row.get('end'))}] {str(row.get('text') or '').strip()}"
-        for row in rows
-    )
+    lines: list[str] = []
+    for row in rows:
+        spk = str(row.get("speaker") or "").strip()
+        prefix = f"[{_format_seconds(row.get('start'))}-{_format_seconds(row.get('end'))}]"
+        if spk:
+            prefix += f" [{spk}]"
+        lines.append(f"{prefix} {str(row.get('text') or '').strip()}")
+    return "\n".join(lines)
 
 
 def _editing_level_prompt(level: str) -> str:
@@ -1272,6 +1544,8 @@ def _rewrite_chunks_parallel(
     title: str,
     vision_notes: Sequence[Mapping[str, object]] | None,
     *,
+    glossary_block: str = "",
+    subtitle_anchor: str = "",
     cancel_check: Callable[[], bool] | None,
 ) -> list[str]:
     """Run BYOK long-form chunks concurrently while preserving exact document order."""
@@ -1283,7 +1557,18 @@ def _rewrite_chunks_parallel(
                 api_key,
                 [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": _writer_chunk_prompt(chunks[0], title, 0, 1, vision_notes)},
+                    {
+                        "role": "user",
+                        "content": _writer_chunk_prompt(
+                            chunks[0],
+                            title,
+                            0,
+                            1,
+                            vision_notes,
+                            glossary_block=glossary_block,
+                            subtitle_anchor=subtitle_anchor,
+                        ),
+                    },
                 ],
                 cancel_check=cancel_check,
             )
@@ -1296,7 +1581,18 @@ def _rewrite_chunks_parallel(
             api_key,
             [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": _writer_chunk_prompt(chunk, title, index, total, vision_notes)},
+                {
+                    "role": "user",
+                    "content": _writer_chunk_prompt(
+                        chunk,
+                        title,
+                        index,
+                        total,
+                        vision_notes,
+                        glossary_block=glossary_block,
+                        subtitle_anchor=subtitle_anchor,
+                    ),
+                },
             ],
             cancel_check=cancel_check,
         )
@@ -1875,24 +2171,53 @@ def _vision_notes_block(vision_notes: Sequence[Mapping[str, object]] | None) -> 
     )
 
 
+def _subtitle_anchor_block(subtitle_anchor: str) -> str:
+    clean = str(subtitle_anchor or "").strip()[:3000]
+    if not clean:
+        return ""
+    return (
+        "\n\n以下是原视频内嵌/外挂软字幕参考（仅用于校准专有名词、人名、术语与外文拼写；"
+        "不得据此增删原文未讲到的段落）：\n"
+        + clean
+    )
+
+
+def _speaker_turn_hint(text: str) -> str:
+    if "[说话人 " not in str(text or ""):
+        return ""
+    return (
+        "（输入含 [说话人 A/B] 对话轮次标注，请在成文中用「**说话人 A**：」分段保留对话轮次，"
+        "勿把不同说话人混入同一段。）\n"
+    )
+
+
 def _writer_prompt(
     raw_text: str,
     title: str,
     vision_notes: Sequence[Mapping[str, object]] | None = None,
+    *,
+    glossary_block: str = "",
+    subtitle_anchor: str = "",
 ) -> str:
     heading = f"素材标题：{title}\n\n" if title.strip() else ""
     return (
         heading
-        + "请输出保真校订后的全文。逐段检查并按整理力度完成排版与校订；不要删掉任何事实段落。\n\n"
-        + "原始转写如下：\n\n"
+        + "请输出保真校订后的全文。逐段检查并按整理力度完成排版与校订；不要删掉任何事实段落。\n"
+        + _speaker_turn_hint(raw_text)
+        + "\n原始转写如下：\n\n"
         + raw_text
         + _vision_notes_block(vision_notes)
+        + str(glossary_block or "")
+        + _subtitle_anchor_block(subtitle_anchor)
     )
 
 
 def _writer_chunk_prompt(
     chunk: str, title: str, index: int, total: int,
     vision_notes: Sequence[Mapping[str, object]] | None = None,
+    *,
+    glossary_block: str = "",
+    subtitle_anchor: str = "",
 ) -> str:
     """托管长文分段的写作指令：首段照常给标签与标题，后续各段只接着写正文。
 
@@ -1905,9 +2230,13 @@ def _writer_chunk_prompt(
         lead = (f"这是一份长转写的第 {index + 1}/{total} 部分，承接前文；只输出本部分的全文，"
                 "不要重复标签行和一级标题，直接以小节标题或正文段落开始。\n\n")
     return (heading + lead
-            + "请输出保真校订后的全文。逐段检查并按整理力度完成排版与校订；不要删掉任何事实段落。\n\n原始转写如下：\n\n"
+            + "请输出保真校订后的全文。逐段检查并按整理力度完成排版与校订；不要删掉任何事实段落。\n"
+            + _speaker_turn_hint(chunk)
+            + "\n原始转写如下：\n\n"
             + chunk
-            + _vision_notes_block(vision_notes))
+            + _vision_notes_block(vision_notes)
+            + str(glossary_block or "")
+            + _subtitle_anchor_block(subtitle_anchor))
 
 
 _CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
@@ -2098,6 +2427,7 @@ class _CalibrationOutcome:
     vision_notes_count: int = 0
     resolved_count: int = 0
     vision_evidence_texts: tuple[str, ...] = ()
+    learned_corrections: tuple[tuple[str, str], ...] = ()
     called: bool = False
     succeeded: bool = False
 
@@ -2390,6 +2720,7 @@ def _calibrate_doubts(
     resolved_count = 0
     vision_notes_count = 0
     vision_evidence_texts: list[str] = []
+    learned_pairs: list[tuple[str, str]] = []
     handled_indices: set[int] = set()
 
     for entry in resolutions[:8]:
@@ -2435,6 +2766,7 @@ def _calibrate_doubts(
                 continue
             updated = prune_doubt_item(next_md, word)
             resolved_count += 1
+            learned_pairs.append((word, replacement))
             handled_indices.add(target_idx)
             if evidence == "vision":
                 vision_notes_count += 1
@@ -2459,6 +2791,7 @@ def _calibrate_doubts(
         vision_notes_count=vision_notes_count,
         resolved_count=resolved_count,
         vision_evidence_texts=tuple(vision_evidence_texts),
+        learned_corrections=tuple(learned_pairs),
         called=called,
         succeeded=True,
     )

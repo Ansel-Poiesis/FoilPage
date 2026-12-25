@@ -153,7 +153,7 @@ def _stage_metadata(value: dict, *, strict: bool = False) -> dict:
 
 
 _MANIFEST_STRING_FIELDS = frozenset({
-    "source_title", "original_source_title", "segments_path", "agent_profile",
+    "source_title", "original_source_title", "segments_path", "subtitle_anchor_path", "agent_profile",
     "agent_model", "agent_status", "agent_prompt_version", "agent_editing_level",
     "agent_fidelity_fallback_reason",
     "title_status", "title_skill_version", "title_model", "title_error",
@@ -171,6 +171,7 @@ _MANIFEST_STRING_FIELDS = frozenset({
 _FIDELITY_FALLBACK_REASONS = frozenset({"", "numbers", "short", "numbers+short"})
 _MANIFEST_BOOL_FIELDS = frozenset({
     "agent_vision_used", "agent_calibration_used", "agent_fidelity_fallback",
+    "subtitle_anchor_used", "verify_vision_used",
     "text_outputs_cleared",
     "asr_low_confidence",
 })
@@ -180,6 +181,7 @@ _MANIFEST_FLOAT_FIELDS = frozenset({
 })
 _MANIFEST_INT_FIELDS = frozenset({
     "agent_vision_frames", "agent_vision_notes_count", "agent_doubts_resolved",
+    "speaker_count", "verify_vision_frames",
     "distill_actual_chars", "verify_score", "verify_auto_fixed_count", "open_count",
 })
 _MANIFEST_METADATA_FIELDS = (

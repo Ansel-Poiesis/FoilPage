@@ -4,7 +4,7 @@
 module.exports = function installMock(options = {}) {
       const title = '从声音到文字：如何在保留原话、例子和限定条件的前提下，让一篇很长的访谈记录变得清晰易读——完整标题不应被截断';
       const docs = Array.from({length:9}, (_,i) => ({task_id:'job:'+i,title:i ? ['一次关于创作的谈话','把课堂笔记留给未来的自己','声音里的细节与表达'][i%3] : title,status:'done',has_final:true,has_raw:true,source_path:'demo.mp4',updated_at:'2026-09-19 12:00:00',tags:['阅读','创作']}));
-      let settings = {theme:'dark',font_scale:1,accent:'green',agent_enabled:true,agent_editing_level:'balanced',agent_profile:'auto',agent_custom_profiles:[],close_to_tray:true,task_notifications:true,idle_curb_minutes:15,idle_curb_mode:'standard',onboarding_completed_version:'fixture',download_dir:'C:\\fixture\\downloads'};
+      let settings = {theme:'dark',font_scale:1,accent:'green',agent_enabled:true,agent_editing_level:'balanced',agent_profile:'auto',agent_custom_profiles:[],close_to_tray:true,task_notifications:true,idle_curb_minutes:15,idle_curb_mode:'standard',onboarding_completed_version:'fixture',download_dir:'C:\\fixture\\downloads',worker_concurrency:0,asr_concurrency:0,download_concurrency:3,agent_byok_chunk_chars:5500,asr_glossary_enabled:true,asr_glossary:[],subtitle_anchor_enabled:true,speaker_diarization_enabled:true,knowledge_archive_dir:''};
       settings.background_style = 'glow'; settings.setup_completed = false;
       // Existing suites model prior explicit consent; consent tests opt out.
       settings.terms_accepted_version = options.termsAccepted === false ? 0 : options.termsVersion ?? 2;
@@ -136,6 +136,26 @@ module.exports = function installMock(options = {}) {
           return {ok:true,...resourceSnapshot(),message:`已开启限时运行：将在 ${minutes} 分钟后自动收束本地服务与占用`};
         },
         get_settings:()=>({...settings}),
+        get_glossary:()=>({ok:true,enabled:settings.asr_glossary_enabled!==false,entries:(settings.asr_glossary||[]).slice()}),
+        save_glossary_entry:(wrong,right)=>{
+          const w=String(wrong||'').trim(),r=String(right||'').trim();
+          if(w.length<2||r.length<2||w.toLowerCase()===r.toLowerCase())return {ok:false,error:'词条格式无效'};
+          const list=(settings.asr_glossary||[]).filter(e=>String(e.wrong||'').toLowerCase()!==w.toLowerCase());
+          list.unshift({wrong:w,right:r,count:1,source:'manual',updated_at:'2026-09-19T12:00:00'});
+          settings.asr_glossary=list;
+          return {ok:true,entries:list.slice(),changed:1};
+        },
+        delete_glossary_entry:(wrong)=>{
+          const w=String(wrong||'').trim().toLowerCase();
+          const before=(settings.asr_glossary||[]).length;
+          settings.asr_glossary=(settings.asr_glossary||[]).filter(e=>String(e.wrong||'').toLowerCase()!==w);
+          return {ok:true,entries:settings.asr_glossary.slice(),removed:settings.asr_glossary.length!==before};
+        },
+        archive_document_to_corpus:(taskId)=>{
+          if(!settings.knowledge_archive_dir)return {ok:false,code:'archive_dir_unconfigured',error:'请先在「设置 → 数据」配置语料归档目录'};
+          const fname=`2026-09-19-${String(taskId||'doc').replace(/[^a-zA-Z0-9_-]/g,'-')}.md`;
+          return {ok:true,path:settings.knowledge_archive_dir+'\\'+fname,filename:fname};
+        },
         get_agent_activity:()=>options.agentActivity || {ok:true,enabled:true,last_saved_at:null,last_revision:'fixture',records:[]},
         get_video_scan_status:()=>({ok:true,scan:options.videoScan || {running:false,state:'ready',revision:1}}),
         get_failed_task_retention:()=>({ok:true,enabled:false,retention_days:0,jobs:[],downloads:[],files_deleted:0}),

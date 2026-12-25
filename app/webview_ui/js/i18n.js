@@ -890,6 +890,26 @@ window.I18n = (() => {
     '尚未点开，点击打开操作菜单':'Not opened yet, click for actions',
     '已打开扩展页，但路径未能自动复制，请点击「复制路径」':'Opened extensions page, but the path could not be copied automatically. Click "Copy path".',
     '已打开扩展页':'Opened extensions page',
+    '启用软字幕锚点':'Enable soft subtitle anchor',
+    '启用离线说话人区分':'Enable offline speaker diarization',
+    '启用个人词库自学习':'Enable auto-learning glossary',
+    '个人易错词库':'Personal correction glossary',
+    '添加词条':'Add term',
+    '并发与吞吐':'Concurrency & throughput',
+    '转写总并发槽位':'Worker concurrency slots',
+    'ASR 并发上限':'ASR concurrency limit',
+    '并行下载路数':'Concurrent downloads',
+    '长文分段字数':'Long-form chunk size',
+    '语料归档目录':'Corpus archive folder',
+    '归档语料':'Archive to corpus',
+    '保真降级':'Fidelity fallback',
+    '软字幕锚点':'Subtitle anchor',
+    '视觉校对':'Vision checked',
+    '请先在「设置 → 数据」配置语料归档目录':'Configure a corpus archive folder in Settings -> Data first',
+    '已加入个人词库':'Added to personal glossary',
+    '已删除词条':'Glossary entry deleted',
+    '将当前文稿附带 YAML 头信息一键归档到语料目录':'Archive this document as YAML-frontmatter Markdown to the corpus folder',
+    '并行重新整理所有存在核验存疑、低置信度或保真降级的文稿':'Re-organize all flagged, low-confidence, or fallback documents in parallel',
   }))en.set(source,value);
   const skip = 'script,style,[contenteditable],.reader-body > :not(.reader-heading,.reader-retry,.reader-edit-feedback),.doc-title,.job-title,.video-title,.video-card h3,.video-delete-title,.cleaner-row-title,#libTagFilter option:not([value=""]),[data-i18n-skip]';
   const textState = new WeakMap(), attrState = new WeakMap();
@@ -958,6 +978,20 @@ window.I18n = (() => {
     if(verifyWarn)return `Needs review (${verifyWarn[1]})`;
     const verifyFail=trimmed.match(/^核验异常（(\d+) 处）$/);
     if(verifyFail)return `Issues found (${verifyFail[1]})`;
+    const autoFixed=trimmed.match(/^自动修正 (\d+) 处$/);
+    if(autoFixed)return `Auto-fixed ${autoFixed[1]}`;
+    const doubtsCal=trimmed.match(/^校准 (\d+) 处$/);
+    if(doubtsCal)return `Calibrated ${doubtsCal[1]}`;
+    const visionNotes=trimmed.match(/^视觉校对 (\d+) 条$/);
+    if(visionNotes)return `Vision verified (${visionNotes[1]})`;
+    const speakers=trimmed.match(/^(\d+) 位说话人$/);
+    if(speakers)return `${speakers[1]} speakers`;
+    const reorgAlerts=trimmed.match(/^重整告警稿 \((\d+)\)$/);
+    if(reorgAlerts)return `Re-organize alerts (${reorgAlerts[1]})`;
+    const archivedCorpus=trimmed.match(/^已归档语料：(.+)$/);
+    if(archivedCorpus)return `Archived to corpus: ${archivedCorpus[1]}`;
+    const glossaryCount=trimmed.match(/^个人易错词库（(\d+) 条）$/);
+    if(glossaryCount)return `Personal correction glossary (${glossaryCount[1]})`;
     const scorePts=trimmed.match(/^(\d+) 分$/);
     if(scorePts)return `${scorePts[1]} pts`;
     const remainVerify=trimmed.match(/^剩余 (\d+) 处待确认问题，建议重点抽查。$/);

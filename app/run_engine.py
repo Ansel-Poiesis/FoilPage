@@ -199,6 +199,9 @@ def run(
     progress: Callable[[float], None] | None = None,
     initial_prompt: str | None = None,
     hotwords: str = "",
+    glossary_hotwords: str = "",
+    subtitle_anchor_enabled: bool = True,
+    speaker_diarization_enabled: bool = True,
     use_batched: bool = False,
     pre_commit_check: Callable[[], None] | None = None,
 ) -> Manifest:
@@ -243,9 +246,24 @@ def run(
             audio.extract_audio(str(in_p), wav, cancel_check=cancel_check)
         report(0.12)
 
+        # ---- 软字幕锚点（可选，缺失/失败不影响转写） ----
+        sub_anchor_text = ""
+        sub_anchor_terms: list[str] = []
+        if subtitle_anchor_enabled:
+            try:
+                from engine.subtitles import extract_subtitle_anchor
+                sub_anchor_text, sub_anchor_terms = extract_subtitle_anchor(in_p)
+            except Exception:
+                sub_anchor_text, sub_anchor_terms = "", []
+
         # ---- 转写 ----
         check_cancelled()
-        effective_hotwords = asr.merge_title_hotwords(source_title, hotwords)
+        combined_hotwords = " ".join(
+            part.strip()
+            for part in (glossary_hotwords, hotwords, " ".join(sub_anchor_terms))
+            if part and part.strip()
+        )
+        effective_hotwords = asr.merge_title_hotwords(source_title, combined_hotwords)
         result, actual_device = _transcribe_with_device_fallback(
             wav, model, device, language, model_dir, cancel_check,
             lambda value: report(0.12 + value * 0.78),
@@ -262,7 +280,7 @@ def run(
         check_cancelled()
         report(0.92)
 
-        # ---- 繁简 + 落盘 ----
+        # ---- 繁简 + 离线说话人区分 + 落盘 ----
         simplified = text.convert_to_simplified(result["text"])
 
         stem = _safe_output_stem(source_title) or in_p.stem
@@ -270,7 +288,15 @@ def run(
         raw_path = job_out / f"{stem}_raw.md"
         final_path = job_out / f"{stem}.md"
         segments = result.get("segments") or []
+        speaker_count = 0
+        if segments and speaker_diarization_enabled:
+            try:
+                from engine.diarization import diarize_segments
+                segments, speaker_count = diarize_segments(wav, segments)
+            except Exception:
+                speaker_count = 1
         segments_path = job_out / f"{stem}_segments.json"
+        sub_anchor_path = job_out / f"{stem}_sub_anchor.txt"
 
         manifest: Manifest = {
             "job_id": job_id,
@@ -290,6 +316,11 @@ def run(
             manifest["source_title"] = source_title.strip()
         if segments:
             manifest["segments_path"] = str(segments_path)
+        if speaker_count > 0:
+            manifest["speaker_count"] = speaker_count
+        if sub_anchor_text:
+            manifest["subtitle_anchor_used"] = True
+            manifest["subtitle_anchor_path"] = str(sub_anchor_path)
         # 转写置信度指标随 manifest 持久化（无效转写检测 1.3.12）：低置信度
         # 只做非阻断警示，硬拦截已在 asr.transcribe_audio 内完成。
         if result.get("avg_logprob") is not None:
@@ -312,6 +343,8 @@ def run(
                 staging / segments_path.name,
                 json.dumps(segments, ensure_ascii=False, indent=2),
             )
+        if sub_anchor_text:
+            _write_text_durable(staging / sub_anchor_path.name, sub_anchor_text)
         _write_text_durable(
             staging / f"{stem}_manifest.json",
             json.dumps(manifest, ensure_ascii=False, indent=2),

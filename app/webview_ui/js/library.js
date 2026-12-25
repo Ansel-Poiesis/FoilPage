@@ -359,6 +359,10 @@ window.Library = (() => {
         verifyBadge.hidden = false;
         verifyBadge.className = 'doc-verify-flag is-warn';
         verifyBadge.textContent = I18n.t('低置信度');
+      } else if (doc.agent_fidelity_fallback) {
+        verifyBadge.hidden = false;
+        verifyBadge.className = 'doc-verify-flag is-warn';
+        verifyBadge.textContent = I18n.t('保真降级');
       } else {
         verifyBadge.hidden = true;
         verifyBadge.textContent = '';
@@ -418,6 +422,16 @@ window.Library = (() => {
       if (!state.listError && document.activeElement === retry) document.getElementById('libTagFilter')?.focus();
       retry.hidden = !state.listError;
       retry.disabled = state.listLoading;
+    }
+    const alertBar = document.getElementById('libAlertBar');
+    const reorgBtn = document.getElementById('libReorgAlertsBtn');
+    if (alertBar && reorgBtn) {
+      const alertDocs = state.allDocs.filter(d => d.status === 'done' && hasDocDoubt(d));
+      const busy = Boolean(batchAgentStarting || state.batchAgentReceipt?.running);
+      alertBar.hidden = alertDocs.length === 0;
+      reorgBtn.disabled = busy || alertDocs.length === 0;
+      reorgBtn.textContent = I18n.t(`重整告警稿 (${alertDocs.length})`);
+      reorgBtn.title = I18n.t('并行重新整理所有存在核验存疑、低置信度或保真降级的文稿');
     }
   }
 
@@ -715,6 +729,9 @@ window.Library = (() => {
             <div class="lib-results-bar" id="libResultsBar" hidden>
               <span id="libResults" class="lib-results" role="status"></span>
             </div>
+            <div class="lib-alert-bar" id="libAlertBar" hidden>
+              <button class="btn ghost tiny" id="libReorgAlertsBtn" type="button"></button>
+            </div>
             <div class="lib-selection-bar" id="libSelectionBar" hidden>
               <div class="lib-sel-top">
                 <div class="lib-sel-meta">
@@ -754,6 +771,7 @@ window.Library = (() => {
             </div>
             <div class="reader-actions">
               <button class="btn ghost small" id="distillReaderBtn" type="button" disabled>AI 提炼/改写</button>
+              <button class="btn ghost small" id="archiveCorpusBtn" type="button" disabled>归档语料</button>
               <button class="btn ghost small" id="copyReaderBtn" type="button" disabled>复制</button>
               <button class="btn ghost small" id="editReaderBtn" type="button" disabled>编辑</button>
               <span class="reader-save-status" id="readerSaveStatus" role="status" hidden></span>
@@ -812,6 +830,31 @@ window.Library = (() => {
     document.getElementById('readerMenuBtn').onclick = event => {
       const doc = currentDoc();
       if (doc) showContextMenu(doc, event.currentTarget);
+    };
+    document.getElementById('libReorgAlertsBtn').onclick = () => {
+      const alertIds = state.allDocs
+        .filter(d => d.status === 'done' && hasDocDoubt(d))
+        .map(d => d.task_id);
+      if (!alertIds.length) return;
+      startLibraryBatchAgent(alertIds, '');
+    };
+    document.getElementById('archiveCorpusBtn').onclick = async () => {
+      const doc = currentDoc();
+      const btn = document.getElementById('archiveCorpusBtn');
+      if (!doc || !btn || btn.disabled) return;
+      btn.disabled = true;
+      try {
+        const res = await AppApi.archiveDocumentToCorpus(doc.task_id);
+        if (!res?.ok) {
+          toast(res?.error || '归档语料失败', 'error');
+          return;
+        }
+        toast(I18n.t(`已归档语料：${res.filename || ''}`));
+      } catch (error) {
+        toast(error?.message || '归档语料失败', 'error');
+      } finally {
+        updateReaderActions();
+      }
     };
     document.getElementById('libPreviewClose').onclick = () => setSelectPreviewOpen(false);
     document.getElementById('readerBack').onclick = () => {
@@ -1496,6 +1539,7 @@ window.Library = (() => {
     return Boolean(
       (doc?.verify_status === 'done' && (doc.verify_verdict === 'warning' || doc.verify_verdict === 'fail' || (Number(doc.verify_issue_count) || 0) > 0))
       || doc?.asr_low_confidence
+      || doc?.agent_fidelity_fallback === true
     );
   }
 
@@ -2779,7 +2823,7 @@ window.Library = (() => {
     state.allDocsById = new Map(docs.map(doc => [doc.task_id, doc]));
     const selection = docs.find(doc => doc.task_id === state.selectedId);
     const matching = computeMatchingDocs(docs, filter, query);
-    const fingerprint = arr => JSON.stringify(arr.map(d => d && [d.task_id,d.title,d.status,d.updated_at,d.tags,d.has_final,d.has_raw,d.has_replay_timeline,d.has_distill,d.distill_mode,d.distill_target_chars,d.distill_count,d.verify_status,d.verify_verdict,d.verify_score,d.verify_issue_count,d.asr_low_confidence,d.open_count,d.source_path,d.source_available,d.has_translation,d.translation_lang,d.translation_source_tab]));
+    const fingerprint = arr => JSON.stringify(arr.map(d => d && [d.task_id,d.title,d.status,d.updated_at,d.tags,d.has_final,d.has_raw,d.has_replay_timeline,d.has_distill,d.distill_mode,d.distill_target_chars,d.distill_count,d.verify_status,d.verify_verdict,d.verify_score,d.verify_auto_fixed_count,d.verify_vision_used,d.verify_issue_count,d.agent_doubts_resolved,d.agent_vision_notes_count,d.agent_fidelity_fallback,d.speaker_count,d.subtitle_anchor_used,d.asr_low_confidence,d.open_count,d.source_path,d.source_available,d.has_translation,d.translation_lang,d.translation_source_tab]));
     const previous = currentDoc();
     // A tag filter cannot prove a document was removed. Keep the open record even when the results exclude it.
     state.activeDoc = selection || ((filter || state.editing) ? previous : null);
@@ -3469,6 +3513,14 @@ window.Library = (() => {
       status: doc.verify_status || '',
       verdict: doc.verify_verdict || '',
       score: Number(doc.verify_score) || 0,
+      autoFixed: Number(doc.verify_auto_fixed_count) || 0,
+      verifyVisionUsed: doc.verify_vision_used === true,
+      verifyVisionFrames: Number(doc.verify_vision_frames) || 0,
+      doubtsResolved: Number(doc.agent_doubts_resolved) || 0,
+      visionNotesCount: Number(doc.agent_vision_notes_count) || 0,
+      fidelityFallback: doc.agent_fidelity_fallback === true,
+      speakerCount: Number(doc.speaker_count) || 0,
+      subtitleAnchorUsed: doc.subtitle_anchor_used === true,
       summary: doc.verify_summary || '',
       issues: [],
       checkedAt: doc.verify_checked_at || '',
@@ -3517,6 +3569,32 @@ window.Library = (() => {
       btn.onclick = () => runVerify(doc);
     }
     const wrapNodes = [btn];
+    const addReceiptPill = (text, extraClass = '', titleText = '') => {
+      const pill = document.createElement('span');
+      pill.className = 'reader-receipt-pill' + (extraClass ? ' ' + extraClass : '');
+      pill.textContent = I18n.t(text);
+      if (titleText) pill.title = I18n.t(titleText);
+      wrapNodes.push(pill);
+    };
+    const autoFixedCount = Number(meta.autoFixed ?? doc.verify_auto_fixed_count) || 0;
+    const doubtsResolved = Number(meta.doubtsResolved ?? doc.agent_doubts_resolved) || 0;
+    const visionNotesCount = Number(meta.visionNotesCount ?? doc.agent_vision_notes_count) || 0;
+    const verifyVisionUsed = Boolean(meta.verifyVisionUsed || doc.verify_vision_used);
+    const speakerCount = Number(meta.speakerCount ?? doc.speaker_count) || 0;
+    const subtitleAnchorUsed = Boolean(meta.subtitleAnchorUsed || doc.subtitle_anchor_used);
+    const fidelityFallback = Boolean(meta.fidelityFallback || doc.agent_fidelity_fallback);
+    if (autoFixedCount > 0) addReceiptPill(`自动修正 ${autoFixedCount} 处`, 'is-ok');
+    if (doubtsResolved > 0) addReceiptPill(`校准 ${doubtsResolved} 处`, 'is-ok');
+    if (verifyVisionUsed || visionNotesCount > 0) {
+      addReceiptPill(
+        visionNotesCount > 0 ? `视觉校对 ${visionNotesCount} 条` : '视觉校对',
+        'is-info',
+        verifyVisionUsed ? '复核阶段已抽帧视觉核实存疑词' : '整理阶段已抽取视频帧字幕校对',
+      );
+    }
+    if (speakerCount >= 2) addReceiptPill(`${speakerCount} 位说话人`, 'is-info');
+    if (subtitleAnchorUsed) addReceiptPill('软字幕锚点', 'is-info');
+    if (fidelityFallback) addReceiptPill('保真降级', 'is-warn', '整理稿未通过保真校验，已保留原话排版，可点击重新整理');
     const showStripDoubt = state.tab === 'final'
       && state.hasDoubtSection
       && !state.readerTruncated
@@ -4004,6 +4082,14 @@ window.Library = (() => {
         status: String(data.verify_status || ''),
         verdict: String(data.verify_verdict || ''),
         score: Number(data.verify_score) || 0,
+        autoFixed: Number(data.verify_auto_fixed_count) || 0,
+        verifyVisionUsed: data.verify_vision_used === true,
+        verifyVisionFrames: Number(data.verify_vision_frames) || 0,
+        doubtsResolved: Number(data.agent_doubts_resolved) || 0,
+        visionNotesCount: Number(data.agent_vision_notes_count) || 0,
+        fidelityFallback: data.agent_fidelity_fallback === true,
+        speakerCount: Number(data.speaker_count) || 0,
+        subtitleAnchorUsed: data.subtitle_anchor_used === true,
         summary: String(data.verify_summary || ''),
         issues: Array.isArray(data.verify_issues) ? data.verify_issues : [],
         checkedAt: String(data.verify_checked_at || ''),
@@ -4171,6 +4257,7 @@ window.Library = (() => {
 
   function updateReaderActions() {
     const distill = document.getElementById("distillReaderBtn");
+    const archiveCorpus = document.getElementById("archiveCorpusBtn");
     const copy = document.getElementById("copyReaderBtn");
     const edit = document.getElementById("editReaderBtn");
     const save = document.getElementById("saveReaderBtn");
@@ -4189,6 +4276,11 @@ window.Library = (() => {
       distill.hidden = state.editing || state.comparing;
       distill.disabled = !selected || !(selected.has_raw || selected.has_final);
       distill.title = I18n.t('提取精华或按指定字数 AI 改写（单独存放，不覆盖原整理稿）');
+    }
+    if (archiveCorpus) {
+      archiveCorpus.hidden = state.editing || state.comparing;
+      archiveCorpus.disabled = !selected || !(selected.has_raw || selected.has_final);
+      archiveCorpus.title = I18n.t('将当前文稿附带 YAML 头信息一键归档到语料目录');
     }
     if (copy) {
       copy.hidden = preview || state.editing;

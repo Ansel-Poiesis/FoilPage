@@ -826,6 +826,7 @@ class DownloadAdapter(Protocol):
         proxy_policy: str = "auto",
         proxy_url: str = "",
         with_cover: bool = False,
+        with_subtitles: bool = False,
         quality: str = "best-available",
         ffmpeg_path: str = "",
     ) -> Path: ...
@@ -1359,6 +1360,7 @@ class YtDlpAdapter:
         proxy_policy: str = "auto",
         proxy_url: str = "",
         with_cover: bool = False,
+        with_subtitles: bool = False,
         quality: str = "best-available",
         ffmpeg_path: str = "",
     ) -> Path:
@@ -1404,6 +1406,13 @@ class YtDlpAdapter:
             "merge_output_format": "mp4",
             "concurrent_fragment_downloads": 4,
         }
+        wants_subs = bool(with_subtitles and platform in {"youtube", "bilibili"})
+        if wants_subs:
+            options["writesubtitles"] = True
+            if platform == "youtube":
+                options["writeautomaticsub"] = True
+            options["subtitleslangs"] = ["zh-Hans", "zh-CN", "zh-Hant", "zh", "en", "en-orig"]
+            options["subtitlesformat"] = "srt/vtt/best"
         options.update(js_runtime_options(js_runtime_path))
         # 分域路由（同 resolve）：国内站直连优先，境外站尊重系统代理/自定义。
         proxy_route = proxy_route_for_platform(platform, policy=proxy_policy, custom_url=proxy_url)
@@ -1452,6 +1461,7 @@ class YtDlpAdapter:
             used_direct = proxy_route == ""
             used_combined = False
             used_safe_filename = False
+            used_no_subtitles = not wants_subs
             template = str(staging / "%(title).80s-%(id)s.%(ext)s")
             while True:
                 if cancel_check():
@@ -1466,6 +1476,10 @@ class YtDlpAdapter:
                 except Exception as exc:
                     classified = normalized_download_error(exc, browser_session_supplied=bool(session_cookie_items), platform=platform)
                     format_failure = any(value in str(exc).lower() for value in ("requested format is not available", "ffmpeg is not installed", "ffmpeg not found", "unable to merge"))
+                    subtitle_failure = (
+                        not used_no_subtitles
+                        and any(tok in str(exc).lower() for tok in ("subtitle", "subtitles", "did not get any data blocks", "429"))
+                    )
                     # X requires the user's proxy; stripping it on X triggers direct hangs or
                     # blocks. Other platforms can still fall back to direct when a proxy fails.
                     direct_route_failure = (
@@ -1475,7 +1489,11 @@ class YtDlpAdapter:
                             or (platform == "bilibili" and classified.code == "source_rate_limited")
                         )
                     )
-                    if direct_route_failure and not used_direct and urllib.request.getproxies():
+                    if subtitle_failure:
+                        for sub_key in ("writesubtitles", "writeautomaticsub", "subtitleslangs", "subtitlesformat"):
+                            options.pop(sub_key, None)
+                        used_no_subtitles = True
+                    elif direct_route_failure and not used_direct and urllib.request.getproxies():
                         options["proxy"] = ""
                         used_direct = True
                     elif (
@@ -1515,6 +1533,18 @@ class YtDlpAdapter:
             if target.exists():
                 target = destination / f"{target.stem}-{staging.name[-8:]}{target.suffix}"
             source.replace(target)
+            if wants_subs and not used_no_subtitles:
+                # 软字幕侧车（可选增强）：按语言优先级把最佳字幕移到最终媒体文件同目录。
+                try:
+                    from .subtitles import find_sidecar_subtitle
+                    sidecar = find_sidecar_subtitle(staging / source.name)
+                    if sidecar is not None and sidecar.is_file():
+                        sub_tail = sidecar.name[len(source.stem):]
+                        if not sub_tail.startswith("."):
+                            sub_tail = sidecar.suffix
+                        sidecar.replace(destination / f"{target.stem}{sub_tail}")
+                except Exception:
+                    pass
             if with_cover:
                 # TASK-8.17：缩略图与媒体同名落位（<stem>.jpg）。任何失败都
                 # 只降级为无封面，绝不让增强项拖垮主下载。

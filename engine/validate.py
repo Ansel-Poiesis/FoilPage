@@ -151,6 +151,10 @@ def validate_transcription_result(d: TranscriptionResult) -> None:
                 raise ContractValidationError(
                     f"TranscriptionResult.segments[{idx}].text 必须是非空字符串"
                 )
+            if "speaker" in seg and not isinstance(seg["speaker"], str):
+                raise ContractValidationError(
+                    f"TranscriptionResult.segments[{idx}].speaker 必须是字符串"
+                )
 
 
 def validate_job(d: Job) -> None:
@@ -200,13 +204,15 @@ def validate_manifest(d: Manifest) -> None:
     if d["backend"] not in _BACKENDS:
         raise ContractValidationError(f"Manifest.backend 非法: {d['backend']!r}")
     for field in ("source_title", "agent_profile", "agent_model", "agent_status", "agent_prompt_version", "segments_path",
-                  "agent_fidelity_fallback_reason"):
+                  "subtitle_anchor_path", "agent_fidelity_fallback_reason"):
         if field in d and not isinstance(d[field], str):
             raise ContractValidationError(f"Manifest.{field} 必须是字符串")
-    for _bool_field in ("agent_vision_used", "agent_calibration_used", "agent_fidelity_fallback"):
+    for _bool_field in ("agent_vision_used", "agent_calibration_used", "agent_fidelity_fallback",
+                        "subtitle_anchor_used", "verify_vision_used"):
         if _bool_field in d and not isinstance(d[_bool_field], bool):
             raise ContractValidationError(f"Manifest.{_bool_field} 必须是 bool")
-    for _int_field in ("agent_vision_frames", "agent_vision_notes_count", "agent_doubts_resolved", "verify_auto_fixed_count"):
+    for _int_field in ("agent_vision_frames", "agent_vision_notes_count", "agent_doubts_resolved",
+                       "speaker_count", "verify_auto_fixed_count", "verify_vision_frames"):
         if _int_field in d and (
             isinstance(d[_int_field], bool)
             or not isinstance(d[_int_field], int)

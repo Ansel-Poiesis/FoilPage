@@ -721,6 +721,18 @@ class PostprocessBridgeMixin:
                     self._invalidate_preview_cache(write_res.get("path"))
                     updated_text = new_text
                     new_revision = str(write_res.get("revision") or "")
+                    try:
+                        if self.controller.settings.get("asr_glossary_enabled", True):
+                            from engine.glossary import record_glossary_corrections
+                            merged, changed = record_glossary_corrections(
+                                self.controller.settings.get("asr_glossary"),
+                                [(quote, new_val)],
+                                source="auto",
+                            )
+                            if changed > 0:
+                                self.controller.save_settings({"asr_glossary": merged})
+                    except Exception:
+                        pass
                 remaining = [item for idx, item in enumerate(issues) if idx != issue_index]
 
             manifest["verify_issues"] = remaining
@@ -1065,14 +1077,26 @@ class PostprocessBridgeMixin:
             from engine.device import device_id
             settings["_agent_device_id"] = device_id(str(self.settings_store.base_dir))
         try:
+            import inspect as _inspect
+            batch_kwargs: dict[str, object] = {
+                "delete_source": True,
+                "cancel_check": self._postprocess_stop.is_set,
+                "progress": progress,
+                "publication_lock": _DualLock(self._lock, getattr(self.controller, "media_action_lock", None)),
+            }
+            try:
+                bsig = _inspect.signature(batch_apply_agent_translation)
+                if "settings_store" in bsig.parameters or any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in bsig.parameters.values()
+                ):
+                    batch_kwargs["settings_store"] = self.settings_store
+            except (TypeError, ValueError):
+                pass
             result = batch_apply_agent_translation(
                 job_ids,
                 self.controller.queue,
                 settings,
-                delete_source=True,
-                cancel_check=self._postprocess_stop.is_set,
-                progress=progress,
-                publication_lock=_DualLock(self._lock, getattr(self.controller, "media_action_lock", None)),
+                **batch_kwargs,
             )
         except Exception as exc:  # 整批失败兜底，保证状态可读
             with self._lock:

@@ -1,18 +1,20 @@
 # Copyright (c) 2026 Ansel
 # SPDX-License-Identifier: MPL-2.0
-"""字幕导出纯函数（资产化第一刀：SRT/VTT）。
+"""字幕导出纯函数（资产化第一刀：SRT/VTT）与软字幕锚点提取。
 
 数据源是转写时保留的带时间轴分段（``TranscriptionResult.segments``，
-落盘为任务目录的 ``*_segments.json``）。本模块只做格式转换与可读性合并，
-不读写用户目录、不依赖 GUI。
+落盘为任务目录的 ``*_segments.json``）。本模块同时提供本地同目录/内嵌
+软字幕发现与清洗，作为专有名词拼写锚点，不读写无关目录、不依赖 GUI。
 """
 from __future__ import annotations
 
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Sequence
 
+from .audio import get_ffmpeg
 from .contracts import SubtitleSegment
 
 _MIN_SEGMENT_SECONDS = 0.5
@@ -164,3 +166,213 @@ def load_segments_file(path: str | Path) -> list[SubtitleSegment]:
             continue
         rows.append(_normalize(item))
     return rows
+
+
+# ------------------------------------------------------------------ 软字幕锚点
+
+_SUBTITLE_EXTS = (".srt", ".vtt", ".ass")
+_LANG_PRIORITY = (
+    ".zh-hans", ".zh-cn", ".zh_cn", ".zh", ".chs", ".sc",
+    "",
+    ".zh-hant", ".zh-tw", ".cht",
+    ".en", ".en-us", ".en-gb",
+)
+_SRT_INDEX_RE = re.compile(r"^\d+$")
+_TIMECODE_RE = re.compile(
+    r"^\d{1,2}:\d{2}:\d{2}[.,]\d{2,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{2,3}"
+    r"|^\d{1,2}:\d{2}[.,]\d{2,3}\s*-->\s*\d{1,2}:\d{2}[.,]\d{2,3}"
+)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+_ASCII_TERM_RE = re.compile(r"[A-Za-z][A-Za-z0-9._+-]{1,24}|\d+(?:\.\d+)?[A-Za-z]{1,4}\b")
+_CN_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]{2,8}")
+_TERM_NOISE = frozenset({
+    "webvtt", "kind", "captions", "language", "align", "position", "line",
+    "font", "color", "http", "https", "www", "com", "srt", "vtt", "ass",
+})
+
+
+def _language_rank(suffix_tail: str) -> int:
+    low = suffix_tail.casefold()
+    for idx, tag in enumerate(_LANG_PRIORITY):
+        if low == tag:
+            return idx
+    return len(_LANG_PRIORITY) + 1
+
+
+def find_sidecar_subtitle(source_path: str | Path) -> Path | None:
+    """Locate the highest-priority sidecar subtitle file beside ``source_path``."""
+    src = Path(source_path).expanduser()
+    parent = src.parent
+    if not parent.is_dir():
+        return None
+    stem = src.stem
+    if not stem:
+        return None
+    candidates: list[tuple[int, int, Path]] = []
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return None
+    stem_cf = stem.casefold()
+    for entry in entries:
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        ext = entry.suffix.casefold()
+        if ext not in _SUBTITLE_EXTS:
+            continue
+        name_without_ext = entry.stem
+        if not name_without_ext.casefold().startswith(stem_cf):
+            continue
+        tail = name_without_ext[len(stem):]
+        if tail and not tail.startswith("."):
+            continue
+        candidates.append((_language_rank(tail), _SUBTITLE_EXTS.index(ext), entry))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda row: (row[0], row[1], row[2].name.casefold()))
+    return candidates[0][2]
+
+
+def extract_embedded_subtitles(
+    source_path: str | Path,
+    *,
+    ffmpeg_path: str = "",
+    timeout_sec: float = 15.0,
+) -> str:
+    """Extract the first embedded soft subtitle track via FFmpeg, fail-soft to ``""``."""
+    src = Path(source_path).expanduser()
+    if not src.is_file():
+        return ""
+    if src.suffix.casefold() in {".mp3", ".wav", ".flac", ".aac", ".ogg", ".opus", ".m4a"}:
+        return ""
+    try:
+        ffmpeg = get_ffmpeg(ffmpeg_path)
+    except Exception:
+        return ""
+    cmd = [
+        ffmpeg,
+        "-hide_banner", "-loglevel", "error",
+        "-i", str(src),
+        "-map", "0:s:0",
+        "-f", "srt",
+        "pipe:1",
+    ]
+    try:
+        completed = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=max(2.0, float(timeout_sec)),
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if completed.returncode != 0 or not completed.stdout:
+        return ""
+    return completed.stdout.decode("utf-8", errors="replace")
+
+
+def parse_subtitle_text(raw: str, *, max_chars: int = 4000) -> str:
+    """Strip SRT/VTT/ASS timing and markup, deduplicating consecutive lines."""
+    text = str(raw or "").replace("\ufeff", "").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return ""
+    is_ass = "[Events]" in text or "Dialogue:" in text
+    lines: list[str] = []
+    in_header = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            in_header = False
+            continue
+        if is_ass:
+            if not line.startswith("Dialogue:"):
+                continue
+            parts = line.split(",", 9)
+            if len(parts) < 10:
+                continue
+            line = parts[9].replace("\\N", " ").replace("\\n", " ")
+        else:
+            if line.upper().startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
+                in_header = True
+                continue
+            if in_header and ":" in line and "-->" not in line:
+                continue
+            if _SRT_INDEX_RE.fullmatch(line) or _TIMECODE_RE.match(line):
+                continue
+        line = _ASS_TAG_RE.sub("", line)
+        line = _HTML_TAG_RE.sub("", line)
+        line = " ".join(line.split()).strip()
+        if not line:
+            continue
+        if lines and lines[-1] == line:
+            continue
+        lines.append(line)
+
+    joined = "\n".join(lines).strip()
+    limit = max(200, int(max_chars))
+    if len(joined) <= limit:
+        return joined
+    head = int(limit * 0.65)
+    tail = limit - head - 8
+    return joined[:head].rstrip() + "\n……\n" + joined[-tail:].lstrip()
+
+
+def extract_subtitle_anchor_terms(sub_text: str, *, max_terms: int = 30) -> list[str]:
+    """Extract high-signal English/model/proper-noun terms from cleaned subtitle text."""
+    text = str(sub_text or "").strip()
+    if not text:
+        return []
+    counts: dict[str, tuple[str, int]] = {}
+    for match in _ASCII_TERM_RE.finditer(text):
+        tok = match.group(0).strip(" .,_+-")
+        key = tok.casefold()
+        if len(tok) < 2 or key in _TERM_NOISE:
+            continue
+        prev = counts.get(key)
+        counts[key] = (prev[0] if prev else tok, (prev[1] if prev else 0) + 1)
+
+    ranked_ascii = sorted(
+        counts.values(),
+        key=lambda kv: (-kv[1], -len(kv[0]), kv[0].casefold()),
+    )
+    terms: list[str] = [tok for tok, _ in ranked_ascii[:max_terms]]
+    if len(terms) < max_terms:
+        cn_counts: dict[str, int] = {}
+        for match in _CN_TOKEN_RE.finditer(text):
+            word = match.group(0)
+            if 2 <= len(word) <= 6:
+                cn_counts[word] = cn_counts.get(word, 0) + 1
+        recurring = [w for w, c in sorted(cn_counts.items(), key=lambda kv: (-kv[1], -len(kv[0]))) if c >= 2]
+        for w in recurring:
+            if len(terms) >= max_terms:
+                break
+            terms.append(w)
+    return terms[:max_terms]
+
+
+def extract_subtitle_anchor(
+    source_path: str | Path,
+    *,
+    ffmpeg_path: str = "",
+    max_chars: int = 4000,
+) -> tuple[str, list[str]]:
+    """Extract cleaned subtitle text and proper-noun anchor terms, fail-soft."""
+    raw = ""
+    sidecar = find_sidecar_subtitle(source_path)
+    if sidecar is not None:
+        try:
+            raw = sidecar.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            raw = ""
+    if not raw.strip():
+        raw = extract_embedded_subtitles(source_path, ffmpeg_path=ffmpeg_path)
+    if not raw.strip():
+        return "", []
+    cleaned = parse_subtitle_text(raw, max_chars=max_chars)
+    if not cleaned:
+        return "", []
+    terms = extract_subtitle_anchor_terms(cleaned)
+    return cleaned, terms

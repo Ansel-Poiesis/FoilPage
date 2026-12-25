@@ -56,6 +56,7 @@ a = Analysis(
         "run_engine",
         # run_engine 间接依赖
         "engine.asr", "engine.audio", "engine.text", "engine.dll",
+        "engine.glossary", "engine.subtitles", "engine.diarization",
         "engine.agent_client", "app.agent_service",
         "faster_whisper", "ctranslate2", "av", "onnxruntime",
         "opencc", "imageio_ffmpeg",

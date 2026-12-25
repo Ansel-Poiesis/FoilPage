@@ -376,6 +376,13 @@ class Worker:
                 (lambda value: persist_progress(float(value) * 0.9))
                 if agent_settings.get("agent_enabled") or agent_settings.get("title_optimization_enabled") else persist_progress
             )
+            glossary_hw = ""
+            if agent_settings.get("asr_glossary_enabled", True):
+                try:
+                    from engine.glossary import glossary_hotwords
+                    glossary_hw = glossary_hotwords(agent_settings.get("asr_glossary"))
+                except Exception:
+                    glossary_hw = ""
             run_kwargs: dict[str, object] = {
                 "source_title": job.get("source_title", ""),
                 "cancel_check": interrupt_check,
@@ -389,10 +396,21 @@ class Worker:
             }
             try:
                 sig = inspect.signature(run_engine_run)
-                if "pre_commit_check" in sig.parameters or any(
+                has_var_kw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
+                )
+                if has_var_kw or "pre_commit_check" in sig.parameters:
                     run_kwargs["pre_commit_check"] = verify_lease
+                if has_var_kw or "glossary_hotwords" in sig.parameters:
+                    run_kwargs["glossary_hotwords"] = glossary_hw
+                if has_var_kw or "subtitle_anchor_enabled" in sig.parameters:
+                    run_kwargs["subtitle_anchor_enabled"] = bool(
+                        agent_settings.get("subtitle_anchor_enabled", True)
+                    )
+                if has_var_kw or "speaker_diarization_enabled" in sig.parameters:
+                    run_kwargs["speaker_diarization_enabled"] = bool(
+                        agent_settings.get("speaker_diarization_enabled", True)
+                    )
             except (TypeError, ValueError):
                 pass
             # GPU/CPU 语音识别受独立信号量有界控制，完成后立刻释放给下一条作业，
@@ -416,14 +434,26 @@ class Worker:
             manifest.update(stage_state)
             if original_title:
                 manifest["source_title"] = original_title
+            learned_pairs: list[tuple[str, str]] = []
             if stage_state["body_enabled_snapshot"]:
                 try:
                     from app.agent_service import apply_agent_translation
                     persist_stages({"body_status": "running"})
+                    trans_kwargs: dict[str, object] = {
+                        "source_title": job.get("source_title", ""),
+                        "cancel_check": interrupt_check,
+                    }
+                    try:
+                        tsig = inspect.signature(apply_agent_translation)
+                        if "learned_out" in tsig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in tsig.parameters.values()
+                        ):
+                            trans_kwargs["learned_out"] = learned_pairs
+                    except (TypeError, ValueError):
+                        pass
                     manifest = apply_agent_translation(
                         manifest, agent_settings,
-                        source_title=job.get("source_title", ""),
-                        cancel_check=interrupt_check,
+                        **trans_kwargs,
                     )
                     persist_stages({**queue_store._stage_metadata(manifest), "body_status": "done"})
                     persist_progress(0.98)
@@ -462,9 +492,21 @@ class Worker:
             ):
                 from app.agent_service import apply_agent_verification
                 try:
+                    verify_kwargs: dict[str, object] = {
+                        "cancel_check": interrupt_check,
+                        "write_manifest_file": False,
+                        "auto_apply_fixes": True,
+                    }
+                    try:
+                        vsig = inspect.signature(apply_agent_verification)
+                        if "learned_out" in vsig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in vsig.parameters.values()
+                        ):
+                            verify_kwargs["learned_out"] = learned_pairs
+                    except (TypeError, ValueError):
+                        pass
                     manifest = apply_agent_verification(
-                        manifest, agent_settings, cancel_check=interrupt_check,
-                        write_manifest_file=False, auto_apply_fixes=True,
+                        manifest, agent_settings, **verify_kwargs,
                     )
                 except EngineError:
                     if interrupt_check():
@@ -501,6 +543,9 @@ class Worker:
                     )
                 else:
                     self.store.set_source_title(job["id"], str(manifest["source_title"]))
+            if learned_pairs and self.settings_store is not None:
+                from app.agent_service import record_learned_glossary
+                record_learned_glossary(self.settings_store, learned_pairs)
             from engine.agent_client import settle_agent_stages
             billing_metadata = settle_agent_stages(settlements, success=True)
             if billing_metadata:
