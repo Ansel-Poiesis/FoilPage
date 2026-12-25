@@ -1236,15 +1236,19 @@ class YtDlpAdapter:
 
         url = normalize_platform_url(url)
         platform = detect_platform(url)
-        if platform == "xiaoyuzhou":
-            from .podcast import resolve_xiaoyuzhou_episode
+        from .podcast import is_podcast_rss_url, resolve_rss_latest_episode, resolve_xiaoyuzhou_episode
+        if platform == "xiaoyuzhou" or (platform == "unknown" and is_podcast_rss_url(url)):
             proxy_route = proxy_route_for_platform(platform, policy=proxy_policy, custom_url=proxy_url)
             try:
-                ep = resolve_xiaoyuzhou_episode(url, proxy_route=proxy_route)
+                ep = (
+                    resolve_xiaoyuzhou_episode(url, proxy_route=proxy_route)
+                    if platform == "xiaoyuzhou"
+                    else resolve_rss_latest_episode(url, proxy_route=proxy_route)
+                )
             except Exception as exc:
                 raise DownloadAdapterError(
                     "source_unavailable",
-                    f"小宇宙播客解析失败：{exc}",
+                    f"播客解析失败：{exc}",
                     retryable=False,
                 ) from exc
             return {
@@ -1390,11 +1394,15 @@ class YtDlpAdapter:
 
         url = normalize_platform_url(url)
         platform = detect_platform(url)
-        if platform == "xiaoyuzhou":
-            from .podcast import download_podcast_audio, resolve_xiaoyuzhou_episode
+        from .podcast import download_podcast_audio, is_podcast_rss_url, resolve_rss_latest_episode, resolve_xiaoyuzhou_episode
+        if platform == "xiaoyuzhou" or (platform == "unknown" and is_podcast_rss_url(url)):
             proxy_route = proxy_route_for_platform(platform, policy=proxy_policy, custom_url=proxy_url)
             try:
-                ep = resolve_xiaoyuzhou_episode(url, proxy_route=proxy_route)
+                ep = (
+                    resolve_xiaoyuzhou_episode(url, proxy_route=proxy_route)
+                    if platform == "xiaoyuzhou"
+                    else resolve_rss_latest_episode(url, proxy_route=proxy_route)
+                )
                 target = download_podcast_audio(
                     ep["audio_url"],
                     destination,
@@ -1411,9 +1419,9 @@ class YtDlpAdapter:
             except RuntimeError as exc:
                 if str(exc) == "cancelled":
                     raise DownloadCancelled() from None
-                raise DownloadAdapterError("download_failed", f"小宇宙播客下载失败：{exc}", retryable=True) from exc
+                raise DownloadAdapterError("download_failed", f"播客下载失败：{exc}", retryable=True) from exc
             except Exception as exc:
-                raise DownloadAdapterError("source_unavailable", f"小宇宙播客下载失败：{exc}", retryable=False) from exc
+                raise DownloadAdapterError("source_unavailable", f"播客下载失败：{exc}", retryable=False) from exc
             if with_cover and ep.get("cover_url"):
                 try:
                     download_cover_image(

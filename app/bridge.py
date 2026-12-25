@@ -5259,7 +5259,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
 
     _PICKABLE_DIR_KEYS = frozenset({
         "output_dir", "download_dir", "browser_download_dir", "model_dir",
-        "knowledge_archive_dir",
+        "knowledge_archive_dir", "auto_watch_dir",
     })
 
     def get_glossary(self) -> dict:

@@ -33,6 +33,7 @@ log = logging.getLogger("shengjian.desktop")
 from app.bridge import APP_VERSION, Bridge
 from app import ci_runner
 from app.controller import AppController
+from app.folder_watcher import FolderWatcher
 from app.local_api import LocalApiServer
 from app.client_config import CLIENT_CONFIG_COMPATIBILITY_VERSION
 from app.process_manager import SingleInstance, WorkerProcessManager, worker_command
@@ -304,6 +305,7 @@ class WebDesktopApp:
         self._resize_callback = None
         self._native_drag = None
         self._native_icons = None
+        self._folder_watcher = FolderWatcher()
         self._notification_identity = register_identity(_resource_path("assets", "icons", "foilpage.png")) if not demo else False
         self.tray: TrayController | None = None
         self.local_api: LocalApiServer | None = None
@@ -927,6 +929,15 @@ class WebDesktopApp:
                         self.controller,
                         self.controller.settings,
                         preview_server=getattr(self.bridge, "_media_preview", None),
+                    )
+                if _stopping():
+                    return
+                watcher = getattr(self, "_folder_watcher", None)
+                if watcher is not None:
+                    watcher.poll_if_due(
+                        self.controller,
+                        self.controller.settings,
+                        on_enqueued=lambda: self.bridge._notify_work_enqueued("transcription"),
                     )
                 if _stopping():
                     return

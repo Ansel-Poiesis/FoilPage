@@ -54,6 +54,47 @@ def is_xiaoyuzhou_url(url: str) -> bool:
     return bool(_XIAOYUZHOU_EPISODE_RE.match(str(url or "").strip()))
 
 
+def is_podcast_rss_url(url: str) -> bool:
+    """Return True for a public HTTPS podcast RSS/XML feed URL."""
+    if not _is_safe_public_url(url):
+        return False
+    parsed = urlparse(str(url or "").strip())
+    path_low = (parsed.path or "").lower()
+    return (
+        path_low.endswith((".rss", ".xml"))
+        or "/feed" in path_low
+        or "/rss" in path_low
+    )
+
+
+def resolve_rss_latest_episode(
+    url: str,
+    *,
+    timeout: float = 20.0,
+    proxy_route: str | None = None,
+) -> dict[str, str]:
+    """Fetch a public podcast RSS feed and resolve its newest audio episode."""
+    clean = str(url or "").strip()
+    if not is_podcast_rss_url(clean):
+        raise ValueError("不是有效的公开播客 RSS 订阅地址")
+    request = urllib.request.Request(
+        clean,
+        headers={
+            "User-Agent": _BROWSER_UA,
+            "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        },
+        method="GET",
+    )
+    with service_http.open_response(request, timeout=float(timeout), proxy_route=proxy_route) as resp:
+        raw = resp.read(_MAX_HTML_BYTES + 1)
+    if len(raw) > _MAX_HTML_BYTES:
+        raw = raw[:_MAX_HTML_BYTES]
+    ep = parse_rss_latest_episode(raw.decode("utf-8", errors="replace"))
+    if ep is None:
+        raise ValueError("RSS 订阅中未找到可下载的公开音频单集")
+    return ep
+
+
 def _is_safe_public_url(url: str, *, require_audio: bool = False) -> bool:
     raw = str(url or "").strip()
     if not raw or len(raw) > 4096:

@@ -2244,6 +2244,14 @@ _CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四":
 _CN_UNITS = {"十": 10, "百": 100, "千": 1000}
 _CN_NUMERAL = r"[零〇一二两三四五六七八九十百千万亿点]+"
 _CN_APPROX_PAIR_RE = re.compile(r"([一二两三四五六七八九])([一二两三四五六七八九])([十百千万亿])")
+_CN_TRAILING_SHORTHAND_RE = re.compile(
+    r"([一二两三四五六七八九十]+)(百|千|万|亿)([一二两三四五六七八九])(?![零〇一二两三四五六七八九十百千万亿])"
+)
+_CN_DECIMAL_SCALED_RE = re.compile(
+    r"([零〇一二两三四五六七八九十]+点[零〇一二两三四五六七八九]+)(百|千|万|亿)"
+)
+_ARABIC_CN_SCALED_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(百|千|万|亿)")
+_ARABIC_EN_SCALED_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)\s*([kKmM])(?![A-Za-z])")
 _CN_FRACTION_RE = re.compile(r"([零〇一二两三四五六七八九十百千万亿]+)分之([零〇一二两三四五六七八九十百千万亿]+)")
 _DOUBT_SECTION_ANY_RE = re.compile(r"(?m)^#{1,6}\s*存疑[^\n]*$")
 _INLINE_TIMESTAMP_RE = re.compile(r"\[\d{1,2}:\d{2}(?::\d{2})?(?:-\d{1,2}:\d{2}(?::\d{2})?)?\]")
@@ -2314,6 +2322,37 @@ def _chinese_number_values(text: str) -> set[float]:
         scale = unit_scale[match.group(3)]
         values.add(round(d1 * scale, 6))
         values.add(round(d2 * scale, 6))
+    # 中文口语省略尾单位（一万五→15000，两千三→2300，三百五→350，十二万八→128000）。
+    for match in _CN_TRAILING_SHORTHAND_RE.finditer(text):
+        head_val = _parse_cn_number(match.group(1))
+        scale = unit_scale[match.group(2)]
+        tail_digit = _CN_DIGITS[match.group(3)]
+        if head_val is not None:
+            values.add(round(head_val * scale + tail_digit * (scale / 10.0), 6))
+    # 中文小数+大单位（一点五万→1.5/15000，三点二亿→3.2/320000000）。
+    for match in _CN_DECIMAL_SCALED_RE.finditer(text):
+        base = _parse_cn_number(match.group(1))
+        if base is not None:
+            values.add(round(base, 6))
+            values.add(round(base * unit_scale[match.group(2)], 6))
+    # 混合阿拉伯数字+中文/英文量级（1.5万→15000，2.5千→2500，50k→50000，1.5M→1500000）。
+    for match in _ARABIC_CN_SCALED_RE.finditer(text):
+        try:
+            values.add(round(float(match.group(1)) * unit_scale[match.group(2)], 6))
+        except ValueError:
+            pass
+    for match in _ARABIC_EN_SCALED_RE.finditer(text):
+        try:
+            mul = 1000.0 if match.group(2).lower() == "k" else 1_000_000.0
+            values.add(round(float(match.group(1)) * mul, 6))
+        except ValueError:
+            pass
+    # 常见口语时长换算（半小时→30分钟/0.5小时，一刻钟→15分钟）。
+    if "半小时" in text or "半个小时" in text:
+        values.add(30.0)
+        values.add(0.5)
+    if "一刻钟" in text:
+        values.add(15.0)
     # 百分之/千分之 换算值各加两种写法：小数形式（38%→0.38）与百分数形式
     # （千分之五→0.5%），成文用哪一种都算合法换算。
     for pattern, forms in ((r"百分之(" + _CN_NUMERAL + ")", lambda v: (v, v / 100.0)),

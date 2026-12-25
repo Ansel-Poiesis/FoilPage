@@ -14,6 +14,7 @@ import argparse
 import functools
 import gc
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -121,6 +122,7 @@ def _transcribe_with_device_fallback(
     initial_prompt: str | None = None,
     hotwords: str = "",
     use_batched: bool = False,
+    word_timestamps: bool = False,
 ) -> tuple[TranscriptionResult, str]:
     """Run CUDA when requested, retrying once on CPU for CUDA-only failures."""
     # 批量推理只随 CUDA 主路径启用：CPU 回退路径追求内存 footprint 最小。
@@ -129,6 +131,17 @@ def _transcribe_with_device_fallback(
     def mark_started() -> None:
         nonlocal started
         started = True
+
+    extra_asr_kwargs: dict[str, object] = {}
+    if word_timestamps:
+        try:
+            asig = inspect.signature(asr.transcribe_audio)
+            if "word_timestamps" in asig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in asig.parameters.values()
+            ):
+                extra_asr_kwargs["word_timestamps"] = True
+        except (TypeError, ValueError):
+            pass
 
     try:
         model_obj, actual_device = _load_model_cached(
@@ -142,6 +155,7 @@ def _transcribe_with_device_fallback(
             hotwords=hotwords,
             use_batched=use_batched,
             on_first_segment=mark_started,
+            **extra_asr_kwargs,
         )
         return result, actual_device
     except EngineError as exc:
@@ -173,6 +187,7 @@ def _transcribe_with_device_fallback(
         progress=progress,
         initial_prompt=initial_prompt,
         hotwords=hotwords,
+        **extra_asr_kwargs,
     )
     return result, actual_device
 
@@ -202,6 +217,7 @@ def run(
     glossary_hotwords: str = "",
     subtitle_anchor_enabled: bool = True,
     speaker_diarization_enabled: bool = True,
+    word_timestamps: bool = True,
     use_batched: bool = False,
     pre_commit_check: Callable[[], None] | None = None,
 ) -> Manifest:
@@ -270,6 +286,7 @@ def run(
             initial_prompt=initial_prompt,
             hotwords=effective_hotwords,
             use_batched=use_batched and device == "cuda",
+            word_timestamps=word_timestamps,
         )
         print(
             f"[ASR] 请求设备={device} 实际设备={actual_device} 模型={model}",

@@ -518,6 +518,8 @@ window.Settings = (() => {
     g.appendChild(row("转写完成后删除视频", "转写成功后自动删除 FoilPage 下载的视频文件；手动导入的本地媒体不受影响。删除后无法再对原视频重新转写", delVideo));
     const delProc = toggleEl(!!s().delete_process_files_after_transcribe, () => save({ delete_process_files_after_transcribe: !s().delete_process_files_after_transcribe }), "delete_process_files_after_transcribe");
     g.appendChild(row("转写完成后删除过程文件", "转写成功后删除提取的中间音频与原始转写稿，只保留最终文本与元数据", delProc));
+    const wordTs = toggleEl(s().asr_word_timestamps_enabled !== false, () => save({ asr_word_timestamps_enabled: s().asr_word_timestamps_enabled === false }), "asr_word_timestamps_enabled");
+    g.appendChild(row("词级时间戳精细切分", "按词级停顿把长字幕段拆成 2–6 秒短句，提升视觉抽帧、SRT 字幕与说话人切分精度", wordTs));
     const subAnchor = toggleEl(s().subtitle_anchor_enabled !== false, () => save({ subtitle_anchor_enabled: s().subtitle_anchor_enabled === false }), "subtitle_anchor_enabled");
     g.appendChild(row("启用软字幕锚点", "自动提取同目录或视频内嵌软字幕作为专有名词拼写锚点，无字幕时自动跳过", subAnchor));
     const diarization = toggleEl(s().speaker_diarization_enabled !== false, () => save({ speaker_diarization_enabled: s().speaker_diarization_enabled === false }), "speaker_diarization_enabled");
@@ -2081,6 +2083,19 @@ window.Settings = (() => {
       archiveCtrl.appendChild(clearArchive);
     }
     g.appendChild(row("语料归档目录", "阅读器点击「归档语料」时导出带 YAML 头信息的 Markdown 到此目录（留空则不启用）", archiveCtrl));
+    const watchDir = s().auto_watch_dir || "";
+    const watchCtrl = dirCtrl(watchDir, "auto_watch_dir", watchDir);
+    if (watchDir) {
+      const clearWatch = document.createElement("button");
+      clearWatch.type = "button";
+      clearWatch.className = "btn ghost small";
+      clearWatch.textContent = "清空";
+      clearWatch.onclick = () => runControl(clearWatch, () => save({ auto_watch_dir: "", auto_watch_enabled: false }), true);
+      watchCtrl.appendChild(clearWatch);
+    }
+    g.appendChild(row("自动监听导入目录", "放入新音视频并写入稳定后自动导入入队（适合录屏与本地播客音频）", watchCtrl));
+    const watchToggle = toggleEl(s().auto_watch_enabled === true, () => save({ auto_watch_enabled: s().auto_watch_enabled !== true }), "auto_watch_enabled");
+    g.appendChild(row("启用目录自动监听转写", "每 15 秒扫描监听目录，文件大小稳定后自动加入转写队列", watchToggle));
     pane.appendChild(g);
 
     g = group("存储与软件瘦身");

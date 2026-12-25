@@ -316,6 +316,94 @@ def merge_title_hotwords(
     return " ".join(items)
 
 
+_SPLIT_PUNCT = frozenset("。！？!?；;，,")
+
+
+def _split_segments_by_words(
+    seg_list: list,
+    *,
+    is_cjk: bool,
+    max_seg_seconds: float = 6.0,
+    max_seg_chars: int = 42,
+) -> list[dict[str, object]]:
+    """Split overlong Whisper segments into tight 2–6s clauses using word timestamps."""
+    segments: list[dict[str, object]] = []
+    for seg in seg_list:
+        clean_full = _clean_segment_text(getattr(seg, "text", ""))
+        if not clean_full:
+            continue
+        seg_start = max(0.0, float(getattr(seg, "start", 0.0) or 0.0))
+        seg_end = max(seg_start, float(getattr(seg, "end", seg_start) or seg_start))
+        words = getattr(seg, "words", None)
+        if (
+            not words
+            or not isinstance(words, (list, tuple))
+            or ((seg_end - seg_start) <= max_seg_seconds and len(clean_full) <= max_seg_chars)
+        ):
+            segments.append({"start": seg_start, "end": seg_end, "text": clean_full})
+            continue
+
+        sub_segs: list[dict[str, object]] = []
+        buf: list[str] = []
+        buf_start: float | None = None
+        buf_end: float = seg_start
+        prev_end: float | None = None
+
+        def _flush() -> None:
+            nonlocal buf, buf_start, buf_end
+            if not buf:
+                return
+            joined = "".join(buf) if is_cjk else " ".join(w.strip() for w in buf if w.strip())
+            cleaned = _clean_segment_text(joined)
+            if cleaned:
+                st = max(0.0, seg_start if buf_start is None else buf_start)
+                ed = max(st, buf_end)
+                sub_segs.append({"start": round(st, 3), "end": round(ed, 3), "text": cleaned})
+            buf = []
+            buf_start = None
+
+        for w in words:
+            tok = str(getattr(w, "word", "") or "")
+            if not tok.strip():
+                continue
+            try:
+                w_start = max(0.0, float(getattr(w, "start", buf_end) or 0.0))
+                w_end = max(w_start, float(getattr(w, "end", w_start) or w_start))
+            except (TypeError, ValueError):
+                w_start = buf_end
+                w_end = buf_end
+            if buf and prev_end is not None and (w_start - prev_end) >= 0.35:
+                cur_len = sum(len(x.strip()) for x in buf)
+                if cur_len >= 6 or (buf_end - (buf_start or seg_start)) >= 2.0:
+                    _flush()
+            if buf_start is None:
+                buf_start = w_start
+            buf.append(tok)
+            buf_end = max(buf_end, w_end)
+            prev_end = w_end
+            cur_text = "".join(buf) if is_cjk else " ".join(x.strip() for x in buf)
+            cur_dur = buf_end - buf_start
+            stripped_tok = tok.strip()
+            hit_punct = bool(stripped_tok) and stripped_tok[-1] in _SPLIT_PUNCT
+            if (
+                (hit_punct and (len(cur_text) >= 12 or cur_dur >= 2.5))
+                or len(cur_text) >= max_seg_chars
+                or cur_dur >= max_seg_seconds
+            ):
+                _flush()
+        _flush()
+
+        # Verify word-level splitting never loses or alters words vs original segment.
+        if (
+            len(sub_segs) > 1
+            and "".join(str(s["text"]) for s in sub_segs).split() == clean_full.split()
+        ):
+            segments.extend(sub_segs)
+        else:
+            segments.append({"start": seg_start, "end": seg_end, "text": clean_full})
+    return segments
+
+
 def transcribe_audio(
     audio_path: str,
     model,
@@ -327,6 +415,7 @@ def transcribe_audio(
     hotwords: str = "",
     use_batched: bool = False,
     batch_size: int = 8,
+    word_timestamps: bool = False,
     on_first_segment: Callable[[], None] | None = None,
 ) -> TranscriptionResult:
     """用更快 whisper 转写音频，返回 `TranscriptionResult`。
@@ -353,6 +442,8 @@ def transcribe_audio(
     }
     if hotwords.strip():
         transcribe_kwargs["hotwords"] = hotwords.strip()
+    if word_timestamps:
+        transcribe_kwargs["word_timestamps"] = True
 
     runner = model
     if use_batched:
@@ -389,6 +480,13 @@ def transcribe_audio(
         seg_list, info = _consume(runner)
     except EngineError:
         raise
+    except TypeError:
+        if cancel_check is not None and cancel_check():
+            raise EngineError("cancelled", "作业已取消") from None
+        if consumed > 0 or not transcribe_kwargs.pop("word_timestamps", False):
+            raise
+        consumed = 0
+        seg_list, info = _consume(runner)
     except Exception as exc:
         if cancel_check is not None and cancel_check():
             raise EngineError("cancelled", "作业已取消") from exc
@@ -436,16 +534,11 @@ def transcribe_audio(
     )
     if invalid is not None:
         raise EngineError(invalid[0], invalid[1])
-    # 保留带时间轴的分段，供字幕导出（SRT/VTT）与后续资产化使用。
-    segments = [
-        {
-            "start": max(0.0, float(getattr(seg, "start", 0.0) or 0.0)),
-            "end": max(0.0, float(getattr(seg, "end", 0.0) or 0.0)),
-            "text": _clean_segment_text(seg.text),
-        }
-        for seg in seg_list
-        if _clean_segment_text(getattr(seg, "text", ""))
-    ]
+    # 保留带时间轴的分段（词级时间戳开启时自动按停顿/标点切细至 2-6 秒），
+    # 供视觉抽帧定位、字幕导出（SRT/VTT）与说话人区分使用。
+    segments = _split_segments_by_words(
+        seg_list, is_cjk=(lang in ("zh", "ja", "ko")),
+    )
 
     return TranscriptionResult(
         text=joined_text,

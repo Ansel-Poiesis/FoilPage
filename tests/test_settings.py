@@ -786,17 +786,34 @@ def test_glossary_subtitle_diarization_and_corpus_settings_validation(tmp_path) 
     assert defaults["subtitle_anchor_enabled"] is True
     assert defaults["speaker_diarization_enabled"] is True
     assert defaults["knowledge_archive_dir"] == ""
+    assert defaults["asr_word_timestamps_enabled"] is True
+    assert defaults["auto_watch_enabled"] is False
+    assert defaults["auto_watch_dir"] == ""
 
     archive_dir = str(tmp_path / "corpus_notes")
+    watch_dir = str(tmp_path / "watch_inbox")
     saved = store.update(
+        asr_word_timestamps_enabled=False,
         asr_glossary_enabled=False,
         subtitle_anchor_enabled=False,
         speaker_diarization_enabled=False,
         knowledge_archive_dir=archive_dir,
+        auto_watch_enabled=True,
+        auto_watch_dir=watch_dir,
         asr_glossary=[{"wrong": "地普赛克", "right": "DeepSeek", "count": 2, "source": "manual", "updated_at": "2026-12-25"}],
     )
     assert saved["knowledge_archive_dir"] == archive_dir
+    assert saved["auto_watch_dir"] == watch_dir
+    assert saved["auto_watch_enabled"] is True
+    assert saved["asr_word_timestamps_enabled"] is False
     assert len(saved["asr_glossary"]) == 1
+
+    with pytest.raises(SettingsValidationError):
+        store.update(asr_word_timestamps_enabled="yes")
+    with pytest.raises(SettingsValidationError):
+        store.update(auto_watch_enabled="yes")
+    with pytest.raises(SettingsValidationError):
+        store.update(auto_watch_dir=str(tmp_path / "Poiesis" / "watch"))
 
     with pytest.raises(SettingsValidationError):
         store.update(asr_glossary_enabled="yes")

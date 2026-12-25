@@ -12,9 +12,11 @@ import pytest
 from engine.diarization import diarize_segments
 from engine.downloader import DOMESTIC_PLATFORMS, YtDlpAdapter, detect_platform, validate_supported_url
 from engine.podcast import (
+    is_podcast_rss_url,
     is_xiaoyuzhou_url,
     parse_rss_latest_episode,
     parse_xiaoyuzhou_html,
+    resolve_rss_latest_episode,
 )
 
 
@@ -118,3 +120,53 @@ def test_diarize_segments_decodes_non_wav_podcast_audio_via_ffmpeg(tmp_path):
         annotated, count = diarize_segments(m4a, segs)
     assert count == 2
     assert set(seg.get("speaker") for seg in annotated) == {"说话人 A", "说话人 B"}
+
+
+def test_podcast_rss_url_detection_and_download_flow(tmp_path):
+    assert is_podcast_rss_url("https://feeds.example.com/podcast.xml") is True
+    assert is_podcast_rss_url("https://example.com/show/rss") is True
+    assert is_podcast_rss_url("https://127.0.0.1/feed.xml") is False
+    assert is_podcast_rss_url("https://www.youtube.com/watch?v=abc") is False
+
+    rss_bytes = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><item>
+      <title>RSS Demo Episode</title>
+      <enclosure url="https://cdn.example.com/audio/ep10.mp3" type="audio/mpeg" />
+    </item></channel></rss>"""
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self, n=-1):
+            return rss_bytes[:n] if n > 0 else rss_bytes
+
+    with mock.patch("engine.podcast.service_http.open_response", return_value=FakeResp()):
+        ep = resolve_rss_latest_episode("https://feeds.example.com/podcast.xml")
+    assert ep["title"] == "RSS Demo Episode"
+    assert ep["audio_url"] == "https://cdn.example.com/audio/ep10.mp3"
+
+    dest = tmp_path / "dl"
+    expected = dest / "RSS Demo Episode.mp3"
+
+    def fake_dl(audio_url, destination, **kwargs):
+        destination.mkdir(parents=True, exist_ok=True)
+        expected.write_bytes(b"mp3")
+        return expected
+
+    adapter = YtDlpAdapter()
+    with (
+        mock.patch("engine.downloader.install_dns_fallback"),
+        mock.patch("engine.podcast.resolve_rss_latest_episode", return_value=ep),
+        mock.patch("engine.podcast.download_podcast_audio", side_effect=fake_dl),
+    ):
+        out = adapter.download(
+            "https://feeds.example.com/podcast.xml",
+            dest,
+            audio_only=True,
+            rate_limit_bps=None,
+            progress=lambda *_: None,
+            cancel_check=lambda: False,
+        )
+    assert out == expected

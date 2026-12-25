@@ -411,6 +411,10 @@ class Worker:
                     run_kwargs["speaker_diarization_enabled"] = bool(
                         agent_settings.get("speaker_diarization_enabled", True)
                     )
+                if has_var_kw or "word_timestamps" in sig.parameters:
+                    run_kwargs["word_timestamps"] = bool(
+                        agent_settings.get("asr_word_timestamps_enabled", True)
+                    )
             except (TypeError, ValueError):
                 pass
             # GPU/CPU 语音识别受独立信号量有界控制，完成后立刻释放给下一条作业，

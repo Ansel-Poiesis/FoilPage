@@ -919,6 +919,9 @@ window.I18n = (() => {
     '补充聚焦方向（可选）':'Optional focus prompt',
     '请输入跨篇问题（必填）':'Question across selected documents (required)',
     '请选择 2–10 篇文稿进行跨篇联合提炼':'Select 2–10 documents to synthesize',
+    '词级时间戳精细切分':'Word-level subtitle splitting',
+    '自动监听导入目录':'Auto-watch import folder',
+    '启用目录自动监听转写':'Auto-import from watched folder',
   }))en.set(source,value);
   const skip = 'script,style,[contenteditable],.reader-body > :not(.reader-heading,.reader-retry,.reader-edit-feedback),.doc-title,.job-title,.video-title,.video-card h3,.video-delete-title,.cleaner-row-title,#libTagFilter option:not([value=""]),[data-i18n-skip]';
   const textState = new WeakMap(), attrState = new WeakMap();
