@@ -1465,13 +1465,6 @@ body[data-keyboard-navigation="true"] .nav-row, body[data-keyboard-navigation="t
   border-color: var(--border);
   color: var(--muted);
 }
-.lib-alert-bar {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding: 4px 12px 0;
-}
-.lib-alert-bar[hidden] { display: none; }
 .glossary-editor { display: flex; flex-direction: column; gap: 10px; padding: 8px 0 6px; }
 .glossary-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .glossary-add-row input.ctrl { flex: 1 1 140px; min-width: 120px; }
@@ -3503,7 +3496,6 @@ input.ctrl.cleaner-search { flex: 1 1 150px; min-width: 120px; height: 34px; pad
   gap: 8px;
   flex-wrap: wrap;
 }
-.lib.is-selecting:not(.is-preview-open) .lib-query { flex: 1 1 260px; min-width: 180px; }
 .lib.is-selecting:not(.is-preview-open) .lib-facets { flex: 0 0 auto; }
 .lib.is-selecting:not(.is-preview-open) .lib-facets select { flex: 0 0 auto; width: 152px; }
 .lib.is-selecting:not(.is-preview-open) .lib-facets #libSort { width: 112px; }
@@ -4289,7 +4281,7 @@ body[data-theme="paper"] .lib-batch-popover {
 .reader-copy button:disabled { opacity: .48; cursor: default; }
 .reader-copy button:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .reader-copy button:is(:hover, [aria-expanded=true]):enabled { background: var(--hover); box-shadow: none; }
-.reader-toolbar .reader-copy svg {
+.reader-copy svg {
   width: 16px;
   height: 16px;
   fill: none;
@@ -4312,4 +4304,26 @@ body[data-theme="paper"] .lib-batch-popover {
 @media (prefers-reduced-motion: reduce) {
   .reader-copy button, .reader-copy button svg { transition: none; }
   .reader-copy button:active:enabled svg { transform: none; }
+}
+
+.modal:has(#libReorgList) { width: min(620px, calc(100vw - 32px)); }
+.modal-body:has(#libReorgList) { padding: 6px 12px; }
+#libReorgList label {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center;
+  gap: 12px; min-height: 48px; padding: 10px; border-radius: var(--radius-control);
+  color: var(--text); font-size: 1rem; line-height: 1.55; overflow-wrap: anywhere; cursor: pointer;
+}
+#libReorgList label:focus-within { background: var(--primary-dim); }
+#libReorgList label span:last-child { color: var(--muted); font-size: 14px; }
+#libReorgList label:not(:has(:checked)) { color: var(--muted); }
+#libReorgToggle { margin-inline-end: auto; }
+#libReorgConfirm { font-variant-numeric: tabular-nums; }
+@media (hover: hover) {
+  #libReorgList label:hover { background: var(--hover); }
+}
+@media (max-width: 480px) {
+  #libReorgList label { grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; }
+  #libReorgList label span:last-child { grid-column: 2; }
+  .modal-foot:has(#libReorgToggle) { flex-wrap: wrap; gap: 6px; padding-inline: 12px; }
+  .modal-foot:has(#libReorgToggle) .btn { padding-inline: 8px; }
 }

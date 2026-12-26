@@ -1239,7 +1239,7 @@ test('library multi-select keeps reader live, supports drag-select, cross-filter
     assert.equal(await p.locator('#page-library .lib').getAttribute('data-select-layout'), 'rows');
     assert.equal(await p.locator('#readerBody').isHidden(), true);
     assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
-    assert.equal(await p.locator('#libSelDelete').isEnabled(), true);
+    assert.equal(await p.locator('#libDockDeleteBtn').isEnabled(), true);
 
     // Multi-select collapses multi-line tag walls into one compact count chip
     assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-tag').count(), 1);
@@ -1345,14 +1345,14 @@ test('library multi-select keeps reader live, supports drag-select, cross-filter
     await p.locator('#libBatchClearDoubtsBtn').click();
     await p.waitForFunction(() => window.__batchClearDoubtsCalls.length === 1);
 
-    // Top toolbar delete button opens delete popover; partial deletion failure keeps ONLY the failed doc checked
+    // The single dock delete button opens the delete popover; partial deletion failure keeps ONLY the failed doc checked
     await p.evaluate(() => {
       __MOCK__.delete_texts = (ids) => {
         __docs = __docs.filter(d => d.task_id !== 'job:2');
         return {ok: false, removed: ['job:2'], error: '部分文件被占用'};
       };
     });
-    await p.locator('#libSelDelete').click();
+    await p.locator('#libDockDeleteBtn').click();
     await p.waitForSelector('#libBatchPopover[data-popover="delete"]:not([hidden])');
     await p.locator('#libBatchDeleteBtn').click();
     await p.locator('#dlgOk').click();
@@ -1366,6 +1366,89 @@ test('library multi-select keeps reader live, supports drag-select, cross-filter
     assert.equal(await p.locator('#libBatchDock').isHidden(), true);
     assert.equal(await p.locator('#readerBody').isVisible(), true);
     assert.equal(await p.locator('.doc-check-input').count(), 0);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('flagged documents are reviewed before AI submission and only checked IDs are sent', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      Object.assign(__docs[0], {verify_status:'done', verify_verdict:'warning'});
+      __docs[1].asr_low_confidence = true;
+      __docs.push(
+        {task_id:'c', title:'<img src=x onerror=alert(1)>', status:'done', agent_fidelity_fallback:true},
+        {task_id:'d', title:'无需重整', status:'done'},
+        {task_id:'e', title:'未完成', status:'running', asr_low_confidence:true},
+      );
+      window.__reorgCalls = [];
+      __MOCK__.batch_agent_translate = (ids, level) => {
+        __reorgCalls.push({ids, level});
+        return {ok:true, run_id:'fixture-batch', count:ids.length};
+      };
+      __MOCK__.get_batch_agent_status = () => ({run_id:'fixture-batch', running:true});
+      Library.render();
+    });
+    const opener = p.locator('#libReorgAlertsBtn'), list = p.locator('#libReorgList');
+    await opener.click();
+    assert.equal(await list.locator('input:checked').count(), 3);
+    assert.equal(await list.locator('img').count(), 0);
+    assert.match(await list.innerText(), /<img src=x/);
+    await p.keyboard.press('Escape');
+    assert(await opener.evaluate(b => b === document.activeElement));
+    await opener.click();
+    await p.click('#dlgCancel');
+    assert.deepEqual(await p.evaluate(() => __reorgCalls), []);
+    await opener.click();
+    const submit = p.locator('#libReorgConfirm');
+    await p.click('#libReorgToggle');
+    assert(await submit.isDisabled());
+    await p.click('#libReorgToggle');
+    await list.locator('label').filter({hasText:'文本甲'}).click();
+    await list.locator('label').filter({hasText:'<img'}).click();
+    assert.equal(await submit.innerText(), '重整 1 篇');
+    await submit.click();
+    assert.deepEqual(await p.evaluate(() => __reorgCalls), [{ids:['b'], level:''}]);
+    assert(await list.isHidden());
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('library command groups follow the active document, mode and page', async () => {
+  const p = await open({nativeChrome:true});
+  try {
+    const visible = selector => p.locator(selector).isVisible();
+    assert(await visible('#libraryCommands #libSearch'));
+    assert(await visible('#libList #toggleLibSelect'));
+    assert(await visible('#libList #openLibraryCleaner'));
+    assert(await visible('#libraryCommands #copyReaderBtn'));
+    await p.click('#readerPlaySource');
+    await p.waitForFunction(() => __fixtureCalls.includes('play_media'));
+    await doc(p,'b').click();
+    await p.waitForSelector('#readerPlaySource', {state:'hidden'});
+    await p.click('#editReaderBtn');
+    assert(await visible('#libraryCommands #saveReaderBtn'));
+    assert(!await visible('#copyReaderBtn'));
+    await p.click('#cancelReaderBtn');
+    await p.click('#toggleLibSelect');
+    assert(!await visible('#editReaderBtn'));
+    assert(await visible('#libraryCommands #libSelPreviewToggle'));
+    await p.click('#libSelPreviewToggle');
+    assert(await visible('#libraryCommands #copyReaderBtn'));
+    await p.click('#libPreviewClose');
+    await p.click('#toggleLibSelect');
+    await p.setViewportSize({width:560,height:540});
+    await p.click('#readerBack');
+    await doc(p,'a').click();
+    await p.waitForSelector('#readerBack');
+    assert(!await visible('#libSearch'));
+    const commands = await p.locator('#libraryCommands').boundingBox();
+    const chrome = await p.locator('#windowChrome').boundingBox();
+    assert(commands.y >= chrome.y + chrome.height);
+    await p.keyboard.press('Control+k');
+    await p.waitForSelector('#libSearch:focus');
+    await p.click('[data-page=workbench]');
+    assert(!await visible('#libraryCommands'));
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }
 });

@@ -5,6 +5,10 @@
 'use strict';
 window.I18n = (() => {
   const en = new Map(Object.entries({
+    '查看存疑文稿并选择重整范围':'Review flagged documents and choose which to refine',
+    '多选':'Select',
+    '当前文稿操作':'Document actions',
+    '管理文本库':'Library actions',
     '任务详情':'Task details',
     '阅读':'Read',
     '字号预览':'Type preview','声音笔记':'Sound notes','雨停了，檐下还有水声。':'The rain has stopped. Water still drips from the eaves.',
@@ -230,7 +234,7 @@ window.I18n = (() => {
     "已停止":"Stopped",
     "正在读取缓存状态…":"Loading cache status…",
     "临时文件与日志":"Temporary files and logs",
-    "清理":"Clear",
+    "清理":"Clean up",
     "未完成":"Incomplete",
     "前往下载":"Go to download",
     "检查中…":"Checking…",
@@ -366,7 +370,7 @@ window.I18n = (() => {
     '导出 SRT（通用字幕）':'Export SRT subtitles','导出 VTT（Web 字幕）':'Export WebVTT subtitles',
     '这篇文稿没有转写时间轴，重新转写后可导出字幕':'This document has no subtitle timeline. Transcribe it again to export subtitles.',
     '字幕已导出':'Subtitles exported','在资源管理器中显示':'Show in File Explorer',
-    '正在保存':'Saving','未保存':'Unsaved','无未保存修改':'No unsaved changes',
+    '正在保存':'Saving','未保存':'Unsaved','未改动':'Unchanged',
     '待核对版本':'Review version','修改尚未写入，可以重试':'Changes were not written. You can try again.',
     '保存结果待确认，请查看当前稿件':'The save result is unknown. Check the current document.',
     '复制草稿':'Copy draft','查看最新稿':'View latest','最新稿件':'Latest version',
@@ -913,6 +917,7 @@ window.I18n = (() => {
     '停止任务':'Stop tasks', '文件与管理':'Files and actions','处理文稿':'Process text','文件与导出':'Files and export',
     '删除选项':'Delete options','AI 提炼':'Distill','归档语料':'Archive to corpus',
     '保真降级':'Fidelity fallback',
+    'AI 重整存疑文稿':'Review flagged documents for AI refinement',
     '软字幕锚点':'Subtitle anchor',
     '视觉校对':'Vision checked',
     '请先在「设置 → 数据」配置语料归档目录':'Configure a corpus archive folder in Settings -> Data first',
@@ -1018,6 +1023,8 @@ window.I18n = (() => {
     if(speakers)return `${speakers[1]} speakers`;
     const reorgAlerts=trimmed.match(/^重整告警稿 \((\d+)\)$/);
     if(reorgAlerts)return `Re-organize alerts (${reorgAlerts[1]})`;
+    const reorgCount=trimmed.match(/^重整 (\d+) 篇$/);
+    if(reorgCount)return `Refine ${reorgCount[1]} ${reorgCount[1] === '1' ? 'document' : 'documents'}`;
     const archivedCorpus=trimmed.match(/^已归档语料：(.+)$/);
     if(archivedCorpus)return `Archived to corpus: ${archivedCorpus[1]}`;
     const glossaryCount=trimmed.match(/^个人易错词库（(\d+) 条）$/);

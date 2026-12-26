@@ -3,6 +3,9 @@
 'use strict';
 window.AppIcons = (() => {
   const paths = {
+    edit: '<path d="M4 16 16.5 3.5a2.8 2.8 0 0 1 4 4L8 20l-5 1 1-5Zm10-10 4 4M13 21h8"/>',
+    select: '<rect x="3" y="4" width="13" height="13" rx="3"/><path d="m6 10 2.5 2.5 4-5M8 21h10a3 3 0 0 0 3-3V8"/>',
+    sweep: '<path d="m20 3-8 8m-4 0 3-1 4 4-1 3-4 4H3v-7l5-3Zm-2 2 6 6M3 18l3 3m9 0h6"/>',
     tasks: '<rect x="4" y="3" width="16" height="18" rx="3"/><path d="m8 9 1 1 2-2m-3 7 1 1 2-2m3-5h3m-3 6h3"/>',
     library: '<path d="M5 4h14v17H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm0 13h14M8 8h7m-7 4h5"/>',
     browser: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M7 6.5h.01m3 0h.01M9 13l-2 2 2 2m6-4 2 2-2 2"/>',

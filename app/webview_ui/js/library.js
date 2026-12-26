@@ -430,8 +430,8 @@ window.Library = (() => {
       const busy = Boolean(batchAgentStarting || state.batchAgentReceipt?.running);
       alertBar.hidden = alertDocs.length === 0;
       reorgBtn.disabled = busy || alertDocs.length === 0;
-      reorgBtn.textContent = I18n.t(`重整告警稿 (${alertDocs.length})`);
-      reorgBtn.title = I18n.t('并行重新整理所有存在核验存疑、低置信度或保真降级的文稿');
+      reorgBtn.querySelector('b').textContent = String(alertDocs.length);
+      reorgBtn.title = I18n.t('查看存疑文稿并选择重整范围');
     }
   }
 
@@ -591,11 +591,6 @@ window.Library = (() => {
     document.getElementById('libSelAll').onclick = () => toggleSelectAllVisibleDocs();
     document.getElementById('libSelInvert').onclick = () => invertVisibleDocs();
     document.getElementById('libSelClear').onclick = () => clearLibrarySelection();
-    document.getElementById('libSelDelete').onclick = () => {
-      if (!state.selectedIds.size || state.batchBusy) return;
-      if (state.batchPopover === 'delete') runBatchDeleteFromLibrary();
-      else setBatchPopover('delete', { focusDelete: true });
-    };
     document.getElementById('libSelPreviewToggle').onclick = () => setSelectPreviewOpen(!state.selectPreviewOpen);
     document.getElementById('libSelectLayoutToggle').onclick = event => {
       const btn = event.target.closest('[data-select-layout]');
@@ -715,10 +710,23 @@ window.Library = (() => {
         <div class="lib-list" id="libList">
           <div class="lib-tools">
             <div class="lib-tools-head">
-              <div class="lib-query">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l6 6"/></svg>
-                <input type="search" id="libSearch" placeholder="搜索全文、标题或标签" aria-label="搜索全文、标题或标签" aria-keyshortcuts="Control+k" maxlength="1000" spellcheck="false" autocomplete="off">
-                <button id="libSearchClear" type="button" aria-label="清空搜索词" class="icon-btn" hidden>${ICONS.close}</button>
+              <div class="lib-manage" role="group" aria-label="管理文本库">
+                <button type="button" id="toggleLibSelect" aria-pressed="false" title="多选文稿批量编辑标签、AI 整理、导出或清理（也支持 Ctrl/Shift 点击）">${AppIcons('select')}<span>多选</span></button>
+                <button type="button" id="openLibraryCleaner" aria-label="批量清理" title="按时间、关键词或是否含本地视频批量清理文稿与空壳记录">${AppIcons('sweep')}<span>清理</span></button>
+                <div id="libAlertBar" hidden>
+                  <button id="libReorgAlertsBtn" type="button" aria-haspopup="dialog">${AppIcons('verify')}<span>存疑</span><b></b></button>
+                </div>
+              </div>
+              <div class="lib-sel-top">
+                <div class="lib-sel-meta">
+                  <span class="lib-sel-count" id="libSelCount" role="status">已选 0 篇</span>
+                  <button class="lib-sel-hidden-pill" id="libSelHiddenPill" type="button" title="点击仅看全部已选文稿" hidden></button>
+                </div>
+                <div class="lib-sel-actions">
+                  <button class="btn ghost tiny" id="libSelAll" type="button">全选</button>
+                  <button class="btn ghost tiny" id="libSelInvert" type="button">反选</button>
+                  <button class="btn ghost tiny" id="libSelClear" type="button">清空</button>
+                </div>
               </div>
               <div class="lib-facets">
                 <select id="libTagFilter" class="lib-tag-filter" title="按标签筛选" aria-label="按标签筛选"><option value="">全部标签</option></select>
@@ -729,27 +737,7 @@ window.Library = (() => {
             <div class="lib-results-bar" id="libResultsBar" hidden>
               <span id="libResults" class="lib-results" role="status"></span>
             </div>
-            <div class="lib-alert-bar" id="libAlertBar" hidden>
-              <button class="btn ghost tiny" id="libReorgAlertsBtn" type="button"></button>
-            </div>
             <div class="lib-selection-bar" id="libSelectionBar" hidden>
-              <div class="lib-sel-top">
-                <div class="lib-sel-meta">
-                  <span class="lib-sel-count" id="libSelCount" role="status">已选 0 篇</span>
-                  <button class="lib-sel-hidden-pill" id="libSelHiddenPill" type="button" title="点击仅看全部已选文稿" hidden></button>
-                </div>
-                <div class="lib-sel-actions">
-                  <div class="lib-layout-seg" id="libSelectLayoutToggle" role="group" aria-label="多选视图切换">
-                    <button class="lib-layout-btn is-active" type="button" data-select-layout="rows" aria-pressed="true" title="横向详情列表">${ICONS.rows}<span>横向</span></button>
-                    <button class="lib-layout-btn" type="button" data-select-layout="cards" aria-pressed="false" title="卡片网格">${ICONS.cards}<span>卡片</span></button>
-                  </div>
-                  <button class="btn ghost tiny" id="libSelAll" type="button">全选</button>
-                  <button class="btn ghost tiny" id="libSelInvert" type="button">反选</button>
-                  <button class="btn ghost tiny" id="libSelClear" type="button">清空</button>
-                  <button class="btn danger tiny lib-sel-delete" id="libSelDelete" type="button" disabled title="按范围删除所选文稿（快捷键 Delete）">${AppIcons('trash')}<span>删除</span></button>
-                  <button class="btn ghost tiny lib-sel-preview" id="libSelPreviewToggle" type="button" aria-pressed="false" title="展开或收起右侧正文预览">${ICONS.eye}<span>预览</span></button>
-                </div>
-              </div>
               <div class="lib-quick-filters" id="libQuickFilters" role="tablist" aria-label="快捷筛选">
                 ${SELECT_QUICK_FILTERS.map(item => `<button class="lib-qf-pill${item.key === 'all' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${item.key === 'all'}" data-quick-filter="${item.key}">${I18n.t(item.label)}</button>`).join('')}
               </div>
@@ -769,24 +757,7 @@ window.Library = (() => {
                 <div class="reader-trans-tabs" id="readerTransTabs" role="group" aria-label="译文视图" hidden></div>
               </div>
             </div>
-            <div class="reader-actions">
-              <button class="btn ghost small" id="distillReaderBtn" type="button" aria-label="AI 提炼/改写" disabled>${ICONS.spark}AI 提炼</button>
-              <div class="reader-copy" id="readerCopy">
-                <button id="copyReaderBtn" type="button" disabled>
-                  <span class="reader-copy-label">${ICONS.copy}复制</span>
-                  <span class="reader-copy-result" role="status"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg>已复制</span>
-                </button>
-                <button id="copyReaderFormat" type="button" aria-label="复制格式" title="复制格式" aria-haspopup="menu" aria-expanded="false" disabled>
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-                </button>
-              </div>
-              <button class="btn ghost small" id="editReaderBtn" type="button" disabled>编辑</button>
-              <span class="reader-save-status" id="readerSaveStatus" role="status" hidden></span>
-              <button class="btn primary small" id="saveReaderBtn" type="button" hidden>保存修改</button>
-              <button class="btn ghost small" id="cancelReaderBtn" type="button" hidden>取消</button>
-              <button class="icon-btn reader-menu-trigger" id="readerMenuBtn" type="button" aria-label="文本操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" disabled>${AppIcons('more')}</button>
-              <button class="icon-btn lib-preview-close" id="libPreviewClose" type="button" aria-label="关闭预览" title="关闭预览返回全宽多选" hidden>${ICONS.close}</button>
-            </div>
+            <button id="readerPlaySource" class="btn ghost small" type="button" title="播放源文件" aria-label="播放源文件" hidden>${AppIcons('play')}<span>播放源文件</span></button>
           </div>
           <div id="readerMatches" class="reader-matches" hidden></div>
           <div class="reader-preview-notice" id="readerPreviewNotice" hidden>
@@ -818,7 +789,58 @@ window.Library = (() => {
           <div class="lib-batch-dock" id="libBatchDock" role="toolbar" aria-label="批量操作栏" hidden></div>
         </div>
       </div>`;
+    const commands = document.getElementById('libraryCommands');
+    commands.innerHTML = `
+      <div class="lib-query">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M15 15l6 6"/></svg>
+        <input type="search" id="libSearch" placeholder="搜索全文、标题或标签" aria-label="搜索全文、标题或标签" aria-keyshortcuts="Control+k" maxlength="1000" spellcheck="false" autocomplete="off">
+        <button id="libSearchClear" type="button" aria-label="清空搜索词" class="icon-btn" hidden>${ICONS.close}</button>
+      </div>
+      <div class="lib-layout-actions">
+        <div class="lib-layout-seg" id="libSelectLayoutToggle" role="group" aria-label="多选视图切换">
+          <button class="lib-layout-btn is-active" type="button" data-select-layout="rows" aria-pressed="true" title="横向详情列表">${ICONS.rows}<span>横向</span></button>
+          <button class="lib-layout-btn" type="button" data-select-layout="cards" aria-pressed="false" title="卡片网格">${ICONS.cards}<span>卡片</span></button>
+        </div>
+        <button class="btn ghost tiny lib-sel-preview" id="libSelPreviewToggle" type="button" aria-pressed="false" title="展开或收起右侧正文预览">${ICONS.eye}<span>预览</span></button>
+      </div>
+      <div class="reader-actions" role="group" aria-label="当前文稿操作">
+        <div class="reader-copy" id="readerCopy">
+          <button id="copyReaderBtn" type="button" disabled>
+            <span class="reader-copy-label">${ICONS.copy}复制</span>
+            <span class="reader-copy-result" role="status"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg>已复制</span>
+          </button>
+          <button id="copyReaderFormat" type="button" aria-label="复制格式" title="复制格式" aria-haspopup="menu" aria-expanded="false" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+        </div>
+        <button class="btn ghost small" id="editReaderBtn" aria-label="编辑" title="编辑" type="button" disabled>${AppIcons('edit')}<span>编辑</span></button>
+        <button class="btn ghost small" id="distillReaderBtn" type="button" aria-label="AI 提炼/改写" disabled>${ICONS.spark}<span>AI 提炼</span></button>
+        <span class="reader-save-status" id="readerSaveStatus" role="status" hidden></span>
+        <button class="btn primary small" id="saveReaderBtn" type="button" hidden>保存修改</button>
+        <button class="btn ghost small" id="cancelReaderBtn" type="button" hidden>取消</button>
+        <button class="icon-btn reader-menu-trigger" id="readerMenuBtn" type="button" aria-label="文本操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" disabled>${AppIcons('more')}</button>
+        <button class="icon-btn lib-preview-close" id="libPreviewClose" type="button" aria-label="关闭预览" title="关闭预览返回全宽多选" hidden>${ICONS.close}</button>
+      </div>`;
+    commands.onkeydown = handleLibrarySelectionKeydown;
+    syncWindowDragRegion();
     bindListControls();
+    document.getElementById('toggleLibSelect').onclick = () => {
+      if (state.selectMode) exitSelectMode(true);
+      else discardBefore(() => enterSelectMode());
+    };
+    document.getElementById('openLibraryCleaner').onclick = openLibraryCleaner;
+    document.getElementById('readerPlaySource').onclick = async event => {
+      const button = event.currentTarget, doc = currentDoc();
+      if (!hasSource(doc) || button.getAttribute('aria-busy') === 'true') return;
+      button.setAttribute('aria-busy', 'true');
+      try {
+        await playSource(doc);
+      } catch (error) {
+        toast(error.message || '源文件无法播放', 'error');
+      } finally {
+        button.removeAttribute('aria-busy');
+      }
+    };
     document.getElementById('readerBody').addEventListener('scroll', () => {
       if (readingFrame) return;
       readingFrame = requestAnimationFrame(() => { readingFrame = 0; saveReadingPosition(); });
@@ -838,13 +860,7 @@ window.Library = (() => {
       const doc = currentDoc();
       if (doc) showContextMenu(doc, event.currentTarget);
     };
-    document.getElementById('libReorgAlertsBtn').onclick = () => {
-      const alertIds = state.allDocs
-        .filter(d => d.status === 'done' && hasDocDoubt(d))
-        .map(d => d.task_id);
-      if (!alertIds.length) return;
-      startLibraryBatchAgent(alertIds, '');
-    };
+    document.getElementById('libReorgAlertsBtn').onclick = reviewFlaggedDocuments;
     document.getElementById('libPreviewClose').onclick = () => setSelectPreviewOpen(false);
     document.getElementById('readerBack').onclick = () => {
       if (state.selectMode && state.selectPreviewOpen) {
@@ -1074,6 +1090,11 @@ window.Library = (() => {
     return !!doc?.source_path && doc.source_available !== false;
   }
 
+  async function playSource(doc) {
+    const result = await AppApi.playMedia(doc);
+    if (!result?.ok) throw new Error(result?.error || '源文件无法播放');
+  }
+
   function showBatchContextMenu(doc, anchor, point) {
     const selected = selectedLibraryDocs();
     const total = selected.length;
@@ -1161,10 +1182,7 @@ window.Library = (() => {
     const sourceActions = [
       AppState.tasks.some(item => item.task_id === doc.task_id) && {key: 'view-task', label: '查看任务', icon: AppIcons('tasks'), run: () => MaterialNavigation.go('workbench', {taskIds: [doc.task_id]})},
       MaterialNavigation.isVideo(doc.source_path) && {key: 'view-video', label: '在视频库定位', icon: AppIcons('video'), run: button => MaterialNavigation.openVideo(doc.task_id, button, selectedId)},
-      available && {key: 'open-video', label: '播放源文件', icon: AppIcons('play'), run: async () => {
-        const result = await AppApi.playMedia(doc);
-        if (!result?.ok) throw new Error(result?.error || '源文件无法播放');
-      }},
+      available && {key: 'open-video', label: '播放源文件', icon: AppIcons('play'), run: () => playSource(doc)},
     ];
     const fileActions = [
       available && {key: 'locate-source', label: '定位源文件', icon: ICONS.folder, run: () => locateFile(doc.source_path)},
@@ -1172,7 +1190,6 @@ window.Library = (() => {
       hasDocument && {key: 'copy-md', label: '复制 Markdown 地址', icon: ICONS.copy, run: () => useDocumentFile(doc, path => copyText(path, 'Markdown 地址已复制'))},
       available && {key: 'copy-video-path', label: '复制视频地址', icon: ICONS.copy, run: () => copyText(doc.source_path, '视频地址已复制')},
       {key: 'export-zip', label: '批量导出文稿 (.zip)…', icon: ICONS.folder, run: () => showBatchExportDialog()},
-      {key: 'batch-clean', label: '批量清理文稿…', icon: AppIcons('trash'), run: () => openLibraryCleaner()},
     ];
     const output = [
       anchor.id !== 'readerMenuBtn' && hasDocument && doc.task_id === state.selectedId && {key: 'copy-plain', label: '复制纯文本（去格式）', icon: ICONS.copy, run: () => copyReaderText({plain: true})},
@@ -1696,7 +1713,7 @@ window.Library = (() => {
     if (!btn) return;
     btn.classList.toggle('is-active', state.selectMode);
     btn.setAttribute('aria-pressed', String(state.selectMode));
-    btn.textContent = I18n.t(state.selectMode ? '退出多选' : '多选编辑');
+    btn.querySelector('span').textContent = I18n.t(state.selectMode ? '退出多选' : '多选');
   }
 
   function setSelectLayout(nextLayout) {
@@ -1736,6 +1753,7 @@ window.Library = (() => {
       if (state.selectMode) lib.dataset.selectLayout = state.selectLayout;
       else delete lib.dataset.selectLayout;
     }
+    document.querySelector('#libraryCommands .lib-layout-actions').hidden = !state.selectMode || state.selectPreviewOpen;
     if (toolbar) toolbar.hidden = false;
     if (body) body.hidden = false;
     if (previewClose) previewClose.hidden = !(state.selectMode && state.selectPreviewOpen);
@@ -1769,7 +1787,6 @@ window.Library = (() => {
     const allBtn = document.getElementById('libSelAll');
     const invBtn = document.getElementById('libSelInvert');
     const clrBtn = document.getElementById('libSelClear');
-    const delBtn = document.getElementById('libSelDelete');
     const previewBtn = document.getElementById('libSelPreviewToggle');
     if (allBtn) {
       allBtn.disabled = state.batchBusy || !totalVisible;
@@ -1777,11 +1794,6 @@ window.Library = (() => {
     }
     if (invBtn) invBtn.disabled = state.batchBusy || !totalVisible;
     if (clrBtn) clrBtn.disabled = state.batchBusy || totalSelected === 0;
-    if (delBtn) {
-      delBtn.disabled = state.batchBusy || totalSelected === 0;
-      const span = delBtn.querySelector('span');
-      if (span) span.textContent = totalSelected > 0 ? I18n.t(`删除 (${totalSelected})`) : I18n.t('删除');
-    }
     if (previewBtn) {
       previewBtn.classList.toggle('is-active', state.selectPreviewOpen);
       previewBtn.setAttribute('aria-pressed', String(state.selectPreviewOpen));
@@ -1857,7 +1869,7 @@ window.Library = (() => {
         const popover = document.getElementById('libBatchPopover');
         const dock = document.getElementById('libBatchDock');
         if (popover?.contains(ev.target) || dock?.contains(ev.target)) return;
-        if (ev.target?.closest?.('.doc-check, .modal, .ctx-menu, #libSelDelete')) return;
+        if (ev.target?.closest?.('.doc-check, .modal, .ctx-menu')) return;
         setBatchPopover(null);
       }, { capture: true, signal });
       document.addEventListener('keydown', ev => {
@@ -2235,6 +2247,50 @@ window.Library = (() => {
       renderSelectionBar();
       renderBatchDock(true);
     }
+  }
+
+  function reviewFlaggedDocuments() {
+    const docs = state.allDocs.filter(d => d.status === 'done' && hasDocDoubt(d));
+    if (!docs.length || batchAgentStarting || state.batchAgentReceipt?.running) return;
+    const mask = openModal(
+      'AI 重整存疑文稿',
+      '<div id="libReorgList"></div>',
+      `<button type="button" class="btn ghost" id="libReorgToggle"></button>
+       <button type="button" class="btn ghost" id="dlgCancel" autofocus>取消</button>
+       <button type="button" class="btn primary" id="libReorgConfirm" aria-live="polite"></button>`,
+    );
+    const list = mask.querySelector('#libReorgList');
+    const toggle = mask.querySelector('#libReorgToggle');
+    const confirm = mask.querySelector('#libReorgConfirm');
+    // Keep the scope tied to the documents shown, even if the list refreshes.
+    const boxes = docs.map(doc => {
+      const row = document.createElement('label');
+      row.innerHTML = '<input type="checkbox" checked><span data-i18n-skip></span><span></span>';
+      row.children[1].textContent = doc.title || doc.task_id;
+      row.children[2].textContent = I18n.t(doc.agent_fidelity_fallback ? '保真降级' : doc.asr_low_confidence ? '低置信度' : '核验存疑');
+      list.append(row);
+      return row.firstElementChild;
+    });
+    const update = () => {
+      const count = boxes.filter(box => box.checked).length;
+      toggle.textContent = I18n.t(count === boxes.length ? '取消全选' : '全选');
+      confirm.textContent = I18n.t(`重整 ${count} 篇`);
+      confirm.disabled = count === 0;
+    };
+    toggle.onclick = () => {
+      const select = boxes.some(box => !box.checked);
+      boxes.forEach(box => { box.checked = select; });
+      update();
+    };
+    list.onchange = update;
+    mask.querySelector('#dlgCancel').onclick = closeModal;
+    confirm.onclick = () => {
+      if (!mask.isConnected || batchAgentStarting || state.batchAgentReceipt?.running) return;
+      const ids = docs.filter((_, i) => boxes[i].checked).map(doc => doc.task_id);
+      closeModal();
+      startLibraryBatchAgent(ids, '');
+    };
+    update();
   }
 
   async function startLibraryBatchAgent(ids, level) {
@@ -4533,6 +4589,8 @@ window.Library = (() => {
     const preview = ready && state.readerTruncated && !inTranslation && !state.comparing;
     const menu = document.getElementById('readerMenuBtn');
     const selected = currentDoc();
+    document.getElementById('readerPlaySource').hidden = !hasSource(selected) || state.editing || state.comparing;
+    document.querySelector('#libraryCommands .reader-actions').hidden = state.selectMode ? !state.selectPreviewOpen : !selected;
     const hasRelatedActions = selected && (hasSource(selected) || MaterialNavigation.isVideo(selected.source_path)
       || AppState.tasks.some(item => item.task_id === selected.task_id));
     menu.hidden = state.editing && !hasRelatedActions;
@@ -4565,7 +4623,7 @@ window.Library = (() => {
     const status = document.getElementById('readerSaveStatus');
     status.hidden = !state.editing;
     if (state.editing) {
-      const label = saving ? '正在保存' : editor?.dataset.needsLatest === 'true' ? '待核对版本' : hasDraft() ? '未保存' : '无未保存修改';
+      const label = saving ? '正在保存' : editor?.dataset.needsLatest === 'true' ? '待核对版本' : hasDraft() ? '未保存' : '未改动';
       const translated = I18n.t(label);
       if (status.textContent !== translated) status.textContent = translated;
     }
@@ -5399,24 +5457,6 @@ window.Library = (() => {
     state.batchShowAllPartialTags = false;
     lastBatchDockKey = '';
     buildLayout(); updateReaderActions(); syncReaderWorkspaceVisibility();
-    const actions = document.getElementById("viewActions");
-    if (actions && !actions.querySelector("#openLibraryCleaner")) {
-      const selectBtn = document.createElement("button");
-      selectBtn.id = "toggleLibSelect"; selectBtn.type = "button"; selectBtn.className = "btn ghost small";
-      selectBtn.textContent = "多选编辑";
-      selectBtn.setAttribute("aria-pressed", "false");
-      selectBtn.title = "多选文稿批量编辑标签、AI 整理、导出或清理（也支持 Ctrl/Shift 点击）";
-      selectBtn.onclick = () => {
-        if (state.selectMode) exitSelectMode(true);
-        else discardBefore(() => enterSelectMode());
-      };
-      const btn = document.createElement("button");
-      btn.id = "openLibraryCleaner"; btn.type = "button"; btn.className = "btn ghost small";
-      btn.textContent = "批量清理";
-      btn.title = "按时间、关键词或是否含本地视频批量清理文稿与空壳记录";
-      btn.onclick = () => openLibraryCleaner();
-      actions.replaceChildren(selectBtn, btn);
-    }
     if (context?.taskIds || context?.reading || (!context && reading.selectedId && reading.open !== false)) {
       document.querySelector('#page-library .lib').classList.add('reading');
     }
