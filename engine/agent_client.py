@@ -367,16 +367,16 @@ def rewrite_transcript(
         if str(settings.get("agent_billing_mode") or "byok") == "hosted" else None
     )
     custom_profile: dict[str, object] | None = None
+    # 自动力度仍需分类，但不能绕过用户指定的策略或为已禁用的策略发起请求。
+    if selected.startswith("custom:"):
+        custom_profile = _find_custom_profile(settings, selected)
+        if custom_profile is None:
+            raise AgentError("自定义 Agent 不存在或未启用")
     classified_level = ""
     if wants_classify and not (hosted_plan is not None and not hosted_plan["classify"]):
         profile, classified_level = _classify(raw_text, settings, api_key, cancel_check)
         if selected != "auto":
             profile = selected
-    elif selected.startswith("custom:"):
-        profile = selected
-        custom_profile = _find_custom_profile(settings, selected)
-        if custom_profile is None:
-            raise AgentError("自定义 Agent 不存在或未启用")
     else:
         profile = selected
     if hosted_plan is not None and profile == "auto":
