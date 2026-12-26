@@ -55,7 +55,6 @@ window.TaskOverview = (() => {
 
   function render(host, tasks, {narrow, activeGroup, locate, processing}) {
     const panel = element('div', 'task-overview');
-    if (!tasks.length) { host.replaceChildren(); return; }
     panel.append(element('h2', '', '任务概览'));
     const toggle = element('button', 'overview-toggle', '任务概览');
     toggle.type = 'button';
@@ -94,6 +93,17 @@ window.TaskOverview = (() => {
       panel.append(section);
       return section;
     }
+    if (tasks.length) {
+      const area = block('近 7 天更新');
+      area.title = '仅统计工作台未归档的音视频任务，按最后更新时间计算';
+      const stats = element('div', 'overview-stats');
+      ['已出文稿', '仅下载完成', '失败'].forEach((label, i) => {
+        const value = element('div', '', label);
+        value.prepend(element('strong', '', metrics[i]));
+        stats.append(value);
+      });
+      area.append(stats);
+    }
     if (running.length) {
       const area = block('处理中');
       for (const task of running.slice(0, 2)) {
@@ -123,17 +133,9 @@ window.TaskOverview = (() => {
         area.append(button);
       }
     }
-    if (metrics.some(Boolean) || !panel.querySelector("section")) {
-      const area = block('近 7 天更新');
-      area.title = '仅统计工作台未归档的音视频任务，按最后更新时间计算';
-      const stats = element('div', 'overview-stats');
-      ['已出文稿', '仅下载完成', '失败'].forEach((label, i) => {
-        const value = element('div', '', label);
-        value.prepend(element('strong', '', metrics[i]));
-        stats.append(value);
-      });
-      area.append(stats);
-    }
+    const bottom = element('div', 'overview-hints');
+    bottom.innerHTML = '<div>勾选多项，批量处理。</div><div class="overview-hint-keys"><span><kbd>Ctrl+A</kbd> 全选当前列表</span><span><kbd>Esc</kbd> 清空</span></div>';
+    panel.append(bottom);
     host.replaceChildren(panel);
   }
   return {groups, reason, matcher, render};

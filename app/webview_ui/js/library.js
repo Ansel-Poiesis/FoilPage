@@ -771,7 +771,15 @@ window.Library = (() => {
             </div>
             <div class="reader-actions">
               <button class="btn ghost small" id="distillReaderBtn" type="button" aria-label="AI 提炼/改写" disabled>${ICONS.spark}AI 提炼</button>
-              <button class="btn ghost small" id="copyReaderBtn" type="button" disabled>复制</button>
+              <div class="reader-copy" id="readerCopy">
+                <button id="copyReaderBtn" type="button" disabled>
+                  <span class="reader-copy-label">${ICONS.copy}复制</span>
+                  <span class="reader-copy-result" role="status"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4 10-10"/></svg>已复制</span>
+                </button>
+                <button id="copyReaderFormat" type="button" aria-label="复制格式" title="复制格式" aria-haspopup="menu" aria-expanded="false" disabled>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+              </div>
               <button class="btn ghost small" id="editReaderBtn" type="button" disabled>编辑</button>
               <span class="reader-save-status" id="readerSaveStatus" role="status" hidden></span>
               <button class="btn primary small" id="saveReaderBtn" type="button" hidden>保存修改</button>
@@ -852,11 +860,30 @@ window.Library = (() => {
       const doc = currentDoc();
       if (doc && (doc.has_raw || doc.has_final)) showDistillDialog(doc);
     };
-    document.getElementById("copyReaderBtn").onclick = copyReaderText;
+    const copy = document.getElementById('copyReaderBtn');
+    const format = document.getElementById('copyReaderFormat');
+    copy.onmousedown = event => {
+      if (event.button === 0 && readerSelection()) {
+        event.preventDefault();
+        copy.focus({preventScroll: true});
+      }
+    };
+    copy.onclick = () => copyReaderText({selection: readerSelection(), inline: true});
+    format.onclick = () => {
+      if (activeMenu?._anchor === format) closeContextMenu(true);
+      else showReaderCopyMenu(format);
+    };
+    format.onkeydown = event => {
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      event.preventDefault();
+      event.stopPropagation();
+      showReaderCopyMenu(format);
+      if (event.key === 'ArrowUp') activeMenu.querySelector('.ctx-item:last-child').focus();
+    };
     document.getElementById("loadFullDocument").onclick = () => {
       if (state.selectedId && !state.editing && !state.comparing) loadReader(state.selectedId, false, {full: true, versionId: state.readerVersionParam});
     };
-    document.getElementById("copyReaderPreview").onclick = copyReaderText;
+    document.getElementById("copyReaderPreview").onclick = () => copyReaderText();
     document.getElementById("locateFullDocument").onclick = openReaderFile;
     document.getElementById("editReaderBtn").onclick = beginEditing;
     document.getElementById("saveReaderBtn").onclick = saveEditing;
@@ -868,10 +895,9 @@ window.Library = (() => {
     if (readerBodyEl) {
       readerBodyEl.oncontextmenu = (e) => {
         if (e.target.closest(".reader-editor, .reader-doc-meta, button")) return;
-        const sel = String(window.getSelection ? window.getSelection() : "");
         if (!state.readerReady || state.editing || state.comparing) return;
         e.preventDefault();
-        showReaderCopyMenu(e.clientX, e.clientY, sel.trim() ? sel : "");
+        showReaderCopyMenu(null, e);
       };
     }
     loadTagIndex();
@@ -1149,7 +1175,7 @@ window.Library = (() => {
       {key: 'batch-clean', label: '批量清理文稿…', icon: AppIcons('trash'), run: () => openLibraryCleaner()},
     ];
     const output = [
-      hasDocument && doc.task_id === state.selectedId && {key: 'copy-plain', label: '复制纯文本（去格式）', icon: ICONS.copy, run: () => copyPlainReaderText()},
+      anchor.id !== 'readerMenuBtn' && hasDocument && doc.task_id === state.selectedId && {key: 'copy-plain', label: '复制纯文本（去格式）', icon: ICONS.copy, run: () => copyReaderText({plain: true})},
       hasDocument && {key: 'archive-corpus', label: '归档语料', icon: AppIcons('archive'), run: () => archiveCorpus(doc)},
       hasDocument && {key: 'subtitle', label: '导出转写字幕…', icon: ICONS.subtitles, run: () => showSubtitleMenu(doc, anchor)},
     ];
@@ -1252,36 +1278,55 @@ window.Library = (() => {
     if (!result?.ok) throw new Error(result?.error || '无法打开文件位置');
   }
 
-  /* 正文右键复制菜单（先生 2026-10-19）：选中非空时提供「复制选中文字」；
-     「复制全部 Markdown」与工具栏按钮同链路；先生 2026-10-25 补「复制视频地址」，
-     无选中时同样可用。 */
-  function showReaderCopyMenu(x, y, selection) {
+  function readerSelection() {
+    const selection = window.getSelection();
+    const body = document.getElementById('readerBody');
+    if (!selection || selection.isCollapsed || !body.contains(selection.anchorNode) || !body.contains(selection.focusNode)) return '';
+    const text = selection.toString();
+    return text.trim() ? text : '';
+  }
+
+  // The format arrow always acts on the whole draft. Right-click also exposes selection and source.
+  function showReaderCopyMenu(anchor, point = null) {
     closeContextMenu();
     const doc = currentDoc();
-    const menu = document.createElement("div");
-    menu.className = "ctx-menu";
-    const items = [];
-    if (selection) {
-      items.push(`<button class="ctx-item menu-item" type="button" data-act="copy-selection"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>复制选中文字</button>`);
-    }
-    const copyLabel = state.tab === "timeline" ? "复制时间轴原句" : state.readerTruncated && state.translationView === "off" ? "复制可见部分" : "复制全部 Markdown";
-    items.push(`<button class="ctx-item menu-item" type="button" data-act="copy-all"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13"/><path d="M16 12h5"/><path d="M8 18h13"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>${copyLabel}</button>`);
-    if (hasSource(doc)) {
-      items.push(`<button class="ctx-item menu-item" type="button" data-act="copy-video-path"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/></svg>复制视频地址</button>`);
-    }
-    menu.innerHTML = `<div class="menu-list">${items.join("")}</div>`;
-    document.body.appendChild(menu);
-    positionMenu(menu, null, {clientX: x, clientY: y});
-    menu.querySelectorAll(".ctx-item").forEach((item) => {
-      item.onclick = (e) => {
+    const selection = !anchor && readerSelection();
+    const translated = state.translationView !== 'off';
+    const preview = !translated && state.readerTruncated;
+    const timeline = !translated && state.tab === 'timeline';
+    const label = translated ? '复制译文' : timeline ? '复制时间轴原句' : preview ? '复制可见部分' : '复制全部 Markdown';
+    const menu = document.createElement('div');
+    menu.className = 'ctx-menu doc-context-menu';
+    menu.setAttribute('aria-label', I18n.t('复制格式'));
+    const list = document.createElement('div');
+    list.className = 'menu-list';
+    menu.append(list);
+    function add(key, label, icon, run) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'ctx-item menu-item';
+      item.dataset.act = key;
+      item.innerHTML = icon;
+      item.append(I18n.t(label));
+      item.onclick = e => {
         e.stopPropagation();
         closeContextMenu(true);
-        if (item.dataset.act === "copy-selection") copyText(selection, "已复制选中文字");
-        else if (item.dataset.act === "copy-video-path") copyText(doc.source_path, "视频地址已复制");
-        else copyReaderText();
+        run();
       };
-    });
-    bindMenuKeyboard(menu, document.activeElement);
+      list.append(item);
+    }
+    if (selection) add('copy-selection', '复制选中文字', ICONS.copy, () => copyReaderText({selection}));
+    add('copy-all', label, AppIcons('document'), () => copyReaderText({inline: !!anchor}));
+    if (!preview && !timeline) {
+      add('copy-plain', translated ? '复制译文为纯文本' : '复制全文为纯文本', ICONS.rows,
+        () => copyReaderText({plain: true, inline: !!anchor}));
+    }
+    if (!anchor && hasSource(doc)) {
+      add('copy-video-path', '复制视频地址', AppIcons('video'), () => copyText(doc.source_path, '视频地址已复制'));
+    }
+    document.body.appendChild(menu);
+    positionMenu(menu, anchor, point);
+    bindMenuKeyboard(menu, anchor || document.activeElement, anchor);
   }
 
   let lastRecordedOpenId = null;
@@ -4420,7 +4465,7 @@ window.Library = (() => {
         copyPlainBtn.className = 'btn ghost small';
         copyPlainBtn.id = 'distillCopyPlainBtn';
         copyPlainBtn.textContent = I18n.t('复制纯文本');
-        copyPlainBtn.onclick = copyPlainReaderText;
+        copyPlainBtn.onclick = () => copyReaderText({plain: true, inline: true});
         actions.append(rerunBtn, copyPlainBtn);
 
         bar.append(info, actions);
@@ -4498,8 +4543,17 @@ window.Library = (() => {
       distill.title = I18n.t('提取精华或按指定字数 AI 改写（单独存放，不覆盖原整理稿）');
     }
     if (copy) {
-      copy.hidden = preview || state.editing;
-      copy.disabled = !ready || state.comparing;
+      const group = document.getElementById('readerCopy');
+      const format = document.getElementById('copyReaderFormat');
+      group.hidden = preview || state.editing;
+      copy.disabled = !ready || state.comparing || !(inTranslation ? state.translationData?.text : state.readerText);
+      format.disabled = copy.disabled;
+      format.hidden = !inTranslation && state.tab === 'timeline';
+      if (group.hidden || copy.disabled || copyView !== state.translationView) {
+        resetCopyFeedback(copy);
+        if (activeMenu?._anchor === format) closeContextMenu();
+      }
+      copyView = state.translationView;
       copy.title = I18n.t(inTranslation ? '复制译文' : state.tab === 'timeline' ? '复制时间轴原句' : state.tab === 'raw' ? '复制原始转写' : state.tab === 'distill' ? '复制精简稿' : '复制整理稿');
     }
     document.getElementById("readerPreviewNotice").hidden = !preview;
@@ -4526,20 +4580,35 @@ window.Library = (() => {
     }
   }
 
-  function copyReaderText() {
-    if (state.translationView !== "off") {
-      if (state.translationData?.text) copyText(state.translationData.text, "译文已复制");
-      return;
-    }
-    if (!state.readerText) return;
-    copyText(state.readerText, state.readerTruncated ? "已复制可见部分" : state.tab === 'timeline' ? '已复制时间轴原句' : "Markdown 已复制");
+  let copyView = 'off', copyResetTimer, copyRequest = 0;
+  function resetCopyFeedback(button) {
+    ++copyRequest;
+    clearTimeout(copyResetTimer);
+    button.removeAttribute('aria-busy');
+    delete button.dataset.copied;
   }
 
-  function copyPlainReaderText() {
-    const raw = state.translationView !== "off" ? state.translationData?.text : state.readerText;
+  async function copyReaderText({selection = '', plain = false, inline = false} = {}) {
+    if (!state.readerReady || state.editing || state.comparing) return;
+    const translated = state.translationView !== 'off';
+    const raw = translated ? state.translationData?.text : state.readerText;
     if (!raw) return;
-    const plain = window.LibraryModel?.stripMarkdown ? window.LibraryModel.stripMarkdown(raw) : raw;
-    copyText(plain, "纯文本已复制（已去除 Markdown 符号）");
+    const text = selection || (plain ? LibraryModel.stripMarkdown(raw) : raw);
+    const tip = selection ? '已复制选中文字' : plain ? '纯文本已复制（已去除 Markdown 符号）'
+      : translated ? '译文已复制' : state.readerTruncated ? '已复制可见部分'
+      : state.tab === 'timeline' ? '已复制时间轴原句' : 'Markdown 已复制';
+    if (!inline) return copyText(text, tip);
+    const button = document.getElementById('copyReaderBtn');
+    if (button.hasAttribute('aria-busy')) return;
+    resetCopyFeedback(button);
+    const request = copyRequest;
+    button.setAttribute('aria-busy', 'true');
+    const copied = await copyText(text, tip, {silent: true});
+    if (request !== copyRequest || !button.isConnected) return;
+    button.removeAttribute('aria-busy');
+    if (!copied || state.editing || state.comparing) return;
+    button.dataset.copied = 'true';
+    copyResetTimer = setTimeout(() => resetCopyFeedback(button), 1350);
   }
 
   function formatLibBytes(bytes) {

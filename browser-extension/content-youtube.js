@@ -285,12 +285,14 @@
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      if (button.getAttribute("aria-disabled") !== "true") submit(button, action);
+      if (button.getAttribute("aria-disabled") !== "true") submit(button, action, event.isTrusted);
     });
     return button;
   }
 
-  function submit(button, action) {
+  function submit(button, action, trusted) {
+    const report = (message, error) => showPillText(message, { error });
+    if (action === "transcribe" && globalThis.FoilPageActions?.readDocument?.(button, trusted, report)) return;
     const videoId = videoIdFromLocation();
     if (!videoId) {
       showPillText("未识别当前视频，请在视频播放页重试", { error: true });
@@ -350,8 +352,7 @@
       if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
       if (action === "transcribe" && check.document) {
         restore();
-        globalThis.FoilPageActions?.refreshLibrary?.(canonicalUrl(videoId));
-        showPillText("已有文稿");
+        globalThis.FoilPageActions?.readDocument?.(button, trusted, report, canonicalUrl(videoId));
         return;
       }
       if (check.active && (action === "download" || check.activeTranscribing)) {

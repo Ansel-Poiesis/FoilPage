@@ -569,6 +569,23 @@ body[data-animations="off"] select::picker-icon { transition: none !important; }
 }
 .filter-count { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; }
 .clear-completed { margin-left: auto; }
+.filters-progress { margin-left: auto; padding: 2px 6px; background: transparent; border: 0; white-space: nowrap; }
+.wb-filter-delete {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  margin-left: auto;
+}
+.wb-filter-delete svg { width: 13px; height: 13px; flex: none; }
+.wb-filter-delete[hidden] { display: none; }
+.filters-progress + .wb-filter-delete,
+.wb-filter-delete:not([hidden]) + .clear-completed,
+.filters-progress + .wb-filter-delete[hidden] + .clear-completed { margin-left: 0; }
+.filters-progress .fp-label { font-size: 12px; font-weight: 500; }
 .batch-bar { padding: 7px 10px; min-height: 44px; border-radius: var(--radius-panel); box-shadow: var(--neo-control); }
 .batch-count { font-size: 12.5px; white-space: nowrap; }
 .batch-actions { gap: 4px; }
@@ -3319,6 +3336,8 @@ body[data-animations="off"] .toast-item.is-fading { opacity: 1; translate: none;
   .title { font-size: 19px; }
   .filters { gap: 3px; padding-bottom: 10px; }
   .filter { font-size: 12px; padding: 5px 7px; gap: 4px; }
+  .filters-progress { padding: 2px 4px; }
+  .filters-progress .fp-label, .filters-progress .fp-label b { font-size: 12px; }
   .content { padding: 10px 12px 12px; }
   .job-list { padding-bottom: 116px; scroll-padding-bottom: 120px; }
   .job { grid-template-columns: 24px minmax(0, 1fr) max-content 24px; gap: 10px; padding: 12px 9px; }
@@ -4235,4 +4254,62 @@ body[data-theme="paper"] .lib-batch-popover {
   .auth-progress span { background: CanvasText; }
   :root * { scrollbar-color: auto; scrollbar-width: auto; }
   ::-webkit-scrollbar-thumb { background: CanvasText; }
+}
+
+/* Reader copy and format picker share one surface and a stable footprint. */
+.reader-copy {
+  display: inline-flex;
+  flex: none;
+  align-items: stretch;
+  min-height: 36px;
+  border: 1px solid color-mix(in srgb, var(--text2) 22%, transparent);
+  border-radius: 9px;
+  background: var(--material-face), var(--surface);
+  box-shadow: var(--neo-control);
+}
+.reader-copy button {
+  display: inline-grid;
+  place-items: center;
+  min-width: 34px;
+  color: var(--text);
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font: 550 14px/1.25 var(--font-ui);
+  white-space: nowrap;
+  transition: background-color 130ms ease, color 130ms ease;
+}
+.reader-copy button:first-child { padding: 0 10px; border-radius: 8px 0 0 8px; }
+.reader-copy button:first-child:has(+ [hidden]) { border-radius: 8px; }
+.reader-copy button:last-child {
+  padding: 0 6px;
+  border-inline-start: 1px solid color-mix(in srgb, var(--text2) 20%, transparent);
+  border-radius: 0 8px 8px 0;
+}
+.reader-copy button:disabled { opacity: .48; cursor: default; }
+.reader-copy button:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.reader-copy button:is(:hover, [aria-expanded=true]):enabled { background: var(--hover); box-shadow: none; }
+.reader-toolbar .reader-copy svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 140ms ease;
+}
+.reader-copy button:active:enabled svg { transform: scale(.93); }
+.reader-copy button[aria-expanded=true] svg { transform: rotate(180deg); }
+.reader-copy button[aria-busy] { cursor: progress; opacity: .72; }
+.reader-copy button[data-copied] { color: var(--primary); }
+.reader-copy button span { grid-area: 1 / 1; display: inline-flex; align-items: center; gap: 5px; }
+.reader-copy button:not([data-copied]) .reader-copy-result,
+.reader-copy button[data-copied] .reader-copy-label { visibility: hidden; }
+@media (max-width: 600px) {
+  .reader-copy button:first-child { padding: 0 7px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .reader-copy button, .reader-copy button svg { transition: none; }
+  .reader-copy button:active:enabled svg { transform: none; }
 }

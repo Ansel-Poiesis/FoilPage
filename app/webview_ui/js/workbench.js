@@ -228,6 +228,20 @@ window.Workbench = (() => {
       el.onclick = () => { AppState.filter = f; reasonFilter = ''; render(); };
       wrap.appendChild(el);
     });
+    const summary = AppState.summary || {};
+    if (summary.total) {
+      const progress = document.createElement("span");
+      progress.className = "filters-progress";
+      progress.title = `${summary.completed ?? summary.terminal ?? 0}/${summary.total} 项已完成`;
+      const label = document.createElement("span");
+      label.className = "fp-label";
+      label.textContent = "完成度 ";
+      const value = document.createElement("b");
+      value.textContent = Math.round((summary.progress || 0) * 100) + "%";
+      label.appendChild(value);
+      progress.append(label);
+      wrap.appendChild(progress);
+    }
     const clearBtn = document.createElement("button");
     clearBtn.className = "icon-btn clear-completed";
     clearBtn.innerHTML = AppIcons('archive');
@@ -832,6 +846,88 @@ window.Workbench = (() => {
     return [download, transcribe];
   }
 
+  function readingTarget(task) {
+    if (task.kind !== 'transcription' || !(task.final_path || task.raw_path)
+        || (task.retry_stage && !task.readable_tab)) return null;
+    const target = {taskIds: [task.task_id]};
+    if (task.retry_stage === 'body') target.tab = task.readable_tab;
+    return target;
+  }
+
+  // Starting the OS player can take longer than a task refresh. Keep the
+  // acknowledgement on the same task across refreshes and both entry points.
+  const playback = new Map();
+  function paintPlayback(button, state) {
+    const pending = state === 'pending';
+    button.setAttribute('aria-busy', String(pending));
+    button.dataset.result = state || '';
+    button.querySelector('svg').outerHTML = AppIcons(pending ? 'pending' : state === 'ok' ? 'check' : state === 'error' ? 'retry' : 'play');
+  }
+
+  async function playTask(task) {
+    const id = task.task_id;
+    if (playback.get(id)?.state === 'pending') return;
+    const action = {};
+    playback.set(id, action);
+    const paint = state => {
+      action.state = state;
+      for (const button of document.querySelectorAll(`[data-play-task="${CSS.escape(id)}"]`)) {
+        paintPlayback(button, state);
+      }
+    };
+    paint('pending');
+    let result;
+    try {
+      result = await AppApi.playMedia(task);
+    } catch {
+      result = {ok: false, error: '无法打开，请重试'};
+    }
+    paint(result?.ok ? 'ok' : 'error');
+    setTimeout(() => {
+      if (playback.get(id) !== action) return;
+      playback.delete(id);
+      paint('');
+    }, 1500);
+    return result;
+  }
+
+  function bindPlayback(button, task) {
+    button.dataset.playTask = task.task_id;
+    const action = playback.get(task.task_id);
+    if (action) paintPlayback(button, action.state);
+  }
+
+  function playbackPath(task) {
+    return task.kind === 'download' ? task.downloaded_path : task.source_path;
+  }
+
+  function quickAction(task) {
+    const target = readingTarget(task);
+    const canPlay = !task.is_gallery && task.download_saved !== false &&
+      (task.status === 'done' || task.download_saved) && playbackPath(task);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'job-quick';
+    const label = target ? (target.tab ? '阅读原稿' : '在文本库阅读') : canPlay ? '播放' : '任务详情';
+    button.title = I18n.t(label);
+    button.setAttribute('aria-label', button.title + ' ' + (task.display_title || task.task_id));
+    button.dataset.action = target ? 'read' : canPlay ? 'play' : 'details';
+    button.innerHTML = AppIcons(target ? 'read' : canPlay ? 'play' : 'tasks');
+    if (!target && canPlay) bindPlayback(button, task);
+    // Detail and range clicks keep the usual row selection semantics.
+    if (target || canPlay) button.onclick = async event => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+      event.stopPropagation();
+      if (target) {
+        MaterialNavigation.go('library', target);
+      } else {
+        const result = await playTask(task);
+        if (result && !result.ok) toast(result.error || '无法打开，请重试', 'error');
+      }
+    };
+    return button;
+  }
+
   function renderList() {
     const list = document.getElementById("jobList");
     if (!list) return;
@@ -898,16 +994,7 @@ window.Workbench = (() => {
         row.append(dot, label, val);
         stagesBox.appendChild(row);
       });
-      const del = document.createElement("button");
-      del.className = "job-delete";
-      del.setAttribute("aria-label", "删除任务 " + (task.display_title || "未命名"));
-      del.title = "删除";
-      del.innerHTML = `<span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg></span><span class="lbl">删除</span>`;
-      del.onclick = (e) => {
-        e.stopPropagation();
-        deleteTask(task);
-      };
-      el.appendChild(del);
+      el.append(quickAction(task));
       const checkLabel = el.querySelector(".job-check");
       checkLabel.onpointerdown = (e) => startJobDragSelect(rows, task.task_id, e);
       const checkbox = el.querySelector(".job-check input");
@@ -1090,18 +1177,22 @@ window.Workbench = (() => {
     function addFileAction(label, invoke, group, icon) {
       return addBtn(label, 'ghost small', () => runInspectorAction(task.task_id, label, invoke), group, icon);
     }
-    const play = addFileAction(saved ? '打开文件' : '播放', () => AppApi.playMedia(task),
-      saved ? primaryActions : mediaActions, 'play');
-    play.disabled = missing;
+    const playLabel = saved ? '打开文件' : '播放';
+    const play = addBtn(playLabel, 'ghost small', () => {
+      if (playback.get(task.task_id)?.state !== 'pending') {
+        runInspectorAction(task.task_id, playLabel, () => playTask(task));
+      }
+    }, saved ? primaryActions : mediaActions, 'play');
+    bindPlayback(play, task);
+    play.disabled = missing || !playbackPath(task);
     const mediaPath = task.kind === 'download'
       ? task.downloaded_path || task.source_path : task.source_path || task.downloaded_path;
     addFileAction('定位媒体文件', () => AppApi.openPath(mediaPath || ''), fileActions, 'folder');
     const resultPath = task.final_path || task.raw_path;
-    if (resultPath && task.kind === 'transcription' && (!task.retry_stage || task.readable_tab)) {
-      const readTab = task.retry_stage === 'body' ? task.readable_tab : '';
-      const read = addBtn(readTab ? '阅读原稿' : '在文本库阅读', 'primary small',
-        () => MaterialNavigation.go('library', {taskIds: [task.task_id], ...(readTab ? {tab:readTab} : {})}),
-        primaryActions, 'library');
+    const target = readingTarget(task);
+    if (target) {
+      const read = addBtn(target.tab ? '阅读原稿' : '在文本库阅读', 'primary small',
+        () => MaterialNavigation.go('library', target), primaryActions, 'read');
       read.classList.add('task-read');
     }
     if (MaterialNavigation.isVideo(mediaPath)) {
@@ -1333,7 +1424,7 @@ window.Workbench = (() => {
     const parts = tasks.map((t) => [
       t.task_id, t.status, Math.round((Number(t.progress) || 0) * 100), t.error || "",
       t.display_title || "", t.platform || "", t.result_category || "", t.updated_at || "",
-      t.final_path || "", t.raw_path || "", t.downloaded_path || "",
+      t.final_path || "", t.raw_path || "", t.downloaded_path || "", t.source_path || "",
       t.download_saved, t.can_keep_download, t.local_asr_only, t.retry_stage, t.readable_tab, t.error_details?.code,
       t.cover_path || "", t.is_gallery ? "gallery" : "", t.error_details?.diagnostic?.recovery_stage || "",
     ].join("|"));
@@ -1380,7 +1471,7 @@ window.Workbench = (() => {
       const focusedRow = focused?.closest?.(".job");
       const focusTaskId = focusedRow?.dataset.taskId;
       const focusControl = focused?.classList?.contains("job-open") ? ".job-open"
-        : focused?.classList?.contains("job-delete") ? ".job-delete"
+        : focused?.classList?.contains("job-quick") ? ".job-quick"
         : focused?.classList?.contains("job-check-input") ? ".job-check-input" : null;
       buildLayout();
       renderFilters();
@@ -1420,6 +1511,7 @@ window.Workbench = (() => {
       filter: AppState.filter, selected: [...AppState.selected], anchorId: AppState.anchorId,
       scrollTop: document.getElementById('jobList')?.scrollTop || 0,
       inspectorScrollTop: document.getElementById('inspector')?.scrollTop || 0,
+      quickFocus: document.activeElement?.closest('.job-quick')?.closest('.job')?.dataset.taskId,
       restoreReadingFocus: document.activeElement?.matches('#inspector .task-read'),
     };
     if (context.filter !== IMPORT_FILTER) savedContext = context;
@@ -1465,6 +1557,9 @@ window.Workbench = (() => {
     } else if (context) {
       document.getElementById('jobList').scrollTop = context.scrollTop;
       document.getElementById('inspector').scrollTop = context.inspectorScrollTop;
+      if (context.quickFocus) {
+        document.querySelector(`#jobList .job[data-task-id="${CSS.escape(context.quickFocus)}"] .job-quick`)?.focus({preventScroll:true});
+      }
       if (context.restoreReadingFocus) document.querySelector('#inspector .task-read')?.focus({preventScroll: true});
       if (context.overviewFocus) [...document.querySelectorAll('[data-overview]')].find(btn => btn.dataset.overview === context.overviewFocus)?.focus({preventScroll:true});
     }
@@ -1500,7 +1595,8 @@ window.Workbench = (() => {
   }
 
   function openQuickAdd(initialTab = "links") {
-    let tab = initialTab === "import" ? "import" : "links";
+    const directPick = initialTab === "files" || initialTab === "folder";
+    let tab = initialTab === "import" || directPick ? "import" : "links";
     let busy = false;
     const mask = openModal(
       "添加内容",
@@ -1572,7 +1668,7 @@ window.Workbench = (() => {
           setStatus(res?.error || "提交失败，请检查链接后重试", true);
           return;
         }
-        closeModal();
+        if (mask.isConnected) closeModal();
         toast(window.Tools.linkReceipt(res, "已加入任务队列"));
         refreshAll();
       } catch (error) {
@@ -1599,11 +1695,15 @@ window.Workbench = (() => {
       mask.querySelectorAll("#quickPickFiles, #quickPickFolder").forEach((b) => { b.disabled = true; });
       try {
         const res = await invoke();
-        if (res?.cancelled) { setStatus(""); return; }
+        if (res?.cancelled) {
+          setStatus("");
+          if (directPick && mask.isConnected) closeModal();
+          return;
+        }
         if (!res?.ok) { setStatus(res?.error || "导入未完成，请重试", true); return; }
         const count = Array.isArray(res.enqueued) ? res.enqueued.length : (res.imported || 0);
-        closeModal();
-        toast(count ? `已加入 ${count} 项转写任务` : "本次未新增任务");
+        if (mask.isConnected) closeModal();
+        toast(Tools.importReceipt(res, count), res.failed ? "error" : undefined);
         refreshAll();
       } catch (_) {
         setStatus("导入未完成，请检查文件后重试", true);
@@ -1616,6 +1716,7 @@ window.Workbench = (() => {
     mask.querySelector("#quickPickFolder").onclick = () => runImport(() => AppApi.pickFolderImport());
 
     paintTab();
+    if (directPick) runImport(() => initialTab === "files" ? AppApi.pickImport() : AppApi.pickFolderImport());
   }
 
   return { render, enter, leave, snapshot, refreshAll, openQuickAdd, __progressInternals: { stageLines, pipeline, percent, dataKey } };

@@ -27,8 +27,8 @@ async function verifyDouyinFeedbackStartup(browser) {
         window.fixtureHistoryReplies=[];
         globalThis.chrome={runtime:{getManifest:()=>({version:'fixture'}),onMessage:{addListener(listener){window.fixtureMessage=listener;}},sendMessage(message,callback){
           if(message.type==='shengjian-task-state')window.fixtureHistoryReplies.push(callback);
-          else if(message.type==='shengjian-library-status')return Promise.resolve({ok:true,saved:true,document:true});
-          else if(message.type==='shengjian-open-existing'){window.openedExisting=message;return Promise.resolve({ok:true});}
+          else if(message.type==='shengjian-library-status')return Promise.resolve({ok:true,saved:true,document:!window.missing});
+          else if(message.type==='shengjian-open-existing'){window.openedExisting=message;return Promise.resolve({ok:!window.missing,missing:window.missing});}
           else callback?.({ok:true});
         }}};
       });
@@ -58,8 +58,13 @@ async function verifyDouyinFeedbackStartup(browser) {
       await page.evaluate(()=>fixtureMessage({type:'shengjian-toast',taskUrl:'https://www.douyin.com/video/9999999999999999',stage:'failure',message:'下载失败，请在 FoilPage 查看',error:true},{},()=>{}));
       assert.equal(await text(),'下载成功','another video cannot overwrite the current result');
       assert.equal(await page.locator('.shengjian-feedback-host').count(),1,'status updates reuse one card');
-      await page.locator('.foilpage-library').getByRole('button',{name:/打开文稿/}).click();
+      const reader = page.getByRole('button',{name:/打开文稿/});
+      await reader.click();
+      assert.equal(await reader.innerText(),'阅读');
       assert.deepEqual(await page.evaluate(()=>openedExisting),{type:'shengjian-open-existing',url,destination:'document'});
+      await page.evaluate(()=>{ window.missing=true; });
+      await reader.click();
+      await page.waitForFunction(()=>document.querySelector('.shengjian-transcribe button')?.innerText==='转写');
       const retryNotice='下载失败，请在 FoilPage 查看（若这次未完成：留在当前抖音视频页，按 F5 刷新；等待视频画面加载后，再点「下载」。）';
       await page.evaluate(({url,message})=>fixtureMessage({type:'shengjian-toast',taskUrl:url,taskId:'abc123def456',stage:'failure',message,error:true},{},()=>{}),{url,message:retryNotice});
       await page.waitForTimeout(300);
@@ -648,8 +653,11 @@ async function verifyManifestActions(browser) {
         globalThis.chrome = {runtime:{id:"fixture", onMessage:{addListener(fn){window.dispatchFixture=fn;}},
           sendMessage(message, callback) {
             sent.push(message);
-            if (message.type === "shengjian-library-status") return Promise.resolve({ok:true,saved:true,document:true});
-            if (message.type === "shengjian-open-existing") return Promise.resolve({ok:true});
+            if (message.type === "shengjian-library-status") return Promise.resolve({ok:true,saved:true,document:!window.missing});
+            if (message.type === "shengjian-open-existing") {
+              if (window.holdOpen) return new Promise(resolve=>{ window.completeOpen = resolve; });
+              return Promise.resolve({ok:!window.missing,missing:window.missing});
+            }
             if (message.type === "shengjian-check-existing") {
               const finish = () => callback({ok:true, done:true,document:true});
               if (window.holdCheck) window.finishCheck = finish;
@@ -672,12 +680,24 @@ async function verifyManifestActions(browser) {
       const button = page.locator('[data-shengjian-action="download"]');
       const badge = page.locator(".foilpage-library");
       await badge.getByRole("button",{name:/已保存/}).click();
-      await badge.getByRole("button",{name:/打开文稿/}).click();
+      const reader = page.getByRole("button",{name:/打开文稿/});
+      assert.equal(await badge.getByRole("button").count(),1);
+      await reader.evaluate(node=>node.click());
+      await reader.click();
+      assert.equal(await reader.innerText(),"阅读");
       assert.deepEqual(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-open-existing").map(m=>[m.url,m.destination])),
         [[expected,"download"],[expected,"document"]]);
       await page.screenshot({path:path.join(output,platform+"-library-links.png")});
       const transcribe = page.locator('[data-shengjian-action="transcribe"]');
       const initial = await transcribe.boundingBox();
+      await page.evaluate(() => { window.missing = true; });
+      await reader.click();
+      await page.getByText("文稿已移除，可重新转写").waitFor();
+      assert.equal(await transcribe.innerText(),"转写");
+      assert.deepEqual(await transcribe.boundingBox(),initial);
+      assert.equal(await page.evaluate(()=>sent.some(m=>m.type==="shengjian-page-submit")),false);
+      await page.locator(".sj-dismiss").click();
+      await page.locator(".sj-text").waitFor({state:"hidden"});
       await page.evaluate(() => { window.holdCheck = true; });
       await transcribe.focus();
       await page.keyboard.press("Enter");
@@ -695,8 +715,10 @@ async function verifyManifestActions(browser) {
       });
       assert.deepEqual(await transcribe.boundingBox(),initial,"pending does not displace the clicked button");
       await page.emulateMedia({reducedMotion:"reduce"});
-      await page.evaluate(() => { window.holdCheck = false; finishCheck(); });
-      await page.getByText(/已有文稿/).waitFor();
+      await page.evaluate(() => { window.missing = false; window.holdCheck = false; finishCheck(); });
+      await page.getByText("已打开文稿").waitFor();
+      assert.equal(await transcribe.innerText(),"阅读");
+      assert.equal(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-open-existing"&&m.destination==="document").length),3);
       assert.equal(await transcribe.getAttribute("aria-busy"),null);
       assert.equal(await page.evaluate(()=>sent.some(m=>m.type==="shengjian-page-submit")),false);
       await button.click();
@@ -730,6 +752,23 @@ async function verifyManifestActions(browser) {
             && !actions.slice(i+1).some(other => overlap(a,other)));
         });
         assert.ok(layout,platform + " " + width + ": controls, progress and saved links must not cover video or one another");
+      }
+      if (platform === "youtube") {
+        await page.evaluate(()=>{ window.holdOpen = true; });
+        await reader.click();
+        await page.keyboard.press("Enter");
+        assert.equal(await page.evaluate(()=>sent.filter(m=>m.destination==="document").length),4);
+        assert.equal(await reader.getAttribute("aria-busy"),"true");
+        await page.evaluate(()=>{
+          window.missing = true;
+          history.pushState({}, "", "/watch?v=secondvideo");
+          window.dispatchEvent(new Event("yt-navigate-finish"));
+        });
+        await page.waitForFunction(()=>sent.some(m=>m.type==="shengjian-library-status"&&m.url.endsWith("secondvideo")));
+        await page.evaluate(()=>completeOpen({ok:false,missing:true}));
+        assert.equal(await transcribe.innerText(),"转写");
+        assert.equal(await page.getByText("文稿已移除，可重新转写").count(),0);
+        assert.equal(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-page-submit").length),1);
       }
       assert.deepEqual(errors, []);
       results.push({surface:platform+"-manifest", inline:true, duplicateConfirmation:true, expected});

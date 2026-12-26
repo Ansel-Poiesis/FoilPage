@@ -505,8 +505,12 @@ test('toolbar, row and right-click share file actions and send the chosen deleti
     const labels=()=>p.getByRole('menu',{name:'文本操作'}).getByRole('menuitem').allTextContents();
     await top.click();const expected=await labels();assert.equal(await top.getAttribute('aria-expanded'),'true');
     await p.keyboard.press('Escape');assert.equal(await top.getAttribute('aria-expanded'),'false');
-    await row.click();assert.deepEqual(await labels(),expected);await p.keyboard.press('Escape');
-    await doc(p,'a').click({button:'right'});assert.deepEqual(await labels(),expected);
+    assert(!expected.includes('复制纯文本（去格式）'), 'the reader has a dedicated copy menu');
+    await row.click();const rowActions=await labels();
+    assert(rowActions.includes('复制纯文本（去格式）'));
+    assert.deepEqual(rowActions.filter(label=>label!=='复制纯文本（去格式）'),expected);
+    await p.keyboard.press('Escape');
+    await doc(p,'a').click({button:'right'});assert.deepEqual(await labels(),rowActions);
     await p.locator('[data-act=files]').click();
     await p.getByRole('menuitem',{name:'定位文稿文件'}).click();assert.equal(await p.evaluate(()=>__located),'fixture.mp4');
     for(const [label,keepRecords] of [['删除文稿和下载视频',true],['删除文件并移除任务',false]]){
@@ -961,6 +965,12 @@ test('library supports full-document expand, multi-version distill switcher, and
     assert.match(await p.locator('#readerBody').textContent(), /最新第二版改写/);
     await p.locator('#distillVersionSelect').selectOption('v1');
     await p.getByText('历史第一版精华', {exact: true}).waitFor();
+    await p.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: {writeText: async s => { window.__historicalCopy = s; }},
+    }));
+    await p.locator('#distillCopyPlainBtn').click();
+    assert.match(await p.evaluate(() => __historicalCopy), /历史第一版精华/);
+    assert.doesNotMatch(await p.evaluate(() => __historicalCopy), /#|最新第二版改写/);
     await p.locator('#distillRerunBtn').click();
     await p.locator('.modal.is-distill-dialog').waitFor({state: 'visible'});
     assert.equal(await p.locator('#modalTitle').textContent(), 'AI 提炼与改写');

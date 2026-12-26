@@ -193,15 +193,30 @@ async function exerciseLibrary(browser) {
   try {
     const links = page.locator('#pageLibrary');
     await links.getByRole('button',{name:/已有音频/}).click();
-    await links.getByRole('button',{name:/打开文稿/}).click();
+    const reader = page.getByRole('button',{name:/打开文稿/});
+    assert.equal(await reader.getAttribute('id'),'pageTranscribe');
+    assert.equal(await links.getByRole('button').count(),1);
+    await reader.evaluate(node=>node.click());
+    assert.equal(await page.evaluate(()=>fixture.opened.length),1, 'a synthetic click must not open a document');
+    await reader.click();
+    await page.locator('#pageState').getByText('已打开文稿').waitFor();
     assert.deepEqual(await page.evaluate(()=>fixture.opened),[[video.url,'download'],[video.url,'document']]);
-    await page.locator('#pageTranscribe').click();
-    await page.locator('#pageState').getByText(/已有文稿/).waitFor();
     assert.equal(await page.evaluate(()=>fixture.submissions.length),0);
     await capture(page,'existing-audio-document');
     await page.locator('#pageDownload').click();
     await page.waitForFunction(()=>fixture.submissions.length===1);
     assert.equal(await page.evaluate(()=>fixture.submissions[0].transcribe),false);
+    await page.evaluate(()=>{
+      chrome.tabs.query = async () => [{id:2,url:'https://www.youtube.com/watch?v=fixture456',title:'另一个视频'}];
+      const send = chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage = (msg, cb) => msg.type === 'shengjian-library-status'
+        ? Promise.resolve({ok:true, document:false}) : send(msg, cb);
+    });
+    await reader.click();
+    await page.getByText('当前页面已切换，请核对视频后再提交。').waitFor();
+    await page.getByRole('button',{name:'下载并转写',exact:true}).waitFor();
+    assert.equal(await page.evaluate(()=>fixture.opened.length),2,'tab changes cannot open an old document');
+    assert.equal(await page.evaluate(()=>fixture.submissions.length),1);
     assert.deepEqual(pageErrors,[]);
   } finally { await page.close(); }
 }

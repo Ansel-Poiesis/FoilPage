@@ -37,7 +37,7 @@ test('a late task refresh cannot overwrite a newer pushed task snapshot',async()
 });
 test('failed task deletion preserves selected task and avoids a false success message',async()=>{
   const p=await open();try{
-    await p.locator('.job-open').first().click();await p.evaluate(()=>__MOCK__.delete_tasks=()=>({ok:false,error:'删除被拒绝',removed:[]}));await p.locator('.job-delete').first().click();await p.locator('#dlgOk').click();await p.locator('#toast.err').waitFor();
+    await p.locator('.job-open').first().click();await p.evaluate(()=>__MOCK__.delete_tasks=()=>({ok:false,error:'删除被拒绝',removed:[]}));await p.locator('.task-extra summary').click();await p.locator('.task-management-actions .danger').click();await p.locator('#dlgOk').click();await p.locator('#toast.err').waitFor();
     assert.equal(await p.locator('.job.selected').count(),1);assert.equal(await p.locator('.job').count(),9);assert.equal(await p.locator('#toast').textContent(),'删除被拒绝');assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });

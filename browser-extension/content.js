@@ -22,7 +22,7 @@
   } catch { /* ignore */ }
 
   const CONTROL_CLASS = "shengjian-player-control";
-  const EXTENSION_VERSION = "0.1.13";
+  const EXTENSION_VERSION = "0.1.14";
   const CAPTURE_RETRY_GUIDE = "若这次未完成：留在当前抖音视频页，按 F5 刷新；等待视频画面加载后，再点「下载」。";
   const captureRetryGuides = new Map();
   let syncQueued = false;
@@ -1066,7 +1066,8 @@
     buttonResetTimer = null;
     if (!feedbackButton) return;
     delete feedbackButton.dataset.feedback;
-    feedbackButton.lastElementChild.textContent = feedbackButton.dataset.foilpage === "transcribe" ? "转写" : "下载";
+    feedbackButton.lastElementChild.textContent = feedbackButton.dataset.reader ? "阅读"
+      : feedbackButton.dataset.foilpage === "transcribe" ? "转写" : "下载";
     feedbackButton.title = feedbackButton.getAttribute("aria-label");
     feedbackButton = null;
   }
@@ -1087,7 +1088,7 @@
       document.querySelector(".shengjian-feedback-host")?.remove();
     }
     const button = Array.from(buttons).find(item => !item.dataset?.foilpage || item.dataset.foilpage === feedbackAction);
-    if (!button) return;
+    if (!button || button.dataset?.reader) return;
     button.title = String(message);
     if (!button.lastElementChild) return;
     feedbackButton = button;
@@ -1238,10 +1239,15 @@
   }
 
   let pendingClick = null;
-  function submit(button, action) {
+  function submit(button, action, trusted) {
     const video = activeVideo();
     if (pendingClick && pendingClick.videoId === video.videoId) return;
     pendingClick?.restore();
+    const report = (message, error) => {
+      if (error) showToast(message, true);
+      else showFeedbackWindow(message, false, 1500);
+    };
+    if (action === "transcribe" && globalThis.FoilPageActions?.readDocument?.(button, trusted, report)) return;
     feedbackAction = action;
     if (!video.videoId) {
       reportCaptureDiagnostic(captureDiagnostic("url_missing", "video_id_unrecognized", 0, video));
@@ -1443,7 +1449,7 @@
           restore();
           showConfirmWindow(
             "该视频已下载完成",
-            "重新下载会多保存一份文件。需要文稿时请点「转写」。",
+            "重新下载会多保存一份文件。",
             "重新下载",
             beginSubmission,
             button,
@@ -1459,8 +1465,7 @@
       if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
       if (check.document) {
         restore();
-        globalThis.FoilPageActions?.refreshLibrary?.(detailUrl);
-        showToast("已有文稿，点「打开文稿」查看", false, "existing");
+        globalThis.FoilPageActions?.readDocument?.(button, trusted, report, detailUrl);
         return;
       }
       if (check.active && check.activeTranscribing) {
@@ -1494,7 +1499,7 @@
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      submit(button, action);
+      submit(button, action, event.isTrusted);
     });
     control.append(button);
     return control;

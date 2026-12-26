@@ -110,6 +110,7 @@
   function clearLibrary() {
     if (!library) return;
     clearTimeout(library.timer);
+    setReader(library, false);
     library.node?.remove();
     window.removeEventListener("scroll", positionLibrary, true);
     window.removeEventListener("resize", positionLibrary);
@@ -146,48 +147,115 @@
     if (!document.hidden && library) refreshLibrary(library.url, false);
   }
 
+  // The original button owns focus and geometry throughout. Only promote it
+  // after the desktop confirms a document for this exact video.
+  function setReader(state, available) {
+    const old = state.reader;
+    const button = available && state.anchor.querySelector('button[data-foilpage="transcribe"], #pageTranscribe');
+    if (old && old.button === button) return;
+    if (old) {
+      const {button, label, icon, title, aria} = old;
+      if (old.opening) button.removeAttribute("aria-busy");
+      delete button.dataset.reader;
+      button.lastElementChild.textContent = label;
+      button.querySelector("svg path").setAttribute("d", icon);
+      button.title = title;
+      if (aria) button.setAttribute("aria-label", aria);
+      else button.removeAttribute("aria-label");
+      state.reader = null;
+    }
+    if (!button) return;
+    const path = button.querySelector("svg path");
+    const aria = button.getAttribute("aria-label");
+    state.reader = {button, aria, title: aria || button.title, icon: path.getAttribute("d"),
+      label: button.dataset.feedback ? "转写" : button.lastElementChild.textContent};
+    delete button.dataset.feedback;
+    button.dataset.reader = "true";
+    button.lastElementChild.textContent = state.inline ? "打开文稿" : "阅读";
+    button.title = "在 FoilPage 打开文稿";
+    button.setAttribute("aria-label", state.inline ? button.title : "阅读，" + button.title);
+    path.setAttribute("d", state.inline
+      ? "M12 6Q7 2 2 5v14q5-2 10 1 5-3 10-1V5q-5-3-10 1v14"
+      : "M10 5Q6 2 2 4v12q4-2 8 1 4-3 8-1V4q-4-2-8 1v12");
+  }
+
+  // A click on the reader must never fall through to a fresh submission,
+  // even if a swipe or deletion has just invalidated the displayed record.
+  function readDocument(button, trusted, report, confirmedUrl) {
+    const state = library;
+    if (confirmedUrl) {
+      if (state?.url !== confirmedUrl || !state.current()) return true;
+      setReader(state, true);
+      refreshLibrary(confirmedUrl); // Invalidate any older, still-pending lookup.
+    }
+    const reader = state?.reader;
+    if (reader?.button !== button) return false;
+    if (trusted && !reader.opening && button.isConnected && state.current()) {
+      void openDocument(state, reader, report);
+    }
+    return true;
+  }
+
+  async function openExisting(state, destination) {
+    if (state.verify && !await state.verify()) return;
+    if (library !== state || !state.current()) return;
+    return chrome.runtime.sendMessage({type:"shengjian-open-existing", url:state.url, destination});
+  }
+
+  async function openDocument(state, reader, report) {
+    const current = () => library === state && state.reader === reader && state.current() && reader.button.isConnected;
+    reader.opening = true;
+    reader.button.setAttribute("aria-busy", "true");
+    try {
+      const reply = await openExisting(state, "document");
+      if (!current()) return;
+      if (reply?.missing) {
+        setReader(state, false);
+        refreshLibrary(state.url);
+        report("文稿已移除，可重新转写", true);
+      } else if (!reply?.ok) report("未能打开文稿，请检查 FoilPage 连接", true);
+      else report("已打开文稿", false);
+    } catch {
+      if (current()) report("未能打开文稿，请重新连接 FoilPage", true);
+    } finally {
+      if (state.reader === reader) {
+        reader.opening = false;
+        reader.button.removeAttribute("aria-busy");
+      }
+    }
+  }
+
   function renderLibrary(state, result) {
     if (library !== state || !state.current()) return;
-    const actions = [];
-    if (result?.saved || result?.audio || result?.active) {
-      actions.push(["download", result.saved ? "已保存" : result.audio ? "已有音频" : "处理中", "查看任务"]);
-    }
-    if (result?.document) actions.push(["document", "打开文稿", "打开文稿"]);
-    const key = JSON.stringify(actions);
-    if (state.key === key && state.node?.isConnected) return;
-    state.key = key;
+    if (result?.ok && !state.reader?.opening) setReader(state, result.document);
+    const label = result?.saved ? "已保存" : result?.audio ? "已有音频" : result?.active ? "处理中" : "";
+    if (state.key === label && state.node?.isConnected) return;
+    state.key = label;
     state.node?.remove();
     state.node = null;
-    if (!actions.length) return;
+    if (!label) return;
     const group = document.createElement("div");
     group.className = "foilpage-library" + (state.inline ? " is-inline" : "");
-    for (const [destination, label, hint] of actions) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = label + " ↗";
-      button.title = "在 FoilPage " + hint;
-      button.setAttribute("aria-label", destination === "document" ? button.title : label + "，" + button.title);
-      button.addEventListener("click", async event => {
-        event.stopPropagation();
-        event.preventDefault();
-        if (!event.isTrusted || button.disabled || state !== library || !state.current()) return;
-        button.disabled = true;
-        try {
-          if (state.verify && !await state.verify()) {
-            if (state === library) clearLibrary();
-            return;
-          }
-          if (library !== state || !state.current()) return;
-          const reply = await chrome.runtime.sendMessage({type:"shengjian-open-existing", url:state.url, destination});
-          if (reply?.ok) return;
-          if (reply?.missing) { refreshLibrary(state.url); button.textContent = "记录已变更"; return; }
-          state.key = "";
-          button.textContent = "请打开 FoilPage";
-        } catch { state.key = ""; button.textContent = "请重新连接"; }
-        finally { button.disabled = false; }
-      });
-      group.append(button);
-    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label + " ↗";
+    button.title = "在 FoilPage 查看任务";
+    button.setAttribute("aria-label", label + "，" + button.title);
+    button.addEventListener("click", async event => {
+      event.stopPropagation();
+      event.preventDefault();
+      if (!event.isTrusted || button.disabled || state !== library || !state.current()) return;
+      button.disabled = true;
+      try {
+        const reply = await openExisting(state, "download");
+        if (reply?.ok || state !== library || !state.current()) return;
+        if (reply?.missing) { refreshLibrary(state.url); button.textContent = "记录已变更"; return; }
+        state.key = "";
+        button.textContent = "请打开 FoilPage";
+      } catch { state.key = ""; button.textContent = "请重新连接"; }
+      finally { button.disabled = false; }
+    });
+    group.append(button);
     state.node = group;
     group.hidden = !state.inline;
     (state.inline || document.body).append(group);
@@ -227,5 +295,5 @@
 
   global.FoilPageActions?.clearLibrary?.();
   global.FoilPageActions = Object.freeze({ drawIcon, setProgress, confirmDownload, closeConfirmDialogs, dockInGutter,
-    watchLibrary, clearLibrary, refreshLibrary });
+    watchLibrary, clearLibrary, refreshLibrary, readDocument });
 })(globalThis);

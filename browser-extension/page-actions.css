@@ -122,6 +122,9 @@ button[data-foilpage][data-feedback] > span:first-child { display: none !importa
   grid-template-columns: max-content minmax(0,1fr) auto auto !important;
   container: foilpage-row / inline-size !important;
 }
+/* Keep the native row height when a long error takes the next line. */
+.shengjian-x-host:not(.fallback-floating) { grid-template-rows: minmax(36px,auto) !important; }
+.shengjian-yt-host:not(.fallback-floating) { grid-template-rows: minmax(38px,auto) !important; }
 :is(.shengjian-bili-host.above-player, .shengjian-yt-host, .shengjian-x-host):not(.fallback-floating) > .foilpage-library:not([hidden]) {
   grid-area: 1 / 1 !important;
   justify-self: start !important;

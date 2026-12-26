@@ -3,7 +3,7 @@
 /* FoilPage 应用壳：导航、路由、状态流、Toast、Modal、删除确认、顶栏操作 */
 'use strict';
 
-window.APP_VERSION = "0.1.13";
+window.APP_VERSION = "0.1.14";
 window.BASE_FONT_SIZE = 15;
 window.isImeEnter = (e) => Boolean(e && (e.isComposing || e.keyCode === 229));
 window.lockButtonWidth = (btn) => {
@@ -497,13 +497,17 @@ function closeModal(options = null) {
   }
 }
 
-function copyText(text, tip) {
-  const done = () => toast(tip || "已复制", "success");
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
-  } else {
-    fallbackCopy(text, done);
+async function copyText(text, tip, {silent = false} = {}) {
+  let copied = false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch (_) { /* WebView2 may deny the async API. Use the same fallback as older hosts. */ }
   }
+  if (!copied) fallbackCopy(text, () => { copied = true; });
+  if (copied && !silent) toast(tip || "已复制", "success");
+  return copied;
 }
 function fallbackCopy(text, done) {
   const returnFocus = document.activeElement;
@@ -636,10 +640,7 @@ function buildNav() {
   const all = PAGES.concat(BOTTOM_PAGES);
   all.forEach((p) => {
     if (p.key === 'browser') {
-      const divider = document.createElement('div');
-      divider.className = 'nav-section';
-      divider.setAttribute('role', 'separator');
-      nav.append(divider);
+      const label = document.createElement('div'); label.className = 'nav-section'; label.textContent = '工具'; nav.append(label);
     }
     const row = document.createElement("button");
     row.type = 'button';
@@ -712,15 +713,27 @@ function renderTopActions(viewKey) {
   if (!host) return;
   if (viewKey === "workbench" && window.Workbench?.openQuickAdd) {
     if (!host.querySelector("#quickAddBtn")) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.id = "quickAddBtn";
-      btn.className = "btn primary small top-quick-add";
-      btn.setAttribute("aria-label", "添加内容");
-      btn.title = "粘贴链接或导入本地媒体";
-      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="quick-add-label">添加内容</span>`;
-      btn.onclick = () => window.Workbench.openQuickAdd();
-      host.replaceChildren(btn);
+      const pair = document.createElement('div');
+      pair.className = 'quick-add-pair';
+      pair.setAttribute('role', 'group');
+      pair.setAttribute('aria-label', I18n.t('添加内容'));
+      for (const [id, icon, label, tab] of [
+        ['quickAddBtn', 'link', '粘贴链接', 'links'],
+        ['quickFilesBtn', 'import', '选择文件', 'files'],
+        ['quickFolderBtn', 'folder', '选择文件夹', 'folder'],
+      ]) {
+        const btn = document.createElement('button');
+        btn.id = id;
+        btn.type = 'button';
+        btn.className = 'btn primary small top-quick-add';
+        btn.title = I18n.t(label);
+        btn.setAttribute('aria-label', btn.title);
+        btn.innerHTML = AppIcons(icon) + '<span class="quick-add-label"></span>';
+        btn.querySelector('span').textContent = btn.title;
+        btn.onclick = () => window.Workbench.openQuickAdd(tab);
+        pair.append(btn);
+      }
+      host.replaceChildren(pair);
       syncWindowDragRegion();
     }
   } else if (host.childElementCount) {

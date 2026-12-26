@@ -12,7 +12,7 @@ window.Videos = (() => {
   const expandedGroups = new Set();
   let cleaningMissing = false;
   let currentItems = new Map();
-  let savedScroll = 0, pendingContext = null;
+  let savedScroll = 0, savedReadId = '', pendingContext = null;
   let locatedVideoId = null, locateFrame = 0;
   let catalogLoaded = false;
   const playIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7Z"/></svg>';
@@ -1981,7 +1981,7 @@ window.Videos = (() => {
     } catch (_) { if (serial === playRequest) setStatus("视频暂时无法打开，请重试",true); }
     finally { if (button.isConnected) button.disabled = item.available !== true || deleting.has(item.id); }
   }
-  function cards(items) {
+  function cards(items, readableIds) {
     const grid = document.getElementById("videoGrid");
     if (!grid) return;
     const active = contextMenu?.contains(document.activeElement) ? menuAnchor : document.activeElement;
@@ -1990,6 +1990,7 @@ window.Videos = (() => {
     const focusId = previousStack?.dataset.videoId || previous?.dataset.videoId;
     const focusGroupKey = previous?.dataset.groupKey || "";
     const focusCover = active?.classList.contains('video-cover');
+    const focusRead = active?.classList.contains('video-read');
     const focusStackPlay = active?.classList.contains('video-stack-play');
     const focusToggle = active?.classList.contains('video-stack-toggle');
     const allCards = () => [...grid.querySelectorAll('.video-card')];
@@ -2083,7 +2084,19 @@ window.Videos = (() => {
         const path = document.createElement('div'); path.className = 'video-path';
         path.textContent = item.source_path; path.title = item.source_path; info.append(path);
       }
-      wrap.append(button, more, info); card.append(wrap);
+      wrap.append(button);
+      const linkedDocs = (item.task_ids || []).filter(id => readableIds.has(id));
+      if (linkedDocs.length) {
+        const read = document.createElement("button");
+        read.type = "button";
+        read.className = "video-read";
+        read.textContent = I18n.t('阅读');
+        read.title = I18n.t('在文本库阅读');
+        read.setAttribute("aria-label", read.textContent + " " + title.textContent);
+        read.onclick = () => MaterialNavigation.go('library', {taskIds: linkedDocs});
+        wrap.append(read);
+      }
+      wrap.append(more, info); card.append(wrap);
 
       if (folded.length > 0) {
         const isExpanded = expandedGroups.has(group.key);
@@ -2214,7 +2227,7 @@ window.Videos = (() => {
       } else if (hit?.card) {
         const control = focusToggle
           ? hit.card.querySelector('.video-stack-toggle')
-          : hit.card.querySelector(focusCover ? '.video-cover:not(:disabled)' : '.video-menu-trigger');
+          : hit.card.querySelector(focusCover ? '.video-cover:not(:disabled)' : focusRead ? '.video-read' : '.video-menu-trigger');
         (control || hit.card.querySelector('.video-menu-trigger'))?.focus({preventScroll:true});
       } else {
         const rows = allCards();
@@ -2235,7 +2248,7 @@ window.Videos = (() => {
   function layoutMasonry(grid, cardsList) {
     if (!cardsList.length) return;
     masonryCards = cardsList;
-    const gap = 20, minCol = 260;
+    const gap = 20, minCol = 240;
     const inner = grid.clientWidth - 8; // 左右 padding 4px
     lastGridWidth = inner;
     const count = Math.max(1, Math.min(cardsList.length, Math.floor((inner + gap) / (minCol + gap))));
@@ -2296,14 +2309,23 @@ window.Videos = (() => {
       else activePlayer.onItemUpdate?.(latest);
     }
     const playable = safeItems.filter(item => item.available === true);
-    const key = JSON.stringify(playable);
-    if (key !== lastItemsKey || !document.querySelector('#videoGrid > *')) { lastItemsKey = key; cards(playable); }
+    // An attached job can still be queued or have lost its text. Keep the full
+    // menu for archived jobs; only offer a shortcut for known readable results.
+    const readableIds = new Set((AppState.tasks || [])
+      .filter(task => task.kind === 'transcription' && (task.final_path || task.raw_path) && (!task.retry_stage || task.readable_tab))
+      .map(task => task.task_id));
+    const key = JSON.stringify([playable, [...readableIds]]);
+    if (key !== lastItemsKey || !document.querySelector('#videoGrid > *')) { lastItemsKey = key; cards(playable, readableIds); }
     setStatus('');
     if (pendingContext) {
       const target = pendingContext;
       pendingContext = null;
       const grid = document.getElementById('videoGrid');
       grid.scrollTop = target.scrollTop || 0;
+      if (target.readId) {
+        const card = findVideoNode(grid, target.readId)?.card;
+        (card?.querySelector('.video-read') || card?.querySelector('.video-menu-trigger'))?.focus({preventScroll:true});
+      }
       if (target.videoId) {
         const hit = findVideoNode(grid, target.videoId);
         if (hit?.stackItem) {
@@ -2325,8 +2347,12 @@ window.Videos = (() => {
     }
   }
   function snapshot() {
-    savedScroll = document.getElementById('videoGrid')?.scrollTop || 0;
-    return {scrollTop: savedScroll};
+    const grid = document.getElementById('videoGrid');
+    if (grid?.childElementCount) {
+      savedScroll = grid.scrollTop;
+      savedReadId = document.activeElement?.closest('.video-read')?.closest('.video-card')?.dataset.videoId || '';
+    }
+    return {scrollTop: savedScroll, readId: savedReadId};
   }
   function listState(message, failed = false) {
     const node = document.getElementById('videosReadState');
@@ -2403,9 +2429,12 @@ window.Videos = (() => {
     refresh(false);
   }
   function taskListKey() {
-    return (AppState.tasks || []).map(task => [task.task_id, task.status, task.display_title, task.downloaded_path].join("|")).join(";");
+    return (AppState.tasks || []).map(task => [task.task_id, task.status, task.display_title, task.downloaded_path,
+      task.final_path, task.raw_path, task.readable_tab, task.retry_stage].join("|")).join(";");
   }
   function leave() {
+    // MaterialNavigation asks for this snapshot after the grid is emptied.
+    snapshot();
     ++request; closeMenu(); stopPlayer(); stopScanPoll(); stopLocating();
     if (document.getElementById("refreshVideos")?.closest("#viewActions"))
       document.getElementById("viewActions")?.replaceChildren();

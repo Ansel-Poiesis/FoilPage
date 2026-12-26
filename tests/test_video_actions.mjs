@@ -59,6 +59,64 @@ test('video menu supports keyboard navigation, escape, outside clicks and page d
     assert.equal(await calls(page,'delete_video'),0);assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
+test('read a matching transcript directly from a video and return to the same button',async()=>{
+  const videoItems=Array.from({length:15},(_,i)=>({
+    id:'video:'+i,title:'同名素材',available:true,task_ids:i===9?['dl:9','job:1','job:2']:['job:1'],
+  }));
+  const page=await open({videoItems},{width:560,height:500});try{
+    const read=page.locator('.video-read');
+    assert.equal(await read.count(),1,'download-only or unfinished jobs do not offer Read');
+    assert.equal(await read.evaluate(el=>el.closest('.video-card').dataset.videoId),'video:9');
+    await read.evaluate(el=>el.scrollIntoView({block:'center'}));
+    const scroll=await page.locator('#videoGrid').evaluate(grid=>grid.scrollTop);
+    assert(scroll>0);
+    await read.click();
+    await page.waitForFunction(()=>AppState.currentView==='library' && Library.currentTaskId()==='job:2');
+    assert.equal(await calls(page,'get_video_preview'),0);
+    await page.locator('#materialBack').click();
+    await page.waitForSelector('.video-read:focus');
+    assert.equal(await page.locator('#videoGrid').evaluate(grid=>grid.scrollTop),scroll);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(()=>AppState.currentView==='library' && Library.currentTaskId()==='job:2');
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+test('video shortcut tracks text availability without changing the cover or intercepting playback',async()=>{
+  const page=await open();try{
+    const video=page.locator('.video-card[data-video-id="download:two"]');
+    const wrap=video.locator('.video-cover-wrap');
+    await video.locator('.video-cover img.is-loaded').waitFor();
+    const size=()=>wrap.evaluate(el=>[el.clientWidth,el.clientHeight]);
+    const before=await size();
+    await page.evaluate(()=>{
+      const original=__MOCK__.get_downloaded_videos;
+      __MOCK__.get_downloaded_videos=async()=>{
+        const result=await original();
+        result.items[1].task_ids=['job:0'];
+        return result;
+      };
+    });
+    await page.click('#refreshVideos');
+    const read=video.locator('.video-read');
+    await read.waitFor();
+    await video.locator('.video-cover img.is-loaded').waitFor();
+    await wrap.hover();
+    await page.waitForFunction(()=>getComputedStyle(document.querySelector('.video-read')).opacity==='1');
+    assert.deepEqual(await size(),before);
+    await read.focus();
+    await page.keyboard.press('Shift+F10');
+    await page.getByRole('menuitem',{name:'查看转写结果',exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    await page.evaluate(()=>{
+      Object.assign(AppState.tasks.find(task=>task.task_id==='job:0'),{raw_path:'',final_path:''});
+      Videos.refreshLight();
+    });
+    await read.waitFor({state:'detached'});
+    await video.locator('.video-cover').click();await page.waitForSelector('video');
+    assert.equal(await calls(page,'get_video_preview'),1);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
 test('video deletion always asks for confirmation and cancel preserves the card',async()=>{
   const page=await open({settings:{confirm_delete:false}});try{
     await confirmDialog(page);assert.equal(await calls(page,'delete_video'),0);

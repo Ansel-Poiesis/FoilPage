@@ -27,10 +27,10 @@ fs.mkdirSync(output, {recursive:true});
       assert.equal(await page.locator('.job-prog, .fp-track').count(),0,'obsolete progress bars must be removed');
       const collisions = await page.locator('.job').evaluateAll(rows => rows.some(row => {
         const stage = row.querySelector('.job-stages').getBoundingClientRect();
-        const del = row.querySelector('.job-delete').getBoundingClientRect();
+        const del = row.querySelector('.job-quick').getBoundingClientRect();
         return stage.right + 8 > del.left || del.right > row.getBoundingClientRect().right;
       }));
-      assert.equal(collisions,false,'status and delete must keep their own columns');
+      assert.equal(collisions,false,'status and quick actions must keep their own columns');
       await page.screenshot({path:path.join(output,`tasks-${width}.png`)});
       const filters = await page.locator('.filter').evaluateAll(els=>els.map(e=>({height:e.getBoundingClientRect().height, text:e.textContent})));
       assert(filters.every(f=>f.height<=40), 'filter labels must stay on one line');

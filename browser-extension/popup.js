@@ -280,8 +280,9 @@ async function detectCurrentPage() {
       }
     };
     setSubmitting();
-    const submitPage = (transcribe) => {
+    const submitPage = (transcribe, trusted) => {
       if (submitting) return;
+      if (transcribe && globalThis.FoilPageActions.readDocument(controls[1], trusted, onPageState)) return;
       setSubmitting(controls[transcribe ? 1 : 0]);
       onPageState("正在提交…");
       const restore = () => setSubmitting();
@@ -332,8 +333,7 @@ async function detectCurrentPage() {
         if (unavailable) { startBegin(); return; }
         if (transcribe && check.document) {
           restore();
-          globalThis.FoilPageActions?.refreshLibrary?.(submitUrl);
-          onPageState("已有文稿");
+          globalThis.FoilPageActions.readDocument(controls[1], trusted, onPageState, submitUrl);
           return;
         }
         if (check.active && (!transcribe || check.activeTranscribing)) {
@@ -353,7 +353,7 @@ async function detectCurrentPage() {
       });
     };
     $("#pageDownload").onclick = () => submitPage(false);
-    $("#pageTranscribe").onclick = () => submitPage(true);
+    $("#pageTranscribe").onclick = event => submitPage(true, event.isTrusted);
   } catch {
     panel.hidden = true;
   }

@@ -363,3 +363,74 @@ test('workbench task bar exposes direct delete, floating task dock, drag-select,
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
 });
+
+test('direct read preserves the selected task and returns to the invoking row', async () => {
+  const page = await open();
+  try {
+    await page.locator('.job-open').nth(1).click();
+    const before = await selected(page);
+    const action = page.locator('.job[data-task-id="job:0"] .job-quick');
+    assert.equal(await action.getAttribute('data-action'), 'read');
+    await action.press('Enter');
+    await page.waitForFunction(() => Library.currentTaskId() === 'job:0');
+    await page.locator('#materialBack').click();
+    assert.deepEqual(await selected(page), before);
+    assert(await action.evaluate(node => node === document.activeElement));
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('row playback survives a progress push, deduplicates clicks and allows retry after failure', async () => {
+  const page = await open();
+  try {
+    await page.evaluate(() => {
+      const downloaded = AppState.tasks.find(t => t.task_id === 'job:3');
+      downloaded.downloaded_path = 'fixture.mp4';
+      Workbench.render();
+      window.__playIds = [];
+      __MOCK__.play_media = task => {
+        __playIds.push(task.task_id);
+        return new Promise(resolve => { window.__played = resolve; });
+      };
+    });
+    const play = page.locator('.job[data-task-id="job:3"] .job-quick');
+    assert.equal(await page.locator('.job[data-task-id="job:5"] .job-quick').getAttribute('data-action'), 'details');
+    await play.click();
+    await page.evaluate(() => { AppState.tasks[1].progress = .77; Workbench.render(); });
+    assert.equal(await play.getAttribute('aria-busy'), 'true');
+    await play.click();
+    assert.deepEqual(await page.evaluate(() => __playIds), ['job:3']);
+    await page.evaluate(() => __played({ok:false,error:'文件不存在'}));
+    await page.locator('.job-quick[data-result=error]').waitFor();
+    await page.locator('#toast.err').waitFor();
+    await play.click();
+    await page.evaluate(() => __played({ok:true}));
+    await page.locator('.job-quick[data-result=ok]').waitFor();
+    assert.deepEqual(await selected(page), []);
+    assert.deepEqual(await page.evaluate(() => __playIds), ['job:3', 'job:3']);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('header opens each picker in one click and cancel returns to the same list', async () => {
+  const page = await open();
+  try {
+    await page.evaluate(() => {
+      window.__picked = [];
+      __MOCK__.pick_and_import = () => { __picked.push('files'); return {cancelled:true}; };
+      __MOCK__.pick_folder_and_import = () => { __picked.push('folder'); return {cancelled:true}; };
+    });
+    for (const button of ['#quickFilesBtn', '#quickFolderBtn']) {
+      await page.locator(button).click();
+      await page.locator('#quickPickFiles').waitFor({state:'detached'});
+      assert.equal(await page.locator('.job').count(), 9);
+    }
+    assert.deepEqual(await page.evaluate(() => __picked), ['files', 'folder']);
+    await page.evaluate(() => { __MOCK__.pick_and_import = () => ({ok:true, enqueued:['a'], skipped:1, failed:2}); });
+    await page.locator('#quickFilesBtn').click();
+    assert.match(await page.locator('#toast.err').innerText(), /已加入 1 项转写任务，1 项已存在，2 项未导入/);
+    await page.locator('#quickAddBtn').click();
+    await page.locator('#quickLinkUrl').waitFor();
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});

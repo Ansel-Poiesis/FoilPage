@@ -37,13 +37,13 @@ fs.mkdirSync(output, {recursive:true});
         const list=document.querySelector('#jobList');
         const row=document.querySelector('.job:has(.job-cover)');
         const rect=selector=>row.querySelector(selector).getBoundingClientRect().toJSON();
-        return {scrollWidth:list.scrollWidth,width:list.clientWidth,title:rect('.job-title'),cover:rect('.job-cover'),stages:rect('.job-stages'),remove:rect('.job-delete')};
+        return {scrollWidth:list.scrollWidth,width:list.clientWidth,title:rect('.job-title'),cover:rect('.job-cover'),stages:rect('.job-stages'),remove:rect('.job-quick')};
       });
       await page.screenshot({animations:'disabled',path:path.join(output,`cover-layout-${width}.png`)});
       assert(taskLayout.scrollWidth<=taskLayout.width+1,`task list has no horizontal overflow at ${width}`);
       assert(taskLayout.cover.right<=taskLayout.title.left,`cover stays beside the task title at ${width}`);
       assert(taskLayout.title.right<=taskLayout.stages.left,`task title stays before stages at ${width}`);
-      assert(taskLayout.stages.right<=taskLayout.remove.left,`delete stays after stages at ${width}`);
+      assert(taskLayout.stages.right<=taskLayout.remove.left,`quick action stays after stages at ${width}`);
       const shellLayout=await page.evaluate(()=>{
         const brand=document.querySelector('.brand');
         const nav=document.querySelector('#nav');
@@ -136,7 +136,7 @@ fs.mkdirSync(output, {recursive:true});
     for (const theme of ['dark','paper','dracula','tokyo-night','nord','mocha','gruvbox','rose-pine','latte','nord-light']) {
       await page.evaluate(theme=>{AppState.settings.theme=theme;applyTheme();switchView('workbench');},theme);
       const css = await page.locator('.sidebar').evaluate(e=>({font:getComputedStyle(e).fontFamily,shadow:getComputedStyle(e).boxShadow,bg:getComputedStyle(e).backgroundColor}));
-      assert.equal(css.shadow,'none',`sidebar has a flat surface for ${theme}`);
+      assert.notEqual(css.shadow,'none',`shell depth resolves for ${theme}`);
       assert.notEqual(css.bg, 'rgba(0, 0, 0, 0)',`sidebar retains a background for ${theme}`);
       assert.doesNotMatch(css.font,/^"LXGW WenKai Screen"/,'Operate UI chrome uses clean sans-serif');
       assert.match(css.font,/Noto Sans SC|Microsoft YaHei UI|Segoe UI|sans-serif/,'Operate UI chrome resolves modern sans-serif stack');
