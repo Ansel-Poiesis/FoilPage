@@ -13,7 +13,7 @@
   margin-inline: .35em .55em;
   color: var(--primary);
   font-family: var(--font-mono);
-  font-weight: 500;
+  font-weight: var(--weight-control);
   font-size: max(12px, 0.72em);
   line-height: 1.6;
   font-variant-numeric: tabular-nums;
@@ -59,7 +59,7 @@
   border-top: 1px solid var(--border);
   background: var(--surface);
   color: var(--text2);
-  font: 500 12px/1.5 var(--font-ui);
+  font: var(--weight-control) 12px/1.5 var(--font-ui);
   overflow-wrap: anywhere;
 }
 .transcript-replay[data-state="playing"] [role="status"],

@@ -85,7 +85,7 @@ body[data-animations="off"] .video-stack-chevron { transition: none; }
 #settingsPane .glossary-pair { flex: 1 1 10em; }
 #settingsPane .glossary-row .btn { min-height: 32px; }
 .modal:has(#dlgTransfer) .dlg-text { overflow-wrap: anywhere; font-size: 1rem; }
-.modal:has(#dlgTransfer) [data-subject] { font-weight: 600; color: var(--text); }
+.modal:has(#dlgTransfer) [data-subject] { font-weight: var(--weight-control); color: var(--text); }
 @media (max-width: 700px) {
   #settingsPane[data-section="model"] .set-ctrl:has([data-model-select]) { flex: 1 1 68%; }
 }

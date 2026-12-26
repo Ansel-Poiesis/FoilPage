@@ -540,21 +540,58 @@ window.Library = (() => {
     return docRowTemplate.content.firstElementChild.cloneNode(true);
   }
 
-  // Keep word boundaries out of the saved title, clipboard and search strings.
+  // Soft breaks survive resizing without measuring each row or changing copied text.
   const titleWords = new Intl.Segmenter('zh-CN', {granularity:'word'});
+  function setTitleText(title, text) {
+    if (text.length < 8 || !/[\p{Script=Han}.-]/u.test(text)) {
+      title.textContent = text;
+      return;
+    }
+    const parts = document.createDocumentFragment();
+    // Prefer punctuation when the clauses fit typical catalog rows. Avoid
+    // leaving a short introductory label on a line of its own.
+    const clauses = text.split(/(?<=[：，！？；、])/u);
+    if (clauses.length > 1 && clauses[0].length < 6 && clauses[0].length + clauses[1].length <= 14) {
+      clauses.splice(0, 2, clauses[0] + clauses[1]);
+    }
+    const group = clauses.length > 1 && clauses.every(part => part.length >= 4 && part.length <= 14);
+    for (const phrase of group ? clauses : [text]) {
+      const line = group ? document.createElement('span') : parts;
+      if (group) {
+        line.className = 'title-phrase';
+        parts.append(line);
+      }
+      // A hyphen in a model name and a punctuation mark inside book
+      // brackets are not preferred break positions.
+      // Include trailing punctuation in the unit: inline boxes otherwise
+      // allow a break immediately before a comma in Chromium.
+      const chunks = phrase.split(/((?:《[^《》\n]{1,12}》|[A-Za-z0-9]+(?:[-.][A-Za-z0-9]+)+)[，。！？、：；…）”」》,.!?:;的]*)/u);
+      for (const [index, chunk] of chunks.entries()) {
+        if (!chunk) continue;
+        if (index % 2) {
+          const unit = document.createElement('span');
+          unit.className = 'title-unit';
+          unit.textContent = chunk;
+          line.append(unit);
+          continue;
+        }
+        let previous = '';
+        for (const {segment, isWordLike} of titleWords.segment(chunk)) {
+          if (previous && isWordLike && !/^[的了地得着过]$/u.test(segment) && !/^[在与和及或把从向为]$/u.test(previous)) {
+            line.append(document.createElement('wbr'));
+          }
+          line.append(segment);
+          previous = isWordLike ? segment : '';
+        }
+      }
+    }
+    title.replaceChildren(parts);
+  }
+
   function setListTitle(title, doc) {
     const text = doc.title || '';
     title.title = doc.tags?.length ? text + '\n' + I18n.t('标签：') + doc.tags.join('、') : text;
-    title.textContent = text;
-    if (state.selectMode || text.length < 10 || !/\p{Script=Han}/u.test(text)) return;
-    const parts = document.createDocumentFragment();
-    let previousWord = false;
-    for (const {segment, isWordLike} of titleWords.segment(text)) {
-      if (isWordLike && previousWord) parts.append(document.createElement('wbr'));
-      parts.append(segment);
-      previousWord = isWordLike;
-    }
-    title.replaceChildren(parts);
+    setTitleText(title, text);
   }
 
   function renderDocList() {
@@ -990,7 +1027,7 @@ window.Library = (() => {
       if (doc.has_final || doc.has_raw) actions.push(
         ['AI 提炼 / 按字数改写…', () => showDistillDialog(doc)],
         ['翻译…', () => showTranslateDialog(doc)],
-        ['导出转写字幕…', () => read(() => showSubtitleMenu(doc, document.getElementById('readerBody')).catch(error => toast(error.message, 'error')))],
+        ['导出转写字幕…', () => read(() => showContextMenu(doc, document.getElementById('readerBody'), null, {subtitles:true}))],
         ['归档语料', () => archiveCorpus(doc).catch(error => toast(error.message,'error'))],
       );
       if (hasSource(doc)) actions.push(['播放源文件', () => show('readerPlaySource')], ['定位源文件', () => locateFile(doc.source_path)]);
@@ -1229,36 +1266,16 @@ window.Library = (() => {
     initResizer();
   }
 
-  async function showSubtitleMenu(doc, anchor) {
-    const read = await AppApi.reader(doc.task_id, doc.has_raw ? 'raw' : 'final');
-    if (!anchor.isConnected || AppState.currentView !== 'library' || activeMenu) return;
-    if (!read?.ok || read.has_subtitle_timeline === false) {
-      throw new Error(read?.error || '这篇文稿没有转写时间轴，重新转写后可导出字幕');
-    }
-    const menu = document.createElement("div");
-    closeContextMenu();
-    menu.className = "ctx-menu";
-    menu.setAttribute('aria-label', '导出转写字幕');
-    menu.innerHTML = `
-      <div class="menu-list">
-        <button class="ctx-item menu-item" type="button" data-fmt="srt"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6"/></svg>导出 SRT（通用字幕）</button>
-        <button class="ctx-item menu-item" type="button" data-fmt="vtt"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m8 8-4 4 4 4"/><path d="m16 8 4 4-4 4"/></svg>导出 VTT（Web 字幕）</button>
-      </div>`;
-    document.body.appendChild(menu);
-    positionMenu(menu, anchor);
-    menu.querySelectorAll(".ctx-item").forEach((item) => {
-      item.onclick = () => {
-        closeContextMenu(true);
-        exportSubtitle(doc, item.dataset.fmt);
-      };
-    });
-    bindMenuKeyboard(menu, anchor, anchor);
-  }
-
   async function exportSubtitle(doc, fmt) {
     const id = doc.task_id;
     const base = String(doc?.title || '字幕').replace(/[\\/:*?"<>|]+/g, '_').slice(0,60);
     try {
+      // Opening the format flyout does not read a file or open a save dialog.
+      const read = await AppApi.reader(id, doc.has_raw ? 'raw' : 'final');
+      if (!read?.ok || read.has_subtitle_timeline === false) {
+        toast(read?.error || '这篇文稿没有转写时间轴，重新转写后可导出字幕', 'error');
+        return;
+      }
       const picked = await AppApi.pickSaveFile(base + (fmt === 'vtt' ? '.vtt' : '.srt'));
       if (!picked?.ok || !picked.path) {
         if (picked?.error) toast(picked.error, 'error');
@@ -1386,13 +1403,13 @@ window.Library = (() => {
   function bindMenuKeyboard(menu, returnFocus, anchor = null) {
     menu.setAttribute("role", "menu");
     menu.querySelectorAll('.ctx-item').forEach(item => item.setAttribute('role', 'menuitem'));
-    const items = () => [...menu.querySelectorAll('.ctx-item:not(:disabled)')];
+    const items = (scope = menu) => [...scope.querySelectorAll(':scope > .menu-list > .ctx-item:enabled:not([hidden])')];
     const onKey = (ev) => {
       if (ev.key === "Escape") { ev.preventDefault(); closeContextMenu(true); return; }
       if (ev.key === "Tab") { closeContextMenu(true); return; }
       if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(ev.key)) return;
       ev.preventDefault();
-      const enabled = items();
+      const enabled = items(document.activeElement.closest('[role=menu]') || menu);
       const index = enabled.indexOf(document.activeElement);
       const next = ev.key === "Home" ? 0 : ev.key === "End" ? enabled.length - 1
         : (index + (ev.key === "ArrowDown" ? 1 : -1) + enabled.length) % enabled.length;
@@ -1422,17 +1439,12 @@ window.Library = (() => {
     if (!result?.ok) throw new Error(result?.error || '源文件无法播放');
   }
 
-  function showBatchContextMenu(doc, anchor, point) {
-    const selected = selectedLibraryDocs();
+  function batchMenuGroups(selected, single) {
     const total = selected.length;
-    if (!total) { showContextMenu(doc, anchor, point, { forceSingle: true }); return; }
     const ids = selected.map(d => d.task_id);
     const sourceCount = selected.filter(d => hasSource(d)).length;
     const doubtCount = selected.filter(d => hasDocDoubt(d)).length;
-    const menu = document.createElement('div');
-    menu.className = 'ctx-menu doc-context-menu';
-    menu.setAttribute('aria-label', I18n.t('批量文本操作'));
-    const groups = [
+    return [
       [
         { key: 'batch-tags', label: I18n.t(`批量编辑标签（${total} 篇）…`), icon: ICONS.tag, run: () => setBatchPopover('tags', { focusInput: true }) },
         { key: 'batch-agent', label: I18n.t(`批量 AI 整理（${total} 篇）…`), icon: ICONS.spark, disabled: state.batchBusy || batchAgentStarting || state.batchAgentReceipt?.running, run: () => pickBatchEditingLevel(level => startLibraryBatchAgent(ids, level)) },
@@ -1444,36 +1456,9 @@ window.Library = (() => {
         { key: 'batch-delete', label: I18n.t(`批量清理（${total} 篇）…`), icon: AppIcons('trash'), danger: true, disabled: state.batchBusy, run: () => setBatchPopover('delete', { focusDelete: true }) },
       ],
       [
-        { key: 'single-doc-menu', label: I18n.t('仅操作此篇 ▸'), icon: AppIcons('more'), keepOpen: true, run: () => showContextMenu(doc, anchor, point, { forceSingle: true }) },
+        { key: 'single-doc-menu', label: I18n.t('仅操作此篇 ▸').replace(/\s*▸$/, ''), icon: AppIcons('more'), items: single },
       ],
     ];
-    const list = document.createElement('div');
-    list.className = 'menu-list';
-    menu.append(list);
-    groups.forEach((group, index) => {
-      if (index) {
-        const divider = document.createElement('div');
-        divider.className = 'menu-sep'; divider.setAttribute('role', 'separator');
-        list.append(divider);
-      }
-      for (const action of group) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'ctx-item menu-item' + (action.danger ? ' danger' : '');
-        button.disabled = Boolean(action.disabled);
-        button.dataset.act = action.key;
-        button.innerHTML = action.icon + action.label;
-        button.onclick = async () => {
-          if (!action.keepOpen) closeContextMenu(true);
-          try { await action.run(button); }
-          catch (error) { toast(error.message || '操作失败，请重试', 'error'); }
-        };
-        list.append(button);
-      }
-    });
-    document.body.appendChild(menu);
-    positionMenu(menu, anchor, point);
-    bindMenuKeyboard(menu, anchor, point ? null : anchor);
   }
 
   async function archiveCorpus(doc) {
@@ -1491,16 +1476,11 @@ window.Library = (() => {
     }
   }
 
-  function showContextMenu(doc, anchor, point, { forceSingle = false } = {}) {
+  function showContextMenu(doc, anchor, point, { forceSingle = false, subtitles = false } = {}) {
     if (!point && !forceSingle && activeMenu?._anchor === anchor) { closeContextMenu(true); return; }
     closeContextMenu();
-    if (state.selectMode && !forceSingle && state.selectedIds.size > 0 && state.selectedIds.has(doc.task_id)) {
-      showBatchContextMenu(doc, anchor, point);
-      return;
-    }
     const menu = document.createElement('div');
     menu.className = 'ctx-menu doc-context-menu';
-    menu.setAttribute('aria-label', '文本操作');
     const inReader = anchor.id === 'readerBody';
     const available = hasSource(doc), hasDocument = doc.has_final || doc.has_raw;
     const selectedId = state.selectedId;
@@ -1514,7 +1494,7 @@ window.Library = (() => {
     ];
     const related = sourceActions.filter(Boolean);
     const links = related.length > 1
-      ? [{key:'related', label:'关联任务与媒体', icon:AppIcons('video'), items:related}] : related;
+      ? [{key:'related', label:'关联任务与媒体', icon:AppIcons('video'), items:[related]}] : related;
     const fileActions = [
       hasDocument && {key: 'archive-corpus', label: '归档语料', icon: AppIcons('archive'), run: () => archiveCorpus(doc)},
       available && {key: 'locate-source', label: '定位源文件', icon: ICONS.folder, run: () => locateFile(doc.source_path)},
@@ -1522,6 +1502,10 @@ window.Library = (() => {
       hasDocument && {key: 'copy-md', label: '复制 Markdown 地址', icon: ICONS.copy, run: () => useDocumentFile(doc, path => copyText(path, 'Markdown 地址已复制'))},
       available && {key: 'copy-video-path', label: '复制视频地址', icon: ICONS.copy, run: () => copyText(doc.source_path, '视频地址已复制')},
       {key: 'export-zip', label: '批量导出文稿 (.zip)…', icon: ICONS.folder, run: () => showBatchExportDialog()},
+    ];
+    const formats = [
+      {key:'srt', label:'导出 SRT（通用字幕）', icon:AppIcons('document'), run:() => exportSubtitle(doc, 'srt')},
+      {key:'vtt', label:'导出 VTT（Web 字幕）', icon:ICONS.subtitles, run:() => exportSubtitle(doc, 'vtt')},
     ];
     const output = [
       !state.selectMode && !state.editing && state.readerReady && doc.task_id === state.selectedId &&
@@ -1531,7 +1515,7 @@ window.Library = (() => {
         }},
       inReader && state.readerReady && {key:'copy-all', label:readerCopyLabel(), icon:ICONS.copy, run:() => copyReaderText()},
       !inReader && !state.readerTruncated && !state.comparing && state.readerReady && hasDocument && doc.task_id === state.selectedId && {key: 'copy-plain', label: '复制纯文本（去格式）', icon: ICONS.copy, run: () => copyReaderText({plain: true})},
-      hasDocument && {key: 'subtitle', label: '导出转写字幕…', icon: ICONS.subtitles, run: () => showSubtitleMenu(doc, anchor)},
+      hasDocument && {key: 'subtitle', label: '导出转写字幕…', icon: ICONS.subtitles, items:[formats]},
     ];
     const processing = [
       hasDocument && {key: 'distill', label: 'AI 提炼 / 按字数改写…', icon: ICONS.spark, run: () => showDistillDialog(doc)},
@@ -1548,46 +1532,106 @@ window.Library = (() => {
         remove: id => AppApi.deleteLibraryItems([id], true), done: '任务及相关文件已删除'},
     ].map(action => ({...action, icon: AppIcons('trash'), danger: true, run: () => confirmDocumentDelete(doc, action)}));
     const tools = [
-      inReader && {key:'wrap', label:'标题换行', icon:ICONS.rows, items:Object.entries(wrapModes).map(([value, label]) => ({
+      inReader && {key:'wrap', label:'标题换行', icon:ICONS.rows, items:[Object.entries(wrapModes).map(([value, label]) => ({
         key:'wrap-' + value, label, icon:'', checked: titleWrap === value, run:() => {
           titleWrap = value;
           anchor.dataset.titleWrap = value;
           try { localStorage.setItem(wrapKey, value); } catch (_) { /* Session only. */ }
         },
-      }))},
-      processing.some(Boolean) && {key:'process', label:'处理文稿', icon:ICONS.spark, items:processing},
-      {key:'files', label:'文件与导出', icon:ICONS.folder, items:fileActions},
-      {key:'remove', label:'删除选项', icon:AppIcons('trash'), items:deletion, danger:true},
+      }))]},
+      processing.some(Boolean) && {key:'process', label:'处理文稿', icon:ICONS.spark, items:[processing]},
+      {key:'files', label:'文件与导出', icon:ICONS.folder, items:[fileActions]},
+      {key:'remove', label:'删除选项', icon:AppIcons('trash'), items:[deletion], danger:true},
     ];
     const groups = inReader && state.editing
       ? [[...sourceActions, ...fileActions.filter(action => action.key === 'locate-source')]]
       : [selectActions, output, [...links, ...tools]];
-    const list = document.createElement('div');
-    list.className = 'menu-list';
-    menu.append(list);
+    const selected = state.selectMode && !forceSingle && state.selectedIds.has(doc.task_id) ? selectedLibraryDocs() : [];
+    const root = subtitles ? [formats] : selected.length ? batchMenuGroups(selected, groups) : groups;
 
-    // Keep one positioned surface. Switching groups never obscures a second menu.
-    function display(branch = null, restore = null) {
-      list.replaceChildren();
-      if (!branch && !state.selectMode && anchor.closest('.doc')) {
+    // Each level owns its child. Crossing the gap or an adjacent row briefly
+    // must not replace the submenu while the pointer is heading into it.
+    function renderLevel(panel, sections, back = null) {
+      const list = document.createElement('div');
+      list.className = 'menu-list';
+      panel.append(list);
+      if (!back && !state.selectMode && anchor.closest('.doc')) {
         const details = document.createElement('div');
         details.className = 'catalog-info';
         renderCatalogInfo(details, doc, false);
         list.append(details);
       }
-      const back = () => display(null, branch.key);
-      const sections = branch ? [[{key:'back', label:'返回', icon:AppIcons('back')}], branch.items] : groups;
-      menu.setAttribute('aria-label', I18n.t(branch?.label || '文本操作'));
-      menu.onkeydown = event => {
-        if (branch && (event.key === 'ArrowLeft' || event.key === 'Escape')) {
-          event.preventDefault(); event.stopPropagation(); back();
-        } else if (event.key === 'ArrowRight' && event.target.matches('[data-branch]')) {
-          event.preventDefault(); event.target.click();
+      let opener, child, timer, openedAtScrollTop;
+      const cancel = () => clearTimeout(timer);
+      function collapse(restore = false) {
+        cancel();
+        if (!child) return;
+        if (restore || child.contains(document.activeElement)) opener.focus({preventScroll: true});
+        opener.setAttribute('aria-expanded', 'false');
+        child.remove();
+        child = opener = null;
+      }
+      function expand(button, action, focus) {
+        cancel();
+        if (opener !== button) {
+          collapse();
+          if (!action.items) return;
+          opener = button;
+          opener.focus({preventScroll: true});
+          opener.setAttribute('aria-expanded', 'true');
+          openedAtScrollTop = panel.scrollTop;
+          child = document.createElement('div');
+          child.className = 'doc-submenu';
+          child.setAttribute('role', 'menu');
+          child.setAttribute('aria-label', I18n.t(action.label));
+          panel.append(child);
+          renderLevel(child, action.items, () => collapse(true));
+          child.addEventListener('pointerenter', cancel);
         }
+        const rect = panel.getBoundingClientRect();
+        const right = innerWidth - rect.right - 8, left = rect.left - 8;
+        const width = child.offsetWidth;
+        const flip = right < width + 4 && left > right;
+        opener.classList.toggle('opens-left', flip);
+        const x = flip ? rect.left - width - 4 : rect.right + 4;
+        child.style.left = Math.max(8, Math.min(x, innerWidth - width - 8)) + 'px';
+        child.querySelector('[data-act=back]').hidden = !focus && Math.max(left, right) >= width + 4;
+        const top = button.getBoundingClientRect().top - 7;
+        child.style.top = Math.max(8, Math.min(top, innerHeight - child.offsetHeight - 8)) + 'px';
+        if (focus) child.querySelector('.ctx-item:not([data-act=back]):enabled')?.focus();
+      }
+      panel.onpointerleave = event => {
+        if (!child || event.pointerType !== 'mouse') return;
+        cancel();
+        timer = setTimeout(() => collapse(), 240);
       };
+      // A scroll-into-view event can arrive after pointerenter in WebView2.
+      panel.onscroll = () => { if (child && panel.scrollTop !== openedAtScrollTop) collapse(); };
+      panel.onkeydown = event => {
+        if (event.target.closest('[role=menu]') !== panel) return;
+        if (event.key === 'ArrowRight' && event.target.matches('[data-branch]')) {
+          event.preventDefault(); event.target.click();
+        } else if (event.key === 'ArrowLeft' || event.key === 'Escape') {
+          if (!child && !back) return;
+          event.preventDefault(); event.stopPropagation();
+          if (child) collapse(true);
+          else back();
+        } else if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) collapse();
+      };
+      if (back) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ctx-item menu-item';
+        button.dataset.act = 'back';
+        button.setAttribute('role', 'menuitem');
+        button.innerHTML = AppIcons('back');
+        button.append(I18n.t('返回'));
+        button.onclick = back;
+        list.append(button);
+      }
       for (const section of sections) {
         if (!section.some(Boolean)) continue;
-        if (list.childElementCount) {
+        if (list.childElementCount && !list.lastElementChild.matches('[data-act=back]')) {
           const divider = document.createElement('div');
           divider.className = 'menu-sep'; divider.setAttribute('role', 'separator');
           list.append(divider);
@@ -1597,7 +1641,7 @@ window.Library = (() => {
           button.type = 'button';
           button.setAttribute('role', 'menuitem');
           button.className = 'ctx-item menu-item' + (action.danger ? ' danger' : '');
-          button.disabled = action.danger === true && deleting.has(doc.task_id);
+          button.disabled = Boolean(action.disabled || (action.danger && deleting.has(doc.task_id)));
           button.dataset.act = action.key;
           button.innerHTML = action.icon;
           button.append(I18n.t(action.label));
@@ -1610,11 +1654,26 @@ window.Library = (() => {
             button.disabled = archiving.has(doc.task_id);
             button.title = I18n.t('将当前文稿附带 YAML 头信息一键归档到语料目录');
           }
+          button.onpointerenter = button.onpointermove = event => {
+            if (event.pointerType !== 'mouse') return;
+            if (event.type === 'pointermove') {
+              if (!child || opener === button) return;
+              const towardChild = opener.classList.contains('opens-left') ? event.movementX < 0 : event.movementX > 0;
+              if (!towardChild) return;
+            }
+            cancel();
+            if (opener === button || button.disabled) return;
+            if (child) timer = setTimeout(() => {
+              if (button.matches(':hover')) expand(button, action, false);
+            }, 140);
+            else if (action.items) expand(button, action, false);
+          };
           if (action.items) {
             button.dataset.branch = '';
-            button.onclick = () => display(action);
-          } else if (action.key === 'back') button.onclick = back;
-          else button.onclick = async () => {
+            button.setAttribute('aria-haspopup', 'menu');
+            button.setAttribute('aria-expanded', 'false');
+            button.onclick = () => expand(button, action, true);
+          } else button.onclick = async () => {
             closeContextMenu(true);
             try { await action.run(button); }
             catch (error) { toast(error.message || '操作失败，请重试', 'error'); }
@@ -1622,15 +1681,11 @@ window.Library = (() => {
           list.append(button);
         }
       }
-      menu.scrollTop = 0;
-      positionMenu(menu, anchor, point);
-      if (branch || restore) {
-        const selector = restore ? `[data-act="${restore}"]` : '.ctx-item:not([data-act="back"]):enabled';
-        list.querySelector(selector)?.focus();
-      }
     }
+    menu.setAttribute('aria-label', I18n.t(subtitles ? '导出转写字幕' : selected.length ? '批量文本操作' : '文本操作'));
+    renderLevel(menu, root);
     document.body.appendChild(menu);
-    display();
+    positionMenu(menu, anchor, point);
     bindMenuKeyboard(menu, anchor, point ? null : anchor);
   }
 
@@ -5622,7 +5677,7 @@ window.Library = (() => {
     heading.hidden = !doc;
     if (!doc) return;
     const title = heading.querySelector('.reader-doc-title');
-    if (title.textContent !== doc.title) title.textContent = doc.title;
+    if (title.textContent !== doc.title) setTitleText(title, doc.title || '');
     title.title = doc.title;
     const versionNote = document.getElementById('readerVersionNote');
     versionNote.hidden = state.tab !== 'timeline' && (doc.has_raw === doc.has_final || doc.has_replay_timeline);
@@ -5659,6 +5714,7 @@ window.Library = (() => {
       )
     );
     if (exactMatch) {
+      if (!first.childElementCount) setTitleText(first, docTitle);
       first.className = 'reader-doc-title';
       first.title = docTitle;
       first.tabIndex = -1;

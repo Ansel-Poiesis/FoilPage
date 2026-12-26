@@ -617,7 +617,9 @@ test('a legacy document without a subtitle timeline explains the issue before op
       __MOCK__.get_reader=(id,tab)=>({...get(id,tab),has_subtitle_timeline:false});
       __MOCK__.pick_save_file=()=>{window.__attemptedPick=true;};
     });
-    await p.locator('#readerBody').press('Shift+F10');await p.getByRole('menuitem',{name:'导出转写字幕…',exact:true}).click();
+    await p.locator('#readerBody').press('Shift+F10');
+    await p.getByRole('menuitem',{name:'导出转写字幕…',exact:true}).hover();
+    await p.getByRole('menuitem',{name:'导出 VTT（Web 字幕）',exact:true}).click();
     await p.getByText('这篇文稿没有转写时间轴，重新转写后可导出字幕',{exact:true}).waitFor();
     assert(await p.locator('#readerBody').evaluate(button=>button===document.activeElement));
     assert.equal(await p.evaluate(()=>Boolean(window.__attemptedPick)),false);

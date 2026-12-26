@@ -3,12 +3,12 @@
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   min-height: 34px; padding: 6px 10px; border: 0; border-radius: 8px;
   background: transparent; color: var(--text); cursor: pointer;
-  font: 550 15px/1.4 var(--font-ui); white-space: nowrap;
+  font: var(--weight-control) 15px/1.4 var(--font-ui); white-space: nowrap;
   transition: background-color var(--dur-fast), color var(--dur-fast);
 }
 #libClipsBtn:not([hidden]) { color: var(--primary); background: var(--primary-dim); }
 #libClipsBtn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; }
-#libClipsBtn b { font-variant-numeric: tabular-nums; font-weight: 600; }
+#libClipsBtn b { font-variant-numeric: tabular-nums; font-weight: var(--weight-control); }
 #libClipsBtn:not([hidden]):is(:hover, :focus-visible, [aria-expanded=true]),
 .lib-clip-surface button:is(:hover, :focus-visible) { color: var(--primary); background: var(--hover); }
 #libClipsBtn:active, .lib-clip-surface button:active { box-shadow: var(--neo-inset-soft); }

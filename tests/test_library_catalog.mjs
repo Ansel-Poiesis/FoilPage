@@ -146,6 +146,51 @@ test('topic view prioritises the filtered tag, keeps warnings and returns from b
   assert.equal(await page.locator('#docList > .doc-day:visible + .doc[data-doc-id="b"]').count(), 1);
 });
 
+test('catalog and reading titles reflow at phrases and preserve model names and the copied title', async t => {
+  const page = await open(t);
+  const title = '从声音到文字：如何保留采访里的停顿与沉默';
+  const mixed = '在早班列车上重读《春天的来信》，聊聊 GPT-5.2 里的文字和声音';
+  await page.evaluate(async ({title, mixed}) => {
+    const get = __MOCK__.get_documents;
+    __MOCK__.get_documents = () => get().map(d => ({...d, title:d.task_id === 'a' ? title : mixed}));
+    __MOCK__.get_reader = (id, tab) => ({ok:true, tab, text:'# ' + mixed + '\\n\\n这是正文。'});
+    await Library.refreshLight();
+    await document.fonts.ready;
+  }, {title, mixed});
+  const first = row(page, 'a').locator('.doc-title');
+  const heading = page.locator('.reader-doc-title');
+  const lines = locator => locator.evaluate(node => {
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    const range = new Range(), rows = new Map();
+    for (let text; (text = walker.nextNode());) {
+      range.selectNodeContents(text);
+      const top = Math.round(range.getBoundingClientRect().top);
+      rows.set(top, (rows.get(top) || '') + text.data);
+    }
+    return [...rows.values()];
+  });
+  assert.deepEqual(await lines(first), ['从声音到文字：','如何保留采访里的停顿与沉默']);
+  assert.deepEqual(await lines(heading), [title]);
+  await row(page, 'b').locator('.doc-open').click();
+  await page.waitForSelector('h1.reader-doc-title');
+  assert.equal(await heading.count(), 1);
+  assert.equal(await heading.evaluate(node => {
+    const range = new Range();
+    range.selectNodeContents(node);
+    return range.toString();
+  }), mixed);
+  for (const [width, scale] of [[1272, 1.2], [560, 1.3]]) {
+    await page.setViewportSize({width, height:700});
+    await page.evaluate(scale => { AppState.settings.font_scale = scale; applyFontScale(); }, scale);
+    await heading.waitFor();
+    assert.equal(await heading.evaluate(node => node.scrollWidth > node.clientWidth + 1), false);
+    assert.ok((await lines(heading)).every(line => !/^[，。！？、：；]/u.test(line)));
+    assert.equal(await heading.evaluate(node => [...node.querySelectorAll('.title-unit')].map(unit =>
+      unit.offsetHeight <= parseFloat(getComputedStyle(unit).lineHeight) + 1 ? unit.textContent : ''
+    ).join(' ')), '《春天的来信》， GPT-5.2');
+  }
+});
+
 test('title wrapping is a persistent reader preference and never edits the document', async t => {
   const page = await open(t);
   const title = '长标题 ' + 'A'.repeat(95) + ' 中文与标点。';

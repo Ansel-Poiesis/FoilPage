@@ -29,7 +29,7 @@
   overflow: hidden; overflow-wrap: anywhere; white-space: normal; margin: 5px 0; color: var(--muted);
   font-size: 12.5px; line-height: 1.65; font-weight: 400;
 }
-.doc-hit-source { color: var(--primary); font-weight: 600; margin-inline-end: 6px; font-size: 12px; }
+.doc-hit-source { color: var(--primary); font-weight: var(--weight-control); margin-inline-end: 6px; font-size: 12px; }
 .doc-hit mark { background: #f5d887; color: #3c2d0c; border-radius: 3px; }
 ::highlight(foilpage-hit) { background-color: #f5d887; color: #3c2d0c; }
 .reader-matches {
@@ -37,6 +37,6 @@
   background: var(--primary-dim); border-bottom: 1px solid var(--border);
   padding: 5px 12px; color: var(--text); font-size: 12.5px;
 }
-.reader-hit-status { margin-inline-end: auto; font-weight: 550; font-variant-numeric: tabular-nums; }
+.reader-hit-status { margin-inline-end: auto; font-weight: var(--weight-control); font-variant-numeric: tabular-nums; }
 .reader-matches .icon-btn { font-size: 19px; line-height: 1; }
 .reader-matches .btn { height: auto; min-height: 28px; padding: 3px 7px; font-size: 12px; }

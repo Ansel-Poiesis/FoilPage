@@ -21,10 +21,10 @@
   min-height: 52px; padding: 7px 14px; justify-content: space-between;
   border-bottom: 1px solid var(--border); color: var(--amber);
 }
-.review-heading strong { font: 600 15px/1.5 var(--font-ui); font-variant-numeric: tabular-nums; }
+.review-heading strong { font: var(--weight-heading) 15px/1.5 var(--font-ui); font-variant-numeric: tabular-nums; }
 .review-window-actions .btn, .lib-review .btn {
   display: inline-flex; align-items: center; justify-content: center; min-height: 34px;
-  white-space: nowrap; font: 550 14px/1.4 var(--font-ui); padding: 6px 11px;
+  white-space: nowrap; font: var(--weight-control) 14px/1.4 var(--font-ui); padding: 6px 11px;
 }
 .lib-review .btn.ghost, .review-window-actions .btn.ghost {
   border: 0; color: var(--text2); box-shadow: none; background: transparent;
@@ -40,7 +40,7 @@
 #libReviewList { padding: 6px 8px; }
 #libReviewList .review-doc {
   display: block; width: 100%; min-width: 0; text-align: left; padding: 12px;
-  color: var(--text); font: 550 15px/1.5 var(--font-ui); background: transparent;
+  color: var(--text); font: var(--weight-control) 15px/1.5 var(--font-ui); background: transparent;
   border: 0; border-bottom: 1px solid var(--border); border-radius: var(--radius-control);
   cursor: pointer; transition: color .14s, background-color .14s;
 }
@@ -52,7 +52,7 @@
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
   overflow: hidden; overflow-wrap: anywhere;
 }
-.review-flag { display: block; color: var(--amber); margin-top: 6px; font: 500 14px/1.4 var(--font-ui); }
+.review-flag { display: block; color: var(--amber); margin-top: 6px; font: var(--weight-control) 14px/1.4 var(--font-ui); }
 #libReviewBody {
   padding: clamp(18px, 3cqi, 38px) clamp(22px, 5cqi, 64px); color: var(--text); user-select: text;
   font: 1.13em/1.9 var(--font-reading); overflow-wrap: anywhere;
@@ -60,11 +60,11 @@
 #libReviewBody:focus { outline: none; }
 #libReviewBody > * { max-width: 65ch; margin-inline: auto; }
 .review-title {
-  font: 600 1.34em/1.55 var(--font-reading);
+  font: var(--weight-heading) 1.34em/1.55 var(--font-ui);
   border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 22px;
 }
 .review-label, .review-hint, .review-play, #libReviewFeedback {
-  color: var(--text2); font: 500 15px/1.6 var(--font-ui);
+  color: var(--text2); font: var(--weight-control) 15px/1.6 var(--font-ui);
 }
 .review-label { gap: 12px; margin-block: 20px 10px; }
 .review-play {
@@ -100,7 +100,7 @@
 }
 .review-original { border-top: 1px solid var(--border); margin-block: 16px; }
 .review-original summary {
-  padding-block: 12px; color: var(--text2); cursor: pointer; font: 550 15px/1.6 var(--font-ui);
+  padding-block: 12px; color: var(--text2); cursor: pointer; font: var(--weight-control) 15px/1.6 var(--font-ui);
 }
 .review-original summary:hover { color: var(--primary); }
 @media (max-width: 760px) {

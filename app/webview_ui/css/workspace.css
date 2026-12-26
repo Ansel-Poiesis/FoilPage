@@ -21,7 +21,7 @@
   .task-extra { display: none; }
   .overview-toggle {
     grid-column: 1/-1; display: flex; align-items: center; width: 100%; min-height: 32px; border: 0;
-    background: transparent; font: inherit; font-size: .95em; font-weight: 600; color: var(--text); cursor: pointer;
+    background: transparent; font: inherit; font-size: .95em; font-weight: var(--weight-control); color: var(--text); cursor: pointer;
   }
   .overview-toggle::after { content: ''; height: 7px; width: 7px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; margin-inline-start: auto; transform: rotate(-135deg); }
   .overview-toggle[aria-expanded=true]::after { transform: rotate(45deg); }
@@ -90,7 +90,7 @@ body[data-animations=off] .job-quick[aria-busy=true] svg { animation: none; }
   position: absolute; top: 8px; right: 48px; z-index: 3;
   height: 34px; min-width: 44px; padding: 0 8px;
   border: 0; border-radius: var(--radius-control);
-  background: rgb(0 0 0 / .60); color: white; font: 500 13px/1 var(--font-ui);
+  background: rgb(0 0 0 / .60); color: white; font: var(--weight-control) 13px/1 var(--font-ui);
   cursor: pointer; opacity: 0; pointer-events: none;
   transition: opacity 140ms var(--ease-out), background-color 120ms var(--ease-out);
 }
@@ -128,7 +128,7 @@ body[data-animations="off"] .video-read { transition: none; }
 #libraryCommands .reader-actions :is(.btn, .icon-btn, .reader-copy button),
 .lib-manage button {
   display: inline-flex; align-items: center; justify-content: center; gap: 7px;
-  font: 550 14px/1.25 var(--font-ui); white-space: nowrap; padding: 0 12px;
+  font: var(--weight-control) 14px/1.25 var(--font-ui); white-space: nowrap; padding: 0 12px;
   min-height: 34px; width: auto; height: auto; color: var(--text2);
   background: transparent; border: 0; border-radius: 8px; box-shadow: none; cursor: pointer;
   transition: color 130ms ease, background-color 130ms ease;
@@ -153,7 +153,7 @@ body[data-animations="off"] .video-read { transition: none; }
 .lib-manage #toggleLibSelect.is-active { color: var(--primary); }
 .lib-manage #libAlertBar { margin-inline-start: auto; }
 .lib-manage #libReorgAlertsBtn { color: var(--amber); background: color-mix(in srgb, var(--amber) 9%, transparent); padding: 0 8px; }
-#libReorgAlertsBtn b { font-variant-numeric: tabular-nums; font-weight: 650; }
+#libReorgAlertsBtn b { font-variant-numeric: tabular-nums; font-weight: var(--weight-control); }
 .lib.is-selecting #libAlertBar, .lib .lib-manage [hidden], .lib #libFacets[hidden], #readerExitFocus[hidden] { display: none; }
 .lib.is-selecting:not(.is-preview-open) .lib-facets { margin-inline-start: auto; }
 .lib.is-selecting .lib-manage { flex: none; }
@@ -196,10 +196,10 @@ body[data-animations="off"] .video-read { transition: none; }
 .reader-views { flex: 1; gap: 8px; }
 .reader-tabs { background: none; box-shadow: none; padding: 0; gap: 6px; }
 .lib .reader-toolbar .reader-tabs .seg {
-  min-height: 46px; position: relative; font-size: 15px; font-weight: 500; color: var(--muted);
+  min-height: 46px; position: relative; font-size: 15px; font-weight: var(--weight-control); color: var(--muted);
   border: 0; padding: 0 10px; background: transparent; box-shadow: none;
 }
-.lib .reader-toolbar .reader-tabs .seg.active { color: var(--primary); font-weight: 650; }
+.lib .reader-toolbar .reader-tabs .seg.active { color: var(--primary); font-weight: var(--weight-control); }
 .reader-tabs .seg.active::before {
   content: ""; position: absolute; bottom: -2px; height: 3px; left: 10px; right: 10px;
   background: currentColor; border-radius: 3px;
@@ -315,7 +315,7 @@ body[data-animations="off"] .video-read { transition: none; }
 #commandResults { max-height:min(40vh, 340px); overflow:auto; scrollbar-width:none; }
 #commandResults button {
   display:block; width:100%; border:none; padding:10px 12px; text-align:left;
-  background:transparent; color:var(--text); font:500 16px/1.45 var(--font-ui);
+  background:transparent; color:var(--text); font:var(--weight-control) 16px/1.45 var(--font-ui);
   cursor:pointer; border-radius:8px;
 }
 #commandResults button[aria-selected=true] { background:var(--primary-dim); color:var(--primary); }
@@ -329,7 +329,7 @@ body[data-animations="off"] .video-read { transition: none; }
 .modal-head .t {
   min-width: 0;
   overflow-wrap: anywhere;
-  font: 600 clamp(17px, 1.12em, 22px)/1.4 var(--font-ui);
+  font: var(--weight-heading) clamp(17px, 1.12em, 22px)/1.4 var(--font-ui);
 }
 .modal-head .modal-x { flex: none; }
 .modal-field label, .modal-note, .modal-body .check-row {
@@ -348,7 +348,7 @@ body[data-animations="off"] .video-read { transition: none; }
   line-height: 1.5;
 }
 :is(.video-context-menu, .doc-context-menu) button.ctx-item {
-  font: 500 var(--type-detail)/1.45 var(--font-ui);
+  font: var(--weight-control) var(--type-detail)/1.45 var(--font-ui);
 }
 :is(.ctx-item, .dock-btn, .icon-btn, .job-open, .doc-open, .seg, .nav-row):enabled:active {
   background-color: var(--primary-dim);
@@ -366,3 +366,28 @@ body[data-animations="off"] .video-read { transition: none; }
     transition-duration: 50ms;
   }
 }
+
+/* Keep the viewport as the containing block for fixed, scrollable flyouts. */
+.doc-context-menu, .doc-submenu {
+  min-width: min(196px, 100vw - 16px);
+  max-width: calc(100vw - 16px);
+  animation-name: docMenuFade;
+}
+@keyframes docMenuFade { from { opacity: 0; } }
+.doc-submenu {
+  position: fixed;
+  z-index: 1;
+  width: max-content;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px;
+  border: 1px solid var(--neo-border);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  box-shadow: var(--neo-popover);
+}
+.doc-submenu [hidden] { display: none; }
+.doc-context-menu [data-branch][aria-expanded=true] { color: var(--text); background: var(--hover); }
+.doc-context-menu [data-branch].danger[aria-expanded=true] { color: var(--danger); background: var(--danger-dim); }
+.doc-context-menu [data-branch].opens-left::after { transform: rotate(135deg); }

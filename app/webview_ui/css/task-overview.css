@@ -21,7 +21,7 @@
   white-space: nowrap; max-width: 55%; overflow: hidden; text-overflow: ellipsis;
 }
 .task-overview { display: flex; flex-direction: column; min-height: 100%; padding: 15px 12px 12px 17px; gap: 13px; }
-.task-overview h2, .task-overview h3 { margin: 0; line-height: 1.5; font-size: 15px; font-weight: 650; }
+.task-overview h2, .task-overview h3 { margin: 0; line-height: 1.5; font-size: 15px; font-weight: var(--weight-heading); }
 .task-overview h3 { font-size: 12px; margin-bottom: 5px; color: var(--muted); }
 .overview-section { min-width: 0; border-top: 1px solid var(--border); padding-top: 12px; }
 .overview-quick { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; padding: 0 1px 3px; }
@@ -30,7 +30,7 @@
   background: transparent; border-radius: var(--radius-control); min-height: 34px; text-align: left;
   cursor: pointer; padding: 6px 5px; font: inherit; font-size: 13px; line-height: 1.5;
 }
-.overview-quick .overview-action { justify-content: center; background: var(--surface); box-shadow: var(--neo-control); font-weight: 550; }
+.overview-quick .overview-action { justify-content: center; background: var(--surface); box-shadow: var(--neo-control); font-weight: var(--weight-control); }
 @media (hover: hover) {
   .overview-action:hover { background: var(--primary-dim); }
 }
@@ -39,7 +39,7 @@
   border-color: color-mix(in srgb, var(--primary) 34%, var(--border));
 }
 .overview-action svg, .overview-value { color: var(--primary); }
-.overview-value { margin-left: auto; flex: none; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.overview-value { margin-left: auto; flex: none; font-size: 12px; font-weight: var(--weight-control); font-variant-numeric: tabular-nums; }
 .overview-label { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 .overview-section .overview-label { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .overview-stats { display: grid; grid-template-columns: repeat(3,1fr); text-align: center; margin: 8px 0 1px; color: var(--muted); font-size: 12.5px; line-height: 1.55; }

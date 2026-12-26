@@ -29,7 +29,7 @@
   background: var(--primary-dim);
   box-shadow: var(--neo-select);
   color: var(--primary);
-  font-weight: 600;
+  font-weight: var(--weight-control);
 }
 #docList .doc-day {
   display: flex;
@@ -39,7 +39,7 @@
   margin-top: 4px;
   color: var(--primary);
   font-size: .94rem;
-  font-weight: 550;
+  font-weight: var(--weight-heading);
   line-height: 1.5;
   font-variant-numeric: tabular-nums;
 }
@@ -55,15 +55,16 @@
   contain-intrinsic-block-size: auto 3.1em;
 }
 #docList.long-list[data-view=topic] .doc { contain-intrinsic-block-size: auto 4.6em; }
-#docList:not([data-view=batch]) .doc-caption { display: block; }
+#docList .doc-caption { display: block; min-width: 0; max-width: 100%; }
 #docList:not([data-view=batch]) .doc-title {
-  font: 500 clamp(15px, 1em, 20px)/1.55 var(--font-ui);
+  font: var(--weight-control) clamp(15px, 1em, 20px)/1.55 var(--font-ui);
+}
+#docList .doc-title {
   text-wrap: balance;
   word-break: keep-all;
   line-break: strict;
   overflow-wrap: anywhere;
 }
-#docList:not([data-view=batch]) .doc.selected .doc-title { font-weight: 600; }
 #docList:not([data-view=batch]) .doc-open { font-size: inherit; text-align: start; }
 #docList .doc-meta { min-width: 0; }
 #docList .doc-tally:not([hidden]) { display: inline-flex; flex: none; }
@@ -136,15 +137,26 @@
   font-size: clamp(14px, .85em, 17px);
 }
 #readerBody .reader-doc-title {
-  font-family: var(--font-reading);
+  font-family: var(--font-ui);
+  font-weight: var(--weight-heading);
+  letter-spacing: normal;
+  word-break: keep-all;
   font-size: clamp(22px, 1.48em, 34px);
-  line-height: 1.35;
+  line-height: 1.45;
   line-break: strict;
   overflow-wrap: anywhere;
   white-space: normal;
   text-wrap: balance;
 }
-#readerBody[data-title-wrap=wrap] .reader-doc-title { text-wrap: wrap; }
+#docList:not([data-view=batch]) .doc-title :is(.title-phrase, .title-unit),
+#readerBody[data-title-wrap=balance] .reader-doc-title :is(.title-phrase, .title-unit) {
+  display: inline-block;
+  max-inline-size: 100%;
+  vertical-align: top;
+}
+#readerBody:not([data-title-wrap=balance]) .reader-doc-title wbr,
+.lib[data-select-layout=rows] #docList[data-view=batch] .doc-title wbr { display: none; }
+#readerBody[data-title-wrap=wrap] .reader-doc-title { text-wrap: wrap; word-break: normal; }
 #readerBody[data-title-wrap=nowrap] .reader-doc-title {
   white-space: nowrap;
   overflow: hidden;

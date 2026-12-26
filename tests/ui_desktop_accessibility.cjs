@@ -112,12 +112,16 @@ fs.mkdirSync(output, {recursive:true});
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('DOM.enable');
     await cdp.send('CSS.enable');
-    async function wenKaiGlyphs(selector) {
+    async function renderedGlyphs(selector, reading = false) {
       await page.evaluate(()=>document.fonts.ready);
       const style = await page.locator(selector).first().evaluate(node=>({
-        family:getComputedStyle(node).fontFamily, editor:node instanceof HTMLTextAreaElement,
+        family:getComputedStyle(node).fontFamily, weight:Number(getComputedStyle(node).fontWeight), editor:node instanceof HTMLTextAreaElement,
       }));
-      assert.match(style.family,/^"LXGW WenKai Screen"/,selector+' uses WenKai first');
+      if (reading) assert.match(style.family,/^"LXGW WenKai Screen"/,selector+' uses WenKai first');
+      else {
+        assert.match(style.family,/^"HarmonyOS Sans SC", "Microsoft YaHei UI"/,selector+' uses the UI stack');
+        assert.equal(style.weight,selector === '.reader-doc-title' ? 500 : 400,selector+' keeps the intended weight');
+      }
       const {root:doc} = await cdp.send('DOM.getDocument');
       let {nodeId} = await cdp.send('DOM.querySelector',{nodeId:doc.nodeId,selector});
       if (style.editor) {
@@ -129,6 +133,11 @@ fs.mkdirSync(output, {recursive:true});
         [nodeId] = nodeIds;
       }
       const {fonts} = await cdp.send('CSS.getPlatformFontsForNode',{nodeId});
+      if (!reading) {
+        assert(fonts.some(font=>font.glyphCount>0),selector+' has visible glyphs');
+        assert(!fonts.some(font=>/WenKai|Bold|Heavy|Black/i.test(font.postScriptName)),selector+' uses a light sans face');
+        return fonts;
+      }
       assert(fonts.some(font=>font.postScriptName==='LXGWWenKaiScreen' && font.glyphCount>0 && font.isCustomFont),
         selector+' renders with the bundled WenKai glyphs');
       return fonts;
@@ -199,10 +208,12 @@ fs.mkdirSync(output, {recursive:true});
       if (width === 1280) {
         libraryFonts.directory = await page.locator('.doc-title').first().evaluate(n=>getComputedStyle(n).fontFamily);
         assert.doesNotMatch(libraryFonts.directory,/^"LXGW WenKai Screen"/,'catalog list uses clean sans-serif');
-        libraryFonts.heading = await wenKaiGlyphs('.reader-doc-title');
-        libraryFonts.body = await wenKaiGlyphs('#readerBody > p');
+        libraryFonts.selected = await renderedGlyphs('.doc.selected .doc-title');
+        libraryFonts.nav = await renderedGlyphs('.nav-row.active .nav-label');
+        libraryFonts.heading = await renderedGlyphs('.reader-doc-title');
+        libraryFonts.body = await renderedGlyphs('#readerBody > p', true);
         await page.locator('#editReaderBtn').click();
-        libraryFonts.editor = await wenKaiGlyphs('.reader-editor');
+        libraryFonts.editor = await renderedGlyphs('.reader-editor', true);
         await page.locator('#cancelReaderBtn').click();
         await page.waitForSelector('#readerBody > p');
       }
@@ -212,9 +223,12 @@ fs.mkdirSync(output, {recursive:true});
       const subtitles = page.getByRole('menuitem',{name:'导出转写字幕…',exact:true});
       await subtitles.focus();
       await page.keyboard.press('Enter');
-      await page.waitForFunction(()=>document.activeElement.dataset.fmt==='srt');
+      await page.waitForFunction(()=>document.activeElement.dataset.act==='srt');
       await page.keyboard.press('ArrowDown');
-      assert.equal(await page.evaluate(()=>document.activeElement.dataset.fmt),'vtt');
+      assert.equal(await page.evaluate(()=>document.activeElement.dataset.act),'vtt');
+      await page.keyboard.press('Escape');
+      assert(await subtitles.evaluate(e=>e===document.activeElement));
+      assert.equal(await page.locator('.doc-submenu').count(),0);
       await page.keyboard.press('Escape');
       assert.equal(await page.locator('.ctx-menu').count(),0);
       assert(await documentMenu.evaluate(e=>e===document.activeElement));
@@ -260,8 +274,8 @@ fs.mkdirSync(output, {recursive:true});
     await page.evaluate(()=>{AppState.settings.theme='paper';applyTheme();switchView('library');});
     await page.waitForSelector('.doc-open');
     await page.locator('.doc-open').first().click();
-    libraryFonts.paperHeading = await wenKaiGlyphs('.reader-doc-title');
-    libraryFonts.paperBody = await wenKaiGlyphs('#readerBody > p');
+    libraryFonts.paperHeading = await renderedGlyphs('.reader-doc-title');
+    libraryFonts.paperBody = await renderedGlyphs('#readerBody > p', true);
     await page.screenshot({animations:'disabled',path:path.join(output,'reader-paper.png')});
     await page.evaluate(()=>{AppState.settings.theme='dark';applyTheme();switchView('links');});
     await page.mouse.move(0,0);
