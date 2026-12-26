@@ -244,13 +244,19 @@
     }
     pill.inert = true;
     pill.classList.add("is-fading");
-    pillTimers.fade = setTimeout(() => pill.remove(), 420);
+    pillTimers.fade = setTimeout(() => pill.remove(), 240);
   }
 
   function armPillHide(ms) {
     clearTimeout(pillTimers.hide);
     pillTimers.hide = setTimeout(() => {
-      if (!findPill()?.contains(document.activeElement)) dismissPill();
+      const pill = findPill();
+      if (!pill) return;
+      if (pill.matches(":hover, :focus-within")) {
+        armPillHide(2400);
+        return;
+      }
+      dismissPill();
     }, ms);
   }
 
@@ -266,13 +272,19 @@
     const textEl = pill.querySelector(".sj-text");
     textEl.textContent = String(text || "");
     pill.title = String(options.title || textEl.textContent);
-    if (!options.launch) armPillHide(options.autoHideMs || pillHoldFor(text, options.error ? "error" : "text"));
+    if (!launch) armPillHide(options.autoHideMs || pillHoldFor(text, options.error ? "error" : "text"));
   }
 
   function tweenPillPercent(target, duration, onDone) {
     const pill = findPill();
     if (!pill) return;
     const valueEl = pill.querySelector(".sj-num b");
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      valueEl.textContent = String(target);
+      pillPercentShown = target;
+      onDone?.();
+      return;
+    }
     const from = pillPercentShown;
     const start = performance.now();
     if (pillTimers.raf) cancelAnimationFrame(pillTimers.raf);
@@ -363,7 +375,7 @@
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      submit(button, action);
+      if (button.getAttribute("aria-disabled") !== "true") submit(button, action);
     });
     return button;
   }
@@ -377,16 +389,13 @@
     const targetUrl = canonicalUrl(videoId);
     const revision = ++feedbackRevision;
     const siblings = Array.from(document.querySelectorAll?.(".shengjian-bili-button") || [button]);
-    siblings.forEach((btn) => { btn.disabled = true; });
+    siblings.forEach(btn => btn.setAttribute("aria-disabled", "true"));
     button.setAttribute("aria-busy", "true");
-    button.classList.add("is-busy");
     const restore = () => {
-      siblings.forEach((btn) => { btn.disabled = false; });
+      siblings.forEach(btn => btn.removeAttribute("aria-disabled"));
       button.removeAttribute("aria-busy");
-      button.classList.remove("is-busy");
     };
     const beginSubmission = () => {
-      showPillText("正在提交…");
       sendRuntimeMessage({
         type: "shengjian-page-submit",
         url: targetUrl,
@@ -433,14 +442,14 @@
       if (action === "transcribe" && check.document) {
         restore();
         globalThis.FoilPageActions?.refreshLibrary?.(targetUrl);
-        showPillText("已有文稿，点「打开文稿」查看");
+        showPillText("已有文稿");
         return;
       }
       if (check.active && (action === "download" || check.activeTranscribing)) {
         restore();
         showPillText(check.activeTranscribing && action === "transcribe"
-          ? "该视频已在处理中，转写会自动接续（进度见 FoilPage 任务页）"
-          : "该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）");
+          ? "已在处理中，转写会自动接续"
+          : "已在处理中");
         return;
       }
       if (check.done && action === "download") {

@@ -1,6 +1,5 @@
 /* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
-/* 抖音页按钮：贴合抖音原生播放器控件——透明底、白字、无投影打光，
-   字体沿用站点自身字体栈，不再向页面注入自定义字体。 */
+/* 抖音播放器原生位与浮动位共享 page-actions.css 的按钮材质与反馈。 */
 xg-icon.shengjian-player-control {
   position: relative !important;
   z-index: 10 !important;
@@ -24,38 +23,10 @@ xg-icon.shengjian-player-control:not(.shengjian-floating-control):not(.shengjian
 }
 
 .shengjian-player-button {
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  gap: 3px !important;
   width: 48px !important;
-  height: 28px !important;
-  padding: 0 3px !important;
-  border: 0 !important;
-  border-radius: 4px !important;
-  background: transparent !important;
-  color: rgb(255 255 255 / 92%) !important;
-  cursor: pointer !important;
   font-family: inherit !important;
-  font-weight: 600 !important;
-  font-size: 12.5px !important;
-  line-height: 28px !important;
-  letter-spacing: 0 !important;
-  white-space: nowrap !important;
   box-shadow: none !important;
-  transition: background-color 120ms ease, color 120ms ease, transform 80ms ease !important;
 }
-
-.shengjian-player-button:hover {
-  background: rgb(255 255 255 / 12%) !important;
-  color: #fff !important;
-}
-
-.shengjian-player-button:active { transform: scale(.94) !important; }
-.shengjian-player-button:disabled { cursor: wait !important; opacity: .58 !important; }
-.shengjian-player-button.is-error { color: #ffb7bd !important; }
-.shengjian-player-button.is-busy .shengjian-player-glyph { animation: shengjian-pulse 720ms ease-in-out infinite alternate; }
-.shengjian-player-glyph { width: 12px !important; text-align: center !important; font-size: 14px !important; }
 
 xg-controls .xg-inner-controls .xg-right-grid[data-shengjian-grid="true"],
 .xgplayer .xg-right-grid[data-shengjian-grid="true"],
@@ -94,27 +65,6 @@ xg-icon.shengjian-floating-control {
 
 xg-icon.shengjian-floating-control.shengjian-download {
   right: 132px !important;
-}
-
-/* 浮动兜底位没有原生控件行的深色背景，给一层轻底保证可读，仍不带投影。 */
-.shengjian-floating-control .shengjian-player-button,
-.shengjian-page-floating .shengjian-player-button {
-  background: rgb(18 24 20 / 72%) !important;
-  border: 1px solid rgb(255 255 255 / 16%) !important;
-  backdrop-filter: blur(6px) !important;
-}
-
-/* 点击反馈已统一走 content.js 的 Shadow DOM 信息窗（毛玻璃卡，对齐桌面端）；
-   本文件不再有页内通知样式。 */
-
-@keyframes shengjian-pulse {
-  from { opacity: .35; }
-  to { opacity: 1; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .shengjian-player-button { transition: none !important; }
-  .shengjian-player-button.is-busy .shengjian-player-glyph { animation: none !important; }
 }
 
 /* 页面级固定兜底位：仅在完全识别不到播放器容器时启用；停靠在底部控制区上方

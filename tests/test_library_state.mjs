@@ -484,10 +484,10 @@ test('saving errors preserve the draft and editing can retry with focus restored
 });
 test('text-only toolbar and row deletion never call destructive task/file APIs, errors preserve selection',async()=>{
   const p=await open();try{
-    await p.evaluate(()=>__MOCK__.delete_texts=()=>({ok:false,error:'删除被拒绝',removed:[]}));await p.locator('#readerMenuBtn').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();await p.locator('#dlgOk').click();await p.locator('#toast.err').waitFor();
+    await p.evaluate(()=>__MOCK__.delete_texts=()=>({ok:false,error:'删除被拒绝',removed:[]}));await p.locator('#readerMenuBtn').click();await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();await p.locator('#dlgOk').click();await p.locator('#toast.err').waitFor();
     assert.equal(await p.locator('.doc.selected .doc-title').textContent(),'文本甲');assert.equal(await p.locator('#readerBody h1').textContent(),'文本甲');
     await p.evaluate(()=>__MOCK__.delete_texts=ids=>{__deletedTexts=ids;__docs=__docs.filter(d=>!ids.includes(d.task_id));return {ok:true,removed:ids};});
-    await p.locator('.doc.selected .doc-menu-trigger').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();
+    await p.locator('.doc.selected .doc-menu-trigger').click();await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();
     assert.match(await p.locator('#dlgText').textContent(),/视频和任务记录保留/);await p.locator('#dlgOk').click();await p.waitForFunction(()=>document.querySelectorAll('.doc').length===1);
     assert.deepEqual(await p.evaluate(()=>__deletedTexts),['a']);assert.equal(await p.locator('.doc-title').textContent(),'文本乙');assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
@@ -507,9 +507,10 @@ test('toolbar, row and right-click share file actions and send the chosen deleti
     await p.keyboard.press('Escape');assert.equal(await top.getAttribute('aria-expanded'),'false');
     await row.click();assert.deepEqual(await labels(),expected);await p.keyboard.press('Escape');
     await doc(p,'a').click({button:'right'});assert.deepEqual(await labels(),expected);
+    await p.locator('[data-act=files]').click();
     await p.getByRole('menuitem',{name:'定位文稿文件'}).click();assert.equal(await p.evaluate(()=>__located),'fixture.mp4');
     for(const [label,keepRecords] of [['删除文稿和下载视频',true],['删除文件并移除任务',false]]){
-      await row.click();await p.getByRole('menuitem',{name:label,exact:true}).click();
+      await row.click();await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:label,exact:true}).click();
       const effects=await p.locator('#dlgText').textContent();
       assert.match(effects,/手动导入的源文件保留/);
       assert.equal(effects.includes('任务记录和'),keepRecords);
@@ -523,9 +524,14 @@ test('externally removed media no longer offers playback, file location or retra
   const p=await open();try{
     await p.evaluate(async()=>{__docs[0].source_available=false;await Library.refreshLight();});
     await p.locator('#readerMenuBtn').click();
-    assert.equal(await p.locator('.ctx-menu [data-act="open-video"], .ctx-menu [data-act="locate-source"], .ctx-menu [data-act="retranscribe"]').count(),0);
-    assert.equal(await p.locator('.ctx-menu [data-act="locate-md"]').count(),1);
-    assert.equal(await p.locator('.ctx-menu [data-act="view-video"]').count(),1);
+    assert.equal(await p.locator('[data-act="open-video"]').count(),0);
+    assert.equal(await p.locator('[data-act="view-video"]').count(),1);
+    await p.locator('[data-act=process]').click();
+    assert.equal(await p.locator('[data-act=retranscribe]').count(),0);
+    await p.keyboard.press('ArrowLeft');
+    await p.locator('[data-act=files]').click();
+    assert.equal(await p.locator('[data-act="locate-source"]').count(),0);
+    assert.equal(await p.locator('[data-act="locate-md"]').count(),1);
     assert.equal(await p.locator('.reader-source').count(),0);
     assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
@@ -537,7 +543,7 @@ test('a deletion reporting partial failure refreshes disk state and displays the
       return {ok:false,removed:ids,error:'文稿已移除，部分关联文件正在使用'};
     });
     await doc(p,'a').click({button:'right'});
-    await p.locator('.ctx-menu [data-act="delete-text"]').click();
+    await p.locator('[data-act=remove]').click();await p.locator('.ctx-menu [data-act="delete-text"]').click();
     await p.locator('#dlgOk').click();
     await p.getByText('文稿已移除，部分关联文件正在使用',{exact:true}).waitFor();
     assert.equal(await doc(p,'a').count(),0);
@@ -554,7 +560,7 @@ test('deleting another document leaves the active comparison request intact',asy
     await p.locator('#compareReaderBtn').click();
     await p.getByText('正在对照原稿与整理稿',{exact:true}).waitFor();
     await doc(p,'b').click({button:'right'});
-    await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();
+    await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();
     await p.locator('#dlgOk').click();
     await p.getByText('文稿已删除',{exact:true}).waitFor();
     await p.evaluate(()=>__comparisonReads.forEach(finish=>finish()));
@@ -613,8 +619,11 @@ test('matching document filters never discard a draft and clearing them keeps th
 test('canceling a keyboard menu deletion restores focus to its originating document',async()=>{
   const p=await open();try{
     await doc(p,'b').focus();await p.keyboard.press('Shift+F10');await p.keyboard.press('End');
-    await p.keyboard.press('ArrowUp');await p.keyboard.press('ArrowUp');
+    await p.keyboard.press('ArrowRight');
     assert.equal(await p.evaluate(()=>document.activeElement.textContent),'仅删除文稿');
+    await p.keyboard.press('Escape');
+    assert.equal(await p.evaluate(()=>document.activeElement.dataset.act),'remove');
+    await p.keyboard.press('Enter');
     await p.keyboard.press('Enter');await p.locator('#dlgOk').waitFor();await p.keyboard.press('Escape');assert(await doc(p,'b').evaluate(n=>n===document.activeElement));assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
@@ -623,8 +632,9 @@ test('context menu copies the markdown address and opens the video when present'
     await p.evaluate(()=>{window.__menuToasts=[];const o=window.toast;window.toast=(m,k)=>{window.__menuToasts.push(m);return o(m,k);};});
     // 文本甲带源视频：两项都出现且可用
     await doc(p,'a').click({button:'right'});
-    assert.equal(await p.locator('.ctx-menu [data-act="copy-md"]').count(),1);
     assert.equal(await p.locator('.ctx-menu [data-act="open-video"]').count(),1);
+    await p.locator('[data-act=files]').click();
+    assert.equal(await p.locator('.ctx-menu [data-act="copy-md"]').count(),1);
     await p.locator('.ctx-menu [data-act="copy-md"]').click();
     await p.waitForFunction(()=>window.__menuToasts.some(m=>/Markdown 地址已复制/.test(m)));
     await doc(p,'a').click({button:'right'});
@@ -634,7 +644,10 @@ test('context menu copies the markdown address and opens the video when present'
     // 文本乙无源视频：打开视频不出现，复制地址仍在；删除组原样保留
     await doc(p,'b').click({button:'right'});
     assert.equal(await p.locator('.ctx-menu [data-act="open-video"]').count(),0);
+    await p.locator('[data-act=files]').click();
     assert.equal(await p.locator('.ctx-menu [data-act="copy-md"]').count(),1);
+    await p.locator('[data-act=back]').click();
+    await p.locator('[data-act=remove]').click();
     assert.equal(await p.locator('.ctx-menu [data-act="delete-text"]').count(),1);
     await p.keyboard.press('Escape');
     assert.deepEqual(p.errors,[]);
@@ -667,8 +680,11 @@ test('reader selection can be copied via right-click without entering edit mode'
 test('doc context menu exposes retranscribe, translate and copy video path', async () => {
   const p = await open();try{
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=files]').click();
+    assert.ok(await p.getByRole('menuitem',{name:'复制视频地址'}).isVisible());
+    await p.keyboard.press('Escape');
+    await p.locator('[data-act=process]').click();
     const labels = await p.locator('.ctx-menu .ctx-item').allTextContents();
-    assert.ok(labels.some(t=>t.includes('复制视频地址')),'复制视频地址 item');
     assert.ok(labels.some(t=>t.includes('重新转写')),'重新转写 item');
     assert.ok(labels.some(t=>t.includes('翻译…')),'翻译 item');
     await p.keyboard.press('Escape');
@@ -690,6 +706,7 @@ test('retranscribe dialog submits the chosen mode', async () => {
   const p = await open();try{
     await p.evaluate(()=>{window.__retranscribe=null;__MOCK__.retranscribe_tasks=(ids,mode)=>{window.__retranscribe={ids,mode};return {ok:true,created:['newjob123']};};});
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=process]').click();
     await p.locator('.ctx-menu .ctx-item',{hasText:'重新转写'}).click();
     await p.locator('#retranscribeMode').selectOption('raw');
     await p.locator('#retranscribeStart').click();
@@ -709,6 +726,7 @@ test('remembered retranscribe choices take effect without sharing the bridge set
       };
     });
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=process]').click();
     await p.locator('.ctx-menu .ctx-item',{hasText:'重新转写'}).click();
     await p.locator('#retranscribeMode').selectOption('raw');
     await p.locator('#retranscribeLevel').selectOption('rewrite');
@@ -716,6 +734,7 @@ test('remembered retranscribe choices take effect without sharing the bridge set
     await p.locator('#retranscribeStart').click();
     await p.waitForFunction(() => __retranscribes.length === 1);
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=process]').click();
     await p.locator('.ctx-menu .ctx-item',{hasText:'重新转写'}).click();
     await p.waitForFunction(() => __retranscribes.length === 2);
     assert.equal(await p.locator('#retranscribeStart').count(),0);
@@ -744,6 +763,7 @@ test('translation completion preserves another open document and offers the sele
         : {ok:true,tab:tab==='source'?'source':tab,text:__texts[id],title:'原视频',path:'fixture.mp4',revision:'fixture-revision-'+id};
     });
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=process]').click();
     await p.locator('.ctx-menu .ctx-item',{hasText:'翻译'}).click();
     await p.locator('#translateDirection').selectOption('zh-en');
     await p.locator('#translateDisplay').selectOption('segments');

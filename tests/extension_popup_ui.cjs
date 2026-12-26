@@ -155,8 +155,31 @@ async function captureOnline(browser, theme, width = 360, label = '') {
       await page.locator('#openDesktopQuick').click();
       await page.waitForTimeout(50);
       assert.deepEqual(showCalls, [{page:'workbench'}]);
-      await page.getByRole('button',{name:'下载并转写',exact:true}).click();
-      await page.locator('#pageState').getByText(/已提交/).waitFor();
+      const transcribe = page.getByRole('button',{name:'下载并转写',exact:true});
+      const initial = await transcribe.boundingBox();
+      await page.evaluate(() => {
+        const send = chrome.runtime.sendMessage;
+        chrome.runtime.sendMessage = (msg, cb) => {
+          if (msg.type !== 'shengjian-check-existing') return send(msg, cb);
+          fixture.checks = (fixture.checks || 0) + 1;
+          fixture.resume = () => send(msg, cb);
+        };
+      });
+      await transcribe.click();
+      await page.keyboard.press('Enter');
+      await page.locator('#pageDownload').evaluate(node=>node.click());
+      assert.equal(await page.evaluate(()=>fixture.checks),1);
+      assert.equal(await transcribe.getAttribute('aria-busy'),'true');
+      assert.equal(await transcribe.evaluate(node=>getComputedStyle(node,'::before').animationName),'none');
+      await page.emulateMedia({reducedMotion:'no-preference'});
+      await page.waitForFunction(()=>getComputedStyle(document.querySelector('#pageTranscribe'),'::before').animationName==='fp-busy');
+      assert.deepEqual(await transcribe.boundingBox(),initial);
+      await capture(page, 'submitting');
+      await page.emulateMedia({reducedMotion:'reduce'});
+      await page.evaluate(()=>fixture.resume());
+      await page.locator('#pageState').getByText('已提交转写').waitFor();
+      assert.equal(await transcribe.getAttribute('aria-busy'),'false');
+      assert.deepEqual(await transcribe.boundingBox(),initial);
       const submitted = await page.evaluate(() => fixture.submissions.map(item => [item.url,item.transcribe]));
       assert.deepEqual(submitted,[[video.url,true]]);
     }

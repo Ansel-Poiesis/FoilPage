@@ -125,24 +125,18 @@
       library.positionPending = false;
       const {node, anchor} = library;
       if (!node || !anchor?.isConnected) { if (node) node.hidden = true; return; }
-      const first = anchor.querySelector("[data-foilpage='download']");
-      const last = anchor.querySelector("[data-foilpage='transcribe']");
+      // Keep shortcuts in the toolbar flow, even while the progress indicator
+      // is changing width. Only native player controls need an independent dock.
+      if (anchor.matches(".shengjian-bili-host.above-player, .shengjian-x-host:not(.fallback-floating), .shengjian-yt-host:not(.fallback-floating)")) {
+        if (node.parentElement !== anchor) anchor.prepend(node);
+        node.hidden = false;
+        return;
+      }
+      if (node.parentElement !== document.body) document.body.append(node);
       const rect = anchor.getBoundingClientRect();
       node.hidden = !rect.width || !rect.height || rect.bottom < 0 || rect.top > innerHeight
         || rect.right < 0 || rect.left > innerWidth || anchor.checkVisibility?.({checkOpacity:true, checkVisibilityCSS:true}) === false;
       if (node.hidden) return;
-      // In a regular toolbar the free space to the left is preferable to
-      // covering the picture or its subtitles. Leave player controls alone.
-      if (first && last && !anchor.matches(".in-controls, .fallback-floating")) {
-        const start = first.getBoundingClientRect();
-        const end = last.getBoundingClientRect();
-        const left = Math.min(start.left, end.left) - node.offsetWidth - 8;
-        if (left >= 6 && !anchor.querySelector(":scope > [class*='-pill']:not(.is-hidden):not([hidden])")) {
-          node.style.left = left + "px";
-          node.style.top = Math.max(4, start.top + (start.height - node.offsetHeight) / 2) + "px";
-          return;
-        }
-      }
       node.style.left = Math.max(6, Math.min(rect.right - node.offsetWidth, innerWidth - node.offsetWidth - 6)) + "px";
       node.style.top = (rect.top >= 40 ? rect.top - node.offsetHeight - 6 : rect.bottom + 6) + "px";
     });
@@ -195,6 +189,7 @@
       group.append(button);
     }
     state.node = group;
+    group.hidden = !state.inline;
     (state.inline || document.body).append(group);
     positionLibrary();
   }

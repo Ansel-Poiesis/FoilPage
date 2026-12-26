@@ -79,8 +79,9 @@ async function verifyDouyinFeedbackStartup(browser) {
       for (const action of ['download','transcribe']) {
         const click = await page.evaluate(action => {
           let preflight;
+          let checks = 0;
           chrome.runtime.sendMessage = (msg, cb) => {
-            if (msg.type === 'shengjian-check-existing') preflight = cb;
+            if (msg.type === 'shengjian-check-existing') { checks++; preflight = cb; }
           };
           const button = document.querySelector(`.shengjian-${action} button`);
           const other = document.querySelector(`.shengjian-player-button:not([data-foilpage="${action}"])`);
@@ -89,10 +90,15 @@ async function verifyDouyinFeedbackStartup(browser) {
           button.click();
           const text = button.innerText;
           const elapsed = performance.now() - start;
+          const busy = button.getAttribute('aria-busy');
+          button.click();
+          other.click();
           const fits = button.scrollWidth <= button.clientWidth && initial.width === button.getBoundingClientRect().width;
           preflight({ok:true,active:true,activeTranscribing:true});
-          return {text,elapsed,fits,other:other.innerText,active:button.innerText};
+          return {text,elapsed,fits,other:other.innerText,active:button.innerText,checks,busy};
         }, action);
+        assert.equal(click.checks,1,'both actions share a single pending request');
+        assert.equal(click.busy,'true');
         assert.equal(click.text,'提交中','the first click updates the pressed button before preflight settles');
         assert.equal(click.active,'处理中');
         assert.equal(click.other,action === 'download' ? '转写' : '下载');
@@ -644,7 +650,11 @@ async function verifyManifestActions(browser) {
             sent.push(message);
             if (message.type === "shengjian-library-status") return Promise.resolve({ok:true,saved:true,document:true});
             if (message.type === "shengjian-open-existing") return Promise.resolve({ok:true});
-            if (message.type === "shengjian-check-existing") callback({ok:true, done:true,document:true});
+            if (message.type === "shengjian-check-existing") {
+              const finish = () => callback({ok:true, done:true,document:true});
+              if (window.holdCheck) window.finishCheck = finish;
+              else finish();
+            }
             else if (message.type === "shengjian-page-submit") callback({ok:true, job:{id:"fixture",status:"downloading"}});
             else callback({ok:true});
           }}};
@@ -666,8 +676,28 @@ async function verifyManifestActions(browser) {
       assert.deepEqual(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-open-existing").map(m=>[m.url,m.destination])),
         [[expected,"download"],[expected,"document"]]);
       await page.screenshot({path:path.join(output,platform+"-library-links.png")});
-      await page.locator('[data-shengjian-action="transcribe"]').click();
+      const transcribe = page.locator('[data-shengjian-action="transcribe"]');
+      const initial = await transcribe.boundingBox();
+      await page.evaluate(() => { window.holdCheck = true; });
+      await transcribe.focus();
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Enter");
+      await button.evaluate(node => node.click());
+      assert.equal(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-check-existing").length),1);
+      assert.equal(await transcribe.getAttribute("aria-busy"),"true");
+      assert.equal(await transcribe.evaluate(node=>document.activeElement===node),true);
+      assert.equal(await transcribe.evaluate(node=>getComputedStyle(node.firstElementChild,"::before").animationName),"none");
+      assert.equal(await page.locator(".sj-text:visible").count(),0);
+      await page.emulateMedia({reducedMotion:"no-preference"});
+      await page.waitForFunction(() => {
+        const icon = document.querySelector('[aria-busy="true"] > span:first-child');
+        return getComputedStyle(icon,"::before").animationName === "fp-turn";
+      });
+      assert.deepEqual(await transcribe.boundingBox(),initial,"pending does not displace the clicked button");
+      await page.emulateMedia({reducedMotion:"reduce"});
+      await page.evaluate(() => { window.holdCheck = false; finishCheck(); });
       await page.getByText(/已有文稿/).waitFor();
+      assert.equal(await transcribe.getAttribute("aria-busy"),null);
       assert.equal(await page.evaluate(()=>sent.some(m=>m.type==="shengjian-page-submit")),false);
       await button.click();
       await page.getByRole("dialog").waitFor();
@@ -688,6 +718,19 @@ async function verifyManifestActions(browser) {
       }
       await page.waitForTimeout(550);
       await page.screenshot({path:path.join(output,platform+"-manifest-progress.png")});
+      for (const width of [536, 410, 352, 320]) {
+        await page.setViewportSize({width,height:640});
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+        const layout = await page.evaluate(() => {
+          const video = document.querySelector("video").getBoundingClientRect();
+          const actions = Array.from(document.querySelectorAll(".foilpage-library, [data-foilpage], .sj-stage"),
+            node=>node.getBoundingClientRect());
+          const overlap = (a,b) => a.top < b.bottom && a.bottom > b.top && a.left < b.right && a.right > b.left;
+          return actions.every((a,i) => a.width && a.left >= 0 && a.right <= innerWidth && !overlap(a,video)
+            && !actions.slice(i+1).some(other => overlap(a,other)));
+        });
+        assert.ok(layout,platform + " " + width + ": controls, progress and saved links must not cover video or one another");
+      }
       assert.deepEqual(errors, []);
       results.push({surface:platform+"-manifest", inline:true, duplicateConfirmation:true, expected});
     } finally { await page.close(); }

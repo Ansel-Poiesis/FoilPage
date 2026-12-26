@@ -345,7 +345,7 @@ test('gallery task shows the badge and a lazy inspector grid',async()=>{
   }finally{await page.close();}
 });
 
-test('pointer selections use a raised surface without an inset edge while keyboard and high-contrast focus stay visible', async () => {
+test('pointer selections use a quiet flat fill while keyboard and high-contrast focus stay visible', async () => {
   const page = await open();
   try {
     await page.locator('.job-open').first().click();
@@ -364,7 +364,7 @@ test('pointer selections use a raised surface without an inset edge while keyboa
           return {shadow: style.boxShadow, background: style.backgroundColor};
         });
       });
-      assert(selection.every(style => style.shadow !== 'none' && !style.shadow.includes('inset')), `${theme} selection uses surface depth without an inset edge`);
+      assert(selection.every(style => style.shadow === 'none'), `${theme} selection should use only a fill`);
       assert(selection.every(style => style.background !== 'rgba(0, 0, 0, 0)'), `${theme} selection needs a visible fill`);
     }
     await page.locator('[data-page=workbench]').focus();
@@ -393,6 +393,8 @@ test('desktop task controls preserve every action and separate reading from medi
     });
     await page.locator('.job-open').first().click();
     const actions = page.locator('#inspector .actions');
+    assert.deepEqual(await actions.locator('button:visible').allTextContents(), ['在文本库阅读', '播放', '在视频库定位']);
+    await actions.locator('.task-extra summary').click();
     const labels = await actions.locator('button:visible').allTextContents();
     assert.deepEqual(labels, ['在文本库阅读', '播放', '在视频库定位', '定位媒体文件', '定位文稿文件', '重新转写', '仅删原视频（保留文稿）', '删除']);
     assert.equal(await page.locator('#inspector .task-result-status').textContent(), '转写完成');
@@ -435,6 +437,8 @@ test('task file actions report moved files in the inspector and allow retry on t
     });
     await page.locator('.job-open').first().click();
     const inspector = page.locator('#inspector');
+    await inspector.locator('.task-extra summary').focus();
+    await page.keyboard.press('Enter');
     const feedback = inspector.locator('.task-action-feedback');
     for (const [label, reason] of [
       ['定位文稿文件', '文件不存在'], ['定位媒体文件', '文件不存在'], ['播放', '媒体文件尚未生成或已移除'],

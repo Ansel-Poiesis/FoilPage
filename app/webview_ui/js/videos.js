@@ -2235,7 +2235,7 @@ window.Videos = (() => {
   function layoutMasonry(grid, cardsList) {
     if (!cardsList.length) return;
     masonryCards = cardsList;
-    const gap = 20, minCol = 240;
+    const gap = 20, minCol = 260;
     const inner = grid.clientWidth - 8; // 左右 padding 4px
     lastGridWidth = inner;
     const count = Math.max(1, Math.min(cardsList.length, Math.floor((inner + gap) / (minCol + gap))));

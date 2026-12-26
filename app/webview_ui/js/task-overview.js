@@ -53,16 +53,20 @@ window.TaskOverview = (() => {
     return button;
   }
 
-  function render(host, tasks, {quick, narrow, activeGroup, locate, processing}) {
+  function render(host, tasks, {narrow, activeGroup, locate, processing}) {
     const panel = element('div', 'task-overview');
+    if (!tasks.length) { host.replaceChildren(); return; }
     panel.append(element('h2', '', '任务概览'));
-    const quickBar = element('div', 'overview-quick');
-    for (const [tab, label, icon] of [['links', '粘贴链接', 'link'], ['import', '导入媒体', 'import']]) {
-      const button = action(tab, label, icon, () => quick(tab));
-      button.dataset.quick = tab;
-      quickBar.append(button);
-    }
-    panel.append(quickBar);
+    const toggle = element('button', 'overview-toggle', '任务概览');
+    toggle.type = 'button';
+    toggle.dataset.overview = 'toggle';
+    toggle.setAttribute('aria-expanded', String(host.dataset.expanded === 'true'));
+    toggle.onclick = () => {
+      host.dataset.expanded = String(host.dataset.expanded !== 'true');
+      toggle.setAttribute('aria-expanded', host.dataset.expanded);
+      host.scrollTop = 0;
+    };
+    panel.append(toggle);
     const rows = [...tasks].sort((a, b) => String(b.updated_at || '').localeCompare(a.updated_at || ''));
     const sections = new Map();
     const recent = [], running = [];
@@ -89,17 +93,6 @@ window.TaskOverview = (() => {
       section.append(element('h3', '', title));
       panel.append(section);
       return section;
-    }
-    if (tasks.length) {
-      const area = block('近 7 天更新');
-      area.title = '仅统计工作台未归档的音视频任务，按最后更新时间计算';
-      const stats = element('div', 'overview-stats');
-      ['已出文稿', '仅下载完成', '失败'].forEach((label, i) => {
-        const value = element('div', '', label);
-        value.prepend(element('strong', '', metrics[i]));
-        stats.append(value);
-      });
-      area.append(stats);
     }
     if (running.length) {
       const area = block('处理中');
@@ -130,9 +123,17 @@ window.TaskOverview = (() => {
         area.append(button);
       }
     }
-    const bottom = element('div', 'overview-hints');
-    bottom.innerHTML = '<div>勾选多项，批量处理。</div><div class="overview-hint-keys"><span><kbd>Ctrl+A</kbd> 全选当前列表</span><span><kbd>Esc</kbd> 清空</span></div>';
-    panel.append(bottom);
+    if (metrics.some(Boolean) || !panel.querySelector("section")) {
+      const area = block('近 7 天更新');
+      area.title = '仅统计工作台未归档的音视频任务，按最后更新时间计算';
+      const stats = element('div', 'overview-stats');
+      ['已出文稿', '仅下载完成', '失败'].forEach((label, i) => {
+        const value = element('div', '', label);
+        value.prepend(element('strong', '', metrics[i]));
+        stats.append(value);
+      });
+      area.append(stats);
+    }
     host.replaceChildren(panel);
   }
   return {groups, reason, matcher, render};

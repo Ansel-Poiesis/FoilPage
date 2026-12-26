@@ -376,6 +376,8 @@ window.I18n = (() => {
     '当前显示部分文稿':'Showing part of the document','展开完整文稿':'Load full document','复制可见部分':'Copy visible text',
     '定位完整文稿':'Locate full document','已复制可见部分':'Visible text copied',
     '关闭通知':'Dismiss notification','查看文稿':'Open document','查看任务':'Open task','查看视频':'Open videos',
+    '下载成功':'Downloaded','下载失败':'Download failed','转写成功':'Transcribed','转写失败':'Transcription failed',
+    '正文与标题转写成功':'Text and title ready','正文转写成功':'Text ready','标题转写成功':'Title ready',
     'AI 提炼与改写':'AI Distill & Rewrite','提取精华':'Extract Essence','按字数重写':'Rewrite to Length','微调重跑':'Refine & Rerun','复制纯文本':'Copy plain text',
     '核验转写':'Verify transcript','重新核验':'Re-verify','正在核验转写…':'Verifying transcript…','已核验：准确':'Verified: Accurate','核验存疑':'Needs review','核验异常（建议复核）':'Issues found (review needed)','建议复核':'Review needed','低置信度':'Low confidence','收起':'Hide',
     '下载完成系统提醒':'Desktop alert on download','转写完成系统提醒':'Desktop alert on transcription','二次改写、翻译与核验提醒':'Desktop alert on rewrite/verify','启用转写二次核验':'Auto-verify transcriptions',
@@ -903,7 +905,8 @@ window.I18n = (() => {
     '并行下载路数':'Concurrent downloads',
     '长文分段字数':'Long-form chunk size',
     '语料归档目录':'Corpus archive folder',
-    '归档语料':'Archive to corpus',
+    '停止任务':'Stop tasks', '文件与管理':'Files and actions','处理文稿':'Process text','文件与导出':'Files and export',
+    '删除选项':'Delete options','AI 提炼':'Distill','归档语料':'Archive to corpus',
     '保真降级':'Fidelity fallback',
     '软字幕锚点':'Subtitle anchor',
     '视觉校对':'Vision checked',
@@ -935,6 +938,8 @@ window.I18n = (() => {
     if (language !== 'en' || typeof text !== 'string') return text;
     const trimmed=text.trim();
     if (en.has(trimmed)) return text.replace(trimmed,en.get(trimmed));
+    const completed = trimmed.match(/^已完成 (\d+) 项(下载|转写)任务$/);
+    if (completed) return completed[1] + (completed[2] === '下载' ? ' downloads complete' : ' transcriptions complete');
     const cleanup = trimmed.match(/^(归档|清理)(所选任务|当前列表)中的 (\d+) 条(?:已完成转写|失败或取消记录)？保留文稿和媒体文件。$/);
     const receipt = trimmed.match(/^(?:已归档 (\d+) 条完成记录|已清理 (\d+) 条失败\/取消任务)$/);
     const taskCount = cleanup?.[3] || receipt?.[1] || receipt?.[2];

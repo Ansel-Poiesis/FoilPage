@@ -22,7 +22,7 @@
   } catch { /* ignore */ }
 
   const CONTROL_CLASS = "shengjian-player-control";
-  const EXTENSION_VERSION = "0.1.12";
+  const EXTENSION_VERSION = "0.1.13";
   const CAPTURE_RETRY_GUIDE = "若这次未完成：留在当前抖音视频页，按 F5 刷新；等待视频画面加载后，再点「下载」。";
   const captureRetryGuides = new Map();
   let syncQueued = false;
@@ -969,27 +969,28 @@
           background:#17382f;
           color:var(--fp-content-text);border:1px solid var(--fp-content-border);border-radius:12px;padding:11px 14px 12px;
           box-shadow:0 6px 20px rgba(0,0,0,.2);
-          visibility:hidden;opacity:0;transform:translateY(4px);transition:opacity .16s ease,transform .16s ease;
+          visibility:hidden;opacity:0;transform:translateY(3px);
+          transition:opacity .2s ease,transform .24s cubic-bezier(.23,1,.32,1),visibility 0s .24s;
           cursor:pointer;pointer-events:none}
         .card.done{min-width:0;padding:6px 12px;background:#d4f4e1;border-color:#8accac}
         .card.done .x{display:none}
         .card.done :is(.main,.text,.x,.hint){color:#154933}
         .card.done .dot{width:10px;height:5px;border:solid currentColor;border-width:0 0 2px 2px;
           transform:rotate(-45deg);background:none;box-shadow:none;border-radius:0;margin-top:5px}
-        .card.show{visibility:visible;opacity:1;transform:none;pointer-events:auto}
+        .card.show{visibility:visible;transition-delay:0s;opacity:1;transform:none;pointer-events:auto}
         .card.show.done{pointer-events:none}
         .main{display:flex;align-items:flex-start;gap:9px;font-weight:600;color:var(--fp-content-text)}
         .dot{width:9px;height:9px;border-radius:50%;background:var(--fp-content-dot);flex:none;margin-top:6px;
-          box-shadow:0 0 6px var(--fp-content-dot-glow)}
+          box-shadow:none}
         .text{flex:1;min-width:0;overflow-wrap:anywhere}
         .x{flex:none;cursor:pointer;width:26px;height:26px;margin:-2px -4px 0 0;border:0;border-radius:6px;background:transparent;color:#c0d0c4;font-size:19px;line-height:1;padding:0}
         .x:hover,.actions .no:hover{background:rgba(255,255,255,.09)}
-        .card.error .dot{background:#f0909a;box-shadow:0 0 6px rgba(240,144,154,.5)}
+        .card.error .dot{background:#f0909a;box-shadow:none}
         .card.error{background:var(--fp-content-error-bg);border-color:var(--fp-content-error-border)}
-        .hint{margin:5px 0 0 18px;color:var(--fp-content-hint);font-size:12px;line-height:1.6;overflow-wrap:anywhere}
+        .hint{margin:5px 0 0 18px;color:var(--fp-content-hint);font-size:14px;line-height:1.6;overflow-wrap:anywhere}
         .hint.actionable{color:var(--fp-content-text);font-size:13px;font-weight:600}
         .actions{display:none;flex-wrap:wrap;gap:8px;margin:10px 0 0 18px}
-        .actions button{font:inherit;font-size:12.5px;min-height:32px;border-radius:8px;padding:5px 12px;cursor:pointer;border:1px solid transparent}
+        .actions button{font:inherit;min-height:36px;border-radius:8px;padding:5px 12px;cursor:pointer;border:1px solid transparent}
         .actions .ok{background:var(--fp-content-dot);color:var(--fp-content-on-accent);border-color:var(--fp-content-dot);font-weight:600}
         .actions .no{background:transparent;color:var(--fp-content-secondary-text);border-color:var(--fp-content-button-border)}
         button:focus-visible{outline:2px solid var(--fp-content-focus);outline-offset:2px}
@@ -1046,8 +1047,11 @@
       card.inert = false;
       card.classList.add('show');
       clearTimeout(feedbackHideTimer);
-      feedbackHideTimer = setTimeout(() => {
-        if (root.activeElement) return;
+      feedbackHideTimer = setTimeout(function hideAfterReading() {
+        if (root.activeElement || card.matches(":hover")) {
+          feedbackHideTimer = setTimeout(hideAfterReading, 2400);
+          return;
+        }
         card.classList.remove('show');
         card.inert = true;
       }, holdMs);
@@ -1061,7 +1065,7 @@
     clearTimeout(buttonResetTimer);
     buttonResetTimer = null;
     if (!feedbackButton) return;
-    feedbackButton.firstElementChild.style.removeProperty("display");
+    delete feedbackButton.dataset.feedback;
     feedbackButton.lastElementChild.textContent = feedbackButton.dataset.foilpage === "transcribe" ? "转写" : "下载";
     feedbackButton.title = feedbackButton.getAttribute("aria-label");
     feedbackButton = null;
@@ -1088,9 +1092,9 @@
     if (!button.lastElementChild) return;
     feedbackButton = button;
     // 按钮宽度固定，短状态临时占用图标位置，避免挤动原生播放器控件。
-    button.firstElementChild.style.setProperty("display", "none", "important");
+    button.dataset.feedback = stage || "active";
     button.lastElementChild.textContent = {
-      submitting: "提交中", submitted: "已提交", active: "处理中", fallback: "重试中", waiting: "已暂存",
+      submitting: "提交中", submitted: "已提交", active: "处理中", existing: "有文稿", fallback: "重试中", waiting: "已暂存",
     }[stage] || "处理中";
     if (stage !== "submitting") buttonResetTimer = setTimeout(resetButtonFeedback, 1800);
   }
@@ -1233,22 +1237,32 @@
     return clamp(1200 + 220 * len, 2000, 4000);
   }
 
+  let pendingClick = null;
   function submit(button, action) {
-    feedbackAction = action;
     const video = activeVideo();
+    if (pendingClick && pendingClick.videoId === video.videoId) return;
+    pendingClick?.restore();
+    feedbackAction = action;
     if (!video.videoId) {
       reportCaptureDiagnostic(captureDiagnostic("url_missing", "video_id_unrecognized", 0, video));
       showToast("未识别当前视频，请停留在视频画面后重试", true);
       return;
     }
     const initialStatus = mainWorldStatus();
+    const controls = document.querySelectorAll(".shengjian-player-button");
     const restore = () => {
-      button.disabled = false;
-      button.classList.remove("is-busy");
+      if (pendingClick?.restore !== restore) return;
+      pendingClick = null;
+      controls.forEach(item => item.removeAttribute?.("aria-disabled"));
+      button.removeAttribute?.("aria-busy");
       // 复用任务可能不再发送已读回执。释放“提交中”，保留先到的短时状态。
       if (button === feedbackButton && buttonResetTimer === null) resetButtonFeedback();
     };
-    const busy = () => { button.disabled = true; button.classList.add("is-busy"); };
+    const busy = () => {
+      pendingClick = {videoId: video.videoId, restore};
+      controls.forEach(item => item.setAttribute?.("aria-disabled", "true"));
+      button.setAttribute?.("aria-busy", "true");
+    };
     const detailUrl = `https://www.douyin.com/video/${video.videoId}`;
     // 预检已知「进行中未带转写」时，提交会被服务端就地并入既有任务——
     // 该任务的首次回执早已展示过，showTaskFeedbackOnce 会静默；此时改用
@@ -1256,7 +1270,10 @@
     let mergedSubmitNotice = false;
     // 媒体读取与提交主体：确认（如需）通过后执行。
     const beginSubmission = async () => {
-      busy();
+      if (!pendingClick) {
+        busy();
+        showToast("正在提交…", false, "submitting");
+      }
       const readStartedAt = Date.now();
       // 提交前刷新（先生 2026-11-18）：候选过龄且播放器没有在播本视频时，
       // 用当前页面已发出的详情请求更新签名。下载被拒时后台仍可在原任务中重取。
@@ -1415,8 +1432,8 @@
     showToast("正在提交…", false, "submitting");
     if (action === "download") {
       sendRuntimeMessage({ type: "shengjian-check-existing", url: detailUrl, action }, (check) => {
-        if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
         if (activeVideo().videoId !== video.videoId) { restore(); return; }
+        if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
         if (check.active) {
           restore();
           showToast("该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）", false, "active");
@@ -1443,7 +1460,7 @@
       if (check.document) {
         restore();
         globalThis.FoilPageActions?.refreshLibrary?.(detailUrl);
-        showToast("已有文稿，点「打开文稿」查看", false, "active");
+        showToast("已有文稿，点「打开文稿」查看", false, "existing");
         return;
       }
       if (check.active && check.activeTranscribing) {
@@ -2371,6 +2388,7 @@
   function restoreTaskFeedback(videoId) {
     if (!videoId || videoId === feedbackVideoId) return;
     pendingConfirmResolver?.cancel();
+    if (pendingClick && pendingClick.videoId !== videoId) pendingClick.restore();
     resetButtonFeedback();
     feedbackAction = "download";
     feedbackVideoId = videoId;

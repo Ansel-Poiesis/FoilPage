@@ -73,17 +73,17 @@ html.theme-switching *::after {
 /* 1. 默认深色（苔石深玉：哑光深玉基底，左上柔和塑光） */
 body[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #2b342e;
-  --surface: #354039;
-  --hover: #414d44;
-  --sidebar: #354039;
+  --bg: #19231f;
+  --surface: #222d28;
+  --hover: #303d36;
+  --sidebar: #19231f;
   --nav-hover: #414d44;
   --nav-active: #3c5143;
   --navpanel: #354039;
   --badge: #303833;
   --row-alt: #303833;
   --header-bg: #303833;
-  --border: #46524a;
+  --border: #3b4941;
   --border-hover: #65756a;
   --text: #f0f4f1;
   --text2: #d5ddd7;
@@ -119,17 +119,17 @@ body[data-theme="dark"] {
 /* 2. 青瓷白岩（温润青瓷石膏底，左上日光雕琢） */
 body[data-theme="paper"] {
   color-scheme: light;
-  --bg: #e7ece5;
-  --surface: #eaf0e8;
-  --hover: #dee7da;
-  --sidebar: #eaf0e8;
+  --bg: #f3f4ef;
+  --surface: #fffefa;
+  --hover: #eef1eb;
+  --sidebar: #f3f4ef;
   --nav-hover: #dee7da;
   --nav-active: #dbe6d7;
   --navpanel: #eaf0e8;
   --badge: #eaf0e8;
   --row-alt: #eaf0e8;
   --header-bg: #eaf0e8;
-  --border: #c4d0bf;
+  --border: #dce1d8;
   --border-hover: #a8b7a1;
   --text: #27362b;
   --text2: #3c4e40;
@@ -343,36 +343,18 @@ body[data-theme="nord-light"] {
 /* 精致拟物统一材质体系：光从左上来，外凸内凹与器物压印刻线 */
 body[data-theme] {
   font-family: var(--font-ui);
-  --neo-raised:
-    8px 8px 18px var(--neo-dark),
-    -5px -5px 14px color-mix(in srgb, var(--neo-light) 80%, transparent),
-    inset 1px 1px 0 color-mix(in srgb, var(--neo-light) 46%, transparent),
-    inset -1px -1px 0 color-mix(in srgb, var(--neo-dark) 36%, transparent);
-  --neo-panel:
-    5px 5px 12px color-mix(in srgb, var(--neo-dark) 72%, transparent),
-    -3px -3px 10px color-mix(in srgb, var(--neo-light) 68%, transparent),
-    inset 1px 1px 0 color-mix(in srgb, var(--neo-light) 34%, transparent);
-  --neo-control:
-    4px 4px 9px var(--neo-dark),
-    -3px -3px 8px color-mix(in srgb, var(--neo-light) 84%, transparent),
-    inset 1px 1px 0 color-mix(in srgb, var(--neo-light) 36%, transparent);
-  --neo-inset:
-    inset 3px 3px 7px var(--neo-dark),
-    inset -2px -2px 5px color-mix(in srgb, var(--neo-light) 72%, transparent);
-  --neo-inset-soft:
-    inset 2px 2px 5px color-mix(in srgb, var(--neo-dark) 74%, transparent),
-    inset -2px -2px 4px color-mix(in srgb, var(--neo-light) 64%, transparent);
-  --neo-popover:
-    12px 14px 32px color-mix(in srgb, var(--neo-dark) 92%, rgba(0, 0, 0, 0.24)),
-    -4px -4px 12px color-mix(in srgb, var(--neo-light) 52%, transparent),
-    inset 1px 1px 0 color-mix(in srgb, var(--neo-light) 48%, transparent);
-  --neo-select:
-    3px 4px 10px color-mix(in srgb, var(--neo-dark) 72%, transparent),
-    -2px -2px 6px color-mix(in srgb, var(--neo-light) 54%, transparent);
-  --material-face: linear-gradient(145deg, color-mix(in srgb, var(--surface) 95%, white), var(--surface) 48%, color-mix(in srgb, var(--surface) 95%, black));
-  --material-primary: linear-gradient(145deg, color-mix(in srgb, var(--primary) 90%, white), var(--primary) 60%, color-mix(in srgb, var(--primary) 92%, black));
-  --material-active: linear-gradient(145deg, color-mix(in srgb, var(--primary-dim) 84%, var(--neo-light)), var(--primary-dim) 58%, color-mix(in srgb, var(--primary-dim) 94%, var(--neo-dark)));
-  --seam-groove: 0 1px 0 color-mix(in srgb, var(--neo-light) 34%, transparent);
+  /* Resting controls share one plane. Reserve elevation for overlays. */
+  --neo-raised: none;
+  --neo-panel: none;
+  --neo-control: none;
+  --neo-inset: none;
+  --neo-inset-soft: none;
+  --neo-select: none;
+  --neo-popover: 0 12px 36px rgb(0 0 0 / .18), 0 2px 8px rgb(0 0 0 / .08);
+  --material-face: none;
+  --material-primary: none;
+  --material-active: none;
+  --seam-groove: none;
   --desk-daylight:
     radial-gradient(ellipse 74% 56% at 8% -4%, color-mix(in srgb, var(--neo-light) 36%, transparent), transparent 62%),
     radial-gradient(ellipse 52% 46% at 96% 104%, color-mix(in srgb, var(--neo-dark) 26%, transparent), transparent 64%),
@@ -400,19 +382,6 @@ body:is([data-theme="latte"], [data-theme="nord-light"]) {
 body:is([data-theme="dark"], [data-theme="dracula"], [data-theme="tokyo-night"], [data-theme="nord"], [data-theme="mocha"], [data-theme="gruvbox"], [data-theme="rose-pine"]) {
   --scrollbar-thumb: color-mix(in srgb, var(--text) 64%, var(--surface));
 }
-body:is([data-theme="tokyo-night"], [data-theme="mocha"], [data-theme="rose-pine"]) {
-  --neo-raised: 0 8px 22px rgba(0, 0, 0, 0.34), -2px -2px 8px color-mix(in srgb, var(--neo-light) 48%, transparent), inset 1px 1px 0 var(--neo-border);
-  --neo-panel: 0 5px 14px rgba(0, 0, 0, 0.28), inset 1px 1px 0 color-mix(in srgb, var(--neo-border) 75%, transparent);
-  --neo-control: 0 3px 8px rgba(0, 0, 0, 0.28), inset 1px 1px 0 var(--neo-border);
-  --neo-inset: inset 0 2px 5px rgba(0, 0, 0, 0.36);
-  --neo-inset-soft: inset 0 1px 4px rgba(0, 0, 0, 0.30);
-  --neo-select: 0 3px 10px rgba(0, 0, 0, 0.36);
-  --shadow-shell: var(--neo-raised);
-  --shadow-panel: var(--neo-panel);
-  --shadow-control: var(--neo-control);
-  --shadow-select: var(--neo-select);
-}
-
 /* ============ 全局基础 ============ */
 html, body { height: 100%; overflow: hidden; }
 body {

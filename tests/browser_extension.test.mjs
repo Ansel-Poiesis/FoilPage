@@ -2123,8 +2123,8 @@ test("injected buttons drop the neumorphic backlight and custom page font", asyn
   // B 站反馈不再使用整行横幅，改为进度弹窗（数字 → 勾勾动画）。
   assert.doesNotMatch(biliCss, /\.shengjian-toast/);
   assert.match(biliCss, /\.shengjian-bili-pill/);
-  assert.match(biliCss, /sj-num-out/);
-  assert.match(biliCss, /sj-check-in/);
+  const shared = await readFile(new URL("../browser-extension/page-actions.css", import.meta.url), "utf8");
+  assert.match(shared, /@keyframes fp-check-in/);
   // manifest 不再向视频站暴露字体资源（页面注入已改用站点字体）。
   const manifest = JSON.parse(await readFile(new URL("../browser-extension/manifest.json", import.meta.url), "utf8"));
   assert.equal(manifest.web_accessible_resources, undefined);
@@ -2242,47 +2242,30 @@ test("manifest registers youtube content script with least-privilege hosts", asy
 });
 
 // ---------------------------------------------------------------------------
-// 三站通知形态一致性：抖音信息窗（Shadow DOM 内联样式）之外，B 站与 YouTube
-// 的页内 pill 必须共享同一状态语言与动效集；驻留时长统一到先生裁决口径
-// （常规 3.5s / 错误 6s / 完成 4.5s，2026-09-23）。本测试守护不漂移。
-// ---------------------------------------------------------------------------
-test("bili and youtube pills share one notification state language", async () => {
+// Inline feedback and animation are shared, so a platform can't silently
+// substitute a new jump, overlay, or spinner for one state.
+test("inline sites share one state language and reduced motion policy", async () => {
   const read = (name) => readFile(new URL(`../browser-extension/${name}`, import.meta.url), "utf8");
-  const [biliCss, ytCss, douyinCss, biliJs, ytJs, popupCss, contract] = await Promise.all([
-    read("content-bili.css"), read("content-youtube.css"), read("content.css"),
-    read("content-bili.js"), read("content-youtube.js"), read("popup.css"), read("ui-contract.js"),
+  const [biliJs, ytJs, xJs, douyinCss, css, popupCss, contract] = await Promise.all([
+    read("content-bili.js"), read("content-youtube.js"), read("content-x.js"), read("content.css"),
+    read("page-actions.css"), read("popup.css"), read("ui-contract.js"),
   ]);
-
-  // 状态语言：百分比态只留数字（隐藏文字）。
-  assert.match(biliCss, /\.shengjian-bili-pill\.is-percent \.sj-text\s*\{\s*display: none !important/);
-  assert.match(ytCss, /\.shengjian-yt-pill\.is-percent \.sj-text\s*\{\s*display: none !important/);
-  // 完成态与错误态都必须有底色变化（不是只改文字色）。
-  for (const css of [biliCss, ytCss]) {
-    assert.match(css, /\.is-done\s*\{[^}]*background/s, "done state must change background");
-    assert.match(css, /\.is-error\s*\{[^}]*background/s, "error state must change background");
-  }
-  // 动效集：入场浮起、数字收缩退场、勾勾划入，两站齐备。
-  for (const [pillIn, numOut, checkIn] of [
-    [/sj-pill-in/, /sj-num-out/, /sj-check-in/],
-    [/shengjian-yt-pill-in/, /shengjian-yt-num-out/, /shengjian-yt-check-in/],
-  ]) {
-    assert.match(biliCss + ytCss, pillIn);
-    assert.match(biliCss + ytCss, numOut);
-    assert.match(biliCss + ytCss, checkIn);
-  }
-  // pathLength=1 的勾必须用 1/1 dash 起止；dashoffset 带 !important 会压过
-  // 划入动画，keyframes 内 !important 则整条被浏览器丢弃（0.12.25 修过的坑）。
-  assert.match(ytCss, /stroke-dasharray: 1 !important/);
-  assert.match(ytCss, /\.sj-check path \{[^}]*stroke-dashoffset: 1;/s, "base dashoffset must stay non-important so the draw-in animation can run");
-  assert.doesNotMatch(ytCss, /@keyframes[^{]*\{(?:[^}]|\{[^}]*\})*important/s, "keyframes must not carry !important");
-  // 减动效兜底：两站 pill 与 popup 都要有 prefers-reduced-motion 块。
-  for (const css of [biliCss, ytCss, popupCss]) {
-    assert.match(css, /prefers-reduced-motion/);
+  assert.match(css, /:is\(\.shengjian-bili-pill, \.shengjian-yt-pill, \.shengjian-x-pill\)\.is-percent:not\(\.is-done\) \.sj-text \{ display: none !important/);
+  assert.match(css, /\.is-done\s*\{[^}]*background/s);
+  assert.match(css, /\.is-error\s*\{[^}]*background/s);
+  assert.match(css, /stroke-dasharray: 1 !important/);
+  assert.match(css, /\.sj-check path \{[^}]*stroke-dashoffset: 0;/s, "check must remain visible without motion");
+  assert.match(css, /@keyframes fp-check-in \{ from \{ stroke-dashoffset: 1;/);
+  assert.match(css, /@keyframes fp-enter/);
+  assert.match(css, /prefers-reduced-motion: no-preference/);
+  assert.doesNotMatch(css, /@keyframes[^{]*\{(?:[^}]|\{[^}]*\})*important/s);
+  for (const file of ["content-bili.css", "content-x.css", "content-youtube.css"]) {
+    assert.doesNotMatch(await read(file), /\.sj-num|\.sj-check|\.sj-text|@keyframes/);
   }
 
-  // 两站只保留 DOM 生命周期，状态解析与驻留公式由同一纯契约拥有。
-  for (const js of [biliJs, ytJs]) {
-    assert.match(js, /const \{pillStatusFor, pillHoldFor, PILL_HOLD_MS\} = globalThis\.FoilPageContract/);
+  // 三站只保留 DOM 生命周期，状态解析与驻留公式由同一纯契约拥有。
+  for (const js of [biliJs, ytJs, xJs]) {
+    assert.match(js, /const \{\s*pillStatusFor, pillHoldFor, PILL_HOLD_MS\s*\} = globalThis\.FoilPageContract/);
     assert.doesNotMatch(js, /function pill(?:Status|Hold)For\(/);
     assert.doesNotMatch(js, /text\.slice\(0,\s*12\)/, "fallback must not hard-truncate into broken phrases");
   }
@@ -2295,7 +2278,7 @@ test("bili and youtube pills share one notification state language", async () =>
 
   // 抖音页内通知已统一走 Shadow DOM 信息窗：content.css 不再有页内通知样式。
   assert.doesNotMatch(douyinCss, /\.shengjian-toast/);
-  // popup 等待态呼吸点（与桌面浏览器连接页同一语言）且有减动效兜底。
+  // 弹窗尊重减少动态偏好。
   assert.match(popupCss, /prefers-reduced-motion/);
 });
 

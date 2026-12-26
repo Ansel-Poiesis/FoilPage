@@ -228,20 +228,6 @@ window.Workbench = (() => {
       el.onclick = () => { AppState.filter = f; reasonFilter = ''; render(); };
       wrap.appendChild(el);
     });
-    const summary = AppState.summary || {};
-    if (summary.total) {
-      const progress = document.createElement("span");
-      progress.className = "filters-progress";
-      progress.title = `${summary.completed ?? summary.terminal ?? 0}/${summary.total} 项已完成`;
-      const label = document.createElement("span");
-      label.className = "fp-label";
-      label.textContent = "完成度 ";
-      const value = document.createElement("b");
-      value.textContent = Math.round((summary.progress || 0) * 100) + "%";
-      label.appendChild(value);
-      progress.append(label);
-      wrap.appendChild(progress);
-    }
     const clearBtn = document.createElement("button");
     clearBtn.className = "icon-btn clear-completed";
     clearBtn.innerHTML = AppIcons('archive');
@@ -255,15 +241,7 @@ window.Workbench = (() => {
     cleanFailedBtn.setAttribute('aria-label', '清理失败与取消任务');
     cleanFailedBtn.title = "清理选中或当前列表中的失败和取消记录";
     cleanFailedBtn.onclick = cleanFailedTasks;
-    const delSelBtn = document.createElement("button");
-    delSelBtn.id = "wbFilterDeleteBtn";
-    delSelBtn.type = "button";
-    delSelBtn.className = "btn danger tiny wb-filter-delete";
-    delSelBtn.innerHTML = `${AppIcons('trash')}<span>${I18n.t('删除所选')}</span>`;
-    delSelBtn.title = I18n.t("删除当前勾选的任务及相关文件（快捷键 Delete）");
-    delSelBtn.hidden = AppState.selected.size === 0;
-    delSelBtn.onclick = () => deleteSelectedTasks();
-    wrap.append(delSelBtn, clearBtn, cleanFailedBtn);
+    wrap.append(clearBtn, cleanFailedBtn);
     syncTaskSelectionControls();
   }
 
@@ -398,15 +376,12 @@ window.Workbench = (() => {
 
   function syncTaskSelectionControls() {
     const count = AppState.selected.size;
-    const topDel = document.getElementById('wbFilterDeleteBtn');
-    if (topDel) {
-      topDel.hidden = count === 0;
-      const span = topDel.querySelector('span');
-      if (span) span.textContent = count > 0 ? I18n.t(`删除所选 (${count})`) : I18n.t('删除所选');
-    }
     const dock = document.getElementById('wbBatchDock');
     if (!dock) return;
-    if (count === 0) {
+    // Inspecting a single title should not summon bulk deletion controls.
+    const list = document.getElementById('jobList');
+    if (count < 2 && (!count || list.dataset.batch !== [...AppState.selected][0])) {
+      delete list.dataset.batch;
       dock.hidden = true;
       dock.innerHTML = '';
       return;
@@ -479,7 +454,6 @@ window.Workbench = (() => {
     host.innerHTML = `
       <div class="inspector inspector-selection">
         <div class="t">已选 ${count} 项</div>
-        <p class="selection-shortcuts"><span><kbd>Ctrl</kbd> 多选</span><span><kbd>Shift</kbd> 连选</span><span><kbd>Esc</kbd> 清空</span></p>
         <div class="inspector-meta selection-stats">
           <div class="meta-line"><span>进行中</span><span>${activeN}</span></div>
           <div class="meta-line"><span>已完成</span><span>${doneN}</span></div>
@@ -536,7 +510,7 @@ window.Workbench = (() => {
       const ids = selectedTasks().filter(task => task.kind === 'transcription' && task.status === 'done').map(task => task.task_id);
       pickEditingLevel(level => startBatchAgent(ids, level));
     });
-    const cancelBtn = addBtn("取消", "ghost small", !canCancel || batchCancelling, async () => {
+    const cancelBtn = addBtn("停止任务", "ghost small", !canCancel || batchCancelling, async () => {
       if (batchCancelling) return;
       const ids = selectedTasks().filter(task => ACTIVE.includes(task.status)).map(task => task.task_id);
       if (!ids.length) return;
@@ -553,12 +527,6 @@ window.Workbench = (() => {
         if (cancelBtn.isConnected) cancelBtn.disabled = !selectedTasks().some(task => ACTIVE.includes(task.status));
       }
     });
-    addBtn("仅删视频（保留文稿）", "ghost small", !sel.some(t => TERMINAL.includes(t.status)), () => {
-      const ids = selectedTasks().filter(t => TERMINAL.includes(t.status)).map(t => t.task_id);
-      deleteTaskVideosOnly(ids);
-    });
-    addBtn("仅删文稿", "ghost small", !canAgent, () => deleteSelectedTextsOnly());
-    addBtn("删除", "danger small", false, () => deleteSelectedTasks());
   }
 
   function setReceipt(receipt) {
@@ -717,6 +685,10 @@ window.Workbench = (() => {
       rangeAnchor = null;
     }
     const isNowSelected = AppState.selected.has(currentId);
+    const list = document.getElementById('jobList');
+    if (checkbox || event.ctrlKey || event.metaKey || event.shiftKey) {
+      list.dataset.batch = [...AppState.selected][0] || '';
+    } else delete list.dataset.batch;
     if (isNowSelected !== wasSelected || AppState.selected.size !== beforeSize) {
       window.AppSound?.playCheck(isNowSelected || AppState.selected.size > beforeSize);
     }
@@ -908,7 +880,13 @@ window.Workbench = (() => {
       }
       el.querySelector(".job-title").title = task.display_title || '';
       const stagesBox = el.querySelector(".job-stages");
-      stageLines(task).forEach((line) => {
+      const stages = stageLines(task);
+      // Keep both outcomes when media was saved but speech recognition failed.
+      const [first, last] = stages;
+      const current = last.state !== 'idle' || last.text === '已取消' ? last : first;
+      const visible = task.download_saved != null || task.retry_stage ? stages : [current];
+      stagesBox.title = stages.map(line => line.label + ' ' + line.text).join('，');
+      visible.forEach((line) => {
         const row = document.createElement("div");
         row.className = "job-stage " + line.state;
         const dot = document.createElement("span");
@@ -991,10 +969,12 @@ window.Workbench = (() => {
     const tasks = AppState.tasks || [];
     const task = tasks.find((t) => t.task_id === selectedId) || null;
     if (!task) {
-      TaskOverview.render(host, tasks, {quick: openQuickAdd, narrow: setReason,
+      TaskOverview.render(host, tasks, {narrow: setReason,
         activeGroup: reasonFilter, processing: PROCESSING, locate: id => enter({taskIds: [id]})});
       return;
     }
+    const expanded = host.querySelector('.task-extra[open]');
+    const keepExpanded = expanded && expanded.dataset.taskId === task.task_id;
     const steps = pipeline(task);
     const err = task.error || "";
     const errorDetails = task.error_details || null;
@@ -1025,11 +1005,17 @@ window.Workbench = (() => {
         <div class="actions task-detail-actions">
           <div class="task-action-group task-primary-actions" role="group" aria-label="主要操作"></div>
           <div class="task-action-group task-media-actions" role="group" aria-label="媒体操作"></div>
-          <div class="task-action-group task-file-actions" role="group" aria-label="文件操作"></div>
           <div class="task-action-feedback" role="status" aria-atomic="true"></div>
-          <div class="task-action-group task-management-actions" role="group" aria-label="任务管理"></div>
+          <details class="task-extra">
+            <summary>文件与管理</summary>
+            <div class="task-action-group task-file-actions" role="group" aria-label="文件操作"></div>
+            <div class="task-action-group task-management-actions" role="group" aria-label="任务管理"></div>
+          </details>
         </div>
       </div>`;
+    const extra = host.querySelector('.task-extra');
+    extra.dataset.taskId = task.task_id;
+    extra.open = !!keepExpanded;
     if (task.cover_path) {
       const bigCover = host.querySelector(".inspector-cover");
       const coverUrl = coverUrlFor(task);
@@ -1298,7 +1284,7 @@ window.Workbench = (() => {
           taskActionBusy.delete(key);
           if (cancelOneBtn.isConnected) cancelOneBtn.disabled = false;
         }
-      }, waitingExtension ? primaryActions : managementActions, 'stop');
+      }, primaryActions, 'stop');
       if (taskActionBusy.has(`${task.task_id}:cancel`)) cancelOneBtn.disabled = true;
     }
     if (TERMINAL.includes(task.status) && (task.kind === "download" || task.final_path || task.raw_path)) {
@@ -1380,7 +1366,8 @@ window.Workbench = (() => {
     const filterFocus = focused?.closest?.('#jobFilters .filter')?.dataset.filter;
     const clearFocus = focused?.closest?.('#jobFilters .clear-completed');
     const inspectorFocus = focused?.closest?.('#inspector button')?.textContent;
-    const detailFocus = focused?.matches?.('#inspector summary');
+    const detailFocus = focused?.matches?.('#inspector .task-extra summary') ? '.task-extra'
+      : focused?.matches?.('#inspector .task-error-details summary') ? '.task-error-details' : '';
     const detailOpen = document.querySelector('#inspector .task-error-details')?.open;
     reconcileSelection(filtered(AppState.tasks || []));
     const key = dataKey();
@@ -1412,7 +1399,10 @@ window.Workbench = (() => {
       render._lastSelectionKey = selectionKey;
       renderInspector();
       const inspector = document.getElementById('inspector');
-      if (inspector) inspector.scrollTop = previousOverview && inspector.querySelector('.task-overview') ? inspectorTop : 0;
+      if (inspector) {
+        const samePane = (previousOverview && inspector.querySelector('.task-overview')) || inspector.querySelector('.task-extra[open]');
+        inspector.scrollTop = samePane ? inspectorTop : 0;
+      }
     }
     renderReceipt();
     if (filterFocus) [...document.querySelectorAll('#jobFilters .filter')].find(button => button.dataset.filter === filterFocus)?.focus({preventScroll:true});
@@ -1421,7 +1411,7 @@ window.Workbench = (() => {
     else if (inspectorFocus) [...document.querySelectorAll('#inspector button')].find(button => button.textContent === inspectorFocus)?.focus({preventScroll:true});
     const details = document.querySelector('#inspector .task-error-details');
     if (details && detailOpen) details.open = true;
-    if (details && detailFocus) details.querySelector('summary')?.focus({preventScroll:true});
+    if (detailFocus) document.querySelector('#inspector ' + detailFocus + ' summary')?.focus({preventScroll:true});
   }
 
   function snapshot() {

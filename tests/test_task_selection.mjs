@@ -79,6 +79,10 @@ test('progress pushes preserve composing input, long titles fit narrow screens a
     assert(await field.evaluate(el => el === document.activeElement));
     await field.fill('创作');
     await page.keyboard.press('Enter');
+    const toggle = page.getByRole('button', {name: '任务概览'});
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
     await page.locator('.overview-document').first().click();
     await page.waitForFunction(() => Library.currentTaskId() === 'job:0');
     await page.locator('#materialBack').click();
@@ -162,11 +166,13 @@ test('single clicks select and cancel rows without replacing the list or moving 
     const button = page.locator('.job-open').first(), checkbox = page.locator('.job-check-input').first();
     await button.click();
     assert(await checkbox.isChecked()); assert.equal(await button.getAttribute('aria-pressed'), 'true');
+    assert(await page.locator('#wbBatchDock').isHidden(), 'opening details does not cover the list with bulk actions');
+    assert.equal(await page.locator('.job-stages').first().locator('.job-stage').count(), 1);
     await button.click();
     assert.deepEqual(await selected(page), []); assert(!(await checkbox.isChecked()));
     assert.equal(await button.getAttribute('aria-pressed'), 'false');
     assert(await page.evaluate(() => __selectionList === document.querySelector('#jobList') && __selectionRow === document.querySelector('.job')));
-    assert(await page.getByText('任务概览', {exact: true}).isVisible());
+    assert(await page.getByRole('heading', {name:'任务概览', exact:true}).isVisible());
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
 });
@@ -324,7 +330,7 @@ test('workbench task bar exposes direct delete, floating task dock, drag-select,
         return {ok: true, removed: ids};
       };
     });
-    assert.equal(await page.locator('#wbFilterDeleteBtn').isHidden(), true);
+    assert.equal(await page.locator('#wbDockDelete').isHidden(), true);
     assert.equal(await page.locator('#wbBatchDock').isHidden(), true);
 
     // Drag-select across first 3 task checkboxes
@@ -335,16 +341,16 @@ test('workbench task bar exposes direct delete, floating task dock, drag-select,
     await page.mouse.move(box2.x + box2.width / 2, box2.y + box2.height / 2, {steps: 6});
     await page.mouse.up();
     assert.equal((await selected(page)).length, 3);
-    assert.equal(await page.locator('#wbFilterDeleteBtn').isVisible(), true);
-    assert.match(await page.locator('#wbFilterDeleteBtn').textContent(), /删除所选 \(3\)/);
+    assert.equal(await page.locator('#wbDockDelete').isVisible(), true);
+    assert.match(await page.locator('#wbDockDelete').textContent(), /删除所选 \(3\)/);
     assert.equal(await page.locator('#wbBatchDock').isVisible(), true);
 
-    // Click top task bar delete button -> confirms and removes all 3 selected tasks
-    await page.locator('#wbFilterDeleteBtn').click();
+    // Click the sole batch delete button -> confirms and removes all 3 selected tasks
+    await page.locator('#wbDockDelete').click();
     await page.locator('#dlgOk').click();
     await page.waitForFunction(() => window.__deletedTaskBatches.length === 1);
     assert.equal(await page.evaluate(() => window.__deletedTaskBatches[0].length), 3);
-    assert.equal(await page.locator('#wbFilterDeleteBtn').isHidden(), true);
+    assert.equal(await page.locator('#wbDockDelete').isHidden(), true);
     assert.equal(await page.locator('#wbBatchDock').isHidden(), true);
 
     // Select 1 task and press Delete key -> triggers delete confirmation directly

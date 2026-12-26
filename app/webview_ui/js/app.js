@@ -3,7 +3,7 @@
 /* FoilPage 应用壳：导航、路由、状态流、Toast、Modal、删除确认、顶栏操作 */
 'use strict';
 
-window.APP_VERSION = "0.1.12";
+window.APP_VERSION = "0.1.13";
 window.BASE_FONT_SIZE = 15;
 window.isImeEnter = (e) => Boolean(e && (e.isComposing || e.keyCode === 229));
 window.lockButtonWidth = (btn) => {
@@ -145,8 +145,8 @@ const TOAST_ICONS = {
 };
 
 const toastManager = (() => {
-  const shortWindow = matchMedia("(max-height: 650px)");
   const clocks = new WeakMap();
+  const batches = new WeakMap();
 
   function ensureStack() {
     let stack = document.getElementById("toastStack");
@@ -192,13 +192,18 @@ const toastManager = (() => {
     const now = performance.now();
     if (clock.timer) {
       clearTimeout(clock.timer);
+      item.classList.remove('is-fading');
       clock.remaining -= now - clock.started;
       clock.timer = null;
     }
     if (reset) clock.remaining = clock.duration;
     if (item.hidden || document.hidden || item.matches(':hover, :focus-within')) return;
     clock.started = now;
-    clock.timer = setTimeout(() => dismiss(item), Math.max(0, clock.remaining));
+    const fade = Math.min(150, Math.max(0, clock.remaining));
+    clock.timer = setTimeout(() => {
+      item.classList.add('is-fading');
+      clock.timer = setTimeout(() => dismiss(item), fade);
+    }, Math.max(0, clock.remaining - fade));
   }
 
   function isDialogOpen() {
@@ -217,13 +222,14 @@ const toastManager = (() => {
     // Keep an action reachable while a person is using it. Background results
     // wait for the current dialog to close and do not use up their timeout.
     const held = items.filter(node => node.matches(':focus-within, :hover'));
-    const results = items.filter(node => node.classList.contains('is-actionable'));
-    const feedback = items.filter(node => !node.classList.contains('is-actionable')).at(-1);
-    const slots = shortWindow.matches ? 2 : 3;
+    const results = items.filter(node => node.classList.contains('is-rich'));
+    const feedback = items.findLast(node => !node.classList.contains('is-rich'));
     const visible = new Set(modal ? [] : held);
     if (feedback) visible.add(feedback);
+    // An error should not spend its entire lifetime behind successful jobs.
+    results.sort((a, b) => Number(b.matches('.err')) - Number(a.matches('.err')));
     if (!modal) for (const result of results) {
-      if (visible.size >= slots) break;
+      if (visible.size >= 2) break;
       visible.add(result);
     }
     for (const item of items) {
@@ -232,15 +238,58 @@ const toastManager = (() => {
     }
     syncPrimaryId(stack);
   }
-  shortWindow.addEventListener('change', layout);
   document.addEventListener('visibilitychange', layout);
 
-  function dismiss(item) {
+  function dismiss(item, restoreFocus = false) {
     if (!item?.isConnected) return;
-    clearTimeout(clocks.get(item)?.timer);
+    const clock = clocks.get(item);
+    clearTimeout(clock?.timer);
     clocks.delete(item);
     item.remove();
     layout();
+    if (restoreFocus && clock?.origin?.isConnected) clock.origin.focus({preventScroll:true});
+  }
+
+  // The desktop already batches concurrent jobs. Consecutive single-job
+  // pushes share a receipt, but each keeps its own destination.
+  function renderBatch(item) {
+    const entries = [...batches.get(item).values()];
+    const first = entries[0];
+    const many = entries.length > 1;
+    const label = item.dataset.group === 'download' ? '下载' : '转写';
+    const title = item.querySelector('.toast-title');
+    title.title = title.textContent = I18n.t(many ? `已完成 ${entries.length} 项${label}任务` : first.title);
+    const msg = item.querySelector('.toast-msg');
+    msg.title = msg.textContent = entries.slice(-2).map(entry => entry.text).join('、');
+    const action = item.querySelector('.toast-action');
+    action.textContent = I18n.t(many ? '查看全部' : first.actionLabel);
+    if (many) action.setAttribute('aria-haspopup', 'dialog');
+    else action.removeAttribute('aria-haspopup');
+  }
+
+  function chooseResult(item, batch) {
+    const mask = openModal(item.querySelector('.toast-title').textContent, '');
+    const body = mask.querySelector('.modal-body');
+    body.classList.add('toast-results');
+    item.dataset.choosing = '';
+    mask._onClose = () => { delete item.dataset.choosing; };
+    for (const [key, entry] of batch) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.i18nSkip = '';
+      const name = document.createElement('span');
+      name.textContent = entry.text || entry.title;
+      button.appendChild(name);
+      button.onclick = () => {
+        closeModal();
+        if (entry.onAction() === false) return;
+        batch.delete(key);
+        renderBatch(item);
+        schedule(item, true);
+      };
+      body.appendChild(button);
+    }
+    body.firstElementChild.focus({preventScroll:true});
   }
 
   function show(message, kind, options = null) {
@@ -250,12 +299,23 @@ const toastManager = (() => {
     const text = String(message ?? "");
     const titleText = opts.title ? String(opts.title) : "";
     const dedupeKey = JSON.stringify([opts.targetKey, tone, titleText, text]);
-    const existing = [...stack.querySelectorAll('.toast-item')].find(n => n.dataset.dedupe === dedupeKey);
+    const items = [...stack.querySelectorAll('.toast-item')];
+    const existing = items.find(n => batches.get(n)?.has(dedupeKey) ?? n.dataset.dedupe === dedupeKey);
     if (existing && (opts.targetKey || !opts.onAction)) {
       schedule(existing, true);
       return existing;
     }
-    if (!opts.onAction) dismissTransient();
+    const entry = {title:titleText, text, actionLabel:opts.actionLabel, onAction:opts.onAction};
+    if (opts.group) {
+      const group = items.find(n => n.dataset.group === opts.group && !n.matches(':focus-within, :hover, [data-choosing]'));
+      if (group) {
+        batches.get(group).set(dedupeKey, entry);
+        renderBatch(group);
+        schedule(group, true);
+        return group;
+      }
+    }
+    if (!opts.onAction && !titleText) dismissTransient();
 
     // Remove the idle placeholder if present
     stack.querySelector(".toast-placeholder")?.remove();
@@ -279,7 +339,7 @@ const toastManager = (() => {
     if (titleText) {
       const head = document.createElement("div");
       head.className = "toast-title";
-      head.textContent = titleText;
+      head.title = head.textContent = titleText;
       body.appendChild(head);
     }
     const msgNode = document.createElement("div");
@@ -293,8 +353,14 @@ const toastManager = (() => {
 
     if (typeof opts.onAction === "function") {
       item.classList.add("is-actionable");
+      if (opts.group) {
+        item.dataset.group = opts.group;
+        batches.set(item, new Map([[dedupeKey, entry]]));
+      }
       const invokeAction = () => {
-        const result = opts.onAction();
+        const batch = batches.get(item);
+        if (batch?.size > 1) return chooseResult(item, batch);
+        const result = (batch ? batch.values().next().value : entry).onAction();
         if (result !== false) dismiss(item);
       };
       if (opts.actionLabel) {
@@ -320,32 +386,33 @@ const toastManager = (() => {
     closeBtn.innerHTML = TOAST_ICONS.close;
     closeBtn.onclick = (event) => {
       event.stopPropagation();
-      dismiss(item);
+      dismiss(item, true);
     };
     item.appendChild(closeBtn);
 
-    const duration = Number(opts.duration) || (tone === "error" ? 9500 : hasRich ? 7600 : 3400);
+    const duration = Number(opts.duration) || (tone === "error" ? 11000 : hasRich ? 7600 : 2800);
     clocks.set(item, {duration, remaining:duration});
     item.addEventListener("pointerenter", () => schedule(item));
-    item.addEventListener("pointerleave", () => schedule(item));
-    item.addEventListener("focusin", () => schedule(item));
-    item.addEventListener("focusout", () => queueMicrotask(() => schedule(item)));
+    item.addEventListener("pointerleave", layout);
+    item.addEventListener("focusin", event => {
+      if (event.relatedTarget && !stack.contains(event.relatedTarget)) clocks.get(item).origin = event.relatedTarget;
+      schedule(item);
+    });
+    item.addEventListener("focusout", () => queueMicrotask(layout));
     item.addEventListener("keydown", event => {
-      if (event.key === "Escape") { event.stopPropagation(); dismiss(item); }
+      if (event.key === "Escape") { event.stopPropagation(); dismiss(item, true); }
     });
 
     item.hidden = true;
     stack.appendChild(item);
     layout();
-    const waiting = stack.querySelectorAll('.toast-item[hidden]');
-    if (waiting.length > 12) dismiss(waiting[0]);
     return item;
   }
 
   function dismissTransient() {
     const stack = document.getElementById("toastStack");
     if (!stack) return;
-    const items = [...stack.querySelectorAll(".toast-item:not(.is-actionable)")];
+    const items = [...stack.querySelectorAll(".toast-item:not(.is-rich)")];
     items.forEach((item) => dismiss(item));
   }
 
@@ -422,16 +489,16 @@ function closeModal(options = null) {
   if (!root.firstElementChild) {
     const app = document.querySelector(".app");
     if (app) app.inert = false;
+    if (!skipLayout) toastManager.layout();
     if (savedReturnFocus && savedReturnFocus.isConnected && modalReturnFocus === savedReturnFocus) {
       savedReturnFocus.focus({ preventScroll:true });
     }
     if (modalReturnFocus === savedReturnFocus) modalReturnFocus = null;
-    if (!skipLayout) toastManager.layout();
   }
 }
 
 function copyText(text, tip) {
-  const done = () => toast(tip || "已复制");
+  const done = () => toast(tip || "已复制", "success");
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
   } else {
@@ -569,7 +636,10 @@ function buildNav() {
   const all = PAGES.concat(BOTTOM_PAGES);
   all.forEach((p) => {
     if (p.key === 'browser') {
-      const label = document.createElement('div'); label.className = 'nav-section'; label.textContent = '工具'; nav.append(label);
+      const divider = document.createElement('div');
+      divider.className = 'nav-section';
+      divider.setAttribute('role', 'separator');
+      nav.append(divider);
     }
     const row = document.createElement("button");
     row.type = 'button';
@@ -773,16 +843,22 @@ window.__onState = (payload) => {
       if (targetView === 'videos' && targetIds) target.videoId = targetIds[0];
       else if (targetIds) target.taskIds = targetIds;
       if (targetTab) target.tab = targetTab;
-      if (window.MaterialNavigation && typeof MaterialNavigation.go === "function") {
-        return MaterialNavigation.go(targetView, target);
+      const opened = window.MaterialNavigation && typeof MaterialNavigation.go === "function"
+        ? MaterialNavigation.go(targetView, target)
+        : switchView(targetView, { target });
+      if (opened !== false && document.activeElement?.closest('#toastStack')) {
+        document.getElementById('content').focus({preventScroll:true});
       }
-      return switchView(targetView, { target });
+      return opened;
     } : null;
     const message = String(event.message || "");
     toast(targetView === "workbench" && isFail ? message.replace(/，请在任务页查看详情$/, "") : message, isFail ? "error" : "success", {
       title: event.title || "",
       symbol,
       targetKey: [targetView, targetTab, targetIds, event.kind],
+      group: !isFail && event.kind === 'terminal' && targetIds?.length === 1 && !event.count
+        && onAction && actionLabel && event.title && ['transcription','download'].includes(event.task_kind)
+        ? event.task_kind : '',
       actionLabel,
       onAction,
     });

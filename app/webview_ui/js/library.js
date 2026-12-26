@@ -7,7 +7,7 @@ window.Library = (() => {
   const LibraryModel = window.LibraryModel;
   const {textSignature, documentView} = LibraryModel;
   let docsRequest = 0, readerRequest = 0, tagRequest = 0, pageObserver = null;
-  const pendingSaves = new Set(), deleting = new Set();
+  const pendingSaves = new Set(), deleting = new Set(), archiving = new Set();
   let menuEvents = null, activeMenu = null;
   const readingStorageKey = 'foilpage.readerState.v1';
   let reading = {selectedId: null, documents: {}};
@@ -770,8 +770,7 @@ window.Library = (() => {
               </div>
             </div>
             <div class="reader-actions">
-              <button class="btn ghost small" id="distillReaderBtn" type="button" disabled>AI 提炼/改写</button>
-              <button class="btn ghost small" id="archiveCorpusBtn" type="button" disabled>归档语料</button>
+              <button class="btn ghost small" id="distillReaderBtn" type="button" aria-label="AI 提炼/改写" disabled>${ICONS.spark}AI 提炼</button>
               <button class="btn ghost small" id="copyReaderBtn" type="button" disabled>复制</button>
               <button class="btn ghost small" id="editReaderBtn" type="button" disabled>编辑</button>
               <span class="reader-save-status" id="readerSaveStatus" role="status" hidden></span>
@@ -837,24 +836,6 @@ window.Library = (() => {
         .map(d => d.task_id);
       if (!alertIds.length) return;
       startLibraryBatchAgent(alertIds, '');
-    };
-    document.getElementById('archiveCorpusBtn').onclick = async () => {
-      const doc = currentDoc();
-      const btn = document.getElementById('archiveCorpusBtn');
-      if (!doc || !btn || btn.disabled) return;
-      btn.disabled = true;
-      try {
-        const res = await AppApi.archiveDocumentToCorpus(doc.task_id);
-        if (!res?.ok) {
-          toast(res?.error || '归档语料失败', 'error');
-          return;
-        }
-        toast(I18n.t(`已归档语料：${res.filename || ''}`));
-      } catch (error) {
-        toast(error?.message || '归档语料失败', 'error');
-      } finally {
-        updateReaderActions();
-      }
     };
     document.getElementById('libPreviewClose').onclick = () => setSelectPreviewOpen(false);
     document.getElementById('readerBack').onclick = () => {
@@ -1036,16 +1017,17 @@ window.Library = (() => {
   function bindMenuKeyboard(menu, returnFocus, anchor = null) {
     menu.setAttribute("role", "menu");
     menu.querySelectorAll('.ctx-item').forEach(item => item.setAttribute('role', 'menuitem'));
-    const items = [...menu.querySelectorAll('.ctx-item:not(:disabled)')];
+    const items = () => [...menu.querySelectorAll('.ctx-item:not(:disabled)')];
     const onKey = (ev) => {
       if (ev.key === "Escape") { ev.preventDefault(); closeContextMenu(true); return; }
       if (ev.key === "Tab") { closeContextMenu(true); return; }
       if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(ev.key)) return;
       ev.preventDefault();
-      const index = items.indexOf(document.activeElement);
-      const next = ev.key === "Home" ? 0 : ev.key === "End" ? items.length - 1
-        : (index + (ev.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-      items[next]?.focus();
+      const enabled = items();
+      const index = enabled.indexOf(document.activeElement);
+      const next = ev.key === "Home" ? 0 : ev.key === "End" ? enabled.length - 1
+        : (index + (ev.key === "ArrowDown" ? 1 : -1) + enabled.length) % enabled.length;
+      enabled[next]?.focus();
     };
     menuEvents = new AbortController();
     const signal = menuEvents.signal;
@@ -1059,7 +1041,7 @@ window.Library = (() => {
     menu._anchor = anchor;
     activeMenu = menu;
     returnFocus?.closest('[aria-haspopup="menu"]')?.setAttribute('aria-expanded', 'true');
-    items[0]?.focus();
+    items()[0]?.focus();
   }
 
   function hasSource(doc) {
@@ -1120,6 +1102,21 @@ window.Library = (() => {
     bindMenuKeyboard(menu, anchor, point ? null : anchor);
   }
 
+  async function archiveCorpus(doc) {
+    const id = doc.task_id;
+    if (archiving.has(id)) return;
+    archiving.add(id);
+    try {
+      const result = await AppApi.archiveDocumentToCorpus(id);
+      if (!result?.ok) throw new Error(result?.error || '归档语料失败');
+      toast(I18n.t(`已归档语料：${result.filename || ''}`), 'success');
+    } finally {
+      archiving.delete(id);
+      const item = activeMenu?.querySelector('[data-act="archive-corpus"]');
+      if (item?.dataset.taskId === id) item.disabled = false;
+    }
+  }
+
   function showContextMenu(doc, anchor, point, { forceSingle = false } = {}) {
     if (!point && !forceSingle && activeMenu?._anchor === anchor) { closeContextMenu(true); return; }
     closeContextMenu();
@@ -1142,16 +1139,19 @@ window.Library = (() => {
         const result = await AppApi.playMedia(doc);
         if (!result?.ok) throw new Error(result?.error || '源文件无法播放');
       }},
-      available && {key: 'locate-source', label: '定位源文件', icon: ICONS.folder, run: () => locateFile(doc.source_path)},
     ];
     const fileActions = [
-      hasDocument && doc.task_id === state.selectedId && {key: 'copy-plain', label: '复制纯文本（去格式）', icon: ICONS.copy, run: () => copyPlainReaderText()},
+      available && {key: 'locate-source', label: '定位源文件', icon: ICONS.folder, run: () => locateFile(doc.source_path)},
       hasDocument && {key: 'locate-md', label: '定位文稿文件', icon: ICONS.folder, run: () => useDocumentFile(doc, path => locateFile(path))},
       hasDocument && {key: 'copy-md', label: '复制 Markdown 地址', icon: ICONS.copy, run: () => useDocumentFile(doc, path => copyText(path, 'Markdown 地址已复制'))},
       available && {key: 'copy-video-path', label: '复制视频地址', icon: ICONS.copy, run: () => copyText(doc.source_path, '视频地址已复制')},
-      hasDocument && {key: 'subtitle', label: '导出转写字幕…', icon: ICONS.subtitles, run: () => showSubtitleMenu(doc, anchor)},
       {key: 'export-zip', label: '批量导出文稿 (.zip)…', icon: ICONS.folder, run: () => showBatchExportDialog()},
       {key: 'batch-clean', label: '批量清理文稿…', icon: AppIcons('trash'), run: () => openLibraryCleaner()},
+    ];
+    const output = [
+      hasDocument && doc.task_id === state.selectedId && {key: 'copy-plain', label: '复制纯文本（去格式）', icon: ICONS.copy, run: () => copyPlainReaderText()},
+      hasDocument && {key: 'archive-corpus', label: '归档语料', icon: AppIcons('archive'), run: () => archiveCorpus(doc)},
+      hasDocument && {key: 'subtitle', label: '导出转写字幕…', icon: ICONS.subtitles, run: () => showSubtitleMenu(doc, anchor)},
     ];
     const processing = [
       hasDocument && {key: 'distill', label: 'AI 提炼 / 按字数改写…', icon: ICONS.spark, run: () => showDistillDialog(doc)},
@@ -1167,34 +1167,73 @@ window.Library = (() => {
       {key: 'delete-all', label: '删除文件并移除任务', effects: '任务记录、文稿、任务生成文件及未被其他任务使用的 FoilPage 下载视频将删除。手动导入的源文件保留。',
         remove: id => AppApi.deleteLibraryItems([id], true), done: '任务及相关文件已删除'},
     ].map(action => ({...action, icon: AppIcons('trash'), danger: true, run: () => confirmDocumentDelete(doc, action)}));
-    const groups = state.editing && anchor.id === 'readerMenuBtn' ? [sourceActions] : [selectActions, sourceActions, fileActions, processing, deletion];
-    const actions = groups.map(group => group.filter(Boolean)).filter(group => group.length);
+    const tools = [
+      processing.some(Boolean) && {key:'process', label:'处理文稿', icon:ICONS.spark, items:processing},
+      {key:'files', label:'文件与导出', icon:ICONS.folder, items:fileActions},
+      {key:'remove', label:'删除选项', icon:AppIcons('trash'), items:deletion, danger:true},
+    ];
+    const groups = state.editing && anchor.id === 'readerMenuBtn'
+      ? [[...sourceActions, ...fileActions.filter(action => action.key === 'locate-source')]]
+      : [selectActions, sourceActions, output, tools];
     const list = document.createElement('div');
     list.className = 'menu-list';
     menu.append(list);
-    actions.forEach((group, index) => {
-      if (index) {
-        const divider = document.createElement('div');
-        divider.className = 'menu-sep'; divider.setAttribute('role', 'separator');
-        list.append(divider);
+
+    // Keep one positioned surface. Switching groups never obscures a second menu.
+    function display(branch = null, restore = null) {
+      list.replaceChildren();
+      const back = () => display(null, branch.key);
+      const sections = branch ? [[{key:'back', label:'返回', icon:AppIcons('back')}], branch.items] : groups;
+      menu.setAttribute('aria-label', I18n.t(branch?.label || '文本操作'));
+      menu.onkeydown = event => {
+        if (branch && (event.key === 'ArrowLeft' || event.key === 'Escape')) {
+          event.preventDefault(); event.stopPropagation(); back();
+        } else if (event.key === 'ArrowRight' && event.target.matches('[data-branch]')) {
+          event.preventDefault(); event.target.click();
+        }
+      };
+      for (const section of sections) {
+        if (!section.some(Boolean)) continue;
+        if (list.childElementCount) {
+          const divider = document.createElement('div');
+          divider.className = 'menu-sep'; divider.setAttribute('role', 'separator');
+          list.append(divider);
+        }
+        for (const action of section.filter(Boolean)) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.setAttribute('role', 'menuitem');
+          button.className = 'ctx-item menu-item' + (action.danger ? ' danger' : '');
+          button.disabled = action.danger === true && deleting.has(doc.task_id);
+          button.dataset.act = action.key;
+          button.innerHTML = action.icon;
+          button.append(I18n.t(action.label));
+          if (action.key === 'archive-corpus') {
+            button.dataset.taskId = doc.task_id;
+            button.disabled = archiving.has(doc.task_id);
+            button.title = I18n.t('将当前文稿附带 YAML 头信息一键归档到语料目录');
+          }
+          if (action.items) {
+            button.dataset.branch = '';
+            button.onclick = () => display(action);
+          } else if (action.key === 'back') button.onclick = back;
+          else button.onclick = async () => {
+            closeContextMenu(true);
+            try { await action.run(button); }
+            catch (error) { toast(error.message || '操作失败，请重试', 'error'); }
+          };
+          list.append(button);
+        }
       }
-      for (const action of group) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'ctx-item menu-item' + (action.danger ? ' danger' : '');
-        button.disabled = action.danger === true && deleting.has(doc.task_id);
-        button.dataset.act = action.key;
-        button.innerHTML = action.icon + action.label;
-        button.onclick = async () => {
-          closeContextMenu(true);
-          try { await action.run(button); }
-          catch (error) { toast(error.message || '操作失败，请重试', 'error'); }
-        };
-        list.append(button);
+      menu.scrollTop = 0;
+      positionMenu(menu, anchor, point);
+      if (branch || restore) {
+        const selector = restore ? `[data-act="${restore}"]` : '.ctx-item:not([data-act="back"]):enabled';
+        list.querySelector(selector)?.focus();
       }
-    });
+    }
     document.body.appendChild(menu);
-    positionMenu(menu, anchor, point);
+    display();
     bindMenuKeyboard(menu, anchor, point ? null : anchor);
   }
 
@@ -4439,7 +4478,6 @@ window.Library = (() => {
 
   function updateReaderActions() {
     const distill = document.getElementById("distillReaderBtn");
-    const archiveCorpus = document.getElementById("archiveCorpusBtn");
     const copy = document.getElementById("copyReaderBtn");
     const edit = document.getElementById("editReaderBtn");
     const save = document.getElementById("saveReaderBtn");
@@ -4458,11 +4496,6 @@ window.Library = (() => {
       distill.hidden = state.editing || state.comparing;
       distill.disabled = !selected || !(selected.has_raw || selected.has_final);
       distill.title = I18n.t('提取精华或按指定字数 AI 改写（单独存放，不覆盖原整理稿）');
-    }
-    if (archiveCorpus) {
-      archiveCorpus.hidden = state.editing || state.comparing;
-      archiveCorpus.disabled = !selected || !(selected.has_raw || selected.has_final);
-      archiveCorpus.title = I18n.t('将当前文稿附带 YAML 头信息一键归档到语料目录');
     }
     if (copy) {
       copy.hidden = preview || state.editing;

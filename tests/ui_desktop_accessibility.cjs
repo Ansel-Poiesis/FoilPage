@@ -136,7 +136,8 @@ fs.mkdirSync(output, {recursive:true});
     for (const theme of ['dark','paper','dracula','tokyo-night','nord','mocha','gruvbox','rose-pine','latte','nord-light']) {
       await page.evaluate(theme=>{AppState.settings.theme=theme;applyTheme();switchView('workbench');},theme);
       const css = await page.locator('.sidebar').evaluate(e=>({font:getComputedStyle(e).fontFamily,shadow:getComputedStyle(e).boxShadow,bg:getComputedStyle(e).backgroundColor}));
-      assert.notEqual(css.shadow,'none',`shell depth resolves for ${theme}`);
+      assert.equal(css.shadow,'none',`sidebar has a flat surface for ${theme}`);
+      assert.notEqual(css.bg, 'rgba(0, 0, 0, 0)',`sidebar retains a background for ${theme}`);
       assert.doesNotMatch(css.font,/^"LXGW WenKai Screen"/,'Operate UI chrome uses clean sans-serif');
       assert.match(css.font,/Noto Sans SC|Microsoft YaHei UI|Segoe UI|sans-serif/,'Operate UI chrome resolves modern sans-serif stack');
       const navigationFonts = ['dark','paper'].includes(theme) ? await page.locator('.nav-row[data-page="library"]').evaluate(n=>getComputedStyle(n).fontFamily) : undefined;

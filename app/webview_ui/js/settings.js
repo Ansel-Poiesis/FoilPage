@@ -2934,10 +2934,7 @@ window.Settings = (() => {
           const res = await AppApi.armServiceWindow(preset.minutes, s().idle_curb_mode || "standard");
           if (!res || res.ok === false) throw new Error(res?.error || "限时设置失败");
           AppState.resources = res;
-          if (inSection("startup") && pane.isConnected) {
-            syncRuntimeState();
-            toast(res.message || `已开启限时运行：将在 ${preset.minutes} 分钟后自动收束本地服务与占用`);
-          }
+          if (inSection("startup") && pane.isConnected) syncRuntimeState();
           return res;
         } catch (error) {
           if (inSection("startup") && pane.isConnected) toast(error?.message || "限时设置失败", "error");
@@ -2957,10 +2954,7 @@ window.Settings = (() => {
         const res = await AppApi.armServiceWindow(0, "");
         if (!res || res.ok === false) throw new Error(res?.error || "取消限时失败");
         AppState.resources = res;
-        if (inSection("startup") && pane.isConnected) {
-          syncRuntimeState();
-          toast(res.message || "已取消限时收束");
-        }
+        if (inSection("startup") && pane.isConnected) syncRuntimeState();
         return res;
       } catch (error) {
         if (inSection("startup") && pane.isConnected) toast(error?.message || "取消限时失败", "error");
@@ -2975,10 +2969,7 @@ window.Settings = (() => {
         const res = await AppApi.curbResources(s().idle_curb_mode || "standard");
         if (!res || res.ok === false) throw new Error(res?.error || "收束操作失败");
         AppState.resources = res;
-        if (inSection("startup") && pane.isConnected) {
-          syncRuntimeState();
-          toast(res.message || "已收束本地服务与占用");
-        }
+        if (inSection("startup") && pane.isConnected) syncRuntimeState();
         return res;
       } catch (error) {
         if (inSection("startup") && pane.isConnected) toast(error?.message || "收束操作失败", "error");
@@ -2990,10 +2981,7 @@ window.Settings = (() => {
         const res = await AppApi.wakeServices();
         if (!res || res.ok === false) throw new Error(res?.error || "恢复服务失败");
         AppState.resources = res;
-        if (inSection("startup") && pane.isConnected) {
-          syncRuntimeState();
-          toast(res.message || "本地服务已恢复正常待命");
-        }
+        if (inSection("startup") && pane.isConnected) syncRuntimeState();
         return res;
       } catch (error) {
         if (inSection("startup") && pane.isConnected) toast(error?.message || "恢复服务失败", "error");
@@ -3183,7 +3171,7 @@ window.Settings = (() => {
   function buildAbout() {
     const pane = document.createElement("div");
       let g = group("FoilPage");
-      const version = valueEl("v" + (window.APP_VERSION || "0.1.12"));
+      const version = valueEl("v" + (window.APP_VERSION || "0.1.13"));
       g.appendChild(row("版本", "", version));
       g.appendChild(row("产品", "", valueEl("FoilPage")));
       const updateBtn = document.createElement("button");

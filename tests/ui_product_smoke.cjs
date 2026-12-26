@@ -113,12 +113,15 @@ fs.mkdirSync(output, {recursive:true});
     await popup.goto('https://shengjian.test/popup.html');
     await popup.waitForSelector('#pagePanel:not([hidden])');
     await popup.locator('#pageTranscribe').click();
-    assert.equal(await popup.locator('#pageState').textContent(),'已提交下载');
+    assert.equal(await popup.locator('#pageState').textContent(),'已提交转写');
     assert.equal(await popup.evaluate(()=>window.__sjSubmitted.length),1,'a click submits one task');
     assert.equal(await popup.evaluate(()=>window.__sjSubmitted[0].transcribe),true,'transcribe intent reaches the background');
     assert.equal(await popup.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,'popup must not overflow horizontally');
     assert((await popup.locator('.page-btn').evaluateAll(buttons=>buttons.map(button=>button.getBoundingClientRect().height))).every(height=>height>=44),'popup actions keep a 44px target');
     await popup.screenshot({path:path.join(output,'extension-popup.png')});
+    await popup.locator('#pageDownload').click();
+    assert.equal(await popup.locator('#pageState').textContent(),'已提交下载');
+    assert.deepEqual(await popup.evaluate(()=>window.__sjSubmitted.map(message=>message.transcribe)),[true,false]);
 
     // Feedback is in document flow outside the player's picture and subtitles.
     const assertOutsidePlayer = async (target, feedbackSelector, playerSelector) => {

@@ -131,7 +131,7 @@ window.Tools = (() => {
         ['480p', '480p 轻量'],
         ['audio-only', '仅下载音频'],
       ].map(([val, lbl]) => `<option value="${val}"${drafts.quality === val ? ' selected' : ''}>${esc(lbl)}</option>`).join('');
-      host.innerHTML = `<div class="tool-page"><div class="tool-intro"><span class="tool-symbol">${AppIcons('link')}</span><div class="tool-intro-copy"><h2>粘贴链接下载</h2><p>支持 B 站、YouTube、X 与抖音链接，可同时加入本地转写队列。</p></div></div>
+      host.innerHTML = `<div class="tool-page">
         <form id="linkForm" class="tool-card"><label for="linkUrl">视频链接</label><textarea id="linkUrl" rows="3" placeholder="粘贴 B 站、YouTube、X 或抖音链接（Ctrl+Enter 快速提交）" required>${esc(drafts.url)}</textarea>
         <details class="tool-details"><summary>自定义标题</summary><input id="linkTitle" aria-label="自定义标题" value="${esc(drafts.title)}" placeholder="留空自动获取标题" maxlength="240"></details>
         <div class="tool-options-bar">
@@ -192,7 +192,6 @@ window.Tools = (() => {
       };
     } else if (key === 'import') {
       host.innerHTML = `<div class="tool-page">
-        <div class="tool-intro"><span class="tool-symbol">${AppIcons('import')}</span><div class="tool-intro-copy"><h2>导入本地音视频</h2><p>原媒体保留在原位置，加入转写队列后可在任务页查看进度。</p></div></div>
         <div id="mediaDropZone" class="tool-card import-card media-drop-zone" aria-label="媒体导入区域" aria-busy="false">
           <span class="import-art" aria-hidden="true">${AppIcons('import')}</span>
           <h3 class="import-drop-title">把视频或录音拖到这里</h3>

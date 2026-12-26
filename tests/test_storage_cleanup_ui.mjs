@@ -285,6 +285,7 @@ test('Workbench toolbar cleans failed tasks and exposes video-only tiered deleti
 
     // Select the remaining done task and trigger「仅删原视频（保留文稿）」in inspector
     await page.locator('.job[data-task-id="job:done00000001"]').click();
+    await page.locator('.task-extra summary').click();
     await page.getByRole('button', { name: '仅删原视频（保留文稿）' }).click();
     await page.locator('#dlgOk').click();
     await page.waitForFunction(() => window.__taskVideoDeletes.length === 1);

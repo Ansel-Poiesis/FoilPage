@@ -24,7 +24,7 @@ test('Ctrl/Shift additive task selection and deselection keep rows and inspector
 test('task filter and inspector action focus survives rendering and pushed progress',async()=>{
   const p=await open();try{
     await p.getByRole('button',{name:/^已完成/}).first().click();assert(await p.locator('.filter.active').evaluate(n=>n===document.activeElement));
-    await p.locator('.job-open').first().click();await p.locator('#inspector button').filter({hasText:'重新转写'}).focus();
+    await p.locator('.job-open').first().click();await p.locator('.task-extra summary').click();await p.locator('#inspector button').filter({hasText:'重新转写'}).focus();
     await p.evaluate(()=>{AppState.tasks[0].updated_at='now';Workbench.render();});assert.equal(await p.evaluate(()=>document.activeElement.textContent),'重新转写');assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
@@ -51,7 +51,7 @@ test('unchanged video refresh retains focused cover and a changed item restores 
 test('failed bulk deletion retains all selected tasks and exposes failure',async()=>{
   const p=await open();try{
     await p.locator('.job-open').first().click();await p.locator('.job-open').nth(3).click({modifiers:['Control']});await p.evaluate(()=>__MOCK__.delete_tasks=()=>({ok:false,error:'批量删除被拒绝',removed:[]}));
-    await p.locator('#inspector button').filter({hasText:/^删除$/}).click();await p.locator('#dlgOk').click();await p.locator('#toast.err').waitFor();
+    await p.locator('#wbDockDelete').click();await p.locator('#dlgOk').click();await p.locator('#toast.err').waitFor();
     assert.equal(await p.locator('.job.selected').count(),2);assert.equal(await p.locator('#toast').textContent(),'批量删除被拒绝');assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
