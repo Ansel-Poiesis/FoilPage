@@ -395,6 +395,7 @@ test('FE-10.10: runVerify is single-flight, #openExtPage gives honest copy feedb
     // 3) #openExtPage honest clipboard feedback when clipboard fails vs succeeds
     await page.locator('[data-page="browser"]').click();
     await page.waitForFunction(() => document.getElementById('extensionPath')?.textContent?.includes('browser-extension'));
+    if (!await page.locator('#openExtPage').isVisible()) await page.click('#extensionGuide summary');
     await page.evaluate(() => {
       Object.defineProperty(navigator, 'clipboard', {
         configurable: true,

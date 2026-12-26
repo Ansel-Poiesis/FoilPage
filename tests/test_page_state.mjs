@@ -18,7 +18,8 @@ test('Ctrl/Shift additive task selection and deselection keep rows and inspector
     await rows.nth(0).click();await rows.nth(5).click({modifiers:['Control']});await rows.nth(3).click({modifiers:['Control','Shift']});
     assert.deepEqual(await p.evaluate(()=>[...AppState.selected].sort()),[order[0],...order.slice(3,6)].sort());
     await rows.nth(4).click({modifiers:['Control']});assert.equal(await p.locator('.job.selected').count(),3);assert.equal(await p.locator('.job-check-input:checked').count(),3);assert.equal(await p.locator('.job-open[aria-pressed=true]').count(),3);
-    assert.match(await p.locator('#inspector .t').textContent(),/3/);assert.deepEqual(p.errors,[]);
+    assert.equal(await p.locator('#wbBatchDock .lib-dock-count').textContent(),'已选 3 项');
+    assert.equal(await p.locator('#inspector .t').textContent(),'批量处理');assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
 test('task filter and inspector action focus survives rendering and pushed progress',async()=>{

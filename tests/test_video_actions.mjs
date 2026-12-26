@@ -219,6 +219,34 @@ test('portrait cover playback stays in the first visible area of narrow and shor
     }finally{await page.close();}
   }
 });
+test('a single portrait keeps play and duration visible even when its only column fills the window',async()=>{
+  const page=await open();try{
+    await page.evaluate(()=>{
+      const original=__MOCK__.get_downloaded_videos;
+      __MOCK__.get_downloaded_videos=async()=>{
+        const result=await original();
+        return {...result,items:result.items.slice(0,1)};
+      };
+    });
+    await page.click('#refreshVideos');
+    await page.waitForSelector('.video-col:only-child .video-cover img.is-loaded');
+    for (const size of [{width:1272,height:774},{width:960,height:650},{width:560,height:500}]) {
+      await page.setViewportSize(size);
+      const layout=await card(page).evaluate(node=>{
+        const frame=node.closest('.video-grid').getBoundingClientRect();
+        return {
+          fit:getComputedStyle(node.querySelector('.video-cover img')).objectFit,
+          inside:['.video-play','.video-duration'].every(selector=>{
+            const r=node.querySelector(selector).getBoundingClientRect();
+            return r.top>=frame.top && r.bottom<=frame.bottom;
+          })
+        };
+      });
+      assert.deepEqual(layout,{fit:'contain',inside:true});
+    }
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
 test('masonry scrolls vertically and never horizontally when overflowing',async()=>{
   const vertical='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADwAAABpCAAAAABD1B/qAAAAf0lEQVR4nGNgYOHgERSVlFNS09Y3trBxcPX0DQqLik9OzykoqaxtbO3qmzR99vwlK9Zs3Lpz36Fjp89fvnHnwdOXbz99+/WfYVTzqOZRzaOaRzWPah7VPKp5VPOo5lHNo5pHNY9qHtU8qnlU86jmUc2jmkc1j2oe1TyqeZBqBgBmATaCT64IVgAAAABJRU5ErkJggg==';
   const horizontal='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABaCAAAAAAarQKOAAABKElEQVR4nO3O4SpDAQCA0SvSRIsmTZOIRLSsSUSLSEQiWSSytEUiEk1rskS0iEQkIpGIRCSaRJZoWhOJSDSJSDStSbyGH995giMIXt4+viI//wBxYJAkOEQaKgsLj4iMio6JjYtPkCcqlEnJKalp6aqMzKzsnNy8/ILCouKSUnVZeUVlVbWmRqurratvaGxqbmlt07cbjB2dpq7unt4+c//A4NDwyOjY+MTk1PTM7Nz8wuLS8srq2vrG5tb2jmV3b//g0Hp0fGI7tTvOzi8ur65vbu/uH5yPT88vr2/vH5+uL7fn++dXIEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAn+n+AfV/rqCpmW7FgAAAAASUVORK5CYII=';
@@ -250,8 +278,8 @@ test('refresh button lives in the topbar beside the page title',async()=>{
 
 test('missing and failed covers keep titles visible on playable cards',async()=>{
   const page=await open({videoItems:[
-    {id:'cover:none',title:'保留没有封面的本地视频',source:'本地视频',available:true,deletable:true},
-    {id:'cover:broken',title:'封面读取失败仍可识别',source:'B站',available:true,deletable:true,thumbnail_url:'data:image/png;base64,AAAA'},
+    {id:'cover:none',title:'保留没有封面的本地视频',source:'本地视频',duration_seconds:93,downloaded_at:'2003-03-01',available:true,deletable:true},
+    {id:'cover:broken',title:'封面读取失败仍可识别',source:'B站',duration_seconds:93,available:true,deletable:true,thumbnail_url:'data:image/png;base64,AAAA'},
     {id:'file:missing',title:'已经移走的视频',available:false,deletable:true},
   ]});
   try{
@@ -266,6 +294,50 @@ test('missing and failed covers keep titles visible on playable cards',async()=>
     assert(layout.every(item=>item.opacity==='1' && item.position==='static' && item.below),'fallback text is always readable below the cover '+JSON.stringify(layout));
     assert(layout.every(item=>Math.abs(item.ratio-16/9)<0.04),'fallbacks reserve the landscape cover area');
     assert.equal(await page.locator('.video-cover-note:visible').count(),2);
+    assert.equal(await page.locator('.video-meta-duration:visible').count(),0);
+    assert.equal(await page.locator('.video-duration:visible').count(),2);
+    assert.equal(await page.locator('.video-meta span').nth(1).textContent(),'2003-03-01');
+    const more=page.locator('.video-menu-trigger').first();
+    await page.waitForFunction(()=>getComputedStyle(document.querySelector('.video-menu-trigger')).opacity==='0');
+    await more.focus();
+    await page.waitForFunction(()=>getComputedStyle(document.querySelector('.video-menu-trigger')).opacity==='1');
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
+test('an empty video cleaner keeps missing-index repair and an accessible exit without disabled controls',async()=>{
+  const page=await open();try{
+    await page.evaluate(()=>{
+      const original=__MOCK__.list_cleanup_candidates;
+      __MOCK__.list_cleanup_candidates=async()=>({...await original(),missing_count:2});
+    });
+    await page.click('#openVideoCleaner');
+    await page.waitForSelector('#vcList .cleaner-empty');
+    assert.equal(await page.locator('#vcFilters').isVisible(),false);
+    assert.equal(await page.locator('#vcDelete').isVisible(),false);
+    assert.equal(await page.locator('#vcCleanMissingBtn').isEnabled(),true);
+    assert.equal(await page.locator('#vcCleanMissingBtn').isVisible(),true);
+    assert.equal(await page.locator('.modal-x').evaluate(el=>el===document.activeElement),true);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#openVideoCleaner').evaluate(el=>el===document.activeElement),true);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
+test('an empty video filter does not remove the controls needed to return to all videos',async()=>{
+  const page=await open();try{
+    await page.evaluate(()=>{
+      __MOCK__.list_cleanup_candidates=(_,mode)=>({ok:true,all_count:1,items:mode==='all'?[{id:'video:1',title:'短片'}]:[]});
+    });
+    await page.click('#openVideoCleaner');
+    await page.waitForSelector('#vcList .cleaner-row');
+    await page.fill('#vcSearch','不存在');
+    assert(await page.locator('#vcSearch').isVisible());
+    await page.fill('#vcSearch','');
+    await page.click('#vcFilters [data-filter="older_30d"]');
+    await page.waitForSelector('#vcList .cleaner-empty');
+    await page.click('#vcFilters [data-filter="all"]');
+    await page.waitForSelector('#vcList .cleaner-row');
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });

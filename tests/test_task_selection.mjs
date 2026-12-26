@@ -318,6 +318,50 @@ test('checkbox interactions play tactile check sound and respect silent notifica
   } finally { await page.close(); }
 });
 
+test('batch actions follow the current scope and partial deletion keeps one count and one exit', async () => {
+  const page = await open();
+  try {
+    await page.setViewportSize({width:560,height:500});
+    assert(await page.locator('#cleanFailedTasksBtn').isHidden());
+    await page.locator('.job-check-input').nth(1).click();
+    assert(await page.locator('.clear-completed').isHidden());
+    assert(await page.locator('#wbDockScope').isHidden());
+    await page.locator('#wbDockInvert').click();
+    await page.keyboard.press('Enter');
+    assert.equal((await selected(page)).length, 1);
+    assert(await page.locator('#wbDockInvert').evaluate(button => document.activeElement === button));
+    await page.locator('.job-check-input').first().click();
+    assert(await page.locator('.clear-completed').isVisible());
+    assert.equal(await page.getByText('已选 2 项', {exact:true}).count(), 1);
+    assert.equal(await page.getByRole('button', {name:'取消选择',exact:true}).count(), 1);
+    assert.equal(await page.locator('.selection-stats .meta-line').count(), 2);
+    assert(await page.locator('#wbDockDelVideos').isHidden());
+    await page.locator('#wbDockScope').click();
+    assert(await page.locator('#wbDockDelete').isHidden());
+    assert(await page.locator('#wbDockDelVideos').isVisible());
+    assert(await page.locator('#wbDockDelTexts').isVisible());
+    assert(await page.locator('#wbBatchDock .lib-dock-count').isVisible());
+    await page.evaluate(() => { AppState.tasks[1].progress = .61; Workbench.render(); });
+    assert(await page.locator('#wbDockBack').evaluate(button => document.activeElement === button));
+    await page.keyboard.press('Delete');
+    assert.equal(await page.locator('.modal').count(), 0);
+    for (const [selector, text] of [['#wbDockDelVideos', /仅删除选中的 1 个任务对应的托管原视频/], ['#wbDockDelTexts', /仅删除选中的 1 个任务生成的文稿/]]) {
+      await page.click(selector);
+      assert.match(await page.locator('#dlgText').innerText(), text);
+      await page.click('#dlgCancel');
+    }
+    await page.keyboard.press('Escape');
+    assert(await page.locator('#wbDockScope').evaluate(button => document.activeElement === button));
+    assert.equal((await selected(page)).length, 2);
+    await page.click('#wbDockSelectAll');
+    assert(await page.locator('#wbDockSelectAll').isHidden());
+    assert(await page.locator('#wbDockClear').evaluate(button => document.activeElement === button));
+    await page.keyboard.press('Escape');
+    assert.equal((await selected(page)).length, 0);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
 test('workbench task bar exposes direct delete, floating task dock, drag-select, and Delete key shortcut', async () => {
   const page = await open();
   try {
@@ -342,7 +386,8 @@ test('workbench task bar exposes direct delete, floating task dock, drag-select,
     await page.mouse.up();
     assert.equal((await selected(page)).length, 3);
     assert.equal(await page.locator('#wbDockDelete').isVisible(), true);
-    assert.match(await page.locator('#wbDockDelete').textContent(), /删除所选 \(3\)/);
+    assert.equal(await page.locator('#wbDockDelete').textContent(), '删除所选');
+    assert.equal(await page.locator('#wbBatchDock .lib-dock-count').textContent(), '已选 3 项');
     assert.equal(await page.locator('#wbBatchDock').isVisible(), true);
 
     // Click the sole batch delete button -> confirms and removes all 3 selected tasks

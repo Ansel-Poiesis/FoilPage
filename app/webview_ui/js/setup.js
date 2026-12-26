@@ -203,7 +203,7 @@ window.Setup = (() => {
   async function complete() {
     if (completionBusy) return;
     const epoch=pageEpoch,account=AppState.settings?.account_login_token;
-    completionBusy=true;document.getElementById('setupNextBtn').disabled=true;
+    completionBusy=true;syncPaging();
     try {
       const result=await AppApi.saveSettings({setup_completed:true});
       if(!isCurrent(epoch) || account!==AppState.settings?.account_login_token)return;
@@ -211,6 +211,17 @@ window.Setup = (() => {
       AppState.settings.setup_completed=true;switchView('workbench');
     } catch(_) {if(isCurrent(epoch))toast('准备尚未保存，请重试','error');}
     finally {completionBusy=false;if(isCurrent(epoch))refreshAccount();}
+  }
+  function syncPaging() {
+    const first = currentStep === 'login', last = currentStep === 'models';
+    const next = document.getElementById('setupNextBtn');
+    document.getElementById('setupPreviousBtn').hidden = first;
+    next.hidden = first && !document.getElementById('setupGuestSkipBtn').hidden;
+    next.textContent = I18n.t(last ? '进入任务 →' : '下一步 →');
+    next.disabled = completionBusy;
+    const skip = document.getElementById('setupWorkbenchBtn');
+    skip.hidden = last;
+    skip.disabled = completionBusy;
   }
   function showStep(key, {focus=false} = {}) {
     if (!STEPS.some(step => step.key === key)) return false;
@@ -225,10 +236,7 @@ window.Setup = (() => {
       document.getElementById('setupPanel-'+step.key).hidden=!selected;
     });
     stage.scrollTop = stepScroll.get(key) || 0;
-    document.getElementById('setupPreviousBtn').disabled = stepIndex() === 0;
-    document.getElementById('setupNextBtn').textContent = stepIndex() === 2 ? '进入任务 →' : '下一步 →';
-    document.getElementById('setupNextBtn').disabled = completionBusy;
-    document.getElementById('setupWorkbenchBtn').hidden = key === 'models';
+    syncPaging();
     if (focus) document.getElementById('setupPanel-'+key).focus({preventScroll:true});
     return true;
   }
@@ -273,8 +281,7 @@ window.Setup = (() => {
     manage.hidden = configured && !loggedIn && !accountNotice;
     const switchBtn = document.getElementById('setupSwitchAccountBtn');
     if (switchBtn) switchBtn.hidden = !loggedIn || pending;
-    document.getElementById('setupNextBtn').disabled = completionBusy;
-    document.getElementById('setupWorkbenchBtn').hidden = currentStep === 'models';
+    syncPaging();
     STEPS.forEach(step => {document.getElementById('setupTab-'+step.key).disabled=false;});
   }
 

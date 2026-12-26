@@ -1,0 +1,34 @@
+/* Copyright (c) 2026 Ansel
+ * SPDX-License-Identifier: MPL-2.0 */
+
+/* One portrait can fill an entire row. Keep its play button and duration
+   in view without changing the natural proportions in the masonry grid. */
+.video-grid > .video-col:only-child .video-cover img {
+  max-height: max(144px, calc(100dvh - 244px));
+  object-fit: contain;
+}
+
+/* A fallback card already shows the duration on the cover at all times. */
+.video-card.has-no-cover .video-meta-duration { display: none; }
+@media (hover: hover) and (pointer: fine) {
+  .video-card.has-no-cover .video-cover-wrap:not(:hover, :focus-within) .video-menu-trigger:not([aria-expanded=true]) {
+    opacity: 0;
+  }
+}
+@media (hover: none) {
+  .video-card .video-menu-trigger { opacity: 1; }
+}
+
+#videoSpaceCleaner.is-empty :is(.cleaner-toolbar, .cleaner-summary),
+.cleaner-modal:has(#videoSpaceCleaner.is-empty) .modal-foot { display: none; }
+#videoSpaceCleaner.is-empty .cleaner-list {
+  min-height: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+}
+#videoSpaceCleaner.is-empty .cleaner-empty {
+  padding: 8px 0;
+  font-size: 1rem;
+  text-align: start;
+}

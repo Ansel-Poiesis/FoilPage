@@ -75,3 +75,25 @@ test('quick add reports the local service wait on the first submission', async (
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
 });
+
+test('a new link clears the last receipt and only Douyin shows its hint', async () => {
+  const page = await open('extension');
+  try {
+    await page.evaluate(() => switchView('links'));
+    const url = page.locator('#linkUrl');
+    await url.fill('https://www.douyin.com/video/1234567890123456');
+    assert.ok(await page.locator('#douyinHint').isVisible());
+    await page.click('#linkForm summary');
+    await page.fill('#linkTitle', '合成标题');
+    await page.click('#linkForm summary');
+    assert.equal(await page.locator('#linkTitlePreview').innerText(), '合成标题');
+    await url.press('Control+Enter');
+    await page.waitForSelector('#viewQueuedLink');
+    await url.fill('https://www.bilibili.com/video/BV1test');
+    assert.ok(await page.locator('#viewQueuedLink').isHidden());
+    assert.ok(await page.locator('#douyinHint').isHidden());
+    assert.equal(await page.locator('#linkState').textContent(), '');
+    assert.equal(await page.evaluate(() => submissions.length), 1);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});

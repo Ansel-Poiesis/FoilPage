@@ -306,6 +306,10 @@ test('all ten themes keep browser checklist and card redeem UI readable and boun
       await page.screenshot({path:path.join(shots,`subscription-${theme}-560.png`)});
       await page.locator('[data-page=browser]').click();
       await page.locator('#browserChecklist').waitFor({state:'visible'});
+      if (await page.locator('.browser-install-card.is-paired').count()) {
+        assert(await page.locator('#openExtPage').isHidden());
+        await page.click('#extensionGuide summary');
+      }
       assert.equal(await page.locator('#openExtPage').isVisible(),true);
       assert.equal(await page.locator('#pairBrowser').isVisible(),true);
       assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));

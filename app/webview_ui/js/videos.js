@@ -515,6 +515,7 @@ window.Videos = (() => {
     );
     mask.querySelector(".modal")?.classList.add("cleaner-modal");
     const summaryEl = mask.querySelector("#vcSummary");
+    const cleaner = mask.querySelector("#videoSpaceCleaner");
     const missingBanner = mask.querySelector("#vcMissingBanner");
     const missingText = mask.querySelector("#vcMissingText");
     const cleanMissingBtn = mask.querySelector("#vcCleanMissingBtn");
@@ -654,6 +655,7 @@ window.Videos = (() => {
       resetArm();
       const seq = ++loadSeq;
       summaryEl.textContent = "正在扫描托管下载视频…";
+      cleaner.classList.remove("is-empty");
       const keptSelection = preserveSelection ? new Set(selected) : new Set();
       items = [];
       visibleItems = [];
@@ -672,6 +674,14 @@ window.Videos = (() => {
         }
         recycleBin = res.delete_to_recycle_bin !== false;
         summaryEl.textContent = `托管视频 ${res.all_count || 0} 个（${formatSize(res.total_bytes)}），当前筛选 ${items.length} 个（${formatSize(res.matched_bytes)}）。保留外部原件。`;
+        // Only remove the controls when the whole collection is empty. Filters
+        // and search must remain available when a narrower query has no matches.
+        if (!items.length && !res.all_count && filterMode === "all" && !searchQuery.trim()) {
+          const needsFocus = mask.querySelector(".modal-foot").contains(document.activeElement)
+            || filtersEl.closest(".cleaner-toolbar").contains(document.activeElement);
+          cleaner.classList.add("is-empty");
+          if (needsFocus) mask.querySelector(".modal-x").focus({preventScroll:true});
+        }
         const miss = Number(res.missing_count) || 0;
         missingBanner.hidden = miss <= 0;
         if (miss > 0) missingText.textContent = `${miss} 条索引缺少原文件，仅清理索引，保留任务与文稿。`;
@@ -2015,6 +2025,7 @@ window.Videos = (() => {
       if (!activeGroupKeys.has(key)) expandedGroups.delete(key);
     }
     const built = [];
+    const yearPrefix = new Date().getFullYear() + "-";
     groups.forEach(group => {
       const item = group.primary;
       const folded = group.folded;
@@ -2076,9 +2087,17 @@ window.Videos = (() => {
       const title = document.createElement("h2"); title.className = "video-name"; title.textContent = item.title || "未命名视频"; title.title = title.textContent;
       const meta = document.createElement("div"); meta.className = "video-meta";
       const source = document.createElement("span"); source.textContent = item.available === true ? (item.source || "本地视频") : "文件不可用";
-      const date = document.createElement("span"); date.textContent = String(item.downloaded_at || "").slice(0,10);
+      const date = document.createElement("span");
+      const day = String(item.downloaded_at || "").slice(0, 10);
+      date.textContent = day.startsWith(yearPrefix) ? day.slice(5).replace("-", "/") : day;
+      if (day) button.setAttribute("aria-description", day);
       meta.append(source,date);
-      if (time) { const length = document.createElement("span"); length.textContent = time; meta.append(length); }
+      if (time) {
+        const length = document.createElement("span");
+        length.className = "video-meta-duration";
+        length.textContent = time;
+        meta.append(length);
+      }
       info.append(title,meta);
       if (item.available !== true && item.source_path) {
         const path = document.createElement('div'); path.className = 'video-path';

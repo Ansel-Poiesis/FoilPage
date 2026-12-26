@@ -41,6 +41,29 @@ window.I18n = (() => {
     "退出专注阅读":"Exit focus",
     "取消编辑":"Cancel editing",
     "选段":"Selection",
+    "重试/重新转写":"Retry / retranscribe",
+    "取消选择":"Deselect",
+    "批量整理":"Refine selection",
+    "失败/取消":"Failed / canceled",
+    "仅删除所选任务对应的托管原视频，保留文稿":"Delete only managed videos for these tasks and keep documents",
+    "仅删除所选任务生成的文稿，保留视频与记录":"Delete documents for these tasks and keep videos and records",
+    "删除所选任务及相关文件（快捷键 Delete）":"Delete selected tasks and related files (Delete)",
+    "FoilPage 扩展":"FoilPage extension",
+    "请粘贴视频链接":"Paste a video link",
+    "粘贴 B 站、YouTube、X 或抖音链接":"Paste a Bilibili, YouTube, X or Douyin link",
+    "默认画质可在设置的数据页调整":"Change default quality under Settings → Data",
+    "抖音链接识别失败时，可从浏览器视频页直接添加。":"If the Douyin link is not recognized, add it from the video page in your browser.",
+    "留空自动获取标题":"Leave blank to use the original title",
+    "可选多个文件，自动去重，原文件保留在原位置。":"Choose multiple files. Duplicates are skipped and original files stay in place.",
+    "加入队列后，可在任务页查看转写进度。":"Follow transcription progress in Tasks.",
+    "配对后可在 B 站、抖音、YouTube 和 X 视频页下载或转写。":"After pairing, download or transcribe from Bilibili, Douyin, YouTube and X video pages.",
+    "正在提交…":"Submitting…",
+    "复制路径":"Copy path",
+    "点击扩展完成配对":"Finish pairing in the extension",
+    "加载本地扩展（只需一次）":"Load the local extension once",
+    "固定扩展目录":"Extension folder",
+    "进入任务 →":"Go to Tasks →",
+    "下一步 →":"Next →",
     "列表视图":"List view","按日期":"By date","按主题":"By topic","日期未知":"Unknown date",
     "尚未点开":"Unopened","更新于":"Updated",
     "已筛选":"Filtered",
@@ -488,7 +511,14 @@ window.I18n = (() => {
     '验证码':'Verification code','发送验证码':'Send code','验证并登录':'Verify & sign in',
     '验证':'Verify','账户':'Account','账户信息':'Account','昵称':'Display name','头像':'Avatar',
     '登录状态':'Sign-in status','已登录':'Signed in','未登录':'Not signed in',
-    '环境检测':'Environment','模型下载':'Download models','检查环境':'Check environment',
+    '配置登录服务':'Set up sign-in','登录 FoilPage':'Sign in to FoilPage','邮箱登录':'Sign in with email','进入任务':'Go to Tasks',
+    '登录服务尚未配置（可直接使用游客模式）':'Sign-in is unavailable. You can continue as a guest.',
+    '等待浏览器配对':'Not paired','正在检查配对…':'Checking…',
+    '在扩展页开启右上角「开发者模式」，将打开的':'Enable Developer mode and drag the',
+    '文件夹直接拖进扩展页（或点「加载已解压的扩展」并':'folder onto the extensions page. You can also choose “Load unpacked” and press',
+    '粘贴路径）。':'to paste the path.',
+    '点击下方「允许连接」，再点击浏览器右上角 FoilPage 图标 → 点击「连接 FoilPage」。':'Choose Allow connection, then open the FoilPage extension and select Connect FoilPage.',
+    '环境检测':'Environment','模型下载':'Models','检查环境':'Check environment',
     '重新检查':'Check again','一键配置环境':'Configure environment','下载模型':'Download model',
     '默认模型':'Default model','识别模型':'Transcription model','识别语言':'Transcription language',
     '运行设备':'Compute device','设备':'Device','自动':'Auto','自动检测':'Auto-detect',
@@ -1090,6 +1120,8 @@ window.I18n = (() => {
     if(remainVerify)return `${remainVerify[1]} item(s) still need review.`;
     const replaceTip=trimmed.match(/^替换为「(.+)」$/);
     if(replaceTip)return `Replace with "${replaceTip[1]}"`;
+    const selectedItems=trimmed.match(/^已选 (\d+) 项$/);
+    if(selectedItems)return `${selectedItems[1]} selected`;
     const opened=trimmed.match(/^已点开 (\d+) 次(，点击打开操作菜单)?$/);
     if(opened)return `Opened ${opened[1]} ${opened[1]==='1'?'time':'times'}` + (opened[2]?', click for actions':'');
     return text;

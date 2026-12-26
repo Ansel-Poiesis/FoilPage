@@ -42,7 +42,10 @@ window.Tools = (() => {
     form.querySelectorAll('button,input,textarea,select').forEach(control => control.disabled = linkBusy);
     const state = form.querySelector('#linkState'); state.textContent = linkMessage;
     state.setAttribute('role', linkError ? 'alert' : 'status');
-    form.querySelector('#viewQueuedLink').hidden = !queuedLinkId;
+    const receipt = form.querySelector('#viewQueuedLink');
+    receipt.hidden = !queuedLinkId;
+    form.querySelector('#linkTitlePreview').textContent = drafts.title.trim();
+    form.querySelector('#douyinHint').hidden = linkBusy || linkError || !needsDouyinBrowserAuth(drafts.url);
   }
   let importBusy = false, importMessage = '', importError = false, dropEvents = null;
   let importedTaskIds = [];
@@ -56,7 +59,7 @@ window.Tools = (() => {
     state.textContent = importBusy ? '正在读取媒体，加入转写队列…' : importMessage;
     state.setAttribute('role', importError ? 'alert' : 'status');
     zone.querySelector('#viewImportedTasks').hidden = importBusy || !importedTaskIds.length;
-    zone.querySelector('.import-drop-title').textContent = importBusy ? '正在读取媒体' : '把视频或录音拖到这里';
+    zone.querySelector('.import-queue-note').hidden = importBusy || !!importMessage;
   }
   function beginImport() {
     if (importBusy) return false;
@@ -80,7 +83,7 @@ window.Tools = (() => {
     else importMessage = importReceipt(result, importedTaskIds.length);
     if (AppState.currentView === 'import') {
       paintImport();
-      toast(importMessage, importError ? 'error' : undefined);
+      if (importError) toast(importMessage, 'error');
     }
   }
   function beginNativeDrop() {
@@ -132,15 +135,24 @@ window.Tools = (() => {
         ['480p', '480p 轻量'],
         ['audio-only', '仅下载音频'],
       ].map(([val, lbl]) => `<option value="${val}"${drafts.quality === val ? ' selected' : ''}>${esc(lbl)}</option>`).join('');
-      host.innerHTML = `<div class="tool-page"><div class="tool-intro"><span class="tool-symbol">${AppIcons('link')}</span><div class="tool-intro-copy"><h2>粘贴链接下载</h2><p>支持 B 站、YouTube、X 与抖音链接，可同时加入本地转写队列。</p></div></div>
-        <form id="linkForm" class="tool-card"><label for="linkUrl">视频链接</label><textarea id="linkUrl" rows="3" placeholder="粘贴 B 站、YouTube、X 或抖音链接（Ctrl+Enter 快速提交）" required>${esc(drafts.url)}</textarea>
-        <details class="tool-details"><summary>自定义标题</summary><input id="linkTitle" aria-label="自定义标题" value="${esc(drafts.title)}" placeholder="留空自动获取标题" maxlength="240"></details>
-        <div class="tool-options-bar">
-          <div class="tool-quality-field"><label for="linkQuality">下载画质</label><select id="linkQuality" class="ctrl" aria-label="下载画质">${qualityOptions}</select></div>
-          <label class="check-row"><input id="linkTranscribe" type="checkbox" ${drafts.transcribe ? 'checked' : ''}>下载后转写</label>
-        </div>
-        <div class="tool-footer"><p id="linkState" role="status" aria-live="polite"></p><button id="viewQueuedLink" class="btn ghost small" type="button" hidden>查看或取消任务</button><button class="btn primary" type="submit">开始下载</button></div></form>
-        <p class="tool-note">抖音建议从浏览器视频页添加，识别更稳定；默认画质可在「设置 → 数据」调整。</p></div>`;
+      host.innerHTML = `<div class="tool-page">
+        <form id="linkForm" class="tool-card">
+          <div class="link-label"><label for="linkUrl">视频链接</label><kbd>Ctrl + Enter</kbd></div>
+          <textarea id="linkUrl" rows="3" placeholder="粘贴 B 站、YouTube、X 或抖音链接" aria-keyshortcuts="Control+Enter" required>${esc(drafts.url)}</textarea>
+          <p id="douyinHint" hidden>抖音链接识别失败时，可从浏览器视频页直接添加。</p>
+          <details class="tool-details"${drafts.title ? ' open' : ''}>
+            <summary>自定义标题<span id="linkTitlePreview" data-i18n-skip></span></summary>
+            <input id="linkTitle" aria-label="自定义标题" value="${esc(drafts.title)}" placeholder="留空自动获取标题" maxlength="240">
+          </details>
+          <div class="tool-options-bar">
+            <div class="tool-quality-field"><label for="linkQuality" title="默认画质可在设置的数据页调整">下载画质</label><select id="linkQuality" class="ctrl" aria-label="下载画质">${qualityOptions}</select></div>
+            <div class="link-actions">
+              <label class="check-row"><input id="linkTranscribe" type="checkbox" ${drafts.transcribe ? 'checked' : ''}>下载后转写</label>
+              <button class="btn primary" type="submit">开始下载</button>
+            </div>
+          </div>
+          <div class="tool-footer"><p id="linkState" role="status" aria-live="polite"></p><button id="viewQueuedLink" class="btn ghost small" type="button" hidden>查看或取消任务</button></div>
+        </form></div>`;
       const form = host.querySelector('form');
       const viewQueuedBtn = form.querySelector('#viewQueuedLink');
       viewQueuedBtn.onclick = async () => {
@@ -158,7 +170,16 @@ window.Tools = (() => {
           if (form.isConnected) viewQueuedBtn.disabled = linkBusy;
         }
       };
-      const syncDrafts = () => { drafts.url = host.querySelector('#linkUrl').value; drafts.title = host.querySelector('#linkTitle').value; drafts.quality = host.querySelector('#linkQuality').value; drafts.transcribe = host.querySelector('#linkTranscribe').checked; linkMessage = ''; linkError = false; paintLinks(); };
+      const syncDrafts = () => {
+        drafts.url = form.querySelector('#linkUrl').value;
+        drafts.title = form.querySelector('#linkTitle').value;
+        drafts.quality = form.querySelector('#linkQuality').value;
+        drafts.transcribe = form.querySelector('#linkTranscribe').checked;
+        queuedLinkId = '';
+        linkMessage = '';
+        linkError = false;
+        paintLinks();
+      };
       form.oninput = syncDrafts;
       form.onchange = syncDrafts;
       host.querySelector('#linkUrl').addEventListener('keydown', e => {
@@ -168,6 +189,13 @@ window.Tools = (() => {
       paintLinks();
       form.onsubmit = async e => {
         e.preventDefault(); if (linkBusy) return;
+        if (!drafts.url.trim()) {
+          linkError = true;
+          linkMessage = '请粘贴视频链接';
+          paintLinks();
+          form.querySelector('#linkUrl').focus();
+          return;
+        }
         linkBusy = true; linkError = false; queuedLinkId = '';
         const request = {...drafts};
         linkMessage = needsDouyinBrowserAuth(request.url)
@@ -185,6 +213,7 @@ window.Tools = (() => {
             const titleField = host.querySelector('#linkTitle');
             if (urlField) urlField.value = '';
             if (titleField) titleField.value = '';
+            host.querySelector('.tool-details').open = false;
           }
           queuedLinkId = res.queued_for ? res.task_id || '' : '';
           linkMessage = linkReceipt(res, '已加入任务');
@@ -193,11 +222,10 @@ window.Tools = (() => {
       };
     } else if (key === 'import') {
       host.innerHTML = `<div class="tool-page">
-        <div class="tool-intro"><span class="tool-symbol">${AppIcons('import')}</span><div class="tool-intro-copy"><h2>导入本地音视频</h2><p>原媒体保留在原位置，加入转写队列后可在任务页查看进度。</p></div></div>
         <div id="mediaDropZone" class="tool-card import-card media-drop-zone" aria-label="媒体导入区域" aria-busy="false">
           <span class="import-art" aria-hidden="true">${AppIcons('import')}</span>
           <h3 class="import-drop-title">把视频或录音拖到这里</h3>
-          <p>支持多文件，已导入的内容会自动去重。</p>
+          <p>可选多个文件，自动去重，原文件保留在原位置。</p>
           <div class="tool-buttons">
             <button id="pickFiles" class="btn primary" type="button">选择文件</button>
             <button id="pickFolder" class="btn ghost" type="button">选择文件夹</button>
@@ -206,7 +234,7 @@ window.Tools = (() => {
             <p class="import-state" id="importState" role="status" aria-live="polite"></p>
             <button id="viewImportedTasks" class="btn ghost small" type="button" hidden>查看本次任务</button>
           </div>
-          <span class="import-queue-note">加入队列后，切换页面也会继续转写</span>
+          <span class="import-queue-note">加入队列后，可在任务页查看转写进度。</span>
         </div>
       </div>`;
       host.querySelector('#viewImportedTasks').onclick = event => viewImportedTasks(event.currentTarget);
@@ -242,11 +270,11 @@ window.Tools = (() => {
       }, {signal});
     } else if (key === 'browser') {
       host.innerHTML = `<div class="tool-page browser-install-page">
-        <div class="tool-card browser-install-card">
+        <div class="tool-card browser-install-card" aria-busy="true">
           <div class="browser-install-head">
             <div class="browser-head-copy">
-              <h2>连接浏览器</h2>
-              <p class="browser-head-sub">安装本地扩展并完成一次配对，即可在 B 站、抖音、YouTube、X 视频页一键下载与转写。</p>
+              <h2>FoilPage 扩展</h2>
+              <p class="browser-head-sub">配对后可在 B 站、抖音、YouTube 和 X 视频页下载或转写。</p>
             </div>
             <div class="connection-line">
               <span class="worker-dot" id="browserDot"></span>
@@ -268,9 +296,11 @@ window.Tools = (() => {
                 <div class="tool-buttons">
                   <button class="btn primary" id="openExtPage" type="button">打开扩展页并复制路径</button>
                   <button class="btn ghost" id="extensionDir" type="button">打开扩展目录</button>
-                  <button class="btn ghost" id="copyExtensionPath" type="button">复制路径</button>
                 </div>
-                <p class="path-text" id="extensionPath" aria-label="固定扩展目录"></p>
+                <div class="extension-path-row">
+                  <p class="path-text" id="extensionPath" aria-label="固定扩展目录"></p>
+                  <button class="icon-btn" id="copyExtensionPath" type="button" aria-label="复制路径" title="复制路径">${AppIcons('copy')}</button>
+                </div>
               </div>
             </section>
 
@@ -290,7 +320,7 @@ window.Tools = (() => {
             </section>
           </div>
 
-          <details class="tool-details">
+          <details class="tool-details" id="extensionGuide">
             <summary>首次安装与后续更新</summary>
             <p>首次选择「加载已解压的扩展」（或拖入文件夹）加载上方固定目录；以后保留此路径，无需重复安装。</p>
             <p>桌面升级会自动更新目录内的扩展文件；任务完成、弹窗关闭后，插件空闲重载。已打开的视频页请按 F5 刷新。</p>
@@ -306,6 +336,18 @@ window.Tools = (() => {
       const extDirBtn = host.querySelector('#extensionDir');
       const copyPathBtn = host.querySelector('#copyExtensionPath');
       const step2Card = host.querySelector('[data-browser-step="1"]');
+      const install = host.querySelector('[data-browser-step="0"]');
+      const guide = host.querySelector('#extensionGuide');
+      const showInstallation = paired => {
+        panel.setAttribute('aria-busy', 'false');
+        panel.classList.toggle('is-paired', paired);
+        if (paired && !guide.contains(install)) {
+          if (install.contains(document.activeElement)) guide.open = true;
+          guide.querySelector('summary').after(install);
+        } else if (!paired && guide.contains(install)) {
+          step2Card.before(install);
+        }
+      };
       extDirBtn.disabled = true;
       copyPathBtn.disabled = true;
       pairBtn.disabled = true;
@@ -458,7 +500,7 @@ window.Tools = (() => {
             }
           }
           host.querySelector('#browserDot').classList.toggle('on', paired);
-          step2Card?.classList.toggle('is-complete', paired);
+          showInstallation(paired);
           pairBtn.textContent = status.configured ? '重新配对' : '允许连接';
           pairBtn.className = status.configured ? 'btn ghost' : 'btn primary';
           pairBtn.dataset.serviceReady = String(!!status.running);
@@ -472,7 +514,7 @@ window.Tools = (() => {
             host.querySelector('#browserStatus').textContent = '无法读取配对状态';
             host.querySelector('#browserHint').textContent = '请确认本地服务正在运行，再检查一次。';
             host.querySelector('#browserDot').classList.remove('on');
-            step2Card?.classList.remove('is-complete');
+            showInstallation(false);
             pairBtn.disabled = true;
             pairBtn.dataset.serviceReady = 'false';
           }
@@ -546,5 +588,9 @@ window.Tools = (() => {
       await check();
     }
   }
-  return { render, leave, beginNativeDrop, finishNativeDrop, importReceipt, linkReceipt, showBrowserStep: () => {} };
+  function showBrowserStep(step) {
+    const guide = document.getElementById('extensionGuide');
+    if (guide) guide.open = step === 0;
+  }
+  return { render, leave, beginNativeDrop, finishNativeDrop, importReceipt, linkReceipt, showBrowserStep };
 })();

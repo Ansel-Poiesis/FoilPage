@@ -69,7 +69,7 @@ test('file picker reports one queued media and folder picker aggregates queued, 
     assert.equal(await page.locator('#importState').textContent(),'已加入 2 项转写任务，1 项已存在，1 项未导入');
     assert.equal(await calls(page,'pick_folder_and_import'),1);
     assert.equal(await page.locator('#importState').getAttribute('role'),'status');
-    assert.equal(await page.evaluate(()=>__importToasts.length),2,'one aggregate completion notification per request');
+    assert.equal(await page.evaluate(()=>__importToasts.length),0,'the inline receipt already covers completed and partial imports');
     await page.getByRole('button',{name:'查看本次任务'}).click();
     assert.deepEqual(await page.locator('#jobList .job').evaluateAll(rows => rows.map(row => row.dataset.taskId)), ['job:two', 'job:three']);
     assert.equal(await page.locator('[data-filter="本次导入"]').getAttribute('aria-pressed'), 'true');
@@ -176,7 +176,7 @@ test('native drop handshake is single flight, keeps file paths at the bridge, an
     assert.deepEqual(args,[['import_files',paths]]);
     assert.equal(await page.locator('#importState').textContent(),'已加入 2 项转写任务');
     await page.evaluate(value=>Tools.finishNativeDrop(value),result);
-    assert.equal(await page.evaluate(()=>__importToasts.length),1,'repeat native callback cannot double-notify');
+    assert.equal(await page.evaluate(()=>__importToasts.length),0,'repeat native callback should leave just the inline receipt');
     assert(await page.locator('#pickFiles').isEnabled());assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
@@ -193,7 +193,7 @@ test('leaving and returning while reading preserves pending state and does not r
     await waitIdle(page);
     assert.equal(await calls(page,'pick_and_import'),1);
     assert.equal(await page.locator('#importState').textContent(),'已加入 1 项转写任务');
-    assert.equal(await page.evaluate(()=>__importToasts.length),1);
+    assert.equal(await page.evaluate(()=>__importToasts.length),0);
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
@@ -236,7 +236,7 @@ test('cancelled, rejected and unavailable imports release controls and allow a s
     await page.locator('#pickFiles').click();await waitIdle(page);
     assert.equal(await page.locator('#importState').getAttribute('role'),'status');
     assert.equal(await page.locator('#importState').textContent(),'已加入 1 项转写任务');
-    assert.equal(await page.evaluate(()=>__importToasts.length),3);assert.deepEqual(page.errors,[]);
+    assert.equal(await page.evaluate(()=>__importToasts.length),2,'only failures need a separate notification');assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
 

@@ -261,6 +261,9 @@ window.Workbench = (() => {
 
   // The confirmation owns a snapshot of visible IDs. A state push or a new
   // failed task while the dialog is open must not broaden that scope.
+  const archivable = task => task.status === 'done' && task.kind === 'transcription';
+  const cleanable = task => task.status === 'failed' || task.status === 'cancelled';
+
   function cleanupScope(eligible) {
     const selected = AppState.selected;
     const ids = filtered(AppState.tasks || []).filter(t =>
@@ -269,7 +272,7 @@ window.Workbench = (() => {
   }
 
   function cleanFailedTasks() {
-    const {ids, label} = cleanupScope(t => ['failed', 'cancelled'].includes(t.status));
+    const {ids, label} = cleanupScope(cleanable);
     const failedCount = ids.length;
     if (failedCount === 0) { toast("没有可清理的失败或取消任务"); return; }
     ConfirmDelete.run({
@@ -319,7 +322,7 @@ window.Workbench = (() => {
   }
 
   function clearCompleted() {
-    const {ids, label} = cleanupScope(t => t.status === 'done' && t.kind === 'transcription');
+    const {ids, label} = cleanupScope(archivable);
     const doneCount = ids.length;
     if (doneCount === 0) { toast("没有可清除的完成记录"); return; }
     ConfirmDelete.run({
@@ -373,7 +376,7 @@ window.Workbench = (() => {
   }
 
   function deleteSelectedTextsOnly() {
-    const ids = selectedTasks().filter(t => t.kind === 'transcription' && t.status === 'done').map(t => t.task_id);
+    const ids = selectedTasks().filter(archivable).map(t => t.task_id);
     if (!ids.length) return;
     ConfirmDelete.run({
       message: `仅删除选中的 ${ids.length} 个任务生成的文稿？原视频与任务记录保留。`,
@@ -392,58 +395,72 @@ window.Workbench = (() => {
     const count = AppState.selected.size;
     const dock = document.getElementById('wbBatchDock');
     if (!dock) return;
+    const rows = filtered(AppState.tasks || []);
+    const scope = count ? rows.filter(task => AppState.selected.has(task.task_id)) : rows;
+    document.querySelector('#jobFilters .clear-completed').hidden = !scope.some(archivable);
+    document.getElementById('cleanFailedTasksBtn').hidden = !scope.some(cleanable);
     // Inspecting a single title should not summon bulk deletion controls.
     const list = document.getElementById('jobList');
     if (count < 2 && (!count || list.dataset.batch !== [...AppState.selected][0])) {
       delete list.dataset.batch;
       dock.hidden = true;
-      dock.innerHTML = '';
+      dock.replaceChildren();
       return;
     }
-    const rows = filtered(AppState.tasks || []);
-    const sel = selectedTasks();
-    const allChecked = rows.length > 0 && rows.every(t => AppState.selected.has(t.task_id));
-    const canDelVideos = sel.some(t => TERMINAL.includes(t.status));
-    const canDelTexts = sel.some(t => t.kind === 'transcription' && t.status === 'done');
+    const allChecked = rows.length === count;
+    const canDelVideos = scope.some(task => TERMINAL.includes(task.status));
+    const canDelTexts = scope.some(archivable);
+    // Keep the active scope and keyboard focus intact during progress updates.
+    const key = JSON.stringify([scope.map(t => t.task_id), allChecked, canDelVideos, canDelTexts, I18n.language]);
+    if (!dock.hidden && dock.dataset.scope === key) return;
+    dock.dataset.scope = key;
     dock.hidden = false;
     dock.innerHTML = `
       <div class="wb-batch-dock-bar">
-        <span class="lib-dock-count">${I18n.t(`已选 ${count} 项`)}</span>
+        <span class="lib-dock-count" data-count="${count}" title="${I18n.t(`已选 ${count} 项`)}"><span>${I18n.t(`已选 ${count} 项`)}</span></span>
         <span class="lib-dock-sep" aria-hidden="true"></span>
-        <div class="lib-dock-actions">
-          <button class="dock-btn" id="wbDockSelectAll" type="button">${I18n.t(allChecked ? '取消全选' : '全选')}</button>
-          <button class="dock-btn" id="wbDockInvert" type="button">${I18n.t('反选')}</button>
-          <button class="dock-btn" id="wbDockDelVideos" type="button"${canDelVideos ? '' : ' disabled'} title="${I18n.t('仅删除所选任务对应的托管原视频，保留文稿')}">${AppIcons('video')}<span>${I18n.t('仅删视频')}</span></button>
-          <button class="dock-btn" id="wbDockDelTexts" type="button"${canDelTexts ? '' : ' disabled'} title="${I18n.t('仅删除所选任务生成的文稿，保留视频与记录')}">${AppIcons('document')}<span>${I18n.t('仅删文稿')}</span></button>
+        <div class="lib-dock-actions" id="wbDockMain">
+          <button class="dock-btn" id="wbDockSelectAll" type="button" title="${I18n.t('全选')}" aria-label="${I18n.t('全选')}"${allChecked ? ' hidden' : ''}>${AppIcons('select')}<span>${I18n.t('全选')}</span></button>
+          <button class="dock-btn" id="wbDockInvert" type="button"${allChecked ? ' hidden' : ''}>${I18n.t('反选')}</button>
+          <span class="lib-dock-sep" aria-hidden="true"${allChecked ? ' hidden' : ''}></span>
+          <button class="dock-btn is-danger" id="wbDockDelete" type="button" aria-label="${I18n.t('删除所选')}" title="${I18n.t('删除所选任务及相关文件（快捷键 Delete）')}" aria-keyshortcuts="Delete">${AppIcons('trash')}<span>${I18n.t('删除所选')}</span></button>
+          <button class="dock-btn" id="wbDockScope" type="button" aria-label="${I18n.t('删除选项')}" aria-controls="wbDockPartial" title="${I18n.t('删除选项')}"${canDelVideos || canDelTexts ? '' : ' hidden'}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
         </div>
-        <span class="lib-dock-sep" aria-hidden="true"></span>
-        <div class="lib-dock-tail">
-          <button class="dock-btn is-danger" id="wbDockDelete" type="button" title="${I18n.t('删除所选任务及相关文件（快捷键 Delete）')}">${AppIcons('trash')}<span>${I18n.t(`删除所选 (${count})`)}</span></button>
-          <button class="dock-btn dock-icon-only" id="wbDockClear" type="button" aria-label="清空所选任务" title="${I18n.t('清空选择')}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg></button>
+        <div class="lib-dock-actions" id="wbDockPartial" hidden>
+          <button class="dock-btn" id="wbDockBack" type="button" title="${I18n.t('返回')}" aria-label="${I18n.t('返回')}">${AppIcons('back')}<span>${I18n.t('返回')}</span></button>
+          <button class="dock-btn" id="wbDockDelVideos" type="button"${canDelVideos ? '' : ' hidden'} title="${I18n.t('仅删除所选任务对应的托管原视频，保留文稿')}">${AppIcons('video')}<span>${I18n.t('仅删视频')}</span></button>
+          <button class="dock-btn" id="wbDockDelTexts" type="button"${canDelTexts ? '' : ' hidden'} title="${I18n.t('仅删除所选任务生成的文稿，保留视频与记录')}">${AppIcons('document')}<span>${I18n.t('仅删文稿')}</span></button>
         </div>
+        <button class="dock-btn dock-icon-only" id="wbDockClear" type="button" aria-label="${I18n.t('取消选择')}" title="${I18n.t('取消选择')}" aria-keyshortcuts="Escape"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12"/></svg></button>
       </div>`;
+    const showScope = partial => {
+      dock.querySelector('#wbDockMain').hidden = partial;
+      dock.querySelector('#wbDockPartial').hidden = !partial;
+      dock.querySelector(partial ? '#wbDockBack' : '#wbDockScope').focus();
+    };
+    dock.querySelector('#wbDockScope').onclick = () => showScope(true);
+    dock.querySelector('#wbDockBack').onclick = () => showScope(false);
     dock.querySelector('#wbDockSelectAll').onclick = () => {
       const visibleRows = filtered(AppState.tasks || []);
       document.getElementById('jobList').dataset.selectionInput = 'keyboard';
-      if (visibleRows.length > 0 && visibleRows.every(t => AppState.selected.has(t.task_id))) {
-        clearSelection(false);
-        return;
-      }
       AppState.selected = new Set(visibleRows.map(t => t.task_id));
       AppState.anchorId ||= visibleRows[0]?.task_id || null;
       rangeBaseline = null; rangeAnchor = null;
       render();
+      dock.querySelector('#wbDockClear').focus({preventScroll: true});
     };
     dock.querySelector('#wbDockInvert').onclick = () => {
       const visibleRows = filtered(AppState.tasks || []);
-      document.getElementById('jobList').dataset.selectionInput = 'pointer';
+      list.dataset.selectionInput = 'pointer';
       const next = new Set();
       for (const row of visibleRows) {
         if (!AppState.selected.has(row.task_id)) next.add(row.task_id);
       }
       AppState.selected = next;
+      if (next.size === 1) list.dataset.batch = [...next][0];
       rangeBaseline = null; rangeAnchor = null;
       render();
+      dock.querySelector('#wbDockInvert').focus({preventScroll: true});
     };
     dock.querySelector('#wbDockDelVideos').onclick = () => {
       const ids = selectedTasks().filter(t => TERMINAL.includes(t.status)).map(t => t.task_id);
@@ -454,24 +471,22 @@ window.Workbench = (() => {
     dock.querySelector('#wbDockClear').onclick = () => clearSelection(false);
   }
 
-  /* 多选时的右栏批量面板（原左栏批量条已按先生裁决移除并入此处：
-     多选时右栏原本空白，正好承载批量操作）。 */
+  // Keep processing actions in the inspector and selection controls in the dock.
   function renderMultiInspector(host) {
     const sel = selectedTasks();
-    const count = AppState.selected.size;
     const activeN = sel.filter((t) => PROCESSING.includes(t.status)).length;
     const doneN = sel.filter((t) => t.status === "done").length;
-    const failedN = sel.filter((t) => ["failed", "cancelled"].includes(t.status)).length;
+    const failedN = sel.filter(cleanable).length;
+    const attentionN = sel.filter(t => t.status === 'awaiting_browser' || t.status === 'retryable').length;
     const canRetry = sel.some((t) => TERMINAL.includes(t.status) || t.status === 'retryable');
     const canCancel = sel.some(task => ACTIVE.includes(task.status));
-    const canAgent = sel.some(task => task.kind === 'transcription' && task.status === 'done');
+    const canAgent = sel.some(archivable);
+    const stats = [['进行中', activeN], ['已完成', doneN], ['需处理', attentionN], ['失败/取消', failedN]];
     host.innerHTML = `
       <div class="inspector inspector-selection">
-        <div class="t">已选 ${count} 项</div>
+        <div class="t">${I18n.t('批量处理')}</div>
         <div class="inspector-meta selection-stats">
-          <div class="meta-line"><span>进行中</span><span>${activeN}</span></div>
-          <div class="meta-line"><span>已完成</span><span>${doneN}</span></div>
-          <div class="meta-line"><span>失败/取消</span><span>${failedN}</span></div>
+          ${stats.filter(([,n]) => n).map(([label,n]) => `<div class="meta-line"><span>${I18n.t(label)}</span><span>${n}</span></div>`).join('')}
         </div>
         <div class="actions"></div>
       </div>`;
@@ -485,8 +500,6 @@ window.Workbench = (() => {
       actions.appendChild(b);
       return b;
     };
-    const clearSelectionButton = addBtn("取消选择", "ghost small", false, () => clearSelection(false));
-    clearSelectionButton.setAttribute('aria-keyshortcuts', 'Escape');
     const retryButton = addBtn("重试/重新转写", "ghost small", !canRetry || batchSubmitting, async () => {
       if (batchSubmitting) return;
       batchSubmitting = true; retryButton.disabled = true;
@@ -520,11 +533,13 @@ window.Workbench = (() => {
       if ([...AppState.selected].sort().join(',') === selection) AppState.selected.clear();
       refreshAll();
     });
-    addBtn("批量整理", "ghost small", !canAgent || batchStarting, () => {
+    retryButton.hidden = !canRetry;
+    if (canAgent) addBtn("批量整理", "ghost small", batchStarting, () => {
       const ids = selectedTasks().filter(task => task.kind === 'transcription' && task.status === 'done').map(task => task.task_id);
       pickEditingLevel(level => startBatchAgent(ids, level));
     });
-    const cancelBtn = addBtn("停止任务", "ghost small", !canCancel || batchCancelling, async () => {
+    if (!canCancel) return;
+    const cancelBtn = addBtn("停止任务", "ghost small", batchCancelling, async () => {
       if (batchCancelling) return;
       const ids = selectedTasks().filter(task => ACTIVE.includes(task.status)).map(task => task.task_id);
       if (!ids.length) return;
@@ -723,6 +738,12 @@ window.Workbench = (() => {
 
   function selectionKeydown(event) {
     if (event.defaultPrevented || document.querySelector('.modal') || event.target.isContentEditable || event.target.closest('textarea,select,input:not([type="checkbox"])')) return;
+    const partial = document.querySelector('#wbDockPartial:not([hidden])');
+    if (partial && ['Escape', 'Delete', 'Backspace'].includes(event.key)) {
+      event.preventDefault(); event.stopPropagation();
+      if (event.key === 'Escape') partial.querySelector('#wbDockBack').click();
+      return;
+    }
     if (event.key === 'Escape' && AppState.selected.size) {
       event.preventDefault(); event.stopPropagation(); clearSelection();
     } else if ((event.key === 'Delete' || event.key === 'Backspace') && AppState.selected.size) {

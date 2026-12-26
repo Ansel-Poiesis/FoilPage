@@ -64,7 +64,9 @@ test("first run lands on the setup page: env rows, tier index, guide entry", asy
     await page.waitForSelector("#setupModelList .model-item",{state:"attached"});
     assert.equal(await page.locator('#setupPanel-login').isVisible(),true);
     assert.equal(await page.locator('#setupPanel-environment').isVisible(),false);
-    await page.locator('#setupNextBtn').click();
+    assert(await page.locator('#setupPreviousBtn').isHidden());
+    assert(await page.locator('#setupNextBtn').isHidden());
+    await page.locator('#setupGuestSkipBtn').click();
     for (const label of ["GPU / CUDA", "显存", "磁盘剩余", "下载镜像", "缓存目录", "默认模型"]) {
       assert(await page.locator("#setupEnvRows .set-label").filter({hasText: label}).count() >= 1, "缺少自检行：" + label);
     }
@@ -259,7 +261,7 @@ test('steps support arrow/Home/End keyboard navigation and preserve the current 
     await page.locator('#setupTab-models').focus();await page.keyboard.press('Home');
     assert.equal(await page.locator('#setupTab-login').getAttribute('aria-selected'),'true');
     assert.equal(await page.locator('.setup-step[aria-selected=true]').count(),1);
-    await page.locator('#setupNextBtn').click();assert.equal(await page.locator('#setupPanel-environment').evaluate(node=>node===document.activeElement),true);
+    await page.locator('#setupGuestSkipBtn').click();assert.equal(await page.locator('#setupPanel-environment').evaluate(node=>node===document.activeElement),true);
     assert.equal(await page.locator('#setupWorkbenchBtn').isVisible(),true);
     await page.locator('#setupNextBtn').click();assert.equal(await page.locator('#setupPanel-models').isVisible(),true);
     assert.equal(await page.locator('#setupWorkbenchBtn').isHidden(),true);
@@ -368,7 +370,7 @@ test('login delegates to the shared account flow and its callback never redirect
     await page.evaluate(()=>{Subscription.openLogin=options=>{window.__setupLoginOptions=options;};});
     await page.locator('#setupLoginBtn').click();assert.equal(await page.evaluate(()=>__setupLoginOptions.trigger.id),'setupLoginBtn');
     assert.equal(await page.evaluate(()=>__setupLoginOptions.isCurrent()),true);
-    await page.locator('#setupNextBtn').click();await page.locator('[data-page=workbench]').click();
+    await page.locator('#setupGuestSkipBtn').click();await page.locator('[data-page=workbench]').click();
     await page.evaluate(()=>{AppState.settings.account_login_token='fixture-account';AppState.settings.account_display_name='测试账户';__setupLoginOptions.onSuccess();});
     assert.equal(await page.evaluate(()=>__setupLoginOptions.isCurrent()),false);
     assert.equal(await page.evaluate(()=>AppState.currentView),'workbench');
