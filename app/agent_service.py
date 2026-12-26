@@ -18,6 +18,7 @@ from typing import Callable, Mapping, Sequence
 from engine.agent_client import (
     AgentStage,
     VERIFY_PROMPT_VERSION,
+    WRITER_PROMPT_VERSION,
     _bounded_verify_excerpt,
     _timestamped_source,
     _vision_capable,
@@ -177,8 +178,8 @@ def apply_agent_translation(
                 doubts_resolved_value = 0
             updated.update({
                 "content_mode": "article",
-                "prompt_version": "agent-v6-dense-paragraph-bold",
-                "agent_prompt_version": "agent-v6-dense-paragraph-bold",
+                "prompt_version": WRITER_PROMPT_VERSION,
+                "agent_prompt_version": WRITER_PROMPT_VERSION,
                 "agent_editing_level": str(getattr(result, "editing_level", "") or settings.get("agent_editing_level") or "balanced"),
                 "agent_profile": result.profile,
                 "agent_model": stage.model if stage.mode == "hosted" else result.model,

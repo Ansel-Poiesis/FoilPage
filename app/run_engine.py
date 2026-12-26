@@ -454,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest = run(
             args.input, args.output_dir, args.model,
             args.device, args.language, args.model_dir,
-            initial_prompt=args.initial_prompt,
+            initial_prompt=args.initial_prompt.strip() or None,
             hotwords=args.hotwords,
             use_batched=not args.no_batched,
         )

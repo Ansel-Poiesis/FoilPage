@@ -525,7 +525,7 @@ def transcribe_audio(
     推理，已产出分段后的失败不重跑，避免进度回退和重复计费时长。
     """
     if initial_prompt is None and language == "zh":
-        initial_prompt = "以下是简体中文的语音内容，包含正确的标点符号。"
+        initial_prompt = "以下是简体中文的语音转写，按说话的停顿自然断句，使用完整的标点符号。"
     language_arg = None if language == "auto" else language
 
     transcribe_kwargs = {

@@ -14,7 +14,7 @@ def _full_prompt(level, profile="knowledge"):
 from engine.settings import SettingsStore, SettingsValidationError
 
 
-@pytest.mark.parametrize("level", ["light", "balanced", "structured"])
+@pytest.mark.parametrize("level", ["light", "balanced", "structured", "rewrite"])
 def test_every_level_requests_paragraphs_headings_and_emphasis(level):
     """2026-11-17 优化版：排版规则上移到系统提示层，力度段只含力度定义；
     合并后的完整提示（系统+力度）仍必须包含排版要求。"""
@@ -228,6 +228,41 @@ def test_particle_zhu_is_converted_but_word_zhu_is_kept():
 def test_number_form_and_silent_rewrite_rules_are_in_prompt():
     prompt = _full_prompt("balanced")
     assert "数字写法照抄原文" in prompt
+
+
+def test_dialogue_prompt_distinguishes_spoken_times_corrections_and_locators():
+    turns = [
+        {"start": 3, "end": 6, "speaker": "说话人 A", "text": "是下午五点发车吗？"},
+        {"start": 6, "end": 11, "speaker": "说话人 B", "text": "五点，不对，五点半。票价可能是 15 元。"},
+    ]
+    raw = "".join(turn["text"] for turn in turns)
+    settings = {"agent_profile": "knowledge", "agent_editing_level": "balanced", "agent_api_key": "fixture"}
+    with patch("engine.agent_client._chat", return_value="# 车次\n\n" + raw) as chat:
+        rewrite_transcript(raw, settings, title="车次", segments=turns)
+    chat.assert_called_once()
+    system, user = [msg["content"] for msg in chat.call_args.args[2]]
+    assert "保留口述的日期、时刻和时长" in system and "正文中不得出现时间" not in system
+    assert "保留更正关系" in system and "单位、范围、约数" in system
+    assert "保留否定" in system and "缺少定位或可靠候选时省去相应字段" in system
+    assert "每次换人另起一段" in user
+    assert user.endswith("[0:03-0:06] [说话人 A] 是下午五点发车吗？\n[0:06-0:11] [说话人 B] 五点，不对，五点半。票价可能是 15 元。")
+
+
+def test_chunk_prompts_keep_reference_material_separate_and_body_incomplete():
+    from engine.agent_client import _writer_chunk_prompt
+
+    text = "下周要把这一批货分给"
+    kwargs = {"glossary_block": "\n\n常见易错词参考：甲→乙", "subtitle_anchor": "仓库名称"}
+    first, following = [
+        _writer_chunk_prompt(text, "访谈", i, 2, [{"visible_text": "仓库甲"}], **kwargs)
+        for i in range(2)
+    ]
+    assert "按首部分格式输出标签行、一级标题" in first
+    assert "不要重复标签行和一级标题" in following
+    for prompt in (first, following):
+        assert "不猜前后文" in prompt and "保留首尾被切开的半句话" in prompt
+        assert prompt.count(text) == 1 and prompt.index(text) < prompt.index("仓库甲")
+        assert prompt.count("甲→乙") == prompt.count("仓库名称") == 1
 
 
 def test_doubt_markers_get_deterministic_timestamp_backfill():

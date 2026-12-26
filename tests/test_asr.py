@@ -181,7 +181,7 @@ def test_default_zh_prompt_is_neutral_and_hotwords_forwarded() -> None:
     transcribe_audio("sample.wav", model, model_name="tiny", language="zh")
     prompt = model.calls[0]["initial_prompt"]
     # 内置默认提示只做标点引导，不得夹带话题偏向（任何领域的视频都可能出现）。
-    assert "标点符号" in prompt
+    assert "标点符号" in prompt and "停顿" in prompt
     assert "产品评测" not in prompt and "生活分享" not in prompt
 
     model = _capturing_model()
