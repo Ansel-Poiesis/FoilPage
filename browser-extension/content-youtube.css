@@ -1,7 +1,5 @@
 /* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
-/* FoilPage YouTube 视频页控件：固定定位的浮动控件簇（按钮 + 反馈 pill 一体）。
-   YouTube 播放器 DOM 会被 SPA 频繁重建且类名无语义，不与站点控件争位，
-   悬浮在播放器右下之上，配色贴合 YouTube 深色界面。 */
+/* Keep the normal watch-page row unless the narrow player has a safe slot. */
 .shengjian-yt-host {
   position: relative !important;
   width: 100% !important;
@@ -30,4 +28,31 @@
 .shengjian-yt-host.fallback-floating .shengjian-yt-button,
 .shengjian-yt-host.fallback-floating .shengjian-yt-pill {
   pointer-events: auto !important;
+}
+
+.shengjian-yt-host.in-controls.fp-compact {
+  position: absolute !important;
+  display: flex !important;
+  container-type: normal !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  gap: 4px !important;
+  width: 60px !important;
+  min-height: 28px !important;
+  height: 28px !important;
+  padding: 0 !important;
+  margin: 0 !important;
+}
+.shengjian-yt-feedback {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 6px !important;
+  justify-content: flex-end !important;
+}
+.shengjian-yt-feedback:has(> :not(.is-hidden, [hidden])) { margin-block: 6px !important; }
+.shengjian-yt-feedback > .foilpage-library:not([hidden]) {
+  position: static !important;
+  pointer-events: auto !important;
+  margin-right: auto !important;
 }

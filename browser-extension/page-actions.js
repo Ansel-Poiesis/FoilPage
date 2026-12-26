@@ -176,7 +176,9 @@
       // Keep shortcuts in the toolbar flow, even while the progress indicator
       // is changing width. Only native player controls need an independent dock.
       if (anchor.matches(".shengjian-bili-host.above-player, .shengjian-x-host:not(.fallback-floating), .shengjian-yt-host:not(.fallback-floating)")) {
-        if (node.parentElement !== anchor) anchor.prepend(node);
+        const row = anchor.matches(".shengjian-yt-host.in-controls")
+          ? document.querySelector(".shengjian-yt-feedback") : anchor;
+        if (row && node.parentElement !== row) row.prepend(node);
         node.hidden = false;
         return;
       }

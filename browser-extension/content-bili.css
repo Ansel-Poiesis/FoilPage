@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
-/* B 站优先使用播放器底栏的空位，空间不足时整组移到播放器外。 */
+/* B 站底栏依次使用图文、紧凑图标，确实放不下时整组移到播放器外。 */
 .shengjian-bili-host {
   position: relative !important;
   z-index: 2 !important;

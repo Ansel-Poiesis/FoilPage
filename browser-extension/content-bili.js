@@ -563,42 +563,37 @@
     const rr = right.getBoundingClientRect?.();
     if (!br || !lr || !rr) return null;
     // 拦截尚未完成布局的 0 高度/0 宽度瞬态（如 B 站水合首帧）。
-    if (br.width < 260 || br.height < 27 || lr.width <= 0 || rr.width <= 0) return null;
-    // 按两个按钮本身实际渲染宽度计算所需空间，绝不复用 .above-player 整行宽度（否则
-    // 一旦退到播放器上方就永远无法迁回原生底栏）。
-    const buttons = Array.from(host?.querySelectorAll?.(".shengjian-bili-button") || []);
-    const buttonsWidth = buttons.reduce((sum, btn) => sum + (btn.getBoundingClientRect?.().width || 0), 0)
-      + Math.max(0, buttons.length - 1) * 4;
-    // 外置动作行的按钮比播放器内按钮宽，切换时使用内嵌宽度，避免误判放不下。
-    const hostWidth = host.classList?.contains?.("above-player") ? 128 : Math.max(128, Math.ceil(buttonsWidth > 40 ? buttonsWidth : 128));
+    if (br.width <= 0 || br.height < 27 || lr.width <= 0 || rr.width <= 0) return null;
+    // 两个固定宽度的操作和中间 4px 间隔。不能用当前形态的宽度判断下一档，
+    // 否则图标、文字及外置行会在同一空隙反复切换。
+    const fullWidth = 2 * 60 + 4;
+    const compactWidth = 2 * 28 + 4;
     const pad = 8;
-    const minLeft = br.left + pad;
-    const maxRight = br.right - pad;
+    const minLeft = Math.max(0, br.left) + pad;
+    const maxRight = Math.min(window.innerWidth || br.right, br.right) - pad;
     const occupied = collectOccupiedIntervals(bottom, left, right, host);
     let cursor = minLeft;
     let best = null;
+    // 优先保留文字，同档选最靠右的一处。末端边界参与同一轮空隙判断。
+    occupied.push([maxRight + pad, maxRight + pad]);
     for (const [oLeft, oRight] of occupied) {
-      const gapStart = cursor;
       const gapEnd = Math.min(maxRight, oLeft - pad);
-      if (gapEnd - gapStart >= hostWidth) {
-        best = { left: gapStart, right: gapEnd };
+      const space = gapEnd - cursor;
+      if (space >= fullWidth || (space >= compactWidth && (!best || best.compact))) {
+        best = { rightOffset: br.right - gapEnd, compact: space < fullWidth, bottomStyle };
       }
       cursor = Math.max(cursor, oRight + pad);
     }
-    if (maxRight - cursor >= hostWidth) {
-      best = { left: cursor, right: maxRight };
-    }
-    if (!best) return null;
-    // 优先紧贴右侧控件左缘定位（用 right 锚定，缩放时不会撞进右侧画质/音量/全屏按钮）。
-    const rightOffset = Math.max(pad, Math.round(br.right - best.right));
-    return { rightOffset, bottomStyle };
+    return best;
   }
 
   let resizeObserver = null;
   let observedTargets = [];
-  function observePlayerLayout(player, bottom) {
+  function observePlayerLayout(player, bottom, left, right) {
     if (typeof ResizeObserver !== "function") return;
-    const targets = [player, bottom].filter(Boolean);
+    // 画质、时长和弹幕框都可能在播放器尺寸不变时挤占中间空位。
+    const center = bottom?.querySelectorAll?.(".bpx-player-control-bottom-center, input, textarea") || [];
+    const targets = [player, bottom, left, right, ...center].filter(Boolean);
     if (targets.length === observedTargets.length && targets.every((t, i) => t === observedTargets[i])) return;
     resizeObserver?.disconnect?.();
     observedTargets = targets;
@@ -643,14 +638,14 @@
     const outerAnchor = findOuterPlayerAnchor(player);
     const outerMount = outerAnchor?.parentElement || player.parentElement;
     const bottom = player.querySelector(".bpx-player-control-bottom");
-    observePlayerLayout(player, bottom);
     const left = bottom?.querySelector(".bpx-player-control-bottom-left");
     const right = bottom?.querySelector(".bpx-player-control-bottom-right");
+    observePlayerLayout(player, bottom, left, right);
     const slot = findBottomFreeSlot(bottom, left, right, host);
     if (slot) {
       if (pill?.parentElement === host && outerMount) outerMount.insertBefore(pill, outerAnchor);
-      if (host.parentElement !== bottom) bottom.insertBefore(host, right);
-      host.className = "shengjian-bili-host in-controls";
+      if (host.parentElement !== bottom) bottom.insertBefore(host, right.parentElement === bottom ? right : null);
+      host.className = slot.compact ? "shengjian-bili-host in-controls fp-compact" : "shengjian-bili-host in-controls";
       host.style.removeProperty("width");
       host.style.removeProperty("margin-left");
       host.style.removeProperty("left");

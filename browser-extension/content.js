@@ -22,7 +22,7 @@
   } catch { /* ignore */ }
 
   const CONTROL_CLASS = "shengjian-player-control";
-  const EXTENSION_VERSION = "0.1.21";
+  const EXTENSION_VERSION = "0.2.0";
   const CAPTURE_RETRY_GUIDE = "若这次未完成：留在当前抖音视频页，按 F5 刷新；等待视频画面加载后，再点「下载」。";
   const captureRetryGuides = new Map();
   let syncQueued = false;
@@ -1061,6 +1061,18 @@
   let feedbackAction = "download";
   let feedbackButton = null;
   let buttonResetTimer = null;
+  const receiptLabels = {
+    submitting: ["提交中", "提交"], submitted: ["已提交", "已收"], active: ["处理中", "处理"],
+    existing: ["有文稿", "文稿"], fallback: ["重试中", "重试"], waiting: ["已暂存", "暂存"],
+  };
+  function renderButtonReceipt() {
+    const stage = feedbackButton?.dataset?.feedback;
+    if (!stage) return;
+    const compact = feedbackButton.closest?.("[data-shengjian-compact]");
+    const text = (receiptLabels[stage] || receiptLabels.active)[compact ? 1 : 0];
+    const label = feedbackButton.lastElementChild;
+    if (label.textContent !== text) label.textContent = text;
+  }
   function resetButtonFeedback() {
     clearTimeout(buttonResetTimer);
     buttonResetTimer = null;
@@ -1094,9 +1106,7 @@
     feedbackButton = button;
     // 按钮宽度固定，短状态临时占用图标位置，避免挤动原生播放器控件。
     button.dataset.feedback = stage || "active";
-    button.lastElementChild.textContent = {
-      submitting: "提交中", submitted: "已提交", active: "处理中", existing: "有文稿", fallback: "重试中", waiting: "已暂存",
-    }[stage] || "处理中";
+    renderButtonReceipt();
     if (stage !== "submitting") buttonResetTimer = setTimeout(resetButtonFeedback, 1800);
   }
 
@@ -1558,6 +1568,7 @@
     } catch { /* ignore */ }
     const rect = el.getBoundingClientRect?.();
     if (!rect || rect.width <= 1 || rect.height <= 1) return false;
+    if (el.matches?.("button, input, textarea, [contenteditable], [role=button], svg, canvas")) return true;
     if (String(el.textContent || "").trim()) return true;
     const children = Array.from(el.children || []);
     return children.some((child) => {
@@ -1827,7 +1838,6 @@
         if (cs && (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity || 1) <= 0.05)) continue;
         if (cs && (cs.position === "absolute" || cs.position === "fixed")) continue;
       } catch { /* ignore */ }
-      if (!elementHasVisibleContent(child)) continue;
       const tag = String(child.tagName || "").toUpperCase();
       const childKids = Array.from(child.children || []);
       const isInteractiveLeaf = tag === "INPUT" || tag === "TEXTAREA" || tag === "BUTTON" || tag === "SVG" || tag === "CANVAS";
@@ -1837,6 +1847,7 @@
           || (parseFloat(cs.borderTopWidth || "0") > 0 && cs.borderTopStyle !== "none")
         )
       );
+      // 透明的弹幕容器可以被 flex 压到零宽，内部开关仍可见且必须能点击。
       if (depth < 3 && !isInteractiveLeaf && childKids.length > 0 && !hasDirectVisibleText(child) && !hasPaint) {
         const nested = collectLeftGridObstacles(child, depth + 1);
         if (nested.length) {
@@ -1844,23 +1855,12 @@
           continue;
         }
       }
-      obstacles.push(child);
+      if (elementHasVisibleContent(child)) obstacles.push(child);
     }
     return obstacles.length ? obstacles : (depth === 0 && elementHasVisibleContent(leftGrid) ? [leftGrid] : []);
   }
 
-  function isWideDanmakuTailObstacle(el, nRect, btnLeft) {
-    if (!nRect || nRect.width < 220) return false;
-    if (btnLeft - nRect.left < 140) return false;
-    try {
-      const text = String(el?.textContent || "");
-      if (/\d{1,2}:\d{2}\s*\/\s*\d{1,2}:\d{2}/.test(text)) return false;
-    } catch { /* ignore */ }
-    return true;
-  }
-
-  function controlBarHasCollision(container, download, transcribe, player, options = {}) {
-    const allowDanmakuTailOverlap = Boolean(options?.allowDanmakuTailOverlap);
+  function controlBarHasCollision(container, download, transcribe, player) {
     try {
       const style = typeof getComputedStyle === "function" ? getComputedStyle(container) : null;
       // 控件栏处于自动隐藏态（visibility:hidden / opacity≈0）时不做遮挡判定，保留原位。
@@ -1897,7 +1897,7 @@
         if (nativeRowMidY === null && sRect.top >= cRect.top - 6 && sRect.bottom <= cRect.bottom + 6) {
           nativeRowMidY = (sRect.top + sRect.bottom) / 2;
         }
-        if (rectsOverlap(dRect, sRect, 14, 12) || rectsOverlap(tRect, sRect, 14, 12)) return true;
+        if (rectsOverlap(dRect, sRect, 1, 12) || rectsOverlap(tRect, sRect, 1, 12)) return true;
       }
       if (nativeRowMidY !== null) {
         const dMidY = (dRect.top + dRect.bottom) / 2;
@@ -1910,16 +1910,13 @@
       // 实机取证：抖音 .xg-center-grid 是横跨整栏上方的进度条（bottom 覆盖
       // .xg-right-grid 顶部约 7px），绝不可把它当作同排横向障碍误判！
       const bar = container.closest?.(".xg-inner-controls, .xgplayer-controls, xg-controls") || container.parentElement;
-      const btnLeft = Math.min(dRect.left, tRect.left);
       if (bar?.querySelectorAll) {
         const leftGrids = bar.querySelectorAll(".xg-left-grid");
         for (const leftGrid of leftGrids) {
           if (leftGrid === container || leftGrid.contains?.(container)) continue;
           for (const obstacle of collectLeftGridObstacles(leftGrid)) {
             const nRect = obstacle.getBoundingClientRect?.();
-            if (!rectsOverlap(dRect, nRect, 10, 12) && !rectsOverlap(tRect, nRect, 10, 12)) continue;
-            if (allowDanmakuTailOverlap && isWideDanmakuTailObstacle(obstacle, nRect, btnLeft)) continue;
-            return true;
+            if (rectsOverlap(dRect, nRect, 1, 12) || rectsOverlap(tRect, nRect, 1, 12)) return true;
           }
         }
       }
@@ -1934,7 +1931,7 @@
           if (sibling === download || sibling === transcribe) continue;
           if (!isElementVisiblyRendered(sibling)) continue;
           const sr = sibling.getBoundingClientRect?.();
-          if (sr && sr.width > 1 && sr.right > pRect.right + 6) return true;
+          if (sr && sr.width > 1 && (sr.left < pRect.left - 4 || sr.right > pRect.right + 4)) return true;
         }
         // 仅当原生底栏自身位于播放器纵框内时校验上下界；抖音外挂底栏（bottom 探出 xgplayer 下方）不得误判。
         if (pRect.height >= 120 && cRect.bottom <= pRect.bottom + 6 && cRect.top >= pRect.top - 6
@@ -2164,8 +2161,10 @@
         return Boolean(nr && nr.width > 1 && nr.right > afterPill.right + 4);
       });
 
-      if (afterPill && afterPill.width >= 132 && !sendOverflow
+      if (afterPill && afterPill.width >= DANMAKU_MIN_PILL_WIDTH && !sendOverflow
           && !controlBarHasCollision(container, download, transcribe, player)) {
+        // Remember our own change so the next sync doesn't undo it.
+        clearRejectedOnLayoutChange(player, null, null, true);
         return true;
       }
       // 未能解决碰撞或会挤坏「发送」按钮时，立刻完整回滚，绝不留下半残样式。
@@ -2178,7 +2177,10 @@
   }
 
   const lastLayoutMetrics = new WeakMap();
-  function clearRejectedOnLayoutChange(player, root = null, video = null) {
+  // A drawer or split view can resize the bar without resizing the window.
+  const barObserver = typeof ResizeObserver === "function" ? new ResizeObserver(queueSync) : null;
+  let observedBar = null;
+  function clearRejectedOnLayoutChange(player, root = null, video = null, rememberOnly = false) {
     if (!player) return;
     try {
       const stage = resolveDouyinStageRect(player, root, video);
@@ -2202,6 +2204,11 @@
       let leftEdge = 0;
       const bar = grid?.closest?.(".xg-inner-controls, .xgplayer-controls, xg-controls")
         || player.querySelector?.(".xg-inner-controls, xg-controls, .xgplayer-controls");
+      if (barObserver && bar !== observedBar) {
+        barObserver.disconnect();
+        observedBar = bar;
+        if (bar) barObserver.observe(bar);
+      }
       if (bar?.querySelectorAll) {
         for (const lg of bar.querySelectorAll(".xg-left-grid")) {
           for (const obs of collectLeftGridObstacles(lg)) {
@@ -2211,19 +2218,25 @@
         }
       }
       const prev = lastLayoutMetrics.get(player);
-      const next = { stageW, nativeRightW, nativeCount, leftEdge };
+      const barW = Math.round(bar?.getBoundingClientRect?.().width || 0);
+      const next = { stageW, barW, nativeRightW, nativeCount, leftEdge };
       lastLayoutMetrics.set(player, next);
-      if (prev && (
-        Math.abs(next.stageW - prev.stageW) > 16
-        || Math.abs(next.nativeRightW - prev.nativeRightW) > 20
+      if (!rememberOnly && prev && (
+        next.stageW !== prev.stageW || next.barW !== prev.barW
+        || Math.abs(next.nativeRightW - prev.nativeRightW) > 1
         || next.nativeCount !== prev.nativeCount
-        || Math.abs(next.leftEdge - prev.leftEdge) > 20
+        || Math.abs(next.leftEdge - prev.leftEdge) > 1
       )) {
+        restoreCompactedDanmaku();
         rejectedContainers.delete(player);
         for (const g of Array.from(player.querySelectorAll?.(".xg-right-grid") || [])) {
           rejectedContainers.delete(g);
         }
-        if (grid) rejectedContainers.delete(grid);
+        if (grid) {
+          rejectedContainers.delete(grid);
+          delete grid.dataset?.shengjianCompact;
+          renderButtonReceipt();
+        }
       }
     } catch { /* ignore */ }
   }
@@ -2419,6 +2432,14 @@
     } catch { /* ignore */ }
   }
 
+  let activeGrid = null;
+  function releaseGrid() {
+    if (!activeGrid) return;
+    delete activeGrid.dataset.shengjianGrid;
+    delete activeGrid.dataset.shengjianCompact;
+    activeGrid = null;
+  }
+
   function syncControls() {
     syncQueued = false;
     // Release previous fallback positioning before selecting the current player.
@@ -2430,6 +2451,7 @@
     scanCapturedSources();
     syncFeedbackCardPosition();
     if (shouldHideControls()) {
+      releaseGrid();
       restoreCompactedDanmaku();
       globalThis.FoilPageActions?.clearLibrary?.();
       document.querySelectorAll(`.${CONTROL_CLASS}`).forEach((node) => node.remove());
@@ -2437,6 +2459,7 @@
       return;
     }
     const target = playerControlTarget();
+    if (activeGrid !== target?.container || target?.floating) releaseGrid();
     if (!target) {
       restoreCompactedDanmaku();
       document.querySelectorAll(`.${CONTROL_CLASS}`).forEach((node) => node.remove());
@@ -2449,11 +2472,15 @@
       || container.closest?.(".xg-inner-controls")
       || container.parentElement;
     restoreCompactedDanmaku(floating ? null : currentBar);
-    document.querySelectorAll(`.${CONTROL_CLASS}`).forEach((node) => {
-      if (node.parentElement !== container) node.remove();
-    });
     let download = container.querySelector(`.${CONTROL_CLASS}.shengjian-download`);
     let transcribe = container.querySelector(`.${CONTROL_CLASS}.shengjian-transcribe`);
+    // Redocking a floating action keeps its in-flight request and receipt.
+    document.querySelectorAll(`.${CONTROL_CLASS}`).forEach((node) => {
+      if (node.parentElement === container) return;
+      node.remove();
+      if (node.dataset.shengjianAction === "download") download ||= node;
+      if (node.dataset.shengjianAction === "transcribe") transcribe ||= node;
+    });
     if (!download) download = createControl("download", "下载");
     if (!transcribe) transcribe = createControl("transcribe", "转写");
     const id = activeVideo().videoId;
@@ -2473,12 +2500,13 @@
     };
     if (floating) {
       placeControls(container, container === document.body);
+      renderButtonReceipt();
       applyFloatingPosition(container, download, transcribe, resolveDouyinStageRect(player, activeVideo().root));
       verifyControlsVisible(container, download, transcribe, player);
       return;
     }
+    activeGrid = container;
     container.dataset.shengjianGrid = "true";
-    try { container.style?.setProperty?.("flex-wrap", "nowrap", "important"); } catch { /* ignore */ }
     clearFloatingInlineOffsets(download, transcribe);
     download.classList.remove("shengjian-page-floating", "shengjian-floating-control");
     transcribe.classList.remove("shengjian-page-floating", "shengjian-floating-control");
@@ -2510,6 +2538,17 @@
   // 仅纵向越界且尺寸正常时宽容一次短复检，避免把可用播放器误踢到 body。
   const offscreenGrace = new WeakMap();
 
+  function fitNativeControls(grid, download, transcribe, player) {
+    if (!controlBarHasCollision(grid, download, transcribe, player)) return true;
+    // Shrink our own controls before touching the site's input field.
+    if (grid.dataset && !grid.dataset.shengjianCompact) {
+      grid.dataset.shengjianCompact = "true";
+      renderButtonReceipt();
+      if (!controlBarHasCollision(grid, download, transcribe, player)) return true;
+    }
+    return tryCompactDouyinDanmakuInput(grid, download, transcribe, player);
+  }
+
   // 先生 2026-11-19「信息流部分视频无按钮」：容器存在但被折叠/遮挡时按
   // 钮既看不见也点不到，此前无任何诊断。放置后校验可见性与防遮挡，失败即
   // 把该容器记入短冷却并迁到播放器内非遮挡浮动位；非可视环境跳过校验。
@@ -2528,15 +2567,14 @@
         const style = typeof getComputedStyle === "function" ? getComputedStyle(container) : null;
         const cRect = container.getBoundingClientRect();
         if ((!style || style.display !== "none") && cRect.width > 0) {
-          if (!controlBarHasCollision(container, download, transcribe, player)
-              || tryCompactDouyinDanmakuInput(container, download, transcribe, player)
-              || !controlBarHasCollision(container, download, transcribe, player, { allowDanmakuTailOverlap: true })) {
+          if (fitNativeControls(container, download, transcribe, player)) {
             offscreenGrace.delete(container);
             return;
           }
           restoreCompactedDanmaku();
           delete container.dataset?.shengjianGrid;
-          try { container.style?.removeProperty?.("flex-wrap"); } catch { /* ignore */ }
+          delete container.dataset?.shengjianCompact;
+          renderButtonReceipt();
           const active = activeVideo();
           const stageRect = resolveDouyinStageRect(player, active.root);
           rejectContainer(container, active.videoId);
@@ -2600,6 +2638,8 @@
   let domObserver = null;
   const teardown = () => {
     if (disposed) return;
+    barObserver?.disconnect();
+    releaseGrid();
     restoreCompactedDanmaku();
     globalThis.FoilPageActions?.clearLibrary?.();
     disposed = true;
@@ -2631,7 +2671,9 @@
     try {
       for (const el of Array.from(document.querySelectorAll?.(".xg-right-grid, .xgplayer") || [])) {
         rejectedContainers.delete(el);
+        delete el.dataset?.shengjianCompact;
       }
+      renderButtonReceipt();
     } catch { /* ignore */ }
     queueSync();
     syncFeedbackCardPosition();

@@ -314,6 +314,7 @@ async function verifyDouyinCommentDrawerCoords(browser) {
         .action-rail{position:absolute;left:715px;bottom:86px;width:54px;display:flex;flex-direction:column;gap:14px;align-items:center;color:#e8edf5;font-size:12px}
         .action-rail span{width:38px;height:38px;border-radius:50%;background:#ffffff1a;display:grid;place-items:center}
         xg-controls{display:block;position:absolute;left:0;bottom:0;width:777px;height:44px;background:#000}
+        xg-progress{position:absolute;top:0;left:14px;right:14px;height:3px;background:linear-gradient(to right,#fff 10%,#ffffff45 10%)}
         .xg-inner-controls{display:flex;align-items:center;justify-content:space-between;width:777px;height:44px;padding:0 14px}
         .xg-left-grid{display:flex;align-items:center;gap:10px;flex:1 1 auto;min-width:0;height:36px}
         .xg-left-time{white-space:nowrap;color:#d6dce6}
@@ -332,6 +333,7 @@ async function verifyDouyinCommentDrawerCoords(browser) {
           <xg-video-container class="xg-video-container"><video></video></xg-video-container>
           <div class="action-rail"><span>赞</span><span>评</span><span>藏</span><span>转</span></div>
           <xg-controls class="xgplayer-controls">
+            <xg-progress></xg-progress>
             <div class="xg-inner-controls">
               <div class="xg-left-grid">
                 <span class="xg-left-time">00:24 / 04:01</span>
@@ -384,6 +386,72 @@ async function verifyDouyinCommentDrawerCoords(browser) {
     assert.ok(docked.dl.l > docked.toggleRight, `docked download must stay right of danmu toggle: ${JSON.stringify(docked)}`);
     assert.ok(docked.tr.r < docked.drawerLeft, `docked transcribe must stay strictly left of comment drawer: ${JSON.stringify(docked)}`);
     await page.screenshot({ path: path.join(output, 'douyin-drawer-docked.png') });
+
+    // Split-view resize without a window resize: only icons fit in the gap.
+    const resizeBar = width => page.evaluate(width => {
+      for (const el of document.querySelectorAll('xg-video-container,xg-controls,.xg-inner-controls')) {
+        el.style.width = width + 'px';
+      }
+      document.querySelector('.action-rail').style.left = (width - 62) + 'px';
+    }, width);
+    const controls = page.locator('.xg-right-grid .shengjian-player-button');
+    assert.deepEqual(await controls.evaluateAll(nodes => nodes.map(n => n.offsetWidth)), [48,48]);
+    await resizeBar(480);
+    await page.waitForSelector('.xg-right-grid[data-shengjian-compact] .shengjian-download');
+    const narrow = await page.evaluate(() => {
+      const elements = Array.from(document.querySelectorAll('.xg-left-time,.danmu-toggle,.xg-native-btn,.shengjian-player-button'));
+      const boxes = elements.map(el => el.getBoundingClientRect()).sort((a,b) => a.left-b.left);
+      const progress = document.querySelector('xg-progress').getBoundingClientRect();
+      const bar = document.querySelector('xg-controls').getBoundingClientRect();
+      const buttons = Array.from(document.querySelectorAll('.shengjian-player-button'));
+      return {
+        hit:elements.every(el => {
+          const rect = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(rect.x + rect.width/2,rect.y + rect.height/2));
+        }),
+        fits:boxes.every((r,i) => r.top >= progress.bottom && r.left >= bar.left && r.right <= bar.right
+          && (!i || r.left >= boxes[i-1].right)),
+        sizes:buttons.map(b => b.offsetWidth),
+        labels:buttons.map(b => b.getAttribute('aria-label')).sort(),
+        icons:buttons.every(b => b.querySelector('svg').getBoundingClientRect().width >= 16
+          && b.lastElementChild.offsetWidth <= 1 && b.title === b.getAttribute('aria-label')),
+      };
+    });
+    assert.deepEqual(narrow, {hit:true,fits:true,sizes:[30,30],labels:['下载当前视频','转写当前视频'],icons:true});
+    const clip = {x:75, y:712, width:480, height:174};
+    await page.screenshot({path:path.join(output,'douyin-narrow-inline.png'),clip});
+    await page.evaluate(() => {
+      const original = chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage = (message,callback) => {
+        if (message.type !== 'shengjian-check-existing') return original(message,callback);
+        window.finishCheck = () => callback({ok:true,active:true,activeTranscribing:true});
+      };
+    });
+    const button = page.getByRole('button',{name:'转写当前视频'});
+    await button.click();
+    assert.equal(await button.innerText(),'提交');
+    assert.equal(await button.getAttribute('title'),'正在提交…');
+    assert.ok(await button.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetWidth === 30));
+    await page.screenshot({path:path.join(output,'douyin-narrow-feedback.png'),clip});
+    // Hold the request open through an actual fallback and redock.
+    await resizeBar(420);
+    await page.waitForSelector('.shengjian-floating-control button[aria-busy=true]');
+    assert.equal(await button.innerText(),'提交中');
+    assert.ok(await page.locator('.danmu-toggle').evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+    }), 'the toggle stays clickable even when its transparent wrapper shrinks to zero width');
+    await page.screenshot({path:path.join(output,'douyin-narrow-fallback.png'),clip:{...clip,width:420}});
+    await resizeBar(480);
+    await page.waitForSelector('.xg-right-grid[data-shengjian-compact] button[aria-busy=true]');
+    assert.equal(await button.innerText(),'提交');
+    assert.equal(await page.locator('.shengjian-player-button').count(),2);
+    await resizeBar(777);
+    await page.waitForFunction(() => document.querySelector('.shengjian-transcribe button')?.innerText === '提交中');
+    assert.deepEqual(await controls.evaluateAll(nodes => nodes.map(n => n.offsetWidth)), [48,48]);
+    await page.evaluate(() => window.finishCheck());
+    assert.equal(await button.innerText(),'处理中');
+    await page.waitForFunction(() => document.querySelector('.shengjian-transcribe button')?.innerText === '转写');
 
     // 2) 实机半屏无抽屉态（1260px，宽 421px 弹幕输入框 + 连播/清屏/智能全展开，天然空隙仅 ~39px）：
     //    收窄过宽的弹幕输入框保留完整占位词与「发送」，让「下载 / 转写」稳稳留在底栏内，不飘到画面上！
@@ -498,7 +566,7 @@ async function verifyDouyinCommentDrawerCoords(browser) {
     await page.screenshot({ path: path.join(output, 'douyin-drawer-page-floating.png') });
 
     assert.deepEqual(errors, []);
-    results.push({ surface: 'douyin-comment-drawer-coords', docked, halfscreen, floating, pageFloatRects });
+    results.push({ surface: 'douyin-comment-drawer-coords', docked, narrow, halfscreen, floating, pageFloatRects });
   } finally {
     await page.close();
   }
@@ -745,7 +813,7 @@ async function verifyManifestActions(browser) {
       }
       await page.waitForTimeout(550);
       await page.screenshot({path:path.join(output,platform+"-manifest-progress.png")});
-      for (const width of [536, 410, 352, 320]) {
+      for (const width of [536, 410, 352, 320, 280]) {
         await page.setViewportSize({width,height:640});
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(()=>requestAnimationFrame(resolve))));
         const layout = await page.evaluate(() => {
@@ -757,6 +825,12 @@ async function verifyManifestActions(browser) {
             && !actions.slice(i+1).some(other => overlap(a,other)));
         });
         assert.ok(layout,platform + " " + width + ": controls, progress and saved links must not cover video or one another");
+        if (width === 320) {
+          const saved = await badge.boundingBox(), download = await button.boundingBox();
+          assert.ok(saved.y < download.y + download.height && download.y < saved.y + saved.height,
+            platform + ": saved and player actions share the narrow row");
+          await page.screenshot({path:path.join(output, platform+"-narrow-row.png")});
+        }
       }
       if (platform === "youtube") {
         await page.evaluate(()=>{ window.holdOpen = true; });

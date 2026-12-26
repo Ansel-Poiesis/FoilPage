@@ -4005,7 +4005,7 @@ test("douyin ignores transparent .xg-left-grid flex wrapper and un-rejects .xg-r
   assert.equal(internals.isContainerRejected(grid, "7718318172047486395"), false, "collapsing native right icons must un-reject .xg-right-grid for immediate re-docking");
 });
 
-test("douyin tolerates hanging xg-controls below xgplayer and allows encroaching only wide danmaku tail", async () => {
+test("douyin tolerates hanging xg-controls but protects the entire danmaku field and playback time", async () => {
   const source = await readFile(new URL("../browser-extension/content.js", import.meta.url), "utf8");
   const sandbox = buildContentSandbox({ scannedSources: [] });
   sandbox.window.innerWidth = 1260;
@@ -4033,8 +4033,7 @@ test("douyin tolerates hanging xg-controls below xgplayer and allows encroaching
   const tr = { getBoundingClientRect: () => ({ left: 708, right: 758, top: 1332, bottom: 1360, width: 50, height: 28 }) };
   assert.equal(internals.controlBarHasCollision(hangingGrid, dl, tr, hangingPlayer), false, "native hanging control bar below xgplayer must not be misclassified as overflow");
 
-  // 2) 半屏超宽弹幕栏（421px，左侧留白 > 140px）在无法通过样式压缩时，允许沿用 0.1.8 语义挤占尾端嵌入，
-  //    但触及时间/播放键（01:42 / 10:01）依然严格判碰撞。
+  // 2) 宽弹幕框末端可能是「发送」，不能以左侧剩余留白为由允许遮挡。
   const wideDanmaku = {
     textContent: "发一条友好的弹幕吧 发送",
     children: [],
@@ -4047,10 +4046,9 @@ test("douyin tolerates hanging xg-controls below xgplayer and allows encroaching
   };
   const barWithDanmaku = { querySelectorAll: (sel) => (sel.includes(".xg-left-grid") ? [{ children: [timeBlock, wideDanmaku], getBoundingClientRect: () => ({ left: 85, right: 731, top: 1326, bottom: 1366, width: 646, height: 40 }) }] : []) };
   const tightGrid = { ...hangingGrid, closest: () => barWithDanmaku };
-  assert.equal(internals.controlBarHasCollision(tightGrid, dl, tr, hangingPlayer), true, "strict check still detects overlap so compaction runs first");
-  assert.equal(internals.controlBarHasCollision(tightGrid, dl, tr, hangingPlayer, { allowDanmakuTailOverlap: true }), false, "danmaku-tail mode keeps controls inline when >=140px of danmaku pill stays clear");
+  assert.equal(internals.controlBarHasCollision(tightGrid, dl, tr, hangingPlayer), true, "the full danmaku pill, including its send button, is protected");
 
   const dlOnTime = { getBoundingClientRect: () => ({ left: 190, right: 240, top: 1332, bottom: 1360, width: 50, height: 28 }) };
   const trOnTime = { getBoundingClientRect: () => ({ left: 244, right: 294, top: 1332, bottom: 1360, width: 50, height: 28 }) };
-  assert.equal(internals.controlBarHasCollision(tightGrid, dlOnTime, trOnTime, hangingPlayer, { allowDanmakuTailOverlap: true }), true, "overlapping playback time must always remain a collision");
+  assert.equal(internals.controlBarHasCollision(tightGrid, dlOnTime, trOnTime, hangingPlayer), true, "overlapping playback time must always remain a collision");
 });

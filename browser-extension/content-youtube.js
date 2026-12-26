@@ -23,7 +23,7 @@
     }
   } catch { /* ignore in minimal test sandboxes */ }
   try {
-    document.querySelectorAll?.(".shengjian-yt-host, .shengjian-yt-pill")?.forEach?.((el) => el.remove());
+    document.querySelectorAll?.(".shengjian-yt-host, .shengjian-yt-pill, .shengjian-yt-feedback")?.forEach?.((el) => el.remove());
   } catch { /* ignore */ }
 
   const HOST_CLASS = "shengjian-yt-host";
@@ -103,20 +103,91 @@
     return document.querySelector?.("#player-container-outer, #player-container, ytd-player") || null;
   }
 
+  let feedbackRow = null;
+  let resizeObserver = null;
+  let watched = [];
+  function watchControls(nodes) {
+    if (typeof ResizeObserver !== "function") return;
+    if (nodes.length === watched.length && nodes.every((node, i) => node === watched[i])) return;
+    resizeObserver?.disconnect();
+    watched = nodes;
+    if (!nodes.length) return;
+    resizeObserver = new ResizeObserver(queueCheck);
+    for (const node of nodes) resizeObserver.observe(node);
+  }
+
+  // Only use a verified gap inside the native control strip. A narrow watch
+  // column can coexist with a wide viewport (playlist, chat, split screen).
+  function compactSlot(player) {
+    const bar = player?.querySelector?.(".ytp-chrome-controls");
+    const left = bar?.querySelector(".ytp-left-controls");
+    const right = bar?.querySelector(".ytp-right-controls");
+    if (!bar || !left || !right) {
+      watchControls(player ? [player] : []);
+      return null;
+    }
+    const controls = [...bar.children].filter(el => !el.classList.contains(HOST_CLASS));
+    // The left flex group often fills all remaining width. Its actual
+    // children (including time and volume) determine where free space starts.
+    const occupied = controls.flatMap(el => el === left && el.childElementCount ? [...el.children] : [el]);
+    watchControls([bar, ...occupied]);
+    const bounds = bar.getBoundingClientRect();
+    if (bounds.width > 760 || bounds.height < 30 || !right.offsetWidth || !left.offsetWidth) return null;
+    const edge = Math.min(innerWidth, bounds.right, right.getBoundingClientRect().left);
+    const x = edge - 8 - 60; // Two 28px buttons with a 4px gap.
+    if (x < Math.max(0, bounds.left) + 8) return null;
+    for (const control of occupied) {
+      const rect = control.getBoundingClientRect();
+      if (rect.width && rect.height && rect.bottom > bounds.top && rect.top < bounds.bottom &&
+          rect.left < edge && rect.right > x - 8) return null;
+    }
+    return {bar, x, y: bounds.top + (bounds.height - 28) / 2};
+  }
+
   function mountHost(host) {
-    const isShorts = /^\/shorts\//.test(String(location.pathname || ""));
-    const player = isShorts ? null : findVisibleYoutubePlayer();
+    const player = /^\/shorts\//.test(String(location.pathname || "")) ? null : findVisibleYoutubePlayer();
+    const slot = compactSlot(player);
+    const focused = host.contains?.(document.activeElement) && document.activeElement;
+    host.classList.toggle("in-controls", Boolean(slot));
+    host.classList.toggle("fp-compact", Boolean(slot));
     if (player?.parentElement) {
       host.classList.remove("fallback-floating");
-      if (host.parentElement !== player.parentElement || host.previousElementSibling !== player) {
-        player.parentElement.insertBefore(host, player.nextSibling);
+      if (slot) {
+        if (host.parentElement !== slot.bar) slot.bar.append(host);
+        const parent = host.offsetParent || slot.bar;
+        const rect = parent.getBoundingClientRect();
+        host.style.left = slot.x - rect.left - parent.clientLeft + "px";
+        host.style.top = slot.y - rect.top - parent.clientTop + "px";
+        // Keep long errors and library links outside the progress bar.
+        if (!feedbackRow) {
+          feedbackRow = document.createElement("div");
+          feedbackRow.className = "shengjian-yt-feedback";
+        }
+        for (const info of host.querySelectorAll(".shengjian-yt-pill, .foilpage-library")) feedbackRow.append(info);
       }
-      return;
+      const row = slot ? feedbackRow : host;
+      if (row.previousElementSibling !== player) player.parentElement.insertBefore(row, player.nextSibling);
+    } else {
+      const body = document.body || document.documentElement;
+      if (body && host.parentElement !== body) body.append(host);
+      host.classList.add("fallback-floating");
+      globalThis.FoilPageActions?.dockInGutter(host);
     }
-    const body = document.body || document.documentElement;
-    if (body && host.parentElement !== body) body.append(host);
-    host.classList.add("fallback-floating");
-    globalThis.FoilPageActions?.dockInGutter(host);
+    if (!slot && feedbackRow) {
+      host.style.removeProperty("left");
+      host.style.removeProperty("top");
+      host.prepend(...feedbackRow.children);
+      feedbackRow.remove();
+      feedbackRow = null;
+    }
+    if (focused && document.activeElement !== focused) focused.focus({preventScroll:true});
+  }
+
+  function clearControls() {
+    watchControls([]);
+    feedbackRow?.remove();
+    feedbackRow = null;
+    findHost()?.remove();
   }
 
   function ensureHost() {
@@ -125,6 +196,8 @@
       mountHost(host);
       return host;
     }
+    // A player rebuild can detach the native bar but leave its sibling.
+    if (feedbackRow) clearControls();
     host = document.createElement("div");
     host.className = HOST_CLASS;
     const pill = document.createElement("div");
@@ -212,7 +285,8 @@
 
   function showPillText(text, options = {}) {
     globalThis.FoilPageActions?.clearTaskReceipt?.();
-    const pill = findPill() || ensureHost().querySelector(".shengjian-yt-pill");
+    if (!findPill()) ensureHost();
+    const pill = findPill();
     if (!pill) return;
     for (const key of ["hide", "fade"]) clearTimeout(pillTimers[key]);
     pill.inert = false;
@@ -430,6 +504,7 @@
     for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
     if (checkTimer != null) clearInterval(checkTimer);
     observer?.disconnect?.();
+    clearControls();
     globalThis.FoilPageActions?.closeConfirmDialogs?.();
     window.removeEventListener?.("popstate", queueCheck);
     window.removeEventListener?.("yt-navigate-finish", queueCheck);
@@ -445,10 +520,10 @@
       restoredVideoId = "";
       for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
       globalThis.FoilPageActions?.closeConfirmDialogs?.();
-      findHost()?.remove();
+      clearControls();
     }
     if (!ensureControls() && !videoIdFromLocation()) {
-      findHost()?.remove();
+      clearControls();
     }
     restoreTaskFeedback();
   };

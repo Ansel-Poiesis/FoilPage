@@ -28,6 +28,29 @@ xg-icon.shengjian-player-control:not(.shengjian-floating-control):not(.shengjian
   box-shadow: none !important;
 }
 
+/* Use space in the actual controls row, independent of the viewport width. */
+.xg-right-grid[data-shengjian-compact] > xg-icon.shengjian-player-control {
+  width: 30px !important;
+  min-width: 30px !important;
+  margin-inline: 1px !important;
+}
+.xg-right-grid[data-shengjian-compact] > xg-icon.shengjian-player-control button[data-foilpage] {
+  width: 30px !important;
+  min-width: 0 !important;
+  padding: 0 !important;
+  gap: 0 !important;
+}
+.xg-right-grid[data-shengjian-compact] > xg-icon.shengjian-player-control button[data-foilpage] > span:first-child {
+  width: 16px !important;
+}
+.xg-right-grid[data-shengjian-compact] > xg-icon.shengjian-player-control button:not([data-feedback]) > span:last-child {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  width: 1px !important;
+  height: 1px !important;
+  overflow: hidden !important;
+}
+
 xg-controls .xg-inner-controls .xg-right-grid[data-shengjian-grid="true"],
 .xgplayer .xg-right-grid[data-shengjian-grid="true"],
 .xg-right-grid[data-shengjian-grid="true"] {
