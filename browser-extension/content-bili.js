@@ -387,6 +387,7 @@
     return button;
   }
 
+  let pendingSubmit = null;
   function submit(button, action, trusted) {
     const report = (message, error) => showPillText(message, { error });
     if (action === "transcribe" && globalThis.FoilPageActions?.readDocument?.(button, trusted, report)) return;
@@ -396,15 +397,19 @@
       return;
     }
     const targetUrl = canonicalUrl(videoId);
+    if (pendingSubmit && pendingSubmit.target === targetUrl) return;
+    pendingSubmit?.restore?.();
     const revision = ++feedbackRevision;
     const siblings = Array.from(document.querySelectorAll?.(".shengjian-bili-button") || [button]);
     siblings.forEach(btn => btn.setAttribute("aria-disabled", "true"));
     globalThis.FoilPageActions?.clearTaskReceipt?.();
     button.setAttribute("aria-busy", "true");
     const restore = () => {
+      if (pendingSubmit?.restore === restore) pendingSubmit = null;
       siblings.forEach(btn => btn.removeAttribute("aria-disabled"));
       button.removeAttribute("aria-busy");
     };
+    pendingSubmit = { target: targetUrl, restore };
     const beginSubmission = () => {
       sendRuntimeMessage({
         type: "shengjian-page-submit",
@@ -717,6 +722,7 @@
   let observer = null;
   const teardown = () => {
     if (disposed) return;
+    pendingSubmit?.restore?.();
     globalThis.FoilPageActions?.clearLibrary?.();
     disposed = true;
     clearPillTimers();
@@ -741,6 +747,7 @@
     const key = currentId ? canonicalUrl(currentId) : (location.pathname || "");
     if (key !== lastKey) {
       lastKey = key;
+      pendingSubmit?.restore?.();
       restoredVideoId = "";
       pillPercentShown = null;
       clearPillTimers();

@@ -3,6 +3,7 @@
 """Post-ASR Agent orchestration and durable article output."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -487,6 +488,17 @@ def batch_apply_agent_translation(
                       "errors": errors[:10], "failed_ids": [f"job:{value}" for value in failed_ids],
                       "processed_ids": list(processed_ids)})
 
+    def _file_sha256(path_value: object) -> str | None:
+        if not isinstance(path_value, str) or not path_value:
+            return None
+        try:
+            path_obj = Path(path_value).expanduser()
+            if not path_obj.is_file():
+                return None
+            return hashlib.sha256(path_obj.read_bytes()).hexdigest()
+        except OSError:
+            return None
+
     def _compute_item(job_id: str, job: dict | None, manifest: dict | None) -> dict[str, object]:
         settlements: list = []
         outputs: set[Path] = set()
@@ -494,6 +506,9 @@ def batch_apply_agent_translation(
             return {"kind": "cancelled", "job_id": job_id, "settlements": settlements, "outputs": outputs}
         if not job or job.get("status") != "done" or not manifest:
             return {"kind": "skip", "job_id": job_id, "settlements": settlements, "outputs": outputs}
+        initial_manifest = dict(manifest)
+        initial_final_path = str(manifest.get("final_path") or "")
+        initial_final_digest = _file_sha256(initial_final_path)
         effective = dict(settings)
         retry_stage = effective.pop("_retry_refinement_stage", "")
         if retry_stage and (retry_stage not in ("body", "title") or len(job_ids) != 1
@@ -558,6 +573,9 @@ def batch_apply_agent_translation(
                 )
             return {
                 "kind": "ready", "job_id": job_id, "job": job, "updated": updated,
+                "initial_manifest": initial_manifest,
+                "initial_final_path": initial_final_path,
+                "initial_final_digest": initial_final_digest,
                 "run_body": run_body, "run_title": run_title, "body_failed": body_failed,
                 "settlements": settlements, "outputs": outputs, "learned_pairs": learned_pairs,
             }
@@ -586,8 +604,6 @@ def batch_apply_agent_translation(
                 skipped += 1
                 counted = True
                 record_progress(job_id)
-            if settings_store is not None and outcome.get("learned_pairs"):
-                record_learned_glossary(settings_store, outcome["learned_pairs"])  # type: ignore[arg-type]
                 return
             if kind == "cancelled":
                 raise EngineError("cancelled", "处理已中断，可重新执行未完成项")
@@ -603,25 +619,45 @@ def batch_apply_agent_translation(
                 return
 
             updated: dict = outcome["updated"]  # type: ignore[assignment]
+            initial_manifest: dict = outcome.get("initial_manifest") or {}  # type: ignore[assignment]
+            initial_final_path = str(outcome.get("initial_final_path") or "")
+            initial_final_digest = outcome.get("initial_final_digest")
             job: dict = outcome["job"]  # type: ignore[assignment]
             run_body = bool(outcome["run_body"])
             run_title = bool(outcome["run_title"])
             body_failed = outcome["body_failed"]
+            to_publish = updated
             with guard:
                 check_cancelled()
-                queue.replace_manifest(updated)
+                latest_manifest = queue.get_manifest(job_id)
+                if isinstance(latest_manifest, dict):
+                    latest_final_path = str(latest_manifest.get("final_path") or "")
+                    if latest_final_path != initial_final_path:
+                        raise RuntimeError("整理期间文稿已更新，已保留最新修改")
+                    if (
+                        isinstance(initial_final_digest, str)
+                        and str(updated.get("final_path") or "") != initial_final_path
+                        and _file_sha256(initial_final_path) != initial_final_digest
+                    ):
+                        raise RuntimeError("整理期间文稿已手动修改，已保留当前草稿")
+                    merged_manifest = dict(latest_manifest)
+                    for key, val in updated.items():
+                        if key not in initial_manifest or initial_manifest.get(key) != val:
+                            merged_manifest[key] = val
+                    to_publish = merged_manifest
+                queue.replace_manifest(to_publish)
                 published = True
-                agent_tags = list(updated.get("agent_tags") or [])
+                agent_tags = list(to_publish.get("agent_tags") or [])
                 if run_body and agent_tags and not body_failed:
                     queue.set_tags(job_id, agent_tags)
-                title = str(updated.get("source_title") or "").strip()
-                if (run_title and title and updated.get("title_status") == "done" and update_title
+                title = str(to_publish.get("source_title") or "").strip()
+                if (run_title and title and to_publish.get("title_status") == "done" and update_title
                         and settings.get("update_title_after_transcribe", True)):
                     queue.set_source_title(job_id, title)
                 if delete_source and settings.get("delete_source_after_translation") and run_body and not body_failed:
                     from app.worker import Worker
                     Worker._delete_downloaded_source(job.get("source_path", ""), settings)
-                if body_failed or (run_title and updated.get("title_status") in ("skipped", "failed")):
+                if body_failed or (run_title and to_publish.get("title_status") in ("skipped", "failed")):
                     failed += 1
                     failed_ids.append(job_id)
                     if len(errors) < 10:
@@ -639,7 +675,7 @@ def batch_apply_agent_translation(
                 with guard:
                     if cancel_check is None or not cancel_check():
                         current = queue.get_manifest(job_id)
-                        if current and current.get("final_path") == updated.get("final_path"):
+                        if current and current.get("final_path") == to_publish.get("final_path"):
                             queue.replace_manifest({**current, **billing_metadata})
         except Exception as exc:  # 单条失败不回滚整批
             if not counted:
@@ -743,10 +779,14 @@ def _atomic_write(path: Path, content: str) -> None:
 
 
 def _article_filename(raw_path: Path, title: str) -> str:
-    value = " ".join(str(title or "").replace("\x00", "").split()).strip()
-    value = value.replace("/", " ").replace("\\", " ")
-    value = "".join(" " if char in '<>:"|?*' else char for char in value).strip(" .")
-    return f"{(value or raw_path.stem.removesuffix('_raw'))[:100]}_文章.md"
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", str(title or ""))
+    value = " ".join(value.split()).strip(" .")[:100].rstrip(" .")
+    if not value:
+        fallback = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", raw_path.stem.removesuffix("_raw"))
+        value = " ".join(fallback.split()).strip(" .")[:100].rstrip(" .") or "article"
+    if Path(value).is_reserved():
+        value = f"_{value}"
+    return f"{value}_文章.md"
 
 
 def _with_title(content: str, title: str) -> str:

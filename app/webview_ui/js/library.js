@@ -615,11 +615,13 @@ window.Library = (() => {
         : '还没有文稿';
       const emptyBtn = state.listError ? `<button class="btn" type="button" id="retryEmptyLibrary">${I18n.t('重新加载')}</button>`
         : isSelectedEmpty ? '<button class="btn" type="button" id="clearQuickFilter">查看全部</button>'
+        : state.query ? `<button class="btn primary" type="button" id="clearEmptyQuery">${I18n.t('清空搜索词')}</button>`
         : filtering ? '<button class="btn" type="button" id="clearEmptyFilter">清除筛选</button>'
         : '<button class="btn" type="button" id="importEmptyLibrary">导入媒体</button>';
       list.innerHTML = `<div class="empty"><span class="empty-symbol" aria-hidden="true">${AppIcons('library')}</span><div class="big">${I18n.t(title)}</div>${emptyBtn}</div>`;
       list.querySelector('#retryEmptyLibrary')?.addEventListener('click', () => { loadTagIndex(); loadDocs(); });
       list.querySelector('#clearQuickFilter')?.addEventListener('click', () => setSelectQuickFilter('all'));
+      list.querySelector('#clearEmptyQuery')?.addEventListener('click', () => document.getElementById('libSearchClear').click());
       list.querySelector('#clearEmptyFilter')?.addEventListener('click', clearFilters);
       list.querySelector('#importEmptyLibrary')?.addEventListener('click', () => switchView('import'));
       if (focusedId) document.getElementById('libFilterToggle')?.focus({preventScroll:true});
@@ -659,7 +661,7 @@ window.Library = (() => {
       el.querySelector('.doc-open').setAttribute('aria-current', String(selected));
       setListTitle(el.querySelector('.doc-title'), doc);
       renderDocMetadata(el, doc, stamp);
-      if (state.query) search.preview(el, searchCache?.hits.get(doc.task_id));
+      if (state.query) search.preview(el, activeSearchHits()?.get(doc.task_id));
       docRows.set(doc.task_id, el);
       bindDocRow(el, doc);
       frag.appendChild(el);
@@ -690,6 +692,10 @@ window.Library = (() => {
     return loadDocs(false, true);
   }
 
+  function activeSearchHits(query = state.query) {
+    return query && searchCache?.query === query ? searchCache.hits : null;
+  }
+
   function resetQuery() {
     clearTimeout(searchTimer); searchTimer = null;
     state.query = '';
@@ -713,7 +719,7 @@ window.Library = (() => {
       const query = field.value.trim();
       if (query === state.query) return;
       ++docsRequest; targetIds = null;
-      state.query = query; search.clear();
+      state.query = query; searchCache = null; search.clear();
       clearTimeout(searchTimer);
       if (query) {
         state.listLoading = true;
@@ -1892,7 +1898,7 @@ window.Library = (() => {
     }
     const layout = el?.closest('.lib') || document.querySelector('#page-library .lib');
     const narrow = typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 1000px)').matches;
-    if (state.query && !state.listError && !state.listLoading && searchCache?.hits.get(doc.task_id)?.matches.length) {
+    if (state.query && !state.listError && !state.listLoading && activeSearchHits()?.get(doc.task_id)?.matches.length) {
       discardBefore(() => {
         if (openNarrowReader && narrow) layout?.classList.add('reading');
         openMatch(doc, 0);
@@ -1960,7 +1966,7 @@ window.Library = (() => {
       }
       const layout = el.closest('.lib');
       const wasReading = layout.classList.contains('reading');
-      if (state.query && !state.listError && !state.listLoading && searchCache?.hits.get(doc.task_id)?.matches.length) {
+      if (state.query && !state.listError && !state.listLoading && activeSearchHits()?.get(doc.task_id)?.matches.length) {
         discardBefore(() => {
           layout.classList.add('reading');
           if (!wasReading || lastRecordedOpenId !== doc.task_id) recordDocumentOpen(doc);
@@ -2043,7 +2049,8 @@ window.Library = (() => {
       return sortedDocs(docs.filter(d => state.selectedIds.has(d.task_id)));
     }
     const filtered = applyTagFilter(docs, filter);
-    const searched = query && searchCache?.hits ? filtered.filter(doc => searchCache.hits.has(doc.task_id)) : filtered;
+    const hits = activeSearchHits(query);
+    const searched = query && hits ? filtered.filter(doc => hits.has(doc.task_id)) : filtered;
     const quickFiltered = state.selectMode && state.selectQuickFilter !== 'all'
       ? applyQuickFilter(searched, state.selectQuickFilter)
       : searched;
@@ -4747,7 +4754,7 @@ window.Library = (() => {
   }
 
   function openMatch(doc, index, direction = 0) {
-    const hit = searchCache?.hits.get(doc.task_id);
+    const hit = activeSearchHits()?.get(doc.task_id);
     const match = hit?.matches[index];
     if (!match || !state.query) return;
     const query = state.query;
@@ -5583,6 +5590,7 @@ window.Library = (() => {
       dialog.querySelector('#dlgCancel').onclick = closeModal;
       dialog.querySelector('#mergeReaderDraft').onclick = () => {
         closeModal();
+        if (!editor.isConnected || !state.editing || state.selectedId !== id || state.tab !== tab || AppState.currentView !== 'library') return;
         state.readerRevision = latest.revision;
         state.readerText = latest.text;
         showEditFeedback(editor, '请合并所需改动后保存');

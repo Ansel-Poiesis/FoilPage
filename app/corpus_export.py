@@ -27,6 +27,8 @@ def _safe_stem(title: str, fallback: str = "FoilPage-文档") -> str:
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > 64:
         cleaned = cleaned[:64].rstrip(" .-_")
+    if cleaned and Path(cleaned).is_reserved():
+        cleaned = f"_{cleaned}"
     return cleaned or fallback
 
 
@@ -79,12 +81,15 @@ def export_document_to_corpus(
 
     candidate = validated / f"{date_prefix}-{safe_title}.md"
     if candidate.exists() and not _same_job_id(candidate, job_id):
-        suffix = job_id[:6] if job_id else datetime.now().strftime("%H%M%S")
+        safe_id = re.sub(r"[^A-Za-z0-9_-]+", "", job_id)
+        suffix = safe_id[:6] if safe_id else datetime.now().strftime("%H%M%S")
         candidate = validated / f"{date_prefix}-{safe_title}-{suffix}.md"
         idx = 2
         while candidate.exists() and not _same_job_id(candidate, job_id):
             candidate = validated / f"{date_prefix}-{safe_title}-{suffix}-{idx}.md"
             idx += 1
+    if not candidate.resolve().is_relative_to(validated.resolve()):
+        raise ValueError("语料归档文件路径非法")
 
     tags_raw = meta.get("tags") or meta.get("agent_tags") or []
     tags = [str(t).strip() for t in tags_raw if isinstance(t, str) and str(t).strip()][:10]

@@ -131,6 +131,18 @@ def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def _safe_json_dict(raw: object, *, fallback: dict | None = None) -> dict | None:
+    if not raw:
+        return {} if fallback is not None else None
+    try:
+        parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (ValueError, TypeError):
+        return {} if fallback is not None else None
+    if isinstance(parsed, dict):
+        return parsed
+    return {} if fallback is not None else None
+
+
 def _is_memory_db(db_path: str) -> bool:
     raw = str(db_path or "").strip()
     return raw in ("", ":memory:") or ":memory:" in raw or "mode=memory" in raw
@@ -893,11 +905,11 @@ class DownloadStore:
             "id": row["id"], "url": row["url"], "title": row["title"],
             "source": row["source"], "platform_hint": row["platform_hint"],
             "requested_at": row["requested_at"], "updated_at": row["updated_at"],
-            "options": json.loads(row["options"]), "status": row["status"],
+            "options": _safe_json_dict(row["options"], fallback={}), "status": row["status"],
             "progress": float(row["progress"]), "bytes_total": row["bytes_total"],
             "bytes_done": int(row["bytes_done"]), "downloaded_path": row["downloaded_path"],
             "media_id": row["media_id"], "job_id": row["job_id"],
-            "error": json.loads(row["error"]) if row["error"] else None,
+            "error": _safe_json_dict(row["error"]),
             "cancel_requested": bool(row["cancel_requested"]),
             "attempts": int(row["attempts"]),
             "cover_path": row["cover_path"],

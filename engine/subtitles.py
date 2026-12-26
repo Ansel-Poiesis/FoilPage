@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 from pathlib import Path
@@ -93,9 +94,25 @@ def merge_segments(
     return merged
 
 
+def _finite_seconds(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if value is None or value == "":
+        return 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return max(0.0, parsed)
+
+
 def _normalize(segment: dict) -> SubtitleSegment:
-    start = max(0.0, float(segment.get("start") or 0.0))
-    end = max(start, float(segment.get("end") or start))
+    raw_start = _finite_seconds(segment.get("start"))
+    start = raw_start if raw_start is not None else 0.0
+    raw_end = _finite_seconds(segment.get("end"))
+    end = max(start, raw_end if raw_end is not None else start)
     normalized: SubtitleSegment = SubtitleSegment(
         start=round(start, 3),
         end=round(end, 3),
@@ -196,15 +213,19 @@ def build_subtitles(
 
 
 def load_segments_file(path: str | Path) -> list[SubtitleSegment]:
-    """读取落盘的 ``*_segments.json``，容忍缺失时间轴字段。"""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    """读取落盘的 ``*_segments.json``，容忍缺失或异常时间轴字段。"""
+    raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(raw, list):
         raise ValueError("字幕数据格式非法：应为列表")
     rows: list[SubtitleSegment] = []
     for item in raw:
         if not isinstance(item, dict) or not str(item.get("text") or "").strip():
             continue
-        rows.append(_normalize(item))
+        start = _finite_seconds(item.get("start"))
+        end = _finite_seconds(item.get("end")) if item.get("end") is not None else start
+        if start is None or end is None:
+            continue
+        rows.append(_normalize({**item, "start": start, "end": end}))
     return rows
 
 

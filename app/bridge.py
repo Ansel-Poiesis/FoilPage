@@ -2809,7 +2809,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         import zipfile
 
         dest = str(dest_path or "").strip()
-        if not dest or "\x00" in dest:
+        if not dest or "\x00" in dest or dest.startswith(("\\\\", "//")):
             return {"ok": False, "error": "请选择有效的导出路径"}
         if not dest.lower().endswith(".zip"):
             dest += ".zip"
@@ -2838,7 +2838,9 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             for bare_id, manifest in resolved_manifests:
                 job = jobs_by_id.get(bare_id)
                 title = str(manifest.get("source_title") or (job or {}).get("source_title") or bare_id).strip()
-                safe_base = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", title).strip(" .")[:80] or bare_id
+                safe_base = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", title).strip(" .")[:80].rstrip(" .") or bare_id
+                if Path(safe_base).is_reserved():
+                    safe_base = f"_{safe_base}"
                 sources: list[tuple[str, Path]] = []
                 primary = manifest.get("final_path") or manifest.get("raw_path") or ""
                 if primary and Path(primary).is_file():
@@ -4320,6 +4322,9 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         fmt = (fmt or "").lower().lstrip(".")
         if fmt not in ("srt", "vtt"):
             return {"ok": False, "code": "bad_format", "error": "只支持 SRT 或 VTT"}
+        raw_dest = str(dest_path or "").strip()
+        if not raw_dest or "\x00" in raw_dest or raw_dest.startswith(("\\\\", "//")):
+            return {"ok": False, "code": "bad_path", "error": "请选择有效的导出路径"}
         with self._lock:
             is_download = False
             if isinstance(task_id, str) and task_id.startswith("job:"):

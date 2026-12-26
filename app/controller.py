@@ -808,37 +808,53 @@ class AppController:
             not isinstance(expected_revision, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_revision)
         ):
             raise ValueError("文稿版本无效")
+        from contextlib import nullcontext
+
         with self._writable_action():
-            path = self._document_path(job_id, tab, version_id=version_id)
-            if expected_revision is not None:
-                current = self.read_document_text(job_id, tab, version_id=version_id)
-                if current["revision"] != expected_revision:
-                    raise DocumentRevisionConflict(current["revision"])
-            self._atomic_write_text(path, text)
-            if tab == "distill":
-                manifest = self.queue.get_manifest(job_id)
-                if isinstance(manifest, dict):
-                    from app.distill_service import count_effective_chars
-                    new_chars = count_effective_chars(text)
-                    target_norm = os.path.normcase(os.path.abspath(str(path)))
-                    versions = manifest.get("distill_versions")
-                    updated_manifest = False
-                    if isinstance(versions, list):
-                        for entry in versions:
-                            if not isinstance(entry, dict):
-                                continue
-                            entry_match = (
-                                (version_id and entry.get("run_id") == version_id)
-                                or (entry.get("path") and os.path.normcase(os.path.abspath(os.path.expanduser(str(entry["path"])))) == target_norm)
+            tx = self.queue._write_transaction() if hasattr(self.queue, "_write_transaction") else nullcontext()
+            with tx:
+                path = self._document_path(job_id, tab, version_id=version_id)
+                if expected_revision is not None:
+                    current = self.read_document_text(job_id, tab, version_id=version_id)
+                    if current["revision"] != expected_revision:
+                        raise DocumentRevisionConflict(current["revision"])
+                self._atomic_write_text(path, text)
+                if tab == "distill":
+                    manifest = self.queue.get_manifest(job_id)
+                    if isinstance(manifest, dict):
+                        from app.distill_service import count_effective_chars
+                        new_chars = count_effective_chars(text)
+                        target_norm = os.path.normcase(os.path.abspath(str(path)))
+                        versions = manifest.get("distill_versions")
+                        updated_manifest = False
+                        if isinstance(versions, list):
+                            for entry in versions:
+                                if not isinstance(entry, dict):
+                                    continue
+                                entry_match = (
+                                    (version_id and entry.get("run_id") == version_id)
+                                    or (entry.get("path") and os.path.normcase(os.path.abspath(os.path.expanduser(str(entry["path"])))) == target_norm)
+                                )
+                                if entry_match:
+                                    entry["actual_chars"] = new_chars
+                                    updated_manifest = True
+                        active_distill_path = manifest.get("distill_path")
+                        matches_active = (
+                            not version_id
+                            or version_id == manifest.get("distill_run_id")
+                            or (
+                                active_distill_path
+                                and os.path.normcase(os.path.abspath(os.path.expanduser(str(active_distill_path)))) == target_norm
                             )
-                            if entry_match:
-                                entry["actual_chars"] = new_chars
-                                updated_manifest = True
-                    if updated_manifest:
-                        self.queue.replace_manifest(manifest)
-            # Hash the committed bytes: Windows text mode may normalize CRLF.
-            committed = self.read_document_text(job_id, tab, version_id=version_id)
-            return {"path": str(path), "size": committed["size"], "revision": committed["revision"]}
+                        )
+                        if matches_active and manifest.get("distill_actual_chars") != new_chars:
+                            manifest["distill_actual_chars"] = new_chars
+                            updated_manifest = True
+                        if updated_manifest:
+                            self.queue.replace_manifest(manifest)
+                # Hash the committed bytes: Windows text mode may normalize CRLF.
+                committed = self.read_document_text(job_id, tab, version_id=version_id)
+                return {"path": str(path), "size": committed["size"], "revision": committed["revision"]}
 
     @staticmethod
     def _atomic_write_text(path: Path, text: str) -> None:

@@ -436,6 +436,25 @@ test('empty document filter preserves the current view and offers to clear filte
     assert.equal(await p.locator('#libResultsBar').isHidden(),true);assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
+test('clearing an empty search keeps the tag and the open document', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      __MOCK__.search_documents = () => ({ok:true,total:0,has_more:false,items:[]});
+    });
+    await p.click('#libFilterToggle');
+    await p.selectOption('#libTagFilter', '甲');
+    await p.fill('#libSearch', '没有匹配');
+    await p.click('#clearEmptyQuery');
+    await p.waitForSelector('.doc-title');
+    assert.deepEqual(await p.locator('.doc-title').allTextContents(), ['文本甲']);
+    assert.equal(await p.inputValue('#libTagFilter'), '甲');
+    assert.equal(await p.inputValue('#libSearch'), '');
+    assert.equal(await p.evaluate(() => document.activeElement.id), 'libSearch');
+    assert.equal(await p.evaluate(() => Library.currentTaskId()), 'a');
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
 test('failed document reload keeps the last results and can replay the active filter',async()=>{
   const p=await open();try{
     await p.evaluate(()=>{
@@ -1510,6 +1529,56 @@ test('library search commands and double-click focus leave the reader and window
     await p.waitForSelector('#libraryCleaner');
     await p.keyboard.press('Escape');
     assert(await p.locator('.sidebar').isVisible());
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('changing a search query drops stale hit previews before the new query resolves', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      __MOCK__.search_documents = query => {
+        if (query === 'alpha') {
+          return {
+            ok: true, total: 1, has_more: false,
+            items: [{
+              task_id: 'a', metadata_match: false, has_more_matches: false,
+              matches: [{ tab: 'final', version_id: '', version_label: '', snippet: '命中 alpha 片段', start: 0, end: 5, match_start: 3, match_end: 8 }],
+            }],
+          };
+        }
+        return new Promise(resolve => { window.__failBeta = () => resolve({ ok: false, message: 'search failed' }); });
+      };
+    });
+    await p.fill('#libSearch', 'alpha');
+    await p.waitForSelector('.doc-hit mark');
+    assert.equal(await p.locator('.doc-hit mark').first().textContent(), 'alpha');
+    await p.fill('#libSearch', 'beta');
+    await p.click('#libFilterToggle');
+    await p.selectOption('#libSort', 'oldest');
+    assert.deepEqual(await p.locator('.doc-hit mark').allTextContents(), []);
+    await p.waitForFunction(() => typeof window.__failBeta === 'function');
+    await p.evaluate(() => window.__failBeta());
+    await p.waitForSelector('#libRetry:not([hidden])');
+    assert.deepEqual(await p.locator('.doc-hit mark').allTextContents(), []);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('conflict merge dialog ignores a detached editor safely', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      __MOCK__.update_reader_text = () => ({ ok: false, code: 'revision_conflict', error: '文本已被更新' });
+      __MOCK__.get_reader = (id, tab) => ({ ok: true, tab, text: '# 后台新稿', revision: 'rev-newer' });
+    });
+    await p.click('#editReaderBtn');
+    await p.fill('.reader-editor', '# 本地草稿');
+    await p.click('#saveReaderBtn');
+    await p.getByRole('button', { name: '查看最新稿', exact: true }).click();
+    await p.waitForSelector('#mergeReaderDraft');
+    await p.evaluate(() => document.querySelector('#readerBody .reader-editor')?.remove());
+    await p.click('#mergeReaderDraft');
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }
 });

@@ -127,3 +127,29 @@ test('compact Bilibili actions keep accessible names, one-click submission and v
   await checkSlot(page, wide, 60);
   assert.equal(await download.innerText(), '下载成功');
 });
+
+test('rapid re-entrant clicks on Bilibili submit only once while preflight is in flight', async t => {
+  const page = await open(t, 440);
+  await page.evaluate(() => {
+    window.checks = [];
+    window.pending = [];
+    const orig = window.chrome.runtime.sendMessage;
+    window.chrome.runtime.sendMessage = (message, callback) => {
+      if (message.type === 'shengjian-check-existing') {
+        window.checks.push(message);
+        window.pending.push(() => callback?.({ ok: true, active: false, done: false }));
+        return;
+      }
+      return orig(message, callback);
+    };
+  });
+  await page.locator('[data-foilpage=download]').click();
+  await page.evaluate(() => {
+    const btn = document.querySelector('[data-foilpage=download]');
+    btn.removeAttribute('aria-disabled');
+    btn.click();
+  });
+  await page.evaluate(() => { while (window.pending.length) window.pending.shift()(); });
+  assert.equal(await page.evaluate(() => window.checks.length), 1);
+  assert.equal(await page.evaluate(() => window.submissions.length), 1);
+});

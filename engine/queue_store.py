@@ -293,6 +293,26 @@ def _error_json(error: Optional[dict]) -> Optional[str]:
     return json.dumps(error, ensure_ascii=False) if error else None
 
 
+def _safe_json_dict(raw: object) -> Optional[dict]:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _safe_json_tags(raw: object) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (ValueError, TypeError):
+        return []
+    return [tag for tag in parsed if isinstance(tag, str)] if isinstance(parsed, list) else []
+
+
 def _source_paths_equivalent(first: str, second: str) -> bool:
     if first == second:
         return True
@@ -474,9 +494,13 @@ class QueueStore:
         # independent desktop/worker connections cannot validate a stale row or
         # upgrade a stale WAL read snapshot. The existing busy_timeout applies
         # here; failures roll back the complete operation without replaying it.
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            yield
+        with self._lock:
+            if self._conn.in_transaction:
+                yield
+                return
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                yield
 
     def enqueue(self, job: Job) -> None:
         with self._lock, self._conn:
@@ -681,9 +705,8 @@ class QueueStore:
     def replace_manifest(self, manifest: Manifest) -> None:
         """Replace the presentation result of a completed job after Agent retranslation."""
         validate.validate_manifest(manifest)
-        with self._lock, self._conn:
+        with self._write_transaction():
             # Serialize the cleared-marker check with writers on other connections.
-            self._conn.execute("BEGIN IMMEDIATE")
             row = self._require_job_row(manifest["job_id"])
             if row["status"] != "done":
                 raise QueueStateError("只有已完成任务可重转译")
@@ -1535,7 +1558,7 @@ class QueueStore:
             "progress": float(row["progress"]),
             "source_title": row["source_title"] or "",
             "result_category": row["result_category"] or "未分类",
-            "error": json.loads(row["error"]) if row["error"] else None,
+            "error": _safe_json_dict(row["error"]),
             "raw_path": row["raw_path"],
             "final_path": row["final_path"],
             "created_at": row["created_at"],
@@ -1551,7 +1574,7 @@ class QueueStore:
             ),
             "agent_level_override": row["agent_level_override"],
             "archived": bool(row["archived"]),
-            "tags": json.loads(row["tags"]) if row["tags"] else [],
+            "tags": _safe_json_tags(row["tags"]),
             "epoch": int(row["epoch"]),
         }
         try:

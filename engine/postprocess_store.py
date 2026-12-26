@@ -22,6 +22,16 @@ def _is_memory_db(db_path: str) -> bool:
     return raw in ("", ":memory:") or ":memory:" in raw or "mode=memory" in raw
 
 
+def _safe_state_json(raw: object) -> dict | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 class PostprocessStore:
     def __init__(self, db_path: str = ":memory:", *, busy_timeout_ms: int = 5000) -> None:
         self.db_path = db_path
@@ -161,7 +171,8 @@ class PostprocessStore:
             row = self._conn.execute("SELECT * FROM postprocess_runs WHERE run_id=?", (run_id,)).fetchone()
             if row is None:
                 raise ValueError("后台处理记录不存在")
-            value = {**json.loads(row["state_json"]), **changes, "run_id": run_id}
+            base = _safe_state_json(row["state_json"]) or {}
+            value = {**base, **changes, "run_id": run_id}
             self._conn.execute(
                 "UPDATE postprocess_runs SET status=?,state_json=?,updated_at=? WHERE run_id=?",
                 (value["status"], json.dumps(value, ensure_ascii=False), self._now(), run_id),
@@ -176,13 +187,18 @@ class PostprocessStore:
                 query += " AND subject=?"
                 args.append(subject)
             row = self._conn.execute(query + " ORDER BY sequence DESC LIMIT 1", args).fetchone()
-            return json.loads(row["state_json"]) if row else None
+            return _safe_state_json(row["state_json"]) if row else None
 
     def unfinished(self, kind: str) -> list[dict]:
         with self._lock:
-            return [{"subject": row["subject"], **json.loads(row["state_json"])} for row in self._conn.execute(
+            items: list[dict] = []
+            for row in self._conn.execute(
                 "SELECT subject,state_json FROM postprocess_runs WHERE kind=? AND status='running'", (kind,)
-            )]
+            ):
+                parsed = _safe_state_json(row["state_json"])
+                if parsed is not None:
+                    items.append({"subject": row["subject"], **parsed})
+            return items
 
     def interrupt_running(self) -> None:
         """Called at desktop startup/shutdown; never silently reissue a paid call."""
@@ -195,7 +211,7 @@ class PostprocessStore:
                 self._conn.execute("BEGIN IMMEDIATE")
                 rows = self._conn.execute("SELECT * FROM postprocess_runs WHERE status='running'").fetchall()
                 for row in rows:
-                    state = json.loads(row["state_json"])
+                    state = _safe_state_json(row["state_json"]) or {"run_id": row["run_id"]}
                     state.update(running=False, status="failed", code="interrupted", retryable=True)
                     message = "上次处理已中断，可重新执行；已完成的资料保留"
                     if row["kind"] in ("translation", "distill", "verify"):

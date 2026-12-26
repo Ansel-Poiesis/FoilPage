@@ -17,6 +17,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -430,10 +431,11 @@ def _commit_output_dir(staging: Path, destination: Path) -> None:
 
 def _safe_output_stem(title: str) -> str:
     """Use a browser title for output names while keeping paths portable."""
-    value = " ".join(str(title or "").replace("\x00", "").split()).strip()
-    value = value.replace("/", " ").replace("\\", " ")
-    value = "".join(" " if char in '<>:"|?*' else char for char in value).strip(" .")
-    return value[:100]
+    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", str(title or ""))
+    value = " ".join(value.split()).strip(" .")[:100].rstrip(" .")
+    if value and Path(value).is_reserved():
+        value = f"_{value}"
+    return value
 
 
 def main(argv: list[str] | None = None) -> int:

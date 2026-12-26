@@ -466,6 +466,8 @@ class Worker:
                     if lease_lost.is_set() or isinstance(exc, _lease_lost_errors()):
                         lease_lost.set()
                         raise
+                    if self._stop and not self.store.is_cancel_requested(job["id"]):
+                        raise EngineError("cancelled", "作业已取消") from exc
                     from engine.agent_client import agent_failure_metadata
                     failure = agent_failure_metadata(exc, "body")
                     persist_stages({"body_status": "cancelled" if self.store.is_cancel_requested(job["id"]) else "skipped",

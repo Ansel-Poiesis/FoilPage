@@ -117,7 +117,25 @@ class _Text:
         display = _DECORATION.sub("", source) if self.has_decoration else source
         return source, display
 
-    def hits(self, needle, signature):
+    def hits(self, needle, signature, *, raw_mode: bool = False):
+        if raw_mode:
+            if not self.has_decoration:
+                return
+            source, _ = self._materialize()
+            source_folded = source.casefold()
+            if source_folded.find(needle) < 0:
+                return
+            previous = units = 0
+            for start, end in _positions(source, source_folded, needle):
+                units += _utf16(source[previous:start])
+                stop = units + _utf16(source[start:end])
+                before = source[max(0, start - 36):start]
+                matched = source[start:end]
+                snippet = before + matched + source[end:end + 42]
+                yield {"snippet": snippet, "start": units, "end": stop,
+                       "match_start": _utf16(before), "match_end": _utf16(before + matched)}
+                previous, units = end, stop
+            return
         if self.signature & signature != signature:
             return
         if self.folded.find(needle) < 0:
@@ -248,6 +266,7 @@ class DocumentIndex:
         if not needle:
             return []
         signature = _signature(needle)
+        raw_mode = bool(_DECORATION.search(needle))
         # Fast-path continuation check without ever acquiring controller.media_action_lock
         # inside self.lock (prevents AB-BA deadlock with controller lock -> doc_index.clear()).
         if continuation:
@@ -304,7 +323,7 @@ class DocumentIndex:
                         continue
                     available.add(tab)
                     group = [dict(hit, tab=tab, version_id=run, version_label=label)
-                             for hit in islice(text.hits(needle, signature), MAX_MATCHES + 1)]
+                             for hit in islice(text.hits(needle, signature, raw_mode=raw_mode), MAX_MATCHES + 1)]
                     if group:
                         groups.append(group)
                 if not ({"final", "raw"} & available) or not (groups or meta_hit):

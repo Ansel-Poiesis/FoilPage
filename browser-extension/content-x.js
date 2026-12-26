@@ -342,6 +342,7 @@
     return button;
   }
 
+  let pendingSubmit = null;
   function submit(button, action, trusted) {
     const report = (message, error) => showPillText(message, { error });
     if (action === "transcribe" && globalThis.FoilPageActions?.readDocument?.(button, trusted, report)) return;
@@ -352,15 +353,19 @@
     }
     const targetUrl = canonicalUrl(info);
     const targetKey = videoIdFromLocation();
+    if (pendingSubmit && pendingSubmit.target === targetUrl) return;
+    pendingSubmit?.restore?.();
     const revision = ++feedbackRevision;
     const siblings = Array.from(findHost()?.querySelectorAll?.(".shengjian-x-button") || [button]);
     siblings.forEach(btn => btn.setAttribute("aria-disabled", "true"));
     globalThis.FoilPageActions?.clearTaskReceipt?.();
     button.setAttribute("aria-busy", "true");
     const restore = () => {
+      if (pendingSubmit?.restore === restore) pendingSubmit = null;
       siblings.forEach(btn => btn.removeAttribute("aria-disabled"));
       button.removeAttribute("aria-busy");
     };
+    pendingSubmit = { target: targetUrl, restore };
     const beginSubmission = () => {
       sendRuntimeMessage({
         type: "shengjian-page-submit",
@@ -472,6 +477,7 @@
   let checkScheduled = false;
   const teardown = () => {
     if (disposed) return;
+    pendingSubmit?.restore?.();
     globalThis.FoilPageActions?.clearLibrary?.();
     disposed = true;
     for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
@@ -479,6 +485,7 @@
     observer?.disconnect?.();
     globalThis.FoilPageActions?.closeConfirmDialogs?.();
     window.removeEventListener?.("popstate", queueCheck);
+    window.removeEventListener?.("resize", queueCheck);
     window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
     chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
   };
@@ -488,6 +495,7 @@
     const key = location.pathname;
     if (key !== lastKey) {
       lastKey = key;
+      pendingSubmit?.restore?.();
       restoredKey = "";
       for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
       globalThis.FoilPageActions?.closeConfirmDialogs?.();
@@ -541,6 +549,7 @@
     subtree: true,
   });
   window.addEventListener("popstate", queueCheck, { passive: true });
+  window.addEventListener("resize", queueCheck, { passive: true });
   window.addEventListener?.("shengjian-content-superseded", onSuperseded);
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
   globalThis.__shengjianXCleanup = teardown;
