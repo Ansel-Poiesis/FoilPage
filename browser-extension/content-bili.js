@@ -261,6 +261,7 @@
   }
 
   function showPillText(text, options = {}) {
+    globalThis.FoilPageActions?.clearTaskReceipt?.();
     const pill = ensurePill();
     if (!pill) return;
     clearPillTimers();
@@ -345,6 +346,11 @@
 
   function applyPillStatus(message, error = false) {
     const status = pillStatusFor(message, error);
+    if (globalThis.FoilPageActions?.showTaskReceipt?.(message, status)) {
+      const previous = findPill();
+      if (previous && !previous.classList.contains("is-hidden") && !previous.inert) dismissPill();
+      return;
+    }
     if (status.mode === "done") showPillDone(message);
     else if (status.mode === "percent") showPillPercent(status.percent, message);
     else showPillText(status.text, { error: status.mode === "error", title: message });
@@ -370,6 +376,7 @@
     button.dataset.foilpage = action;
     globalThis.FoilPageActions?.drawIcon(icon, action);
     const text = document.createElement("span");
+    text.setAttribute?.("aria-live", "polite");
     text.textContent = label;
     button.append(icon, text);
     button.addEventListener("click", (event) => {
@@ -392,6 +399,7 @@
     const revision = ++feedbackRevision;
     const siblings = Array.from(document.querySelectorAll?.(".shengjian-bili-button") || [button]);
     siblings.forEach(btn => btn.setAttribute("aria-disabled", "true"));
+    globalThis.FoilPageActions?.clearTaskReceipt?.();
     button.setAttribute("aria-busy", "true");
     const restore = () => {
       siblings.forEach(btn => btn.removeAttribute("aria-disabled"));
@@ -418,7 +426,8 @@
           const job = response.job;
           if (job?.status === "failed") showPillText("任务失败，请在 FoilPage 查看", { error: true, launch: true });
           else if (job?.status === "done") applyPillStatus(job.transcription_label || (job.job_id ? "转写成功" : "下载成功"), Boolean(job.transcription_error));
-          else showPillText(job?.download_complete && action === "transcribe" ? "已复用下载，正在转写" : "已提交下载");
+          else applyPillStatus(job?.download_complete && action === "transcribe" ? "已复用下载，正在转写"
+            : action === "transcribe" ? "已提交转写" : "已提交下载");
           return;
         }
         if (!response?.ok) {
@@ -448,7 +457,7 @@
       }
       if (check.active && (action === "download" || check.activeTranscribing)) {
         restore();
-        showPillText(check.activeTranscribing && action === "transcribe"
+        applyPillStatus(check.activeTranscribing && action === "transcribe"
           ? "已在处理中，转写会自动接续"
           : "已在处理中");
         return;
@@ -703,8 +712,8 @@
       else if (job.status === "failed") showPillText(job.download_complete ? "转写失败，请在 FoilPage 查看" : "下载失败，请在 FoilPage 查看",{error:true});
       else if (job.status === "cancelled") showPillText("任务已取消");
       else if (job.queued || job.waiting_connection) showPillText("任务已保留，等待 FoilPage 连接", { launch: true });
-      else if (["transcribing","queued","imported"].includes(job.status)) showPillText("正在转写");
-      else applyPillStatus(job.status === "downloading" ? `正在下载 ${Math.round(Number(job.progress || 0)*100)}%` : "正在下载");
+      else if (job.status === "transcribing") applyPillStatus("正在转写");
+      else applyPillStatus(globalThis.FoilPageContract.progressLabelFor(job));
     });
   }
   let lastKey = `${location.pathname || ""}${location.search || ""}|${videoIdFromLocation()}`;

@@ -730,13 +730,18 @@ async function verifyManifestActions(browser) {
       assert.equal(await page.evaluate(()=>sent.some(m=>m.type==="shengjian-page-submit")),false);
       await button.click();
       await page.getByRole("button",{name:"重新下载", exact:true}).click();
-      await page.getByText("已提交下载", {exact:true}).waitFor();
+      await button.getByText("已提交", {exact:true}).waitFor();
+      assert.equal(await button.getAttribute("title"),"已提交下载");
+      await page.locator(".sj-text").waitFor({state:"hidden"});
       assert.deepEqual(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-page-submit").map(m=>m.url)),[expected]);
       await page.evaluate(url => dispatchFixture({type:"shengjian-toast",taskUrl:url,message:"正在下载 42%"},{},()=>{}), expected);
-      await page.locator('[role="progressbar"][aria-valuenow="42"]').waitFor();
+      await button.getByText('42%').waitFor();
+      assert.equal(await button.getAttribute('aria-description'), '正在下载 42%');
+      assert.equal(await button.evaluate(node=>node.style.getPropertyValue('--fp-progress')), '42%');
+      assert.deepEqual(await transcribe.boundingBox(),initial, 'progress does not displace the reader');
       if (platform === "bili") {
         await page.evaluate(() => dispatchFixture({type:"shengjian-toast", taskUrl:"https://www.bilibili.com/video/BV1234567890?p=3", message:"下载成功"},{},()=>{}));
-        assert.equal(await page.locator('[role="progressbar"]').isVisible(), true);
+        assert.equal(await button.innerText(), '42%');
       }
       await page.waitForTimeout(550);
       await page.screenshot({path:path.join(output,platform+"-manifest-progress.png")});
@@ -745,7 +750,7 @@ async function verifyManifestActions(browser) {
         await page.evaluate(() => new Promise(resolve => requestAnimationFrame(()=>requestAnimationFrame(resolve))));
         const layout = await page.evaluate(() => {
           const video = document.querySelector("video").getBoundingClientRect();
-          const actions = Array.from(document.querySelectorAll(".foilpage-library, [data-foilpage], .sj-stage"),
+          const actions = Array.from(document.querySelectorAll(".foilpage-library, [data-foilpage]"),
             node=>node.getBoundingClientRect());
           const overlap = (a,b) => a.top < b.bottom && a.bottom > b.top && a.left < b.right && a.right > b.left;
           return actions.every((a,i) => a.width && a.left >= 0 && a.right <= innerWidth && !overlap(a,video)
@@ -853,7 +858,7 @@ async function main(){
       await page.waitForTimeout(100);
       const geometry=await page.evaluate(id=>{
         const video=document.querySelector('video').getBoundingClientRect();
-        const feedback=id==='douyin'?document.querySelector('.shengjian-feedback-host')?.shadowRoot.querySelector('.card'):document.querySelector(id==='bilibili'?'.shengjian-bili-pill':'.shengjian-yt-host');
+        const feedback=id==='douyin'?document.querySelector('.shengjian-feedback-host')?.shadowRoot.querySelector('.card'):document.querySelector('[data-foilpage="download"]');
         const rect=feedback?.getBoundingClientRect();
         const intersects=rect&&rect.left<video.right&&rect.right>video.left&&rect.top<video.bottom&&rect.bottom>video.top;
         return{intersects:Boolean(intersects),video:{top:video.top,bottom:video.bottom},feedback:rect?{top:rect.top,bottom:rect.bottom}:null};
@@ -868,7 +873,7 @@ async function main(){
       } else {
         assert.equal(geometry.intersects,false,`${id} feedback must stay outside the picture`);
       }
-      if(id !== 'douyin') assert.equal(await page.locator('.sj-text').textContent(),'下载成功');
+      if(id !== 'douyin') assert.equal(await page.locator('[data-foilpage="download"]').innerText(),'下载成功');
       await page.screenshot({path:path.join(output,`${id}-fixture.png`),fullPage:true});results.push({surface:id,...geometry});
       // Return to an original video: read its retained progress without
       // replaying a terminal-success event or using the currently selected video.
@@ -880,7 +885,7 @@ async function main(){
       await page.waitForTimeout(1300);
       await page.evaluate(url=>{history.pushState({},'',url);dispatchEvent(new PopStateEvent('popstate'));},url);
       await page.waitForTimeout(1300);
-      const restoredText=await page.evaluate(id=>id==='douyin'?document.querySelector('.shengjian-download button')?.title:document.querySelector('.sj-num b')?.textContent,id);
+      const restoredText=await page.evaluate(id=>id==='douyin'?document.querySelector('.shengjian-download button')?.title:document.querySelector('[data-foilpage="download"]')?.innerText,id);
       if(id==='douyin') {
         assert.equal(restoredText,'已提交下载','Douyin restores the accepted receipt without intermediate progress');
         assert.equal(await page.locator('.shengjian-feedback-host .card.show').count(),0,'restoring a receipt does not show a card');

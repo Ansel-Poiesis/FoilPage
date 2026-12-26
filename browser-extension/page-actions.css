@@ -89,6 +89,31 @@ button[data-foilpage] > span:first-child::before {
   border-inline-end-color: transparent !important;
 }
 button[data-foilpage][aria-busy="true"] > span:first-child::before { opacity: 1; }
+/* Substitute the label inside the original hit area. The compact Bilibili
+   player retains its existing 60px rule and never moves native controls. */
+:is(.shengjian-bili-host:not(.in-controls), .shengjian-x-host, .shengjian-yt-host)
+button[data-foilpage] { width: 73px !important; }
+:is(.shengjian-bili-host, .shengjian-x-host, .shengjian-yt-host)
+button[data-foilpage][data-receipt] {
+  position: relative !important;
+  padding-inline: 3px !important;
+  font-variant-numeric: tabular-nums !important;
+}
+button[data-foilpage][data-receipt]:not([data-receipt="percent"]) > span:first-child { display: none !important; }
+button[data-foilpage][data-receipt="percent"]::after {
+  content: "";
+  position: absolute !important;
+  bottom: 2px !important;
+  left: 10% !important;
+  width: 80% !important;
+  height: 2px !important;
+  border-radius: 2px !important;
+  background: linear-gradient(to right, currentColor var(--fp-progress), transparent var(--fp-progress)) !important;
+}
+@media (prefers-reduced-motion: no-preference) {
+  button[data-foilpage][data-receipt="done"] > span:last-child { animation: fp-result .18s ease-out !important; }
+  @keyframes fp-result { from { transform: translateY(1px); } }
+}
 /* Douyin's narrow native slot uses a three-character receipt in place of the
    icon and label. Keep the button geometry and pointer target stationary. */
 button[data-foilpage][data-feedback] > span:first-child { display: none !important; }

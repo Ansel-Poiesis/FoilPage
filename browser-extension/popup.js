@@ -239,6 +239,7 @@ async function detectCurrentPage() {
     $("#pageHint").hidden = Boolean(platform);
     clearTimeout(pageReceiptTimer);
     $("#pageState").hidden = true;
+    panel.append($("#pageState"));
     panel.classList.toggle("is-idle", !platform);
     const title = tab?.title
       ?.replace(/\s*[-_]\s*(YouTube|哔哩哔哩|抖音).*$/u, "")
@@ -260,9 +261,15 @@ async function detectCurrentPage() {
       return same;
     };
     globalThis.FoilPageActions?.watchLibrary?.(panel, submitUrl, () => currentPageKey === pageKey, $("#pageLibrary"), stillCurrent);
+    const controls = [$("#pageDownload"), $("#pageTranscribe")];
+    let target;
     const onPageState = (message, error = false) => {
       const state = $("#pageState");
       clearTimeout(pageReceiptTimer);
+      // Leave the action name and icon intact for keyboard focus and for
+      // promotion to the reader by a concurrent library lookup.
+      if (target && !error && message.length <= 6 && !target.dataset.reader) target.prepend(state);
+      else panel.append(state);
       state.textContent = message;
       state.hidden = false;
       state.classList.toggle("err", error);
@@ -270,7 +277,6 @@ async function detectCurrentPage() {
         pageReceiptTimer = setTimeout(() => { state.hidden = true; }, 3200);
       }
     };
-    const controls = [$("#pageDownload"), $("#pageTranscribe")];
     let submitting = false;
     const setSubmitting = (active) => {
       submitting = Boolean(active);
@@ -282,10 +288,11 @@ async function detectCurrentPage() {
     setSubmitting();
     const submitPage = (transcribe, trusted) => {
       if (submitting) return;
+      target = controls[transcribe ? 1 : 0];
       if (transcribe && globalThis.FoilPageActions.readDocument(controls[1], trusted, onPageState)) return;
-      setSubmitting(controls[transcribe ? 1 : 0]);
+      setSubmitting(target);
       onPageState("正在提交…");
-      const restore = () => setSubmitting();
+      const restore = () => { if (currentPageKey === pageKey) setSubmitting(); };
       // 抖音必须带页面捕获的直链：无直链的提交会撞平台签名墙必败。
       // B 站走本地 yt-dlp 轨，不需要这一步。
       const begin = (mediaUrl, playUrl = "", mediaCandidates = [], fresh = {}) => chrome.runtime.sendMessage({
@@ -296,6 +303,7 @@ async function detectCurrentPage() {
         candidateAgesMs: fresh.candidateAgesMs, coverUrl: fresh.coverUrl,
         transcribe,
       }, (response) => {
+        if (currentPageKey !== pageKey) return;
         restore();
         if (chrome.runtime.lastError || !response?.ok) {
           onPageState((response?.message) || (chrome.runtime.lastError?.message) || "提交失败", true);

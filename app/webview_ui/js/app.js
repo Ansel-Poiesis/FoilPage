@@ -3,7 +3,7 @@
 /* FoilPage 应用壳：导航、路由、状态流、Toast、Modal、删除确认、顶栏操作 */
 'use strict';
 
-window.APP_VERSION = "0.1.15";
+window.APP_VERSION = "0.1.16";
 window.BASE_FONT_SIZE = 15;
 window.isImeEnter = (e) => Boolean(e && (e.isComposing || e.keyCode === 229));
 window.lockButtonWidth = (btn) => {
@@ -965,10 +965,69 @@ function initialView() {
   return AppState.settings?.setup_completed === true || AppState.launchContext.mode === 'background' ? 'workbench' : 'setup';
 }
 
+function openCommandSearch() {
+  if (document.querySelector('.modal')) return;
+  const actions = AppState.currentView === 'library' ? Library.commands() : [];
+  for (const page of [...PAGES, ...BOTTOM_PAGES]) {
+    if (page.key !== AppState.currentView) actions.push([page.label, () => switchView(page.key)]);
+  }
+  actions.push(['键盘快捷键', window.showShortcutsModal]);
+  const mask = openModal(I18n.t('查找操作'),
+    '<input id="commandQuery" type="search" class="ctrl" role="combobox" aria-autocomplete="list" aria-controls="commandResults" aria-expanded="true" autocomplete="off" autofocus>' +
+    '<div id="commandResults" role="listbox"></div><div id="commandEmpty" hidden></div>');
+  const input = mask.querySelector('#commandQuery');
+  const list = mask.querySelector('#commandResults');
+  input.placeholder = I18n.t('搜索操作或跳转页面');
+  input.setAttribute('aria-label', input.placeholder);
+  const empty = mask.querySelector('#commandEmpty');
+  empty.textContent = I18n.t('没有匹配的操作');
+  let index = 0;
+  const highlight = i => {
+    const count = list.children.length;
+    if (!count) { input.removeAttribute('aria-activedescendant'); return; }
+    list.children[index]?.setAttribute('aria-selected', 'false');
+    index = (i + count) % count;
+    const item = list.children[index];
+    item.setAttribute('aria-selected','true');
+    input.setAttribute('aria-activedescendant',item.id);
+    item.scrollIntoView({block:'nearest'});
+  };
+  input.oninput = () => {
+    list.replaceChildren();
+    const query = input.value.trim().toLowerCase();
+    for (const [name, run] of actions) {
+      const label = I18n.t(name);
+      if (!(label + ' ' + name).toLowerCase().includes(query)) continue;
+      const button = document.createElement('button');
+      button.type = 'button'; button.tabIndex = -1;
+      button.id = 'command-' + list.children.length;
+      button.setAttribute('role','option');
+      button.textContent = label;
+      button.onclick = () => { closeModal(); run(); };
+      list.append(button);
+    }
+    empty.hidden = !!list.children.length;
+    highlight(0);
+  };
+  input.onkeydown = event => {
+    if (event.isComposing || window.isImeEnter?.(event)) return;
+    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      highlight(index + (event.key === 'ArrowDown' ? 1 : -1));
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      list.children[index]?.click();
+    }
+  };
+  input.oninput();
+}
+
 window.showShortcutsModal = function showShortcutsModal() {
   if (document.getElementById('modalRoot')?.firstElementChild) return;
   const rows = [
     ['Ctrl + K', '跳转到文本库并聚焦筛选'],
+    ['Ctrl + P', '查找操作'],
+    ['双击正文留白', '专注阅读'],
     ['Ctrl + F', '在任务页搜索任务'],
     ['Alt + 1 / 2 / 3', '快速切换 任务 / 视频 / 文本库'],
     ['Alt + 4 / 5', '快速切换 浏览器连接 / 链接下载'],
@@ -991,6 +1050,12 @@ document.addEventListener('keydown', (event) => {
     || target.isContentEditable
   );
   const modalOpen = Boolean(document.getElementById('modalRoot')?.firstElementChild || document.querySelector('[aria-modal="true"]'));
+  if (!modalOpen && !event.isComposing && (event.ctrlKey || event.metaKey) && !event.altKey &&
+      !event.shiftKey && event.key.toLowerCase() === 'p') {
+    event.preventDefault();
+    if (!event.repeat) openCommandSearch();
+    return;
+  }
   if (AppState.currentView === 'workbench' && !modalOpen && (event.ctrlKey || event.metaKey) &&
       !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
     event.preventDefault();
@@ -1003,10 +1068,7 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault();
     switchView('library');
     requestAnimationFrame(() => {
-      const field = document.getElementById('libSearch');
-      if (!field || AppState.currentView !== 'library') return;
-      if (!field.getClientRects().length) document.getElementById('readerBack')?.click();
-      field.focus(); field.select();
+      if (AppState.currentView === 'library' && document.getElementById('libSearch')) Library.revealSearch();
     });
     return;
   }

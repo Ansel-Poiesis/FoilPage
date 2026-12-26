@@ -1020,7 +1020,8 @@ function localTaskProgressMessage(job) {
   }
   if (status === "cancelled") return '任务已取消';
   if (status === "downloading") return `正在下载 ${percent}%`;
-  if (["imported", "queued", "transcribing"].includes(status)) return '正在转写';
+  if (["imported", "queued"].includes(status)) return globalThis.FoilPageContract.progressLabelFor(job);
+  if (status === "transcribing") return "正在转写";
   if (["received", "resolving"].includes(status)) return '正在解析';
   if (status === "awaiting_browser") return job?.error?.diagnostic?.fallback_pending ? "正在下载" : `浏览器下载中 ${percent}%`;
   return '正在处理';

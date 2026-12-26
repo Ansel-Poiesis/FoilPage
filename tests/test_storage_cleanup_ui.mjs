@@ -162,6 +162,7 @@ test('Library Batch Cleaner supports 3 deletion tiers and cleans empty shell rec
     });
 
     await page.locator('[data-page=library]').click();
+    await page.click('#toggleLibSelect');
     await page.waitForSelector('#openLibraryCleaner');
     await page.locator('#openLibraryCleaner').click();
     await page.waitForSelector('#libraryCleaner');
@@ -204,6 +205,7 @@ for (const [view, prefix, opener] of [['videos', 'vc', '#openVideoCleaner'], ['l
         __MOCK__.delete_texts = __MOCK__.batch_delete_videos = () => { window.deleteCalls++; };
       });
       await page.click('[data-page=' + view + ']');
+      if (view === 'library') await page.click('#toggleLibSelect');
       await page.click(opener);
       const selectAll = page.locator('#' + prefix + 'SelectAll');
       const del = page.locator('#' + prefix + 'Delete');
@@ -435,6 +437,7 @@ test('Library cleaner supports keyword search, Shift range selection, invert, in
       };
     });
     await page.locator('[data-page=library]').click();
+    await page.click('#toggleLibSelect');
     await page.locator('#openLibraryCleaner').click();
     await page.waitForFunction(() => document.querySelectorAll('#lcList .cleaner-row').length === 3);
 

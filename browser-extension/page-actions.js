@@ -110,12 +110,59 @@
   function clearLibrary() {
     if (!library) return;
     clearTimeout(library.timer);
+    clearTaskReceipt();
     setReader(library, false);
     library.node?.remove();
     window.removeEventListener("scroll", positionLibrary, true);
     window.removeEventListener("resize", positionLibrary);
     document.removeEventListener("visibilitychange", visibilityChanged);
     library = null;
+  }
+
+  // One transient receipt per video. Leave actionable errors and recovery links
+  // in the existing dismissible notice, never in a clipped button.
+  function clearTaskReceipt() {
+    const receipt = library?.receipt;
+    if (!receipt) return;
+    const {button, title, label, timer} = receipt;
+    clearTimeout(timer);
+    delete library.receipt;
+    delete button.dataset.receipt;
+    button.style.removeProperty("--fp-progress");
+    button.lastElementChild.textContent = label;
+    button.removeAttribute("aria-description");
+    button.title = title;
+  }
+
+  function showTaskReceipt(message, status) {
+    const state = library;
+    if (!state || !state.current()) return false;
+    clearTaskReceipt();
+    if (status.mode === "error") return false;
+    let label;
+    if (status.mode === "percent") label = status.percent + "%";
+    else if (/^(下载成功|正在转写|正在下载|正在解析|等待下载|已导入)$/.test(message)) label = message;
+    else if (status.mode === "done" && /转写成功$/.test(message)) label = "转写成功";
+    else if (/已复用.*转写/.test(message)) label = "复用下载";
+    else if (message === "转写排队中") label = "已排队";
+    else if (/已提交|已接收/.test(message)) label = "已提交";
+    else if (/已在处理中|本次点击已合并/.test(message)) label = "处理中";
+    else return false;
+    const submitting = label === "已提交" && state.anchor.querySelector('button[data-foilpage][aria-busy="true"]:not([data-reader])');
+    const action = /转写/.test(message) ? "transcribe" : "download";
+    const button = submitting || state.anchor.querySelector('button[data-foilpage="' + action + '"]');
+    if (!button || !button.isConnected) return false;
+    // A verified document always wins over a transient transcript receipt.
+    if (button.dataset.reader) return true;
+    const timed = status.mode === "percent" || /^正在|^等待|排队中$/.test(message);
+    state.receipt = {button, title:button.title, label:button.lastElementChild.textContent,
+      timer:setTimeout(clearTaskReceipt, timed ? 60000 : 2400)};
+    button.title = message;
+    button.setAttribute("aria-description", message);
+    button.dataset.receipt = status.mode;
+    if (status.mode === "percent") button.style.setProperty("--fp-progress", status.percent + "%");
+    button.lastElementChild.textContent = label;
+    return true;
   }
 
   function positionLibrary() {
@@ -165,6 +212,7 @@
       state.reader = null;
     }
     if (!button) return;
+    if (state.receipt?.button === button) clearTaskReceipt();
     const path = button.querySelector("svg path");
     const aria = button.getAttribute("aria-label");
     state.reader = {button, aria, title: aria || button.title, icon: path.getAttribute("d"),
@@ -294,6 +342,6 @@
   }
 
   global.FoilPageActions?.clearLibrary?.();
-  global.FoilPageActions = Object.freeze({ drawIcon, setProgress, confirmDownload, closeConfirmDialogs, dockInGutter,
+  global.FoilPageActions = Object.freeze({ drawIcon, setProgress, showTaskReceipt, clearTaskReceipt, confirmDownload, closeConfirmDialogs, dockInGutter,
     watchLibrary, clearLibrary, refreshLibrary, readDocument });
 })(globalThis);

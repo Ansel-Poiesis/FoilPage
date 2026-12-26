@@ -202,6 +202,7 @@ test('out of order filter responses never replace the latest filtered list',asyn
         ?new Promise(resolve=>window.__oldFilter=()=>resolve(structuredClone(__docs)))
         :structuredClone(__docs);
     });
+    await p.click('#libFilterToggle');
     await p.locator('#libTagFilter').selectOption('甲');await p.waitForFunction(()=>window.__oldFilter);
     await p.locator('#libTagFilter').selectOption('乙');
     await p.getByText('当前文稿不在筛选结果中',{exact:true}).waitFor();
@@ -312,6 +313,7 @@ test('full text search protects typing, filters, page boundaries and untrusted s
     await field.fill('旧');await p.waitForFunction(()=>window.releaseOld);
     await field.fill('新');await p.locator('.doc-hit').waitFor();
     await p.evaluate(()=>window.releaseOld());
+    await p.click('#libFilterToggle');
     await p.selectOption('#libTagFilter','乙');
     await p.waitForFunction(()=>document.querySelectorAll('.doc').length===1);
     assert.deepEqual(await p.locator('.doc-title').allTextContents(),['文本乙']);
@@ -342,6 +344,7 @@ test('same-title documents show identifying metadata and sorting preserves the o
     assert(await p.locator('.reader-tag-preview').isVisible());
     await p.locator('.tag-details summary').click();
     assert.deepEqual(await p.locator('.tag-pills .tag span').allTextContents(),['生活','心理健康','访谈','口述']);
+    await p.click('#libFilterToggle');
     await p.locator('#libSort').selectOption('oldest');
     assert.deepEqual(await rows.locator('.doc-date').allTextContents(),['2004/11/19 13:00','2004/11/20 14:30']);
     assert.equal(await p.evaluate(()=>Library.currentTaskId()),'a');assert.deepEqual(p.errors,[]);
@@ -419,6 +422,7 @@ test('keyboard document menu returns focus and is cleaned when leaving library',
 test('empty document filter preserves the current view and offers to clear filters',async()=>{
   const p=await open();try{
     await p.evaluate(()=>{document.getElementById('libTagFilter').add(new Option('无匹配标签','无匹配标签'));});
+    await p.click('#libFilterToggle');
     await p.locator('#libTagFilter').selectOption('无匹配标签');await p.getByText('没有找到文本',{exact:true}).waitFor();
     assert.equal(await p.evaluate(()=>Library.currentTaskId()),'a');
     assert.equal(await p.locator('.reader-doc-title').textContent(),'文本甲');
@@ -435,6 +439,7 @@ test('failed document reload keeps the last results and can replay the active fi
       window.__failSearch=true;
       __MOCK__.get_documents=query=>{if(__failSearch)throw new Error('mock query failure');return documents(query);};
     });
+    await p.click('#libFilterToggle');
     await p.locator('#libTagFilter').selectOption('乙');await p.getByText('读取失败，显示上次结果',{exact:true}).waitFor();
     assert.deepEqual(await p.locator('.doc-title').allTextContents(),['文本甲','文本乙']);
     await p.evaluate(()=>{__failSearch=false;});await p.locator('#libRetry').click();
@@ -449,6 +454,7 @@ test('document filtering preserves the draft and opening a different result uses
     await p.locator('[data-page=workbench]').click();await p.locator('#discardChanges').waitFor();await p.locator('#dlgCancel').click();
     assert.equal(await p.evaluate(()=>AppState.currentView),'library');assert.equal(await p.locator('.reader-editor').inputValue(),'# 未保存');
     await p.locator('[data-page=library]').click();assert.equal(await p.locator('.reader-editor').inputValue(),'# 未保存');assert.equal(await p.locator('.modal').count(),0);
+    await p.click('#libFilterToggle');
     await p.locator('#libTagFilter').selectOption('乙');await p.getByText('当前文稿不在筛选结果中',{exact:true}).waitFor();
     assert.equal(await p.locator('.modal').count(),0);assert.equal(await p.locator('.reader-editor').inputValue(),'# 未保存');
     await doc(p,'b').click();await p.locator('#dlgCancel').click();
@@ -612,6 +618,7 @@ test('a legacy document without a subtitle timeline explains the issue before op
 });
 test('matching document filters never discard a draft and clearing them keeps the current row',async()=>{
   const p=await open();try{
+    await p.click('#libFilterToggle');
     await p.locator('#editReaderBtn').click();await p.locator('.reader-editor').fill('# 临时草稿');await p.locator('#libTagFilter').selectOption('甲');
     await p.waitForFunction(()=>document.querySelectorAll('.doc').length===1);
     assert.equal(await p.locator('.reader-editor').inputValue(),'# 临时草稿');assert.equal(await p.locator('.modal').count(),0);
@@ -1342,6 +1349,7 @@ test('library multi-select keeps reader live, supports drag-select, cross-filter
     assert.equal(await p.evaluate(() => window.__batchExportCalls[0].ids.length), 2);
 
     // Batch clear doubts
+    await p.click('#libDockMoreBtn');
     await p.locator('#libBatchClearDoubtsBtn').click();
     await p.waitForFunction(() => window.__batchClearDoubtsCalls.length === 1);
 
@@ -1391,15 +1399,18 @@ test('flagged documents are reviewed before AI submission and only checked IDs a
     });
     const opener = p.locator('#libReorgAlertsBtn'), list = p.locator('#libReorgList');
     await opener.click();
+    await p.click('#libReviewBatch');
     assert.equal(await list.locator('input:checked').count(), 3);
     assert.equal(await list.locator('img').count(), 0);
     assert.match(await list.innerText(), /<img src=x/);
     await p.keyboard.press('Escape');
     assert(await opener.evaluate(b => b === document.activeElement));
     await opener.click();
+    await p.click('#libReviewBatch');
     await p.click('#dlgCancel');
     assert.deepEqual(await p.evaluate(() => __reorgCalls), []);
     await opener.click();
+    await p.click('#libReviewBatch');
     const submit = p.locator('#libReorgConfirm');
     await p.click('#libReorgToggle');
     assert(await submit.isDisabled());
@@ -1420,7 +1431,8 @@ test('library command groups follow the active document, mode and page', async (
     const visible = selector => p.locator(selector).isVisible();
     assert(await visible('#libraryCommands #libSearch'));
     assert(await visible('#libList #toggleLibSelect'));
-    assert(await visible('#libList #openLibraryCleaner'));
+    assert(!await visible('#libList #openLibraryCleaner'));
+    assert(await visible('#libList #libFilterToggle'));
     assert(await visible('#libraryCommands #copyReaderBtn'));
     await p.click('#readerPlaySource');
     await p.waitForFunction(() => __fixtureCalls.includes('play_media'));
@@ -1433,6 +1445,7 @@ test('library command groups follow the active document, mode and page', async (
     await p.click('#toggleLibSelect');
     assert(!await visible('#editReaderBtn'));
     assert(await visible('#libraryCommands #libSelPreviewToggle'));
+    assert(await visible('#libList #openLibraryCleaner'));
     await p.click('#libSelPreviewToggle');
     assert(await visible('#libraryCommands #copyReaderBtn'));
     await p.click('#libPreviewClose');
@@ -1449,6 +1462,38 @@ test('library command groups follow the active document, mode and page', async (
     await p.waitForSelector('#libSearch:focus');
     await p.click('[data-page=workbench]');
     assert(!await visible('#libraryCommands'));
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('library search commands and double-click focus leave the reader and window controls usable', async () => {
+  const p = await open({nativeChrome:true});
+  try {
+    const body = p.locator('#readerBody');
+    assert(await p.locator('#libFacets').isHidden());
+    await p.click('#libFilterToggle');
+    assert(await p.locator('#libFacets').isVisible());
+    await p.keyboard.press('Escape');
+    assert(await p.locator('#libFacets').isHidden());
+    await body.dblclick({position:{x:6,y:8}});
+    assert(await p.locator('#libList').isHidden());
+    assert(await p.locator('.sidebar').isHidden());
+    assert(await p.locator('#readerExitFocus').isVisible());
+    assert(await p.locator('#windowChrome').isVisible());
+    await p.keyboard.press('Escape');
+    assert(await p.locator('#libList').isVisible());
+    await p.keyboard.press('Control+p');
+    await p.fill('#commandQuery','专注');
+    await p.keyboard.press('Enter');
+    assert(await p.locator('.sidebar').isHidden());
+    await p.keyboard.press('Control+k');
+    await p.waitForSelector('#libSearch:focus');
+    await p.keyboard.press('Control+p');
+    await p.fill('#commandQuery','批量清理');
+    await p.keyboard.press('Enter');
+    await p.waitForSelector('#libraryCleaner');
+    await p.keyboard.press('Escape');
+    assert(await p.locator('.sidebar').isVisible());
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }
 });

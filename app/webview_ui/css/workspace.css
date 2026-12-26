@@ -155,7 +155,7 @@ body[data-animations="off"] .video-read { transition: none; }
 .lib-manage #libAlertBar { margin-inline-start: auto; }
 .lib-manage #libReorgAlertsBtn { color: var(--amber); background: color-mix(in srgb, var(--amber) 9%, transparent); padding: 0 8px; }
 #libReorgAlertsBtn b { font-variant-numeric: tabular-nums; font-weight: 650; }
-.lib.is-selecting :is(#libAlertBar, #openLibraryCleaner) { display: none; }
+.lib.is-selecting #libAlertBar, .lib .lib-manage [hidden], .lib #libFacets[hidden], #readerExitFocus[hidden] { display: none; }
 .lib.is-selecting:not(.is-preview-open) .lib-facets { margin-inline-start: auto; }
 .lib.is-selecting .lib-manage { flex: none; }
 .lib:not(.is-selecting) .lib-sel-top { display: none; }
@@ -185,13 +185,13 @@ body[data-animations="off"] .video-read { transition: none; }
 .lib-facets { gap: 2px; background: var(--bg); border-radius: var(--radius-control); box-shadow: var(--neo-inset-soft); padding: 2px; }
 .lib .lib-tools .lib-facets #libSort { border-inline-start: 1px solid var(--border); border-start-start-radius: 0; border-end-start-radius: 0; }
 @container library-catalog (max-width: 360px) {
-  :lang(en) #openLibraryCleaner span { display: none; }
+  :lang(en) #libFilterToggle span { display: none; }
   .lib.is-selecting:not(.is-preview-open) .lib-facets { max-width: 100%; }
   .lib.is-selecting:not(.is-preview-open) .lib-facets select { flex-shrink: 1; }
 }
 @container library-catalog (max-width: 273px) {
   .lib-manage button { padding-inline: 6px; }
-  #openLibraryCleaner span, :lang(en) #libReorgAlertsBtn span { display: none; }
+  #libFilterToggle span, :lang(en) #libReorgAlertsBtn span { display: none; }
 }
 .lib .reader-toolbar { padding: 0 16px; gap: 4px 10px; min-height: 52px; }
 .reader-views { flex: 1; gap: 8px; }
@@ -256,3 +256,70 @@ body[data-animations="off"] .video-read { transition: none; }
 @media (prefers-reduced-motion: reduce) {
   #libraryCommands button, .lib-manage button { transition: none; }
 }
+
+
+/* A single row for browsing. Keep the active filters accessible after collapsing. */
+.lib:not(.is-selecting) .lib-manage { gap: 6px; }
+.lib:not(.is-selecting) .lib-manage button { font-size: 15px; min-height: 36px; }
+#libList #libFilterToggle:is(.has-filter, [aria-expanded=true]), #libDockMoreBtn[aria-expanded=true] {
+  color: var(--primary); background: var(--primary-dim);
+}
+#libList #libFilterToggle.has-filter::after {
+  content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+}
+#libBatchPopover[data-popover=more] {
+  width: min(370px, 100%); padding: 8px; gap: 3px;
+  display: grid; grid-template-columns: repeat(2, minmax(0,1fr));
+}
+#libBatchPopover[data-popover=more][hidden] { display: none; }
+#libBatchPopover[data-popover=more] .dock-btn {
+  height: auto; min-height: 38px; white-space: normal; text-align: left; justify-content: flex-start;
+}
+#libBatchDock .dock-btn, #libBatchPopover[data-popover=more] .dock-btn { font-size: 14px; }
+#libBatchDock .dock-btn { min-height: 34px; }
+#libBatchDock .lib-dock-count { font-size: 14px; }
+#libBatchDock .lib-dock-actions { justify-content: center; }
+#libDockMoreBtn svg { fill: currentColor; }
+@container library-catalog (max-width: 295px) {
+  .lib:not(.is-selecting) .lib-manage { gap: 2px; }
+  .lib:not(.is-selecting) .lib-manage button { padding-inline: 5px; gap: 4px; font-size: 14px; }
+  .lib.is-selecting .lib-manage { max-width: 100%; flex-wrap: wrap; }
+}
+@media (max-width: 640px) {
+  #libBatchDock .dock-btn { padding-inline: 6px; }
+  #libBatchDock .lib-dock-count, #libBatchDock .lib-dock-sep { display: none; }
+  #libBatchDock { gap: 2px; padding-inline: 5px; }
+}
+@media (max-width: 450px) {
+  #libBatchPopover[data-popover=more] { grid-template-columns: minmax(0,1fr); }
+}
+.app:has(#page-library.active.focus-reading) .sidebar,
+#page-library.focus-reading :is(#libList,#libResizer,#readerBack),
+.main:has(#page-library.active.focus-reading) #libraryCommands :is(.lib-query,.reader-actions) { display: none; }
+.main:has(#page-library.active.focus-reading) #libraryCommands { order:0; flex:1; justify-content:flex-end; }
+#readerExitFocus { font-size:15px; color:var(--primary); white-space:nowrap; -webkit-app-region:no-drag; }
+#page-library.focus-reading .reader { display: flex; }
+#page-library.focus-reading .reader-toolbar { flex-wrap: wrap; }
+#page-library.focus-reading .reader-body > :not(.reader-empty,.reader-editor) { max-width: min(100%, 720px); }
+#editReaderBtn { position:relative; }
+#editReaderBtn .edit-receipt { display:none; }
+#libraryCommands #editReaderBtn[data-saved] :is(svg, span:not(.edit-receipt)) { visibility:hidden; }
+#libraryCommands #editReaderBtn[data-saved] .edit-receipt {
+  display:grid; place-items:center; position:absolute; inset:0; color:var(--primary);
+}
+@media (max-width:530px), (min-width:1001px) and (max-width:1200px) {
+  #libraryCommands #editReaderBtn[data-saved] .edit-receipt { font-size:0; }
+  #libraryCommands #editReaderBtn[data-saved] .edit-receipt::after { content:"✓"; font-size:18px; }
+}
+.modal:has(#commandQuery) { width: min(510px, calc(100vw - 48px)); }
+.modal:has(#commandQuery) .modal-foot { display:none; }
+#commandQuery { width:100%; font-size:16px; margin-block-end:10px; }
+#commandResults { max-height:min(40vh, 340px); overflow:auto; scrollbar-width:none; }
+#commandResults button {
+  display:block; width:100%; border:none; padding:10px 12px; text-align:left;
+  background:transparent; color:var(--text); font:500 16px/1.45 var(--font-ui);
+  cursor:pointer; border-radius:8px;
+}
+#commandResults button[aria-selected=true] { background:var(--primary-dim); color:var(--primary); }
+#commandResults button:hover { background:var(--hover); }
+#commandEmpty { padding:12px; color:var(--muted); }

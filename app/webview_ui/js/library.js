@@ -278,6 +278,9 @@ window.Library = (() => {
   }
 
   function canLeave(onLeave) {
+    if (LibraryReview.active && !LibraryReview.close(onLeave)) return false;
+    LibraryClips.dismiss();
+    if (document.querySelector('#page-library.focus-reading')) setFocusReading(false);
     if (hasDraft()) {
       ConfirmDiscard.run({onDiscard: () => { state.editing = false; ++readerRequest; closeContextMenu(); onLeave?.(); }});
       return false;
@@ -419,7 +422,7 @@ window.Library = (() => {
       host.textContent = status;
     }
     if (retry) {
-      if (!state.listError && document.activeElement === retry) document.getElementById('libTagFilter')?.focus();
+      if (!state.listError && document.activeElement === retry) document.getElementById('libFilterToggle')?.focus();
       retry.hidden = !state.listError;
       retry.disabled = state.listLoading;
     }
@@ -427,11 +430,10 @@ window.Library = (() => {
     const reorgBtn = document.getElementById('libReorgAlertsBtn');
     if (alertBar && reorgBtn) {
       const alertDocs = state.allDocs.filter(d => d.status === 'done' && hasDocDoubt(d));
-      const busy = Boolean(batchAgentStarting || state.batchAgentReceipt?.running);
       alertBar.hidden = alertDocs.length === 0;
-      reorgBtn.disabled = busy || alertDocs.length === 0;
+      reorgBtn.disabled = alertDocs.length === 0;
       reorgBtn.querySelector('b').textContent = String(alertDocs.length);
-      reorgBtn.title = I18n.t('查看存疑文稿并选择重整范围');
+      reorgBtn.title = I18n.t('核对存疑文稿');
     }
   }
 
@@ -474,7 +476,7 @@ window.Library = (() => {
       list.querySelector('#clearQuickFilter')?.addEventListener('click', () => setSelectQuickFilter('all'));
       list.querySelector('#clearEmptyFilter')?.addEventListener('click', clearFilters);
       list.querySelector('#importEmptyLibrary')?.addEventListener('click', () => switchView('import'));
-      if (focusedId) document.getElementById('libTagFilter')?.focus({preventScroll:true});
+      if (focusedId) document.getElementById('libFilterToggle')?.focus({preventScroll:true});
       if (state.selectMode) renderBatchDock();
       return;
     }
@@ -513,7 +515,7 @@ window.Library = (() => {
     const tags = document.getElementById('libTagFilter');
     if (tags) {
       tags.value = '';
-      tags.focus({preventScroll:true});
+      (tags.clientWidth ? tags : document.getElementById('libFilterToggle')).focus({preventScroll:true});
     }
     reloadList();
   }
@@ -571,6 +573,16 @@ window.Library = (() => {
     };
   }
 
+  function syncFilters() {
+    const btn = document.getElementById('libFilterToggle');
+    const filtered = state.tagFilter || listSortOrder() === 'oldest';
+    btn.classList.toggle('has-filter', !!filtered);
+    btn.title = [state.tagFilter, I18n.t(listSortOrder() === 'oldest' ? '最早更新' : '最近更新')].filter(Boolean).join(' / ');
+    btn.querySelector('span').textContent = I18n.t(filtered ? '已筛选' : '筛选');
+    btn.hidden = state.selectMode;
+    document.getElementById('libFacets').hidden = !state.selectMode && btn.getAttribute('aria-expanded') !== 'true';
+  }
+
   function bindListControls() {
     bindSearch();
     const tags = document.getElementById('libTagFilter');
@@ -581,9 +593,16 @@ window.Library = (() => {
     document.getElementById('libResults').after(retry);
     retry.onclick = () => { loadTagIndex(); loadDocs(); };
     sort.value = listSortOrder();
+    const filter = document.getElementById('libFilterToggle');
+    filter.onclick = () => {
+      filter.setAttribute('aria-expanded', String(filter.getAttribute('aria-expanded') !== 'true'));
+      syncFilters();
+    };
+    syncFilters();
     tags.onchange = () => { targetIds = null; state.tagFilter = tags.value; reloadList(); };
     sort.onchange = () => {
       state.sortOrder = sort.value;
+      syncFilters();
       state.docs = sortedDocs(state.docs);
       renderDocList();
     };
@@ -703,6 +722,127 @@ window.Library = (() => {
     if (wasFocused) (oldInput === document.activeElement || wasOpen ? input : host.querySelector('summary')).focus({preventScroll:true});
   }
 
+  function setFocusReading(on) {
+    const page = document.getElementById('page-library');
+    if (on && (!state.readerReady || state.selectMode || state.editing || LibraryReview.active)) return;
+    saveReadingPosition();
+    page.classList.toggle('focus-reading', on);
+    document.getElementById('readerExitFocus').hidden = !on;
+    document.getElementById('readerBody').focus({preventScroll:true});
+  }
+
+  function setupReadingTools() {
+    const body = document.getElementById('readerBody');
+    // Chromium selects the nearest word on a second click even in the gutter.
+    body.addEventListener('mousedown', event => {
+      if (event.target === body && event.detail === 2 && event.button === 0) event.preventDefault();
+    });
+    body.addEventListener('dblclick', event => {
+      if (event.target !== body || event.button !== 0) return;
+      setFocusReading(!document.getElementById('page-library').classList.contains('focus-reading'));
+    });
+    document.getElementById('readerExitFocus').onclick = () => setFocusReading(false);
+    LibraryClips.mount({
+      state, currentDoc,
+      onDistill: text => showDistillDialog(currentDoc(), {selection: text}),
+      onOpen: async ({id, tab, versionId, translationView}) => {
+        const doc = state.allDocsById.get(id);
+        if (!doc || state.editing || state.selectMode || LibraryReview.active) return false;
+        saveReadingPosition();
+        chooseDocument(doc, tab);
+        if (translationView && translationView !== 'off' && doc.has_translation) state.translationView = translationView;
+        renderDocs(); renderListStatus();
+        document.querySelector('#page-library .lib').classList.add('reading');
+        await loadReader(id, true, {versionId, full: tab !== 'timeline'});
+        return state.readerReady && state.selectedId === id;
+      },
+    });
+  }
+
+  function startReview() {
+    const docs = state.allDocs.filter(d => d.status === 'done' && hasDocDoubt(d));
+    if (!docs.length || LibraryReview.active || state.selectMode) return;
+    if (document.querySelector('#page-library.focus-reading')) setFocusReading(false);
+    discardBefore(() => {
+      const pendingList = state.listLoading || !!searchTimer;
+      const reload = !state.readerReady || state.editing || state.verifyMeta?.issues?.length || ['timeline','raw'].includes(state.tab);
+      ++readerRequest;
+      ++docsRequest;
+      state.listLoading = false;
+      clearTimeout(searchTimer); searchTimer = null;
+      state.editing = false;
+      saveReadingPosition();
+      closeContextMenu();
+      LibraryClips.dismiss();
+      window.TranscriptReplay?.detach();
+      const list = document.getElementById('docList');
+      const listTop = list.scrollTop;
+      LibraryReview.open({
+        docs, getReplacement: inferVerifyReplacement, onBatch: reviewFlaggedDocuments,
+        onExit: ({changedIds}) => {
+          if (AppState.currentView !== 'library' || !list.isConnected) return;
+          list.scrollTop = listTop;
+          LibraryClips.sync();
+          const doc = currentDoc();
+          if (doc && (reload || changedIds.has(doc.task_id))) {
+            loadReader(doc.task_id, true, {versionId:state.readerVersionParam});
+          }
+          if (pendingList) state.query = document.getElementById('libSearch').value.trim();
+          if (changedIds.size || pendingList) loadDocs(false, true);
+          document.getElementById('libReorgAlertsBtn')?.focus({preventScroll:true});
+        },
+      });
+    });
+  }
+
+  function revealSearch() {
+    if (LibraryReview.active && !LibraryReview.close(revealSearch)) return;
+    if (document.querySelector('#page-library.focus-reading')) setFocusReading(false);
+    const field = document.getElementById('libSearch');
+    if (!field.getClientRects().length) document.getElementById('readerBack')?.click();
+    field.focus(); field.select();
+  }
+
+  function commands() {
+    if (LibraryReview.active) return [['返回阅读', () => LibraryReview.close()]];
+    const show = id => document.getElementById(id)?.click();
+    const actions = [['搜索全文、标题或标签', revealSearch]];
+    if (state.editing) {
+      actions.push(['保存修改', () => show('saveReaderBtn')], ['取消编辑', () => show('cancelReaderBtn')]);
+      return actions;
+    }
+    if (state.selectMode) {
+      actions.push(['退出多选', () => exitSelectMode(true)], ['全选', () => show('libSelAll')], ['反选', () => show('libSelInvert')]);
+      if (state.selectedIds.size) {
+        actions.push(['批量编辑标签', () => show('libDockTagsBtn')], ['批量操作', () => show('libDockMoreBtn')], ['导出', () => show('libBatchExportBtn')]);
+      }
+      return actions;
+    }
+    const doc = currentDoc();
+    if (doc && state.readerReady) {
+      const focus = !!document.querySelector('#page-library.focus-reading');
+      const read = fn => {
+        if (focus) setFocusReading(false);
+        document.querySelector('#page-library .lib').classList.add('reading');
+        fn();
+      };
+      actions.push([focus ? '退出专注阅读' : '专注阅读', () => focus ? setFocusReading(false) : read(() => setFocusReading(true))]);
+      if (!document.getElementById('copyReaderBtn').disabled) actions.push(['复制', () => read(() => show('copyReaderBtn'))]);
+      if (!document.getElementById('editReaderBtn').disabled) actions.push(['编辑', () => read(beginEditing)]);
+      if (doc.has_final || doc.has_raw) actions.push(
+        ['AI 提炼 / 按字数改写…', () => showDistillDialog(doc)],
+        ['翻译…', () => showTranslateDialog(doc)],
+        ['导出转写字幕…', () => read(() => showSubtitleMenu(doc, document.getElementById('readerMenuBtn')))],
+        ['归档语料', () => archiveCorpus(doc).catch(error => toast(error.message,'error'))],
+      );
+      if (hasSource(doc)) actions.push(['播放源文件', () => show('readerPlaySource')], ['定位源文件', () => locateFile(doc.source_path)]);
+    }
+    if (LibraryClips.count && !state.comparing) actions.push(['摘录', () => LibraryClips.open()]);
+    actions.push(['多选', () => enterSelectMode()], ['批量清理', openLibraryCleaner]);
+    if (!document.getElementById('libAlertBar').hidden) actions.push(['核对存疑文稿', startReview], ['AI 重整存疑文稿', reviewFlaggedDocuments]);
+    return actions;
+  }
+
   function buildLayout() {
     const host = document.getElementById("page-library");
     host.innerHTML = `
@@ -712,9 +852,10 @@ window.Library = (() => {
             <div class="lib-tools-head">
               <div class="lib-manage" role="group" aria-label="管理文本库">
                 <button type="button" id="toggleLibSelect" aria-pressed="false" title="多选文稿批量编辑标签、AI 整理、导出或清理（也支持 Ctrl/Shift 点击）">${AppIcons('select')}<span>多选</span></button>
-                <button type="button" id="openLibraryCleaner" aria-label="批量清理" title="按时间、关键词或是否含本地视频批量清理文稿与空壳记录">${AppIcons('sweep')}<span>清理</span></button>
+                <button type="button" id="libFilterToggle" aria-controls="libFacets" aria-expanded="false" title="标签与排序"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4"/></svg><span>筛选</span></button>
+                <button type="button" id="openLibraryCleaner" hidden aria-label="批量清理" title="按时间、关键词或是否含本地视频批量清理文稿与空壳记录">${AppIcons('sweep')}<span>批量清理</span></button>
                 <div id="libAlertBar" hidden>
-                  <button id="libReorgAlertsBtn" type="button" aria-haspopup="dialog">${AppIcons('verify')}<span>存疑</span><b></b></button>
+                  <button id="libReorgAlertsBtn" type="button">${AppIcons('verify')}<span>存疑</span><b></b></button>
                 </div>
               </div>
               <div class="lib-sel-top">
@@ -728,7 +869,7 @@ window.Library = (() => {
                   <button class="btn ghost tiny" id="libSelClear" type="button">清空</button>
                 </div>
               </div>
-              <div class="lib-facets">
+              <div class="lib-facets" id="libFacets" hidden>
                 <select id="libTagFilter" class="lib-tag-filter" title="按标签筛选" aria-label="按标签筛选"><option value="">全部标签</option></select>
                 <select id="libSort" aria-label="文稿排序"><option value="newest">最近更新</option><option value="oldest">最早更新</option></select>
                 <button id="libResetFilters" class="icon-btn" type="button" aria-label="清空文本筛选" title="清空文本筛选" hidden>${ICONS.close}</button>
@@ -758,6 +899,7 @@ window.Library = (() => {
               </div>
             </div>
             <button id="readerPlaySource" class="btn ghost small" type="button" title="播放源文件" aria-label="播放源文件" hidden>${AppIcons('play')}<span>播放源文件</span></button>
+            <button id="libClipsBtn" type="button" hidden></button>
           </div>
           <div id="readerMatches" class="reader-matches" hidden></div>
           <div class="reader-preview-notice" id="readerPreviewNotice" hidden>
@@ -803,6 +945,7 @@ window.Library = (() => {
         </div>
         <button class="btn ghost tiny lib-sel-preview" id="libSelPreviewToggle" type="button" aria-pressed="false" title="展开或收起右侧正文预览">${ICONS.eye}<span>预览</span></button>
       </div>
+      <button class="btn ghost" id="readerExitFocus" type="button" hidden>退出专注阅读</button>
       <div class="reader-actions" role="group" aria-label="当前文稿操作">
         <div class="reader-copy" id="readerCopy">
           <button id="copyReaderBtn" type="button" disabled>
@@ -813,7 +956,7 @@ window.Library = (() => {
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
           </button>
         </div>
-        <button class="btn ghost small" id="editReaderBtn" aria-label="编辑" title="编辑" type="button" disabled>${AppIcons('edit')}<span>编辑</span></button>
+        <button class="btn ghost small" id="editReaderBtn" aria-label="编辑" title="编辑" type="button" disabled>${AppIcons('edit')}<span>编辑</span><span role="status" class="edit-receipt">已保存</span></button>
         <button class="btn ghost small" id="distillReaderBtn" type="button" aria-label="AI 提炼/改写" disabled>${ICONS.spark}<span>AI 提炼</span></button>
         <span class="reader-save-status" id="readerSaveStatus" role="status" hidden></span>
         <button class="btn primary small" id="saveReaderBtn" type="button" hidden>保存修改</button>
@@ -824,6 +967,7 @@ window.Library = (() => {
     commands.onkeydown = handleLibrarySelectionKeydown;
     syncWindowDragRegion();
     bindListControls();
+    setupReadingTools();
     document.getElementById('toggleLibSelect').onclick = () => {
       if (state.selectMode) exitSelectMode(true);
       else discardBefore(() => enterSelectMode());
@@ -860,7 +1004,7 @@ window.Library = (() => {
       const doc = currentDoc();
       if (doc) showContextMenu(doc, event.currentTarget);
     };
-    document.getElementById('libReorgAlertsBtn').onclick = reviewFlaggedDocuments;
+    document.getElementById('libReorgAlertsBtn').onclick = startReview;
     document.getElementById('libPreviewClose').onclick = () => setSelectPreviewOpen(false);
     document.getElementById('readerBack').onclick = () => {
       if (state.selectMode && state.selectPreviewOpen) {
@@ -870,11 +1014,13 @@ window.Library = (() => {
       window.TranscriptReplay?.stop();
       saveReadingPosition(); host.querySelector('.lib').classList.remove('reading');
       reading.open = false; writeReadingState();
-      (host.querySelector('.doc.selected .doc-open') || document.getElementById('libTagFilter'))?.focus();
+      (host.querySelector('.doc.selected .doc-open') || document.getElementById('libFilterToggle'))?.focus();
     };
-    document.getElementById("distillReaderBtn").onclick = () => {
-      const doc = currentDoc();
-      if (doc && (doc.has_raw || doc.has_final)) showDistillDialog(doc);
+    const distill = document.getElementById('distillReaderBtn');
+    distill.onmousedown = event => { if (event.button === 0 && readerSelection()) event.preventDefault(); };
+    distill.onclick = () => {
+      const doc = currentDoc(), selection = readerSelection();
+      if (doc && (doc.has_raw || doc.has_final)) showDistillDialog(doc, selection ? {selection} : null);
     };
     const copy = document.getElementById('copyReaderBtn');
     const format = document.getElementById('copyReaderFormat');
@@ -1192,6 +1338,11 @@ window.Library = (() => {
       {key: 'export-zip', label: '批量导出文稿 (.zip)…', icon: ICONS.folder, run: () => showBatchExportDialog()},
     ];
     const output = [
+      !state.selectMode && !state.editing && state.readerReady && doc.task_id === state.selectedId &&
+        {key: 'focus', label: '专注阅读', icon: ICONS.eye, run: () => {
+          document.querySelector('#page-library .lib').classList.add('reading');
+          setFocusReading(true);
+        }},
       anchor.id !== 'readerMenuBtn' && hasDocument && doc.task_id === state.selectedId && {key: 'copy-plain', label: '复制纯文本（去格式）', icon: ICONS.copy, run: () => copyReaderText({plain: true})},
       hasDocument && {key: 'archive-corpus', label: '归档语料', icon: AppIcons('archive'), run: () => archiveCorpus(doc)},
       hasDocument && {key: 'subtitle', label: '导出转写字幕…', icon: ICONS.subtitles, run: () => showSubtitleMenu(doc, anchor)},
@@ -1759,6 +1910,7 @@ window.Library = (() => {
     if (previewClose) previewClose.hidden = !(state.selectMode && state.selectPreviewOpen);
     updateReaderActions();
     updateSelectToggleButton();
+    syncFilters();
     renderBatchDock(true);
   }
 
@@ -1886,14 +2038,18 @@ window.Library = (() => {
       document.getElementById('libBatchTagInput')?.focus({ preventScroll: true });
     } else if (target === 'delete' && focusDelete) {
       document.getElementById('libBatchDeleteBtn')?.focus({ preventScroll: true });
+    } else if (target === 'more') {
+      document.querySelector('#libBatchPopover button:enabled')?.focus({preventScroll:true});
     } else if (!target && restoreFocus) {
-      const btnId = prev === 'delete' ? 'libDockDeleteBtn' : 'libDockTagsBtn';
+      const btnId = prev === 'delete' ? 'libDockDeleteBtn' : prev === 'more' ? 'libDockMoreBtn' : 'libDockTagsBtn';
       document.getElementById(btnId)?.focus({ preventScroll: true });
     }
   }
 
   function enterSelectMode({ initialAnchor = null, skipRender = false } = {}) {
     if (state.selectMode) return;
+    LibraryClips.dismiss();
+    if (document.querySelector('#page-library.focus-reading')) setFocusReading(false);
     closeContextMenu();
     saveReadingPosition();
     state.selectMode = true;
@@ -2042,7 +2198,16 @@ window.Library = (() => {
   }
 
   function handleLibrarySelectionKeydown(event) {
-    if (event.defaultPrevented || activeMenu || document.querySelector('.modal')) return;
+    if (event.defaultPrevented || LibraryReview.active || activeMenu || document.querySelector('.modal')) return;
+    if (event.key === 'Escape' && !state.selectMode && !state.editing && !event.target.closest('textarea, input, select')) {
+      const filter = document.getElementById('libFilterToggle');
+      if (document.querySelector('#page-library.focus-reading')) {
+        event.preventDefault(); setFocusReading(false);
+      } else if (filter.getAttribute('aria-expanded') === 'true') {
+        event.preventDefault(); filter.click(); filter.focus();
+      }
+      return;
+    }
     if (event.key === 'Escape' && state.selectMode && state.batchPopover) {
       event.preventDefault();
       event.stopPropagation();
@@ -2599,6 +2764,32 @@ window.Library = (() => {
     popover.hidden = false;
     popover.dataset.popover = mode;
 
+    if (mode === 'more') {
+      const sourceCount = selected.filter(hasSource).length;
+      const doubtCount = selected.filter(hasDocDoubt).length;
+      popover.innerHTML = `
+        <button class="dock-btn" id="libBatchSynthesizeBtn" type="button"${state.batchBusy || total < 2 || total > 10 ? ' disabled' : ''} title="${I18n.t(total < 2 || total > 10 ? '请选择 2–10 篇文稿进行跨篇联合提炼' : `对所选 ${total} 篇执行跨篇对比、选题素材卡或跨篇问答`)}">${ICONS.spark}<span>${I18n.t('联合提炼')}</span></button>
+        <button class="dock-btn" id="libBatchClearDoubtsBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(doubtCount ? `一键消除 ${doubtCount} 篇存疑` : '批量清除文末存疑清单')}">${ICONS.verify}<span>${I18n.t(doubtCount ? `消存疑 (${doubtCount})` : '清存疑')}</span></button>
+        <button class="dock-btn" id="libBatchArchiveBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(`将所选 ${total} 篇批量归档到语料目录`)}">${ICONS.folder}<span>${I18n.t('归档语料')}</span></button>
+        <button class="dock-btn" id="libBatchRetranscribeBtn" type="button"${state.batchBusy || !sourceCount ? ' disabled' : ''} title="${I18n.t(sourceCount ? `批量重新转写（${sourceCount} 篇含源文件）` : '所选文稿均缺少本机源文件')}">${AppIcons('retry')}<span>${I18n.t('重转写')}</span></button>`;
+      popover.querySelector('#libBatchSynthesizeBtn').onclick = () => {
+        setBatchPopover(null);
+        openBatchSynthesisModal(selected);
+      };
+      popover.querySelector('#libBatchClearDoubtsBtn').onclick = () => {
+        setBatchPopover(null);
+        runBatchClearDoubts();
+      };
+      popover.querySelector('#libBatchArchiveBtn').onclick = () => {
+        setBatchPopover(null);
+        runBatchArchiveCorpus(selected.map(d => d.task_id));
+      };
+      popover.querySelector('#libBatchRetranscribeBtn').onclick = () => {
+        setBatchPopover(null);
+        showBatchRetranscribeDialog(selected);
+      };
+      return;
+    }
     if (mode === 'tags') {
       const tagCounts = new Map();
       for (const doc of selected) {
@@ -2812,6 +3003,7 @@ window.Library = (() => {
     const selected = state.selectMode ? selectedLibraryDocs() : [];
     const hasReceipt = Boolean(state.batchAgentReceipt);
     const showDock = state.selectMode && selected.length > 0;
+    document.getElementById('openLibraryCleaner').hidden = !state.selectMode || showDock;
     const showWrap = showDock || hasReceipt;
 
     wrap.hidden = !showWrap;
@@ -2863,16 +3055,12 @@ window.Library = (() => {
       <div class="lib-dock-actions">
         <button class="dock-btn${state.batchPopover === 'tags' ? ' is-active' : ''}" id="libDockTagsBtn" type="button" aria-expanded="${state.batchPopover === 'tags'}" title="${I18n.t('批量添加、移除或替换标签')}">${ICONS.tag}<span>${I18n.t('标签')}</span></button>
         <button class="dock-btn" id="libBatchAgentBtn" type="button"${state.batchBusy || batchAgentStarting || state.batchAgentReceipt?.running ? ' disabled' : ''} title="${I18n.t('批量 AI 整理所选文稿')}">${ICONS.spark}<span>${I18n.t('AI 整理')}</span></button>
-        <button class="dock-btn" id="libBatchSynthesizeBtn" type="button"${state.batchBusy || total < 2 || total > 10 ? ' disabled' : ''} title="${I18n.t(total < 2 || total > 10 ? '请选择 2–10 篇文稿进行跨篇联合提炼' : `对所选 ${total} 篇执行跨篇对比、选题素材卡或跨篇问答`)}">${ICONS.spark}<span>${I18n.t('联合提炼')}</span></button>
-        <button class="dock-btn" id="libBatchClearDoubtsBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(doubtCount ? `一键消除 ${doubtCount} 篇存疑` : '批量清除文末存疑清单')}">${ICONS.verify}<span>${I18n.t(doubtCount ? `消存疑 (${doubtCount})` : '清存疑')}</span></button>
-        <button class="dock-btn" id="libBatchArchiveBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(`将所选 ${total} 篇批量归档到语料目录`)}">${ICONS.folder}<span>${I18n.t('归档语料')}</span></button>
         <button class="dock-btn" id="libBatchExportBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(`导出所选 ${total} 篇为 ZIP`)}">${ICONS.folder}<span>${I18n.t('导出')}</span></button>
-        <button class="dock-btn" id="libBatchRetranscribeBtn" type="button"${state.batchBusy || !sourceCount ? ' disabled' : ''} title="${I18n.t(sourceCount ? `批量重新转写（${sourceCount} 篇含源文件）` : '所选文稿均缺少本机源文件')}">${AppIcons('retry')}<span>${I18n.t('重转写')}</span></button>
+        <button class="dock-btn" id="libDockMoreBtn" type="button" aria-expanded="${state.batchPopover === 'more'}" aria-controls="libBatchPopover">${AppIcons('more')}<span>${I18n.t('更多')}</span></button>
       </div>
       <span class="lib-dock-sep" aria-hidden="true"></span>
       <div class="lib-dock-tail">
         <button class="dock-btn is-danger${state.batchPopover === 'delete' ? ' is-active' : ''}" id="libDockDeleteBtn" type="button" aria-expanded="${state.batchPopover === 'delete'}"${state.batchBusy ? ' disabled' : ''} title="${I18n.t('按范围批量清理所选（快捷键 Delete）')}">${AppIcons('trash')}<span>${I18n.t('删除')}</span></button>
-        <button class="dock-btn dock-icon-only" id="libDockClearBtn" type="button" aria-label="清空选择" title="${I18n.t('清空选择')}"${state.batchBusy ? ' disabled' : ''}>${ICONS.close}</button>
       </div>`;
 
     dock.querySelector('#libDockTagsBtn').onclick = () => setBatchPopover('tags', { focusInput: state.batchPopover !== 'tags' });
@@ -2880,28 +3068,12 @@ window.Library = (() => {
       setBatchPopover(null);
       pickBatchEditingLevel(level => startLibraryBatchAgent(selected.map(d => d.task_id), level));
     };
-    dock.querySelector('#libBatchSynthesizeBtn').onclick = () => {
-      setBatchPopover(null);
-      openBatchSynthesisModal(selected);
-    };
-    dock.querySelector('#libBatchClearDoubtsBtn').onclick = () => {
-      setBatchPopover(null);
-      runBatchClearDoubts();
-    };
-    dock.querySelector('#libBatchArchiveBtn').onclick = () => {
-      setBatchPopover(null);
-      runBatchArchiveCorpus(selected.map(d => d.task_id));
-    };
     dock.querySelector('#libBatchExportBtn').onclick = () => {
       setBatchPopover(null);
       showBatchExportDialog(selected.map(d => d.task_id));
     };
-    dock.querySelector('#libBatchRetranscribeBtn').onclick = () => {
-      setBatchPopover(null);
-      showBatchRetranscribeDialog(selected);
-    };
     dock.querySelector('#libDockDeleteBtn').onclick = () => setBatchPopover('delete', { focusDelete: state.batchPopover !== 'delete' });
-    dock.querySelector('#libDockClearBtn').onclick = () => clearLibrarySelection();
+    dock.querySelector('#libDockMoreBtn').onclick = () => setBatchPopover('more');
 
     renderBatchPopover(popover, selected);
   }
@@ -3110,8 +3282,9 @@ window.Library = (() => {
 
   async function loadDocs(light = false, keepReader = false) {
     const list = document.getElementById("docList");
-    if (!list || AppState.currentView !== 'library' || (light && state.listLoading)) return;
+    if (!list || AppState.currentView !== 'library' || LibraryReview.active || (light && state.listLoading)) return;
     const serial = ++docsRequest, filter = state.tagFilter, query = state.query;
+    syncFilters();
     const reset = document.getElementById('libResetFilters'); if (reset) reset.hidden = !filter;
     if (!light) { state.listLoading = true; renderListStatus(); }
     const currentRequest = () => serial === docsRequest && AppState.currentView === 'library' && list.isConnected;
@@ -3502,7 +3675,7 @@ window.Library = (() => {
     if (run?.status === 'failed') {
       messages.push(I18n.t(doc?.has_distill || run.hasDistill ? '本次 AI 提炼失败，仍可查看上次精简稿' : 'AI 提炼/改写失败'));
       if (run.error && run.error !== 'AI 提炼/改写失败') messages.push(run.error);
-      action = ['重试', () => showDistillDialog(doc)];
+      action = ['重试', () => showDistillDialog(doc, run.preset)];
     }
     if (run?.status === 'done' && run.notify) {
       messages.push(I18n.t(run.hasDistill ? '精简稿已生成' : '生成已完成，但精简稿暂不可用'));
@@ -3541,6 +3714,7 @@ window.Library = (() => {
     distillActivity.set(taskId, {
       ...previous,
       status: phase,
+      preset: phase === 'done' ? undefined : previous?.preset,
       error: status?.error || '',
       mode: status?.mode || previous?.mode || '',
       targetChars: status?.target_chars ?? previous?.targetChars ?? 0,
@@ -3550,7 +3724,7 @@ window.Library = (() => {
     if (AppState.currentView !== 'library') return;
     if (taskId === state.selectedId) renderDistillStatus();
     if (ready) {
-      toast('精简稿已生成');
+      if (taskId !== state.selectedId) toast('精简稿已生成');
       void loadDocs(true);
     }
   }
@@ -4077,7 +4251,8 @@ window.Library = (() => {
       .filter(p => p && p.id && p.name)
       .map(p => `<option value="custom:${String(p.id).replace(/"/g, '&quot;')}">${String(p.name).replace(/[<>&]/g, '')}</option>`)
       .join("");
-    const sourceChars = doc.task_id === state.selectedId && state.tab !== 'distill' && state.readerText
+    const selection = preset?.selection;
+    const sourceChars = selection ? readableCharCount(selection) : doc.task_id === state.selectedId && state.tab !== 'distill' && state.readerText
       ? readableCharCount(state.readerText) : 0;
     const safeTitle = String(doc.title || '当前文稿').replace(/[<>&"]/g, ch => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[ch]));
     const modeIcons = {
@@ -4088,7 +4263,7 @@ window.Library = (() => {
       .map(chip => `<button type="button" class="distill-chip" data-chip="${chip}">${chip}</button>`)
       .join("");
     const mask = openModal(
-      `AI 提炼与改写`,
+      selection ? I18n.t("仅提炼选中文字") : I18n.t("AI 提炼与改写"),
       `<div class="distill-dialog-content">
          <div class="distill-doc-strip" title="${safeTitle}">
            <span class="distill-doc-strip-title" data-i18n-skip>${safeTitle}</span>
@@ -4141,6 +4316,11 @@ window.Library = (() => {
       `<span class="distill-foot-hint">保留多版历史（${billing ? "托管积分" : "BYOK 密钥"}）</span><div class="distill-foot-actions"><button class="btn ghost" id="distillCancel" type="button">取消</button><button class="btn primary" id="distillStart" type="button">开始生成</button></div>`,
     );
     mask.querySelector(".modal")?.classList.add("is-distill-dialog");
+    if (selection) {
+      const strip = mask.querySelector('.distill-doc-strip-title');
+      strip.textContent = selection;
+      strip.parentElement.title = selection;
+    }
     let selectedMode = initialMode;
     const lengthBox = mask.querySelector("#distillLengthFields");
     const charsInput = mask.querySelector("#distillTargetChars");
@@ -4209,11 +4389,12 @@ window.Library = (() => {
       const startBtn = mask.querySelector("#distillStart");
       startBtn.disabled = true;
       try {
-        const result = await AppApi.distillText(doc.task_id, selectedMode, targetChars, profile, instruction);
+        const result = await AppApi.distillText(doc.task_id, selectedMode, targetChars, profile, instruction, selection);
         if (!result?.ok) throw new Error(result?.error || "生成未能开始");
         closeModal();
-        toast(selectedMode === "essence" ? "已开始提取精华，完成后可在「精简稿」查看" : `已开始 AI 改写（约 ${targetChars} 字），完成后可在「精简稿」查看`);
+        if (doc.task_id !== state.selectedId || AppState.currentView !== "library") toast(selectedMode === "essence" ? "已开始提取精华，完成后可在「精简稿」查看" : `已开始 AI 改写（约 ${targetChars} 字），完成后可在「精简稿」查看`);
         startDistillPoll(doc.task_id, selectedMode, targetChars);
+        distillActivity.get(doc.task_id).preset = {selection, mode:selectedMode, targetChars, profile, instruction};
       } catch (error) {
         if (startBtn.isConnected) startBtn.disabled = false;
         toast(error.message || "生成未能开始", "error");
@@ -4455,7 +4636,7 @@ window.Library = (() => {
         info.className = 'distill-meta-info';
         const modeEl = document.createElement('span');
         modeEl.className = 'distill-meta-mode';
-        modeEl.textContent = modeText;
+        modeEl.textContent = data.distill_source_tab === "selection" ? I18n.t("选段") + " / " + modeText : modeText;
         const charsEl = document.createElement('span');
         charsEl.className = 'distill-meta-chars';
         charsEl.textContent = charsText;
@@ -4488,7 +4669,7 @@ window.Library = (() => {
             const suffix = idx === 0 ? '（最新）' : (vTime ? `（${vTime}）` : '');
             opt.value = String(v.run_id || '');
             opt.selected = opt.value === meta.runId;
-            opt.textContent = `第 ${num} 版：${vMode}${suffix}`;
+            opt.textContent = `第 ${num} 版：${v.source_tab === "selection" ? I18n.t("选段") + " " : ""}${vMode}${suffix}`;
             versionSelect.append(opt);
           });
           versionSelect.onchange = () => {
@@ -4506,7 +4687,7 @@ window.Library = (() => {
         rerunBtn.type = 'button';
         rerunBtn.className = 'btn ghost small';
         rerunBtn.id = 'distillRerunBtn';
-        rerunBtn.textContent = I18n.t('微调重跑');
+        rerunBtn.textContent = I18n.t(data.distill_source_tab === 'selection' ? '提炼全文' : '微调重跑');
         rerunBtn.onclick = () => {
           const doc = currentDoc();
           if (doc) showDistillDialog(doc, {
@@ -4578,6 +4759,7 @@ window.Library = (() => {
   }
 
   function updateReaderActions() {
+    LibraryClips.sync();
     const distill = document.getElementById("distillReaderBtn");
     const copy = document.getElementById("copyReaderBtn");
     const edit = document.getElementById("editReaderBtn");
@@ -4615,7 +4797,10 @@ window.Library = (() => {
       copy.title = I18n.t(inTranslation ? '复制译文' : state.tab === 'timeline' ? '复制时间轴原句' : state.tab === 'raw' ? '复制原始转写' : state.tab === 'distill' ? '复制精简稿' : '复制整理稿');
     }
     document.getElementById("readerPreviewNotice").hidden = !preview;
-    if (edit) { edit.hidden = state.editing || state.tab === 'timeline'; edit.disabled = !editable; }
+    if (edit) {
+      edit.hidden = state.editing || state.tab === 'timeline'; edit.disabled = !editable;
+      if (!editable) delete edit.dataset.saved;
+    }
     const editor = document.querySelector('#readerBody .reader-editor');
     const saving = pendingSaves.has(state.selectedId + '@' + state.tab);
     if (save) { save.hidden = !state.editing; save.disabled = saving || editor?.dataset.needsLatest === 'true'; }
@@ -5129,9 +5314,13 @@ window.Library = (() => {
       if (current()) {
         state.readerText = text; state.editing = false;
         await loadReader(id, false, {versionId: versionParam});
-        if (state.selectedId === id && state.tab === tab && !state.editing) document.getElementById('editReaderBtn')?.focus({preventScroll:true});
-      }
-      toast('修改已保存');
+        if (state.selectedId === id && state.tab === tab && !state.editing) {
+          const button = document.getElementById('editReaderBtn');
+          button.focus({preventScroll:true});
+          button.dataset.saved = 'true';
+          setTimeout(() => { delete button.dataset.saved; }, 1450);
+        }
+      } else toast('修改已保存');
       if (state.query && AppState.currentView === 'library') loadDocs(false, true);
     } finally {
       pendingSaves.delete(key);
@@ -5250,7 +5439,7 @@ window.Library = (() => {
 
   /* tick 轻刷新：仅重拉列表（后端带指纹），不打断阅读 */
   async function refreshLight() {
-    if (AppState.currentView === 'library') await loadDocs(true);
+    if (AppState.currentView === 'library' && !LibraryReview.active) await loadDocs(true);
   }
 
   function renderReaderHeader() {
@@ -5426,6 +5615,8 @@ window.Library = (() => {
   }
 
   async function render(context = savedContext) {
+    if (LibraryReview.active && !LibraryReview.close(() => render(context))) return;
+    document.getElementById('page-library').classList.remove('focus-reading');
     if (state.editing && !context?.taskIds && document.querySelector('#readerBody .reader-editor')) { await refreshLight(); return; }
     if (context?.taskIds) state.editing = false;
     window.TranscriptReplay?.detach();
@@ -5465,6 +5656,7 @@ window.Library = (() => {
       pageObserver = new MutationObserver(() => {
         if (!host.classList.contains('active')) {
           window.TranscriptReplay?.detach();
+          LibraryClips.dismiss();
           ++docsRequest; ++readerRequest;
           clearTimeout(searchTimer); searchTimer = null;
           search.clear(); searchCache = null;
@@ -5498,5 +5690,5 @@ window.Library = (() => {
     if (context?.listScroll) document.getElementById('docList').scrollTop = context.listScroll;
   }
 
-  return { render, refreshLight, canLeave, snapshot, currentTaskId: () => state.selectedId };
+  return { render, refreshLight, canLeave, snapshot, commands, revealSearch, currentTaskId: () => state.selectedId };
 })();

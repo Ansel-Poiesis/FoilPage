@@ -68,7 +68,7 @@ def _has_real_method(obj: object, name: str) -> bool:
 ACTIVE_STATUSES = {"queued", "running", "retryable", "received", "resolving", "awaiting_browser", "downloading", "imported", "transcribing"}
 TERMINAL_STATUSES = {"done", "failed", "cancelled"}
 
-APP_VERSION = "0.1.15"
+APP_VERSION = "0.1.16"
 RELEASE_CHANNEL = "formal"
 UPDATE_URL = "https://api.github.com/repos/Ansel-Poiesis/FoilPage/releases/latest"
 
@@ -4054,6 +4054,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                         "actual_chars": v["actual_chars"],
                         "profile": v["profile"],
                         "instruction": v["instruction"],
+                        "source_tab": v["source_tab"],
                         "created_at": v["created_at"],
                         "active": v["run_id"] == active_run_id,
                     }

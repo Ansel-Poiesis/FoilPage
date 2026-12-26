@@ -264,6 +264,15 @@ test('a cached original-video response may resume a queue after the page has swi
   assert.equal(f.calls.find(c=>c.path==='/v1/downloads').body.media_url,MEDIA_A);
 });
 
+test('in-page transcription follows the real queue before the worker starts',async()=>{
+  const f=await harness();
+  const job={id:'abc123def456',url:'https://www.youtube.com/watch?v=fixture123',title:'测试视频',status:'queued',download_complete:true,job_id:'asr',options:{transcribe_after_download:true}};
+  f.jobs.set(job.id,job);f.watchLocalTask(job);await f.settle();
+  assert.equal(f.sent.at(-1).message,'转写排队中');
+  job.status='transcribing';await f.pollLocalTask(job.id);
+  assert.equal(f.sent.at(-1).message,'正在转写');
+});
+
 test('watcher retains progress through more than 200 misses and resumes separate terminal stages',async()=>{
   const f=await harness({online:false});
   const job={id:'abc123def456',url:URL_A,title:'原视频',status:'downloading',progress:.4,options:{transcribe_after_download:true}};

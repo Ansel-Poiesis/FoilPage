@@ -392,6 +392,7 @@ class PostprocessBridgeMixin:
         target_chars: int = 0,
         profile: str = "",
         instruction: str = "",
+        selection: str | None = None,
     ) -> dict:
         """Secondary AI distillation (essence extraction or target-length rewrite).
 
@@ -424,6 +425,8 @@ class PostprocessBridgeMixin:
             if clean_profile and clean_profile not in valid_profiles and not clean_profile.startswith("custom:"):
                 return {"ok": False, "error": "写作风格无效"}
             clean_instruction = str(instruction or "").strip()[:300]
+            if selection is not None and (not isinstance(selection, str) or not selection.strip()):
+                return {"ok": False, "error": "请重新选择要提炼的文字"}
             job = self.controller.queue.get_job(bare)
             if job is None or job.get("status") != "done":
                 return {"ok": False, "error": "只有已完成的文稿才能提炼或改写"}
@@ -452,7 +455,7 @@ class PostprocessBridgeMixin:
             run_id = self._distill["run_id"]
         thread = threading.Thread(
             target=self._distill_worker,
-            args=(bare, mode, resolved_chars, clean_profile, clean_instruction, run_id),
+            args=(bare, mode, resolved_chars, clean_profile, clean_instruction, run_id, selection),
             daemon=True,
             name=f"distill-{bare}",
         )
@@ -495,6 +498,7 @@ class PostprocessBridgeMixin:
         profile: str,
         instruction: str,
         run_id: str = "",
+        selection: str | None = None,
     ) -> None:
         from app.distill_service import (
             _resolve_source_text,
@@ -531,6 +535,7 @@ class PostprocessBridgeMixin:
             updated = distill_article(
                 manifest, settings,
                 mode=mode, target_chars=target_chars, profile=profile, instruction=instruction,
+                selection=selection,
             )
             with _DualLock(self._lock, getattr(self.controller, "media_action_lock", None)):
                 if self._postprocess_stop.is_set():

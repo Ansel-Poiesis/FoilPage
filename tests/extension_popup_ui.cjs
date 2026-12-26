@@ -177,7 +177,7 @@ async function captureOnline(browser, theme, width = 360, label = '') {
       await capture(page, 'submitting');
       await page.emulateMedia({reducedMotion:'reduce'});
       await page.evaluate(()=>fixture.resume());
-      await page.locator('#pageState').getByText('已提交转写').waitFor();
+      await page.locator('#pageTranscribe #pageState').getByText('已提交转写').waitFor();
       assert.equal(await transcribe.getAttribute('aria-busy'),'false');
       assert.deepEqual(await transcribe.boundingBox(),initial);
       const submitted = await page.evaluate(() => fixture.submissions.map(item => [item.url,item.transcribe]));
@@ -435,7 +435,7 @@ async function verifyPageTargets(browser) {
         await page.locator('#pageDownload').click();
         await page.getByRole('button',{name:'重新下载',exact:true}).click();
       }
-      await page.locator('#pageState').getByText(/已提交/).waitFor();
+      await page.locator('#pageDownload #pageState').getByText(/已提交/).waitFor();
       assert.deepEqual(await page.evaluate(()=>fixture.submissions.map(m=>m.url)),[expected]);
       assert.deepEqual(pageErrors,[]);
     } finally { await page.close(); }

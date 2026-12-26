@@ -172,8 +172,9 @@ window.AppApi = (() => {
     batchAgentTranslate: (ids, editingLevel = "", profile = "") => call("batch_agent_translate", ids, editingLevel, profile),
     translateText: (id, direction = "auto") => call("translate_text", id, direction),
     translationStatus: (id) => call("get_translation_status", id),
-    distillText: (id, mode = "essence", targetChars = 0, profile = "", instruction = "") =>
-      call("distill_text", id, mode, targetChars, profile, instruction),
+    distillText: (id, mode = "essence", targetChars = 0, profile = "", instruction = "", selection) =>
+      selection === undefined ? call("distill_text", id, mode, targetChars, profile, instruction)
+        : call("distill_text", id, mode, targetChars, profile, instruction, selection),
     distillStatus: (id) => call("get_distill_status", id),
     verifyText: (id) => call("verify_transcript_text", id),
     verifyStatus: (id) => call("get_verify_status", id),
