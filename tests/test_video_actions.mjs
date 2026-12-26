@@ -625,8 +625,10 @@ test('player exposes permanent de-comb toggle, auto-enables when combing detecte
       return route.fulfill({status:200,contentType:'video/mp4',body:sampleMp4});
     });
     assert.equal(await p2.locator('.video-combing-badge').textContent(),'检测到横纹');
+    const preview=p2.waitForResponse(res=>res.url().includes('decomb=1'));
     await p2.locator('.video-cover').first().click();
     await p2.waitForFunction(()=>document.querySelector('#videoDecombToggle')?.getAttribute('aria-pressed')==='true');
+    await preview;
     assert.ok(hits.some(u=>u.includes('decomb=1') && u.includes('mode=rescaled') && u.includes('period=7.50')));
     assert.equal(await p2.locator('#videoDecombExport').isVisible(),true);
     assert.deepEqual(p2.errors,[]);
