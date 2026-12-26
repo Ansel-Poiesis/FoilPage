@@ -1139,7 +1139,7 @@ test('library verification panel supports apply replacement, dismiss, dismiss-al
   } finally { await p.close(); }
 });
 
-test('topic rows retain the passive tally below titles and only open actions on context request', async () => {
+test('topic rows show the passive tally to the right of titles and only open actions on context request', async () => {
   const p = await open();
   try {
     await p.evaluate(() => {
@@ -1167,7 +1167,8 @@ test('topic rows retain the passive tally below titles and only open actions on 
 
     const titleBox = await rowB.locator('.doc-title').boundingBox();
     const tallyBox = await tallyB.boundingBox();
-    assert.ok(tallyBox.y >= titleBox.y + titleBox.height - 1);
+    assert.ok(tallyBox.x >= titleBox.x + titleBox.width);
+    assert.ok(Math.abs(tallyBox.y - titleBox.y) < 2);
     assert.equal(await tallyB.evaluate(node=>node.tagName),'SPAN');
 
     // Initial strokes: A has 0, B has 4

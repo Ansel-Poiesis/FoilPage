@@ -56,8 +56,27 @@
 }
 #docList.long-list[data-view=topic] .doc { contain-intrinsic-block-size: auto 4.6em; }
 #docList .doc-caption { display: block; min-width: 0; max-width: 100%; }
-#docList:not([data-view=batch]) .doc-title {
+#docList:not([data-view=batch]) .doc-caption {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
   font: var(--weight-control) clamp(15px, 1em, 20px)/1.55 var(--font-ui);
+}
+#docList:not([data-view=batch]) .doc-title {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+}
+#docList .doc-caption .doc-verify-flag {
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+/* Leave the tally column empty until the first open, keeping counts aligned. */
+#docList .doc-caption .doc-verify-flag:has(+ .doc-tally[hidden]) { margin-inline-end: 25px; }
+#docList .doc-caption .doc-tally {
+  color: var(--text2);
+  align-items: center;
+  height: 1.55em;
 }
 #docList .doc-title {
   text-wrap: balance;

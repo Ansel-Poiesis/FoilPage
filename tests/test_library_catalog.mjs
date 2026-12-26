@@ -119,6 +119,41 @@ test('catalog choice survives reload and switching keeps the current document an
   assert.equal(await page.locator('#docList').getAttribute('data-view'), 'date');
 });
 
+test('date and topic counts share the first title line without changing the footer or creating buttons', async t => {
+  const page = await open(t);
+  await page.evaluate(async () => {
+    const get = __MOCK__.get_documents;
+    __MOCK__.get_documents = () => get().map(d => d.task_id === 'c' ? {
+      ...d, title:'重新听一次这段采访：整理素材时需要保留什么，哪些地方应再核对一遍', verify_issue_count:12, open_count:4,
+    } : d);
+    await Library.refreshLight();
+    await document.fonts.ready;
+  });
+  const current = row(page, 'c');
+  const flags = current.locator('.doc-caption .doc-verify-flag');
+  const tally = current.locator('.doc-caption .doc-tally');
+  assert(await current.locator('.doc-meta').isHidden());
+  assert(await row(page, 'a').locator('.doc-tally').isHidden());
+  assert.equal(await row(page, 'a').locator('.doc-verify-flag:visible').count(), 0);
+  assert(await page.locator('#libDocInfo').isVisible());
+  for (const mode of ['date','topic']) {
+    if (mode === 'topic') {
+      await expandFilters(page);
+      await view(page, 'topic').click();
+      assert(await current.locator('.doc-tags').isVisible());
+      assert.equal(await current.locator('.doc-meta .doc-tally').count(), 0);
+    }
+    assert.equal(await flags.innerText(), '12');
+    assert.match(await flags.getAttribute('aria-label'), /存疑.*12/);
+    assert.equal(await tally.locator('.zheng-stroke').count(), 4);
+    assert.equal(await current.locator('button').count(), 1);
+    const [title, count, mark] = await Promise.all([current.locator('.doc-title'), flags, tally].map(node=>node.boundingBox()));
+    assert.ok(title.x + title.width <= count.x && count.x + count.width <= mark.x);
+    assert.ok(Math.abs(title.y - count.y) < 2 && Math.abs(count.y - mark.y) < 2);
+    assert.ok(title.height > mark.height);
+  }
+});
+
 test('topic view prioritises the filtered tag, keeps warnings and returns from batch selection', async t => {
   const page = await open(t);
   await expandFilters(page);

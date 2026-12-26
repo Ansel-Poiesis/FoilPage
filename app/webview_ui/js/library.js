@@ -429,35 +429,35 @@ window.Library = (() => {
       date.textContent = state.selectMode ? stamp.full : grouped ? stamp.time : duplicate ? stamp.full : stamp.compact;
       date.title = doc.updated_at;
     }
+    const tally = row.querySelector('.doc-tally');
+    if (!state.selectMode) renderTally(tally, doc.open_count);
     const verifyBadge = row.querySelector('.doc-verify-flag');
-    if (verifyBadge) {
-      const verdict = doc.verify_status === 'done' ? doc.verify_verdict : '';
-      const count = Number(doc.verify_issue_count) || 0;
-      if (verdict === 'fail') {
-        verifyBadge.hidden = false;
-        verifyBadge.className = 'doc-verify-flag is-fail';
-        verifyBadge.textContent = I18n.t('建议复核');
-      } else if (verdict === 'warning') {
-        verifyBadge.hidden = false;
-        verifyBadge.className = 'doc-verify-flag is-warn';
-        verifyBadge.textContent = count > 0 ? `存疑 ${count} 处` : I18n.t('核验存疑');
-      } else if (doc.asr_low_confidence) {
-        verifyBadge.hidden = false;
-        verifyBadge.className = 'doc-verify-flag is-warn';
-        verifyBadge.textContent = I18n.t('低置信度');
-      } else if (doc.agent_fidelity_fallback) {
-        verifyBadge.hidden = false;
-        verifyBadge.className = 'doc-verify-flag is-warn';
-        verifyBadge.textContent = I18n.t('保真降级');
-      } else {
-        verifyBadge.hidden = true;
-        verifyBadge.textContent = '';
-      }
-    }
     const sourceFlag = row.querySelector('.doc-source-flag');
-    if (sourceFlag) {
-      sourceFlag.hidden = !state.selectMode || !hasSource(doc);
+    const verdict = doc.verify_status === 'done' ? doc.verify_verdict : '';
+    const count = doc.verify_status === 'done' ? Number(doc.verify_issue_count) || 0 : 0;
+    const numbered = !state.selectMode && count > 0;
+    const warning = verdict === 'fail' ? '建议复核'
+      : verdict === 'warning' ? (count > 0 ? `存疑 ${count} 处` : '核验存疑')
+      : doc.asr_low_confidence ? '低置信度' : doc.agent_fidelity_fallback ? '保真降级' : '';
+    verifyBadge.hidden = !numbered && !warning;
+    verifyBadge.className = 'doc-verify-flag ' + (verdict === 'fail' ? 'is-fail' : 'is-warn');
+    if (numbered) {
+      tally.before(verifyBadge);
+      verifyBadge.textContent = String(count);
+      verifyBadge.title = I18n.t(verdict === 'fail' ? `核验异常（${count} 处）` : `核验存疑（${count} 处）`);
+      verifyBadge.setAttribute('role', 'img');
+      verifyBadge.setAttribute('aria-label', verifyBadge.title);
+    } else {
+      // Do not invent a count for a legacy or unquantified warning.
+      if (verifyBadge.parentElement !== sourceFlag.parentElement) {
+        sourceFlag.before(verifyBadge);
+        verifyBadge.removeAttribute('title');
+        verifyBadge.removeAttribute('role');
+        verifyBadge.removeAttribute('aria-label');
+      }
+      verifyBadge.textContent = warning ? I18n.t(warning) : '';
     }
+    sourceFlag.hidden = !state.selectMode || !hasSource(doc);
     const tags = doc.tags || [];
     if (!state.selectMode) row.querySelector('.doc-open').setAttribute('aria-description', grouped ? [stamp.full, ...tags].filter(Boolean).join('、') : stamp.full);
     const tagGroup = row.querySelector('.doc-tags');
@@ -486,16 +486,8 @@ window.Library = (() => {
     const status = row.querySelector('.doc-status');
     status.hidden = doc.has_final || !doc.has_raw;
     const meta = row.querySelector('.doc-meta');
-    meta.hidden = tagGroup.hidden && status.hidden && sourceFlag.hidden && verifyBadge.hidden && date.hidden;
-    if (!state.selectMode && !grouped) {
-      let tally = meta.querySelector('.doc-tally');
-      if (!tally) {
-        tally = document.createElement('span');
-        tally.className = 'doc-tally';
-        meta.insertBefore(tally, date);
-      }
-      renderTally(tally, doc.open_count);
-    }
+    meta.hidden = tagGroup.hidden && status.hidden && sourceFlag.hidden && date.hidden &&
+      (verifyBadge.hidden || numbered);
   }
 
   function renderListStatus() {
@@ -535,7 +527,7 @@ window.Library = (() => {
   function createDocRowNode() {
     if (!docRowTemplate) {
       docRowTemplate = document.createElement('template');
-      docRowTemplate.innerHTML = '<div class="doc" role="listitem"><button class="doc-open" type="button"><span class="doc-caption"><span class="doc-title" data-i18n-skip></span></span><span class="doc-meta"><span class="doc-status">仅原始转写</span><span class="doc-verify-flag" hidden></span><span class="doc-source-flag" hidden>含视频</span><span class="doc-tags" data-i18n-skip><span class="doc-tag-label"></span></span><time class="doc-date"></time></span></button></div>';
+      docRowTemplate.innerHTML = '<div class="doc" role="listitem"><button class="doc-open" type="button"><span class="doc-caption"><span class="doc-title" data-i18n-skip></span><span class="doc-tally" role="img" hidden></span></span><span class="doc-meta"><span class="doc-status">仅原始转写</span><span class="doc-verify-flag" hidden></span><span class="doc-source-flag" hidden>含视频</span><span class="doc-tags" data-i18n-skip><span class="doc-tag-label"></span></span><time class="doc-date"></time></span></button></div>';
     }
     return docRowTemplate.content.firstElementChild.cloneNode(true);
   }
@@ -1783,6 +1775,7 @@ window.Library = (() => {
     tally.hidden = !n;
     tally.dataset.openCount = String(n);
     tally.title = I18n.t(n ? `已点开 ${n} 次` : '尚未点开');
+    tally.setAttribute('aria-label', tally.title);
     tally.innerHTML = n ? tallyIcon(strokes) : '';
   }
 
@@ -1794,7 +1787,7 @@ window.Library = (() => {
     if (cached && cached !== listed) cached.open_count = safe;
     if (state.activeDoc?.task_id === taskId) state.activeDoc.open_count = safe;
     const tally = docRows.get(taskId)?.querySelector('.doc-tally');
-    if (tally) renderTally(tally, safe);
+    if (tally && !state.selectMode) renderTally(tally, safe);
     if (taskId === state.selectedId) syncCatalogInfo();
   }
 
