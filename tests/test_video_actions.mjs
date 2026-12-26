@@ -47,15 +47,15 @@ test('video right click opens an accessible menu, fills row width, and location 
 });
 test('video menu supports keyboard navigation, escape, outside clicks and page departure',async()=>{
   const page=await open({}, {width:560,height:500});try{
-    const anchor=card(page).locator('.video-menu-trigger');await anchor.focus();await page.keyboard.press('Shift+F10');
+    const anchor=card(page).locator('.video-cover');await anchor.focus();await page.keyboard.press('Shift+F10');
     assert.equal(await page.evaluate(()=>document.activeElement.textContent),'播放视频');
     await page.keyboard.press('End');assert.equal(await page.evaluate(()=>document.activeElement.textContent),'删除视频');
     await page.keyboard.press('Home');assert.equal(await page.evaluate(()=>document.activeElement.textContent),'播放视频');
     await page.keyboard.press('End');await page.keyboard.press('Escape');assert.equal(await page.locator('.video-context-menu').count(),0);assert(await anchor.evaluate(node=>node===document.activeElement));
-    await anchor.click();const box=await page.locator('.video-context-menu').boundingBox();assert(box.x>=0&&box.y>=0&&box.x+box.width<=560&&box.y+box.height<=500);
+    await anchor.click({button:'right'});const box=await page.locator('.video-context-menu').boundingBox();assert(box.x>=0&&box.y>=0&&box.x+box.width<=560&&box.y+box.height<=500);
     await page.keyboard.press('Tab');assert.equal(await page.locator('.video-context-menu').count(),0);
-    await anchor.click();await page.locator('#pageTitle').click();assert.equal(await page.locator('.video-context-menu').count(),0);
-    await anchor.click();await page.evaluate(()=>switchView('workbench'));await page.waitForFunction(()=>!document.querySelector('.video-context-menu'));
+    await anchor.click({button:'right'});await page.locator('#pageTitle').click();assert.equal(await page.locator('.video-context-menu').count(),0);
+    await anchor.click({button:'right'});await page.evaluate(()=>switchView('workbench'));await page.waitForFunction(()=>!document.querySelector('.video-context-menu'));
     assert.equal(await calls(page,'delete_video'),0);assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
@@ -107,22 +107,90 @@ test('video shortcut tracks text availability without changing the cover or inte
     await page.keyboard.press('Shift+F10');
     await page.getByRole('menuitem',{name:'查看转写结果',exact:true}).waitFor();
     await page.keyboard.press('Escape');
+    assert.ok(await read.evaluate(node=>node===document.activeElement));
     await page.evaluate(()=>{
       Object.assign(AppState.tasks.find(task=>task.task_id==='job:0'),{raw_path:'',final_path:''});
       Videos.refreshLight();
     });
     await read.waitFor({state:'detached'});
+    await video.click({button:'right'});
+    assert.equal(await page.getByRole('menuitem',{name:'查看转写结果',exact:true}).count(),0);
+    await page.keyboard.press('Escape');
     await video.locator('.video-cover').click();await page.waitForSelector('video');
     assert.equal(await calls(page,'get_video_preview'),1);
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
+test('unrelated completed jobs keep the current video menu, covers and focus',async()=>{
+  const page=await open();try{
+    await card(page).click({button:'right'});
+    const first = page.getByRole('menuitem',{name:'播放视频', exact:true});
+    const original=await first.elementHandle();
+    const count=await calls(page,'get_downloaded_videos');
+    await page.evaluate(()=>{
+      AppState.tasks.push({task_id:'job:unlinked',kind:'transcription',status:'done',raw_path:'raw.md'});
+      Videos.refreshLight();
+    });
+    await page.waitForFunction(n=>__fixtureCalls.filter(name=>name==='get_downloaded_videos').length>n,count);
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>resolve())));
+    assert.ok(await original.evaluate(node=>node===document.activeElement));
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
+test('queued videos route to the active task and do not offer duplicate transcription or empty text',async()=>{
+  const videoItems=[{id:'download:one',title:'一段访谈',available:true,deletable:false,task_ids:['job:0','job:2']}];
+  const page=await open({videoItems});try{
+    await page.evaluate(()=>{
+      Object.assign(AppState.tasks.find(t=>t.task_id==='job:0'),{status:'running',raw_path:'',final_path:''});
+      Object.assign(AppState.tasks.find(t=>t.task_id==='job:2'),{status:'failed',raw_path:'',final_path:''});
+    });
+    await card(page).click({button:'right'});
+    assert.equal(await page.getByRole('menuitem',{name:/开始转写|重新转写|查看转写结果/}).count(),0);
+    await page.getByRole('menuitem',{name:'查看任务',exact:true}).click();
+    assert.deepEqual(await page.evaluate(()=>[...AppState.selected]),['job:0']);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
+for(const retry of [false,true]) test((retry?'repeat':'first')+' transcription submits once, then opens the created task from its receipt', async()=>{
+  const videoItems=[{id:'download:one',title:'同名访谈',available:true,deletable:true,task_ids:retry?['job:2']:[]}];
+  const page=await open({videoItems});try{
+    await page.evaluate(()=>{
+      const created={task_id:'job:abcdef012345',kind:'transcription',status:'queued',display_title:'同名访谈'};
+      const tasks=[...AppState.tasks,created];
+      window.submissions=[];
+      for (const method of ['transcribe_video','retranscribe_tasks']) {
+        __MOCK__[method]=(...args)=>new Promise(resolve=>{
+          submissions.push([method,...args]);
+          window.finish=()=>resolve(method==='transcribe_video'
+            ? {ok:true,created:[created.task_id],tasks} : {ok:true,created:['abcdef012345']});
+        });
+      }
+      __MOCK__.get_tasks=()=>tasks;
+    });
+    await card(page).click({button:'right'});
+    await page.getByRole('menuitem',{name:retry?'重新转写':'开始转写',exact:true}).click();
+    await card(page).locator('.video-cover[aria-busy=true]').waitFor();
+    await card(page).click({button:'right'});
+    assert.ok(await page.getByRole('menuitem',{name:'正在提交…',exact:true}).isDisabled());
+    await page.keyboard.press('Escape');
+    await page.evaluate(()=>window.finish());
+    await page.getByRole('button',{name:'查看任务',exact:true}).click();
+    await page.waitForFunction(()=>AppState.currentView==='workbench');
+    assert.deepEqual(await page.evaluate(()=>[...AppState.selected]),['job:abcdef012345']);
+    assert.deepEqual(await page.evaluate(()=>submissions),
+      retry?[['retranscribe_tasks',['job:2'],'default','']]:[['transcribe_video','download:one']]);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
 test('video deletion always asks for confirmation and cancel preserves the card',async()=>{
   const page=await open({settings:{confirm_delete:false}});try{
     await confirmDialog(page);assert.equal(await calls(page,'delete_video'),0);
     assert.match(await page.locator('.video-delete-note').textContent(),/保留.*文本/);
     await page.locator('#videoDeleteCancel').click();assert.equal(await page.locator('.modal').count(),0);assert(await card(page).isVisible());assert.equal(await calls(page,'delete_video'),0);
-    assert(await card(page).locator('.video-menu-trigger').evaluate(node=>node===document.activeElement));assert.deepEqual(page.errors,[]);
+    assert(await card(page).locator('.video-cover').evaluate(node=>node===document.activeElement));assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
 test('confirmed deletion is single flight and removes only the chosen card',async()=>{
@@ -138,7 +206,7 @@ test('confirmed deletion is single flight and removes only the chosen card',asyn
 });
 test('delete failures preserve the media and allow a later retry; open errors are concise',async()=>{
   const page=await open({deleteVideoFail:true,openVideoFail:true});try{
-    await card(page).locator('.video-menu-trigger').click();await page.getByRole('menuitem',{name:'打开所在位置',exact:true}).click();await page.locator('#toast.err').waitFor();
+    await card(page).click({button:'right'});await page.getByRole('menuitem',{name:'打开所在位置',exact:true}).click();await page.locator('#toast.err').waitFor();
     assert.notEqual(await page.locator('#toast').textContent(),'');await confirmDialog(page);await page.locator('#videoDeleteConfirm').click();
     await page.waitForFunction(()=>document.querySelector('.video-delete-error').textContent.length>0);
     assert(await card(page).isVisible());assert.equal(await page.locator('#videoDeleteConfirm').isDisabled(),false);assert.equal(await calls(page,'delete_video'),1);
@@ -155,8 +223,8 @@ test('active video protection disables deletion while imported media uses explic
     assert.equal(await page.locator('#videoAvailabilityFilter').count(),0);
     assert.equal(await page.locator('#videoBatchToggle').count(),0);
     assert.equal(await page.locator('.video-card').count(),2,'only playable videos are shown on the video wall');
-    await page.locator('.video-card').nth(0).locator('.video-menu-trigger').click();assert(await page.getByRole('menuitem',{name:'删除视频',exact:true}).isDisabled());assert(await page.getByText('视频正在转写，任务结束后再删除。',{exact:true}).isVisible());await page.keyboard.press('Escape');
-    await page.locator('.video-card').nth(1).locator('.video-menu-trigger').click();await page.getByRole('menuitem',{name:'从视频库移除',exact:true}).click();assert.equal(await page.locator('#modalTitle').textContent(),'从视频库移除');assert.match(await page.locator('.video-delete-note').textContent(),/保留原文件/);await page.keyboard.press('Escape');
+    await page.locator('.video-card').nth(0).click({button:'right'});assert(await page.getByRole('menuitem',{name:'删除视频',exact:true}).isDisabled());assert(await page.getByText('视频正在转写，任务结束后再删除。',{exact:true}).isVisible());await page.keyboard.press('Escape');
+    await page.locator('.video-card').nth(1).click({button:'right'});await page.getByRole('menuitem',{name:'从视频库移除',exact:true}).click();assert.equal(await page.locator('#modalTitle').textContent(),'从视频库移除');assert.match(await page.locator('.video-delete-note').textContent(),/保留原文件/);await page.keyboard.press('Escape');
     assert.equal(await calls(page,'delete_video'),0);assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
@@ -174,7 +242,7 @@ test('a stale refresh cannot resurrect a deleted card or open a late delete moda
     await page.evaluate(()=>{const original=__MOCK__.get_downloaded_videos;let first=true;__MOCK__.get_downloaded_videos=async()=>{const result=await original();if(first){first=false;const snapshot=structuredClone(result);await new Promise(resolve=>window.__resolveStaleRefresh=resolve);window.__staleRefreshDelivered=true;return snapshot;}return result;};});
     await page.locator('#refreshVideos').click();await page.waitForFunction(()=>typeof __resolveStaleRefresh==='function');await confirmDialog(page);await page.locator('#videoDeleteConfirm').click();
     await page.waitForFunction(()=>!document.querySelector('.video-card[data-video-id="download:one"]'));await page.evaluate(()=>__resolveStaleRefresh());await page.waitForFunction(()=>__staleRefreshDelivered);assert.equal(await card(page).count(),0);assert.equal(await page.locator('.modal').count(),0);
-    await page.locator('.video-menu-trigger').first().click();await page.getByRole('menuitem',{name:'删除视频',exact:true}).click();
+    await page.locator('.video-cover').first().click({button:'right'});await page.getByRole('menuitem',{name:'删除视频',exact:true}).click();
     await page.evaluate(()=>{const original=__MOCK__.delete_video;__MOCK__.delete_video=async id=>{await new Promise(resolve=>setTimeout(resolve,100));return original(id);};});
     await page.locator('#videoDeleteConfirm').click();await page.keyboard.press('Escape');await page.evaluate(()=>switchView('workbench'));await page.waitForTimeout(180);assert.equal(await page.locator('.modal').count(),0);assert.equal(await page.locator('.video-context-menu').count(),0);assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
@@ -297,10 +365,11 @@ test('missing and failed covers keep titles visible on playable cards',async()=>
     assert.equal(await page.locator('.video-meta-duration:visible').count(),0);
     assert.equal(await page.locator('.video-duration:visible').count(),2);
     assert.equal(await page.locator('.video-meta span').nth(1).textContent(),'2003-03-01');
-    const more=page.locator('.video-menu-trigger').first();
-    await page.waitForFunction(()=>getComputedStyle(document.querySelector('.video-menu-trigger')).opacity==='0');
-    await more.focus();
-    await page.waitForFunction(()=>getComputedStyle(document.querySelector('.video-menu-trigger')).opacity==='1');
+    const cover=page.locator('.video-cover').first();
+    await cover.hover(); await cover.focus();
+    assert.equal(await page.locator('.video-menu-trigger,.video-stack-menu-trigger').count(),0);
+    await page.locator('.video-name').first().click({button:'right',force:true});
+    assert.ok(await page.locator('.video-context-menu').isVisible());
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
@@ -498,7 +567,7 @@ test('player proactively uses compat_url when needs_compat is true and falls bac
 
 test('video context menu exposes on-demand de-comb copy repair action',async()=>{
   const page=await open();try{
-    await card(page).locator('.video-menu-trigger').click();
+    await card(page).click({button:'right'});
     const item=page.getByRole('menuitem',{name:'去横纹修复（导出副本）',exact:true});
     assert.equal(await item.isVisible(),true);
     await item.click();
@@ -693,7 +762,14 @@ test('repaired videos fold originals by default, surface newest repaired copy fi
     await page.waitForFunction(()=>!document.querySelector('.modal'));
 
     // Delete folded original via its own menu -> repaired card stays intact and loses fold shell.
-    await origRow.locator('.video-stack-menu-trigger').click();
+    assert.equal(await combCard.locator('.video-stack-menu-trigger, .video-menu-trigger').count(),0);
+    const originalPlay = origRow.locator('.video-stack-play');
+    await originalPlay.focus();
+    await page.keyboard.press('Shift+F10');
+    await page.getByRole('menuitem',{name:'打开所在位置',exact:true}).click();
+    assert.deepEqual(await page.evaluate(()=>__fixtureCallArgs.filter(a=>a[0]==='open_video_location')), [['open_video_location','orig:comb']]);
+    assert.ok(await originalPlay.evaluate(node=>node===document.activeElement));
+    await origRow.click({button:'right'});
     await page.getByRole('menuitem',{name:'删除视频',exact:true}).click();
     await page.locator('#videoDeleteConfirm').click();
     await page.waitForFunction(()=>document.querySelectorAll('.video-card[data-video-id="rep:comb"] .video-stack-shell').length===0);

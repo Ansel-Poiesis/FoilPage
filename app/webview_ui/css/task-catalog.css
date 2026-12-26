@@ -71,3 +71,20 @@
   :lang(en) .quick-add-pair .top-quick-add:not(#quickFolderBtn) svg { display: block; }
   :lang(en) .quick-add-pair #quickFolderBtn { flex: 1; }
 }
+
+/* Keep the explanation with the action, and technical diagnostics collapsed. */
+#inspector .pipeline[hidden], #inspector .prog-track[hidden],
+#inspector .inspector-meta:not(:has(.meta-line)) { display: none; }
+#inspector .task-next-action { grid-column: 1 / -1; margin: 0; }
+#inspector .task-next-action, #inspector .task-error-details,
+#inspector .task-action-feedback, #inspector .err, .task-action-list .btn { font-size: 1rem; }
+.task-action-list .btn { min-height: 38px; }
+.modal:has(.task-action-list) .modal-foot:empty { display: none; }
+@media (max-width: 1000px) {
+  #inspector .task-next-action { padding: 0; border: 0; background: none; }
+}
+
+/* Rows have independent heights. Avoid a flex layout over the whole queue
+   when a single progress label changes, and remember measured row heights. */
+#jobList.has-rows { display: block; contain: strict; }
+#jobList .job { content-visibility: auto; contain-intrinsic-block-size: auto 70px; }

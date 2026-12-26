@@ -65,6 +65,7 @@ window.Settings = (() => {
     if (!result?.then) { if (result === false) node.setAttribute("aria-invalid", "true"); return result; }
     pendingControls.add(pendingKey); node.setAttribute("aria-busy", "true");
     const editable = node.matches('input:not([type="range"]),textarea');
+    const restoreFocus = !editable && !redraw && document.activeElement === node;
     if (!editable) node.disabled = true;
     return result.then(saved => {
       if (!saved) { node.setAttribute("aria-invalid", "true"); if (node.tagName === "SELECT") {node.value = node.dataset.initialValue; editingDrafts.get(owner)?.delete(key);} return; }
@@ -77,6 +78,7 @@ window.Settings = (() => {
       .then(saved => {
         pendingControls.delete(pendingKey); node.removeAttribute("aria-busy"); if (!editable) node.disabled = false;
         if (node.isConnected) node.syncConfirmedDisplay?.();
+        if (restoreFocus && inSection(owner) && node.isConnected && document.activeElement === document.body) node.focus({preventScroll:true});
         if (inSection(owner)) document.getElementById("settingsPane")?.querySelectorAll('[aria-busy="true"],[data-pending-control],[data-model-select]').forEach(control => {
           if (controlKey(control) === key) {
             if (control.hasAttribute("data-pending-control")) {control.disabled = control.dataset.pendingControl === "true"; delete control.dataset.pendingControl;}
@@ -140,9 +142,9 @@ window.Settings = (() => {
         else if (sameAccount && settings.account_access && typeof settings.account_access === "object") window.AccountAccess?.apply(settings.account_access);
         window.AccountAccess?.sync();
         if (confirmed.agent_custom_profiles) customProfileEdits.clear();
-        applyTheme();
-        if (typeof applyFontScale === "function") applyFontScale();
-        if (typeof applyMotion === "function") applyMotion();
+        if (["theme", "accent", "background_style", "ui_language"].some(key => Object.hasOwn(confirmed, key))) applyTheme();
+        if (Object.hasOwn(confirmed, "font_scale")) applyFontScale();
+        if (Object.hasOwn(confirmed, "animations")) applyMotion();
         if (feedback !== false && visible()) {
           if (keyCleared) toast("旧 API Key 已清空，请重新填写", "error");
           else toast("设置已保存");
@@ -511,20 +513,21 @@ window.Settings = (() => {
       if (!Number.isInteger(n) || n < 1 || n > 20) { toast("尝试次数需为 1-20", "error"); return false; }
       return save({ max_attempts: n });
     }, { number: true });
+    attempts.min = 1; attempts.max = 20;
     g.appendChild(row("最大尝试次数", "", attempts));
-    const autoTranscribe = toggleEl(!!s().transcribe_after_download, () => save({ transcribe_after_download: !s().transcribe_after_download }), "transcribe_after_download");
+    const autoTranscribe = toggleEl(!!s().transcribe_after_download, () => save({ transcribe_after_download: !s().transcribe_after_download }), "transcribe_after_download", false);
     g.appendChild(row("下载后自动转写", "默认只下载不转写；纯视觉无文本的视频建议保持关闭，需要时可对单个任务手动转写", autoTranscribe));
-    const delVideo = toggleEl(!!s().delete_video_after_transcribe, () => save({ delete_video_after_transcribe: !s().delete_video_after_transcribe }), "delete_video_after_transcribe");
+    const delVideo = toggleEl(!!s().delete_video_after_transcribe, () => save({ delete_video_after_transcribe: !s().delete_video_after_transcribe }), "delete_video_after_transcribe", false);
     g.appendChild(row("转写完成后删除视频", "转写成功后自动删除 FoilPage 下载的视频文件；手动导入的本地媒体不受影响。删除后无法再对原视频重新转写", delVideo));
-    const delProc = toggleEl(!!s().delete_process_files_after_transcribe, () => save({ delete_process_files_after_transcribe: !s().delete_process_files_after_transcribe }), "delete_process_files_after_transcribe");
+    const delProc = toggleEl(!!s().delete_process_files_after_transcribe, () => save({ delete_process_files_after_transcribe: !s().delete_process_files_after_transcribe }), "delete_process_files_after_transcribe", false);
     g.appendChild(row("转写完成后删除过程文件", "转写成功后删除提取的中间音频与原始转写稿，只保留最终文本与元数据", delProc));
-    const wordTs = toggleEl(s().asr_word_timestamps_enabled !== false, () => save({ asr_word_timestamps_enabled: s().asr_word_timestamps_enabled === false }), "asr_word_timestamps_enabled");
+    const wordTs = toggleEl(s().asr_word_timestamps_enabled !== false, () => save({ asr_word_timestamps_enabled: s().asr_word_timestamps_enabled === false }), "asr_word_timestamps_enabled", false);
     g.appendChild(row("词级时间戳精细切分", "按词级停顿把长字幕段拆成 2–6 秒短句，提升视觉抽帧、SRT 字幕与说话人切分精度", wordTs));
-    const subAnchor = toggleEl(s().subtitle_anchor_enabled !== false, () => save({ subtitle_anchor_enabled: s().subtitle_anchor_enabled === false }), "subtitle_anchor_enabled");
+    const subAnchor = toggleEl(s().subtitle_anchor_enabled !== false, () => save({ subtitle_anchor_enabled: s().subtitle_anchor_enabled === false }), "subtitle_anchor_enabled", false);
     g.appendChild(row("启用软字幕锚点", "自动提取同目录或视频内嵌软字幕作为专有名词拼写锚点，无字幕时自动跳过", subAnchor));
-    const diarization = toggleEl(s().speaker_diarization_enabled !== false, () => save({ speaker_diarization_enabled: s().speaker_diarization_enabled === false }), "speaker_diarization_enabled");
+    const diarization = toggleEl(s().speaker_diarization_enabled !== false, () => save({ speaker_diarization_enabled: s().speaker_diarization_enabled === false }), "speaker_diarization_enabled", false);
     g.appendChild(row("启用离线说话人区分", "纯本地声学聚类标注多人对话轮次（说话人 A/B），单人口播自动跳过", diarization));
-    const glossaryToggle = toggleEl(s().asr_glossary_enabled !== false, () => save({ asr_glossary_enabled: s().asr_glossary_enabled === false }), "asr_glossary_enabled");
+    const glossaryToggle = toggleEl(s().asr_glossary_enabled !== false, () => save({ asr_glossary_enabled: s().asr_glossary_enabled === false }), "asr_glossary_enabled", false);
     g.appendChild(row("启用个人词库自学习", "从视觉校准、自动复核与手动采纳中沉淀易错词，自动注入转写热词与整理提示", glossaryToggle));
 
     const glossaryDetails = document.createElement("details");
@@ -536,50 +539,71 @@ window.Settings = (() => {
     glossaryWrap.className = "glossary-editor";
     glossaryDetails.appendChild(glossaryWrap);
 
-    function renderGlossaryEditor() {
+    const wrongIn = document.createElement("input");
+    const rightIn = document.createElement("input");
+    for (const [field, label] of [[wrongIn, "误听原词"], [rightIn, "正确写法"]]) {
+      field.type = "text";
+      field.className = "ctrl";
+      field.maxLength = 24;
+      field.dataset.initialValue = "";
+      field.placeholder = label;
+      field.setAttribute("aria-label", label);
+    }
+    const addBtn = document.createElement("button");
+    addBtn.type = "button"; addBtn.className = "btn ghost small";
+    addBtn.textContent = "添加词条";
+    const submitPair = () => runControl(addBtn, async () => {
+      const w = wrongIn.value.trim(), r = rightIn.value.trim();
+      if (w.length < 2 || r.length < 2) {
+        toast("原词与正确词须为 2–24 个字符", "error");
+        (w.length < 2 ? wrongIn : rightIn).focus();
+        return false;
+      }
+      const res = await AppApi.saveGlossaryEntry(w, r);
+      if (!res?.ok) { toast(res?.error || "保存词条失败", "error"); return false; }
+      AppState.settings = { ...AppState.settings, asr_glossary: res.entries || [] };
+      const editor = inSection("recognition") && document.getElementById("glossaryDetails");
+      if (editor) editor.refreshEntries({w, r});
+      else {
+        const drafts = editingDrafts.get("recognition");
+        for (const [field, sent] of [[wrongIn, w], [rightIn, r]]) {
+          if (drafts?.get(controlKey(field))?.value.trim() === sent) drafts.delete(controlKey(field));
+        }
+      }
+      toast("已加入个人词库");
+      return AppState.settings;
+    });
+    addBtn.onclick = submitPair;
+    const onKey = (e) => {
+      if (window.isImeEnter?.(e) || e.key !== "Enter") return;
+      e.preventDefault();
+      if (e.target === wrongIn && !rightIn.value.trim()) rightIn.focus();
+      else submitPair();
+    };
+    wrongIn.onkeydown = onKey;
+    rightIn.onkeydown = onKey;
+    const addRow = document.createElement("div");
+    addRow.className = "glossary-add-row";
+    addRow.append(wrongIn, rightIn, addBtn);
+    const entriesBox = document.createElement("div");
+    glossaryWrap.append(addRow, entriesBox);
+
+    function renderGlossaryEditor(submitted) {
+      if (submitted && wrongIn.value.trim() === submitted.w && rightIn.value.trim() === submitted.r) {
+        wrongIn.value = rightIn.value = "";
+        const drafts = editingDrafts.get("recognition");
+        drafts?.delete(controlKey(wrongIn));
+        drafts?.delete(controlKey(rightIn));
+        if (addRow.contains(document.activeElement) || document.activeElement === document.body) wrongIn.focus({preventScroll:true});
+      }
       const entries = Array.isArray(s().asr_glossary) ? s().asr_glossary : [];
       glossarySummary.textContent = entries.length ? `个人易错词库（${entries.length} 条）` : "个人易错词库";
-      glossaryWrap.replaceChildren();
-      const addRow = document.createElement("div");
-      addRow.className = "glossary-add-row";
-      const wrongIn = document.createElement("input");
-      wrongIn.type = "text"; wrongIn.className = "ctrl"; wrongIn.maxLength = 24;
-      wrongIn.placeholder = "常见误听词（如：地普赛克）";
-      wrongIn.setAttribute("aria-label", "误听原词");
-      const rightIn = document.createElement("input");
-      rightIn.type = "text"; rightIn.className = "ctrl"; rightIn.maxLength = 24;
-      rightIn.placeholder = "正确写法（如：DeepSeek）";
-      rightIn.setAttribute("aria-label", "正确写法");
-      const addBtn = document.createElement("button");
-      addBtn.type = "button"; addBtn.className = "btn ghost small";
-      addBtn.textContent = "添加词条";
-      const submitPair = () => runControl(addBtn, async () => {
-        const w = wrongIn.value.trim(), r = rightIn.value.trim();
-        if (w.length < 2 || r.length < 2) { toast("原词与正确词须为 2–24 个字符", "error"); return false; }
-        const res = await AppApi.saveGlossaryEntry(w, r);
-        if (!res?.ok) { toast(res?.error || "保存词条失败", "error"); return false; }
-        AppState.settings = { ...AppState.settings, asr_glossary: res.entries || [] };
-        wrongIn.value = ""; rightIn.value = "";
-        renderGlossaryEditor();
-        toast("已加入个人词库");
-        return AppState.settings;
-      });
-      addBtn.onclick = submitPair;
-      const onKey = (e) => {
-        if (window.isImeEnter?.(e) || e.key !== "Enter") return;
-        e.preventDefault();
-        submitPair();
-      };
-      wrongIn.onkeydown = onKey;
-      rightIn.onkeydown = onKey;
-      addRow.append(wrongIn, rightIn, addBtn);
-      glossaryWrap.appendChild(addRow);
-
+      entriesBox.replaceChildren();
       if (!entries.length) {
         const empty = document.createElement("p");
         empty.className = "glossary-empty";
         empty.textContent = "尚无词条；手动添加或在阅读器采纳/自动复核修正后会自动沉淀";
-        glossaryWrap.appendChild(empty);
+        entriesBox.appendChild(empty);
         return;
       }
       const list = document.createElement("div");
@@ -592,45 +616,61 @@ window.Settings = (() => {
         pair.textContent = `${entry.wrong} → ${entry.right}`;
         const meta = document.createElement("span");
         meta.className = "glossary-meta";
-        meta.textContent = `${entry.source === "manual" ? "手动" : "自动"} · ${entry.count || 1} 次`;
+        meta.textContent = `${entry.source === "manual" ? "手动" : "自动"}　${entry.count || 1} 次`;
         const del = document.createElement("button");
         del.type = "button"; del.className = "btn ghost tiny";
         del.textContent = "删除";
+        del.setAttribute("aria-label", I18n.t("删除") + " " + entry.wrong);
         del.onclick = () => runControl(del, async () => {
           const res = await AppApi.deleteGlossaryEntry(entry.wrong);
           if (!res?.ok) { toast(res?.error || "删除词条失败", "error"); return false; }
           AppState.settings = { ...AppState.settings, asr_glossary: res.entries || [] };
-          renderGlossaryEditor();
+          if (inSection("recognition")) {
+            const active = document.getElementById("glossaryDetails");
+            active?.refreshEntries();
+            if (active === glossaryDetails && document.activeElement === document.body) wrongIn.focus({preventScroll:true});
+          }
           toast("已删除词条");
           return AppState.settings;
         });
         item.append(pair, meta, del);
         list.appendChild(item);
       }
-      glossaryWrap.appendChild(list);
+      entriesBox.appendChild(list);
     }
+    glossaryDetails.refreshEntries = renderGlossaryEditor;
     renderGlossaryEditor();
     g.appendChild(glossaryDetails);
     pane.appendChild(g);
 
     const perf = group("并发与吞吐");
-    const workerConc = inputEl(String(s().worker_concurrency ?? 0), (v) => {
-      const n = Number(v);
-      if (!Number.isInteger(n) || n < 0 || n > 16) { toast("转写总并发需为 0–16", "error"); return false; }
-      return save({ worker_concurrency: n });
-    }, { number: true });
-    perf.appendChild(row("转写总并发槽位", "0 为自动（自带密钥默认 8 路，托管按订阅档位）；修改后重启 Worker 生效", workerConc));
+    if (s().agent_billing_mode === "hosted") {
+      const managed = document.createElement("span");
+      managed.className = "set-value";
+      managed.textContent = "FoilPage 托管（积分）";
+      perf.appendChild(row("转写总并发槽位", "托管模式按订阅档位分配，切换至自带密钥后可调。", managed));
+    } else {
+      const workerConc = inputEl(String(s().worker_concurrency ?? 0), (v) => {
+        const n = Number(v);
+        if (!v || !Number.isInteger(n) || n < 0 || n > 16) { toast("转写总并发需为 0–16", "error"); return false; }
+        return save({ worker_concurrency: n });
+      }, { number: true });
+      workerConc.min = 0; workerConc.max = 16;
+      perf.appendChild(row("转写总并发槽位", "0 为自动（默认 8 路），修改后重启转写服务生效。", workerConc));
+    }
     const asrConc = inputEl(String(s().asr_concurrency ?? 0), (v) => {
       const n = Number(v);
-      if (!Number.isInteger(n) || n < 0 || n > 4) { toast("ASR 并发上限需为 0–4", "error"); return false; }
+      if (!v || !Number.isInteger(n) || n < 0 || n > 4) { toast("ASR 并发上限需为 0–4", "error"); return false; }
       return save({ asr_concurrency: n });
     }, { number: true });
-    perf.appendChild(row("ASR 并发上限", "0 为自动（默认 2 路），显存较紧时可设为 1", asrConc));
+    asrConc.min = 0; asrConc.max = 4;
+    perf.appendChild(row("ASR 并发上限", "0 为自动（最多 2 路），实际不超过转写总并发。修改后重启转写服务生效。", asrConc));
     const dlConc = inputEl(String(s().download_concurrency ?? 3), (v) => {
       const n = Number(v);
       if (!Number.isInteger(n) || n < 1 || n > 8) { toast("并行下载路数需为 1–8", "error"); return false; }
       return save({ download_concurrency: n });
     }, { number: true });
+    dlConc.min = 1; dlConc.max = 8;
     perf.appendChild(row("并行下载路数", "同时执行的视频下载任务数（默认 3）", dlConc));
     pane.appendChild(perf);
     return pane;
@@ -1092,14 +1132,15 @@ window.Settings = (() => {
       const state = readable ? modelAvailability(item, data) : {ready:false, reason:message || "正在检查"};
       const stateText = state.ready ? "已就绪" : state.reason;
       option.disabled = !state.ready;
-      option.textContent = `${model.value}（${(model.label.split("（")[1] || "").split("，")[0]}，${stateText}）`;
+      const caption = `${model.value}（${(model.label.split("（")[1] || "").split("，")[0]}，${stateText}）`;
+      if (option.textContent !== caption) option.textContent = caption;
       option.title = model.label.endsWith("）")
         ? `${model.label.slice(0, -1)}，${stateText}）`
         : `${model.label}（${stateText}）`;
       available ||= state.ready;
     });
     select.value = selected;
-    select.title = select.selectedOptions[0]?.title || select.selectedOptions[0]?.textContent || "";
+    select.syncConfirmedDisplay();
     select.dataset.modelAvailable = String(available);
     select.disabled = !available || pendingControls.has("model:" + controlKey(select));
   }
@@ -1144,6 +1185,9 @@ window.Settings = (() => {
       if (model.disabled || !model.selectedOptions[0] || model.selectedOptions[0].disabled) {model.value = s().whisper_model || "tiny"; return false;}
       return save({ whisper_model: v });
     }, "whisper_model");
+    model.syncConfirmedDisplay = () => {
+      model.title = model.selectedOptions[0]?.title || model.selectedOptions[0]?.textContent || "";
+    };
     model.dataset.tour = "default-model";
     model.dataset.modelSelect = "true"; model.dataset.modelAvailable = "false"; model.disabled = true;
     [...model.options].forEach(option => {option.disabled = true; option.textContent = option.value + "（正在检查）";});
@@ -1312,13 +1356,28 @@ window.Settings = (() => {
     if (modelBusy.size || dl.name) startModelProgress(box);
   }
 
-  function confirmBigDownload(m, box) {
-    ConfirmDelete.run({
-      message: m.name + "（" + m.size_label + "）下载耗时取决于网速，可能数分钟到数十分钟。"
-        + "建议先确认「Hugging Face 镜像」已配置（如 hf-mirror.com）并留有足够磁盘空间；"
-        + "中断后重试会从断点继续。确认开始下载？",
-      onConfirm: () => downloadModelByName(m.name, box),
+  function confirmTransfer(title, detail, message, action, replacesData = false) {
+    const mask = openModal(title, '<p class="dlg-text" data-subject data-i18n-skip></p><p class="dlg-text" data-note></p>',
+      '<button class="btn ghost" id="dlgCancel">取消</button><button class="btn" id="dlgTransfer"></button>');
+    mask.querySelector('[data-subject]').textContent = detail;
+    mask.querySelector('[data-note]').textContent = message;
+    const confirm = mask.querySelector('#dlgTransfer');
+    confirm.classList.add(replacesData ? 'danger' : 'primary');
+    confirm.textContent = action;
+    mask.querySelector('#dlgCancel').onclick = closeModal;
+    return new Promise(resolve => {
+      mask._onClose = () => resolve(false);
+      confirm.onclick = () => {
+        mask._onClose = null;
+        closeModal();
+        resolve(true);
+      };
     });
+  }
+
+  async function confirmBigDownload(m, box) {
+    const accepted = await confirmTransfer("下载模型", m.name + "（" + m.size_label + "）", "下载中断后可重试续传。", "开始下载");
+    if (accepted && box.isConnected && inSection("model")) return downloadModelByName(m.name, box);
   }
 
   async function downloadModelByName(name, box) {
@@ -2534,22 +2593,18 @@ window.Settings = (() => {
         importBtn.disabled = true;
         try {
           const r = await AppApi.pickOpenFile();
-          if (!r || !r.ok || r.cancelled) return;
-          ConfirmDelete.run({
-            message: "导入文稿备份会覆盖当前文稿、设置与任务库，导入前会自动备份现状。备份不包含视频文件。确定继续？",
-            onConfirm: async () => {
-              if (importBtn.isConnected) importBtn.disabled = true;
-              try {
-                const res = await AppApi.importBackup(r.path);
-                if (res && res.ok) toast(res.message || "导入完成，请重启 FoilPage", "success");
-                else toast((res && res.error) || "导入失败", "error");
-              } catch (e) {
-                toast("导入失败：" + (e && e.message || e), "error");
-              } finally {
-                if (importBtn.isConnected) importBtn.disabled = false;
-              }
-            },
-          });
+          if (!importBtn.isConnected || !inSection("data") || r?.cancelled) return;
+          if (!r?.ok || !r.path) { toast(r?.error || "导入失败", "error"); return; }
+          importBtn.disabled = false;
+          importBtn.focus({preventScroll:true});
+          const accepted = await confirmTransfer("导入文稿备份", r.path,
+            "导入文稿备份会覆盖当前文稿、设置与任务库，导入前会自动备份现状。备份不包含视频文件。确定继续？",
+            "导入备份", true);
+          if (!accepted || !importBtn.isConnected || !inSection("data")) return;
+          importBtn.disabled = true;
+          const res = await AppApi.importBackup(r.path);
+          if (res?.ok) toast(res.message || "导入完成，请重启 FoilPage", "success");
+          else toast(res?.error || "导入失败", "error");
         } catch (e) {
           toast("导入失败：" + (e && e.message || e), "error");
         } finally {
@@ -3171,7 +3226,7 @@ window.Settings = (() => {
   function buildAbout() {
     const pane = document.createElement("div");
       let g = group("FoilPage");
-      const version = valueEl("v" + (window.APP_VERSION || "0.1.18"));
+      const version = valueEl("v" + (window.APP_VERSION || "0.1.19"));
       g.appendChild(row("版本", "", version));
       g.appendChild(row("产品", "", valueEl("FoilPage")));
       const updateBtn = document.createElement("button");
@@ -3349,7 +3404,9 @@ window.Settings = (() => {
     if (previousPane && previousSection) {
       const drafts = editingDrafts.get(previousSection) || new Map();
       previousPane.querySelectorAll('input,textarea,select').forEach(control => {
-        if (control.dataset.initialValue !== undefined && control.value !== control.dataset.initialValue) drafts.set(controlKey(control), {value:control.value,invalid:control.getAttribute("aria-invalid")});
+        if (control.dataset.initialValue === undefined) return;
+        if (control.value !== control.dataset.initialValue) drafts.set(controlKey(control), {value:control.value,invalid:control.getAttribute("aria-invalid")});
+        else drafts.delete(controlKey(control));
       });
       editingDrafts.set(previousSection, drafts);
       sectionLayout.set(previousSection, {scroll:previousPane.scrollTop, details:[...previousPane.querySelectorAll("details")].map(node => node.open)});

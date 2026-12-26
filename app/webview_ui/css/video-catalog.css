@@ -10,13 +10,15 @@
 
 /* A fallback card already shows the duration on the cover at all times. */
 .video-card.has-no-cover .video-meta-duration { display: none; }
-@media (hover: hover) and (pointer: fine) {
-  .video-card.has-no-cover .video-cover-wrap:not(:hover, :focus-within) .video-menu-trigger:not([aria-expanded=true]) {
-    opacity: 0;
-  }
+.video-card .video-read { right: 8px; }
+.video-card [aria-busy=true] { cursor: progress; }
+.video-card [aria-busy=true] :is(.video-play, .video-stack-play-icon) {
+  color: var(--on-primary);
+  background: var(--primary);
 }
-@media (hover: none) {
-  .video-card .video-menu-trigger { opacity: 1; }
+.video-card .is-menu-target {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
 }
 
 #videoSpaceCleaner.is-empty :is(.cleaner-toolbar, .cleaner-summary),

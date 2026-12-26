@@ -206,9 +206,9 @@ fs.mkdirSync(output, {recursive:true});
         await page.locator('#cancelReaderBtn').click();
         await page.waitForSelector('#readerBody > p');
       }
-      const documentMenu = page.locator('#readerMenuBtn');
+      const documentMenu = page.locator('#readerBody');
       await documentMenu.focus();
-      await page.keyboard.press('Enter');
+      await page.keyboard.press('Shift+F10');
       const subtitles = page.getByRole('menuitem',{name:'导出转写字幕…',exact:true});
       await subtitles.focus();
       await page.keyboard.press('Enter');

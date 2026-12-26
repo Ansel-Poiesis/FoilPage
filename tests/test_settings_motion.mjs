@@ -272,3 +272,101 @@ test('English text size retains focus and binds a pending save to the rebuilt na
     assert(await page.locator('.sitem[data-section=ui]').evaluate(node => node === document.activeElement), 'background completion preserves current focus');
   } finally { await page.close(); }
 });
+
+test('model downloads ask independently of deletion preferences, with keyboard cancellation', async () => {
+  const page = await settings('dark');
+  try {
+    await page.evaluate(() => {
+      __MOCK__.get_models = () => ({ok:true, free_bytes:1e10, download:{}, models:[
+        {name:'medium', size_label:'1.5 GB', description:'fixture', ready:false},
+      ]});
+      window.requestedModels = [];
+      __MOCK__.download_model = name => { requestedModels.push(name); return {ok:true}; };
+    });
+    await page.click('.sitem[data-section=model]');
+    const download = page.locator('.model-item[data-model=medium] button');
+    await download.click();
+    const dialog = page.getByRole('dialog', {name:'下载模型'});
+    assert.match(await dialog.innerText(), /medium（1.5 GB）/);
+    assert.equal(await dialog.getByText('删除').count(), 0);
+    await page.keyboard.press('Escape');
+    assert.deepEqual(await page.evaluate(() => requestedModels), []);
+    assert(await download.evaluate(el => document.activeElement === el));
+    await download.click();
+    await dialog.getByRole('button', {name:'开始下载'}).click();
+    assert.deepEqual(await page.evaluate(() => requestedModels), ['medium']);
+  } finally { await page.close(); }
+});
+
+test('disabling delete prompts never bypasses backup replacement confirmation', async () => {
+  const page = await settings('paper');
+  try {
+    await page.evaluate(() => {
+      window.imported = [];
+      __MOCK__.pick_open_file = () => ({ok:true, path:'C:/fixture/test.zip'});
+      __MOCK__.import_backup = path => { imported.push(path); return {ok:true}; };
+    });
+    await page.click('.sitem[data-section=data]');
+    const open = page.getByRole('button', {name:'导入文稿备份'});
+    await open.click();
+    const dialog = page.getByRole('dialog', {name:'导入文稿备份'});
+    assert.match(await dialog.innerText(), /test.zip/);
+    await dialog.getByRole('button', {name:'取消'}).click();
+    assert.deepEqual(await page.evaluate(() => imported), []);
+    assert(await open.evaluate(el => document.activeElement === el));
+    await open.click();
+    await dialog.getByRole('button', {name:'导入备份'}).click();
+    assert.deepEqual(await page.evaluate(() => imported), ['C:/fixture/test.zip']);
+  } finally { await page.close(); }
+});
+
+test('an empty concurrency field is not automatic, and hosted slots are read-only', async () => {
+  const page = await settings('dark');
+  try {
+    await page.evaluate(() => Object.assign(AppState.settings, {worker_concurrency:3, asr_concurrency:2}));
+    await page.click('.sitem[data-section=recognition]');
+    for (const [label, key, initial] of [['转写总并发槽位','worker_concurrency',3], ['ASR 并发上限','asr_concurrency',2]]) {
+      const input = page.getByLabel(label);
+      await input.fill('');
+      await input.press('Enter');
+      assert.equal(await input.getAttribute('aria-invalid'), 'true');
+      assert.equal(await page.evaluate(key => AppState.settings[key], key), initial);
+      await input.fill('0');
+      await input.press('Enter');
+      await page.waitForFunction(key => AppState.settings[key] === 0, key);
+    }
+    await page.evaluate(() => { AppState.settings.agent_billing_mode = 'hosted'; Settings.render(); });
+    assert.equal(await page.getByLabel('转写总并发槽位').count(), 0);
+    assert(await page.getByText(/托管模式按订阅档位/).isVisible());
+  } finally { await page.close(); }
+});
+
+test('ASR switches update in place and glossary drafts survive switches and new entries', async () => {
+  const page = await settings('dark');
+  try {
+    await page.click('.sitem[data-section=recognition]');
+    await page.click('#glossaryDetails summary');
+    const wrong = page.getByLabel('误听原词'), right = page.getByLabel('正确写法');
+    await wrong.fill('误听词');
+    const toggle = page.getByRole('switch', {name:'启用个人词库自学习'});
+    const original = await toggle.elementHandle();
+    await toggle.press('Space');
+    await page.waitForFunction(() => AppState.settings.asr_glossary_enabled === false);
+    assert(await original.evaluate(el => el.isConnected && document.activeElement === el));
+    assert.equal(await wrong.inputValue(), '误听词');
+    await page.click('.sitem[data-section=model]');
+    await page.click('.sitem[data-section=recognition]');
+    assert.equal(await wrong.inputValue(), '误听词');
+    await wrong.press('Enter');
+    assert(await right.evaluate(el => document.activeElement === el));
+    await right.fill('修正词');
+    await right.press('Enter');
+    await page.getByText('误听词 → 修正词').waitFor();
+    assert.equal(await wrong.inputValue(), '');
+    await wrong.fill('下一个');
+    await page.getByRole('button', {name:'删除 误听词'}).click();
+    await page.locator('.glossary-empty').waitFor();
+    assert.equal(await wrong.inputValue(), '下一个');
+    assert.equal(await right.inputValue(), '');
+  } finally { await page.close(); }
+});

@@ -219,7 +219,7 @@ window.Videos = (() => {
     menuEvents?.abort(); menuEvents = null;
     contextMenu?.remove(); contextMenu = null;
     const anchor = menuAnchor; menuAnchor = null;
-    anchor?.setAttribute("aria-expanded", "false");
+    anchor?.classList.remove("is-menu-target");
     if (restoreFocus && anchor?.isConnected) anchor.focus({preventScroll:true});
   }
   function stopPlayer() {
@@ -411,37 +411,33 @@ window.Videos = (() => {
     }
     return null;
   }
-  async function startTranscribe(item) {
-    if (!item?.id || transcribing.has(item.id)) return;
+  async function submitTranscription(item, jobIds, button) {
+    if (transcribing.has(item.id)) return;
     transcribing.add(item.id);
+    button.setAttribute("aria-busy", "true");
+    const retry = jobIds.length > 0;
+    const previousTasks = AppState.tasks;
     try {
-      const result = await AppApi.transcribeVideo(item.id);
-      if (result?.ok) {
-        if (Array.isArray(result.tasks)) AppState.tasks = result.tasks;
-        toast("已加入转写队列");
-        if (typeof refreshAll === "function") refreshAll();
-      } else if (result?.already) {
+      const result = retry ? await AppApi.retranscribe(jobIds) : await AppApi.transcribeVideo(item.id);
+      if (Array.isArray(result?.tasks) && previousTasks === AppState.tasks) AppState.tasks = result.tasks;
+      if (result?.already) {
         toast(result.error || "该视频已在转写队列中");
+      } else if (result?.ok && result.created?.length) {
+        // The video API returns prefixed IDs. Retranscribe returns bare job IDs.
+        const taskIds = result.created.map(id => retry ? 'job:' + id : id);
+        toast(I18n.t(retry ? "已提交重新转写" : "已加入转写队列"), "success", {
+          title: item.title,
+          targetKey: taskIds,
+          actionLabel: "查看任务",
+          onAction: () => window.openNativeTarget({view: 'workbench', taskIds}),
+        });
       } else {
-        toast(result?.error || "无法开始转写，请重试", "error");
+        toast(result?.error || (retry ? "未能重新转写，请在任务页查看状态" : "无法开始转写，请重试"), "error");
+        return;
       }
-    } catch (_) { toast("无法开始转写，请重试", "error"); }
-    finally { transcribing.delete(item.id); }
-  }
-  async function retranscribeVideo(item, jobIds) {
-    const key = item?.id || (Array.isArray(jobIds) ? jobIds.join(",") : String(jobIds || ""));
-    if (!key || transcribing.has(key)) return;
-    transcribing.add(key);
-    try {
-      const result = await AppApi.retranscribe(jobIds);
-      if (result?.ok && result.created?.length) {
-        toast("已提交重新转写");
-        if (typeof refreshAll === "function") refreshAll();
-      } else {
-        toast(result?.error || "未能重新转写，请在任务页查看状态", "error");
-      }
-    } catch (_) { toast("重新转写失败，请重试", "error"); }
-    finally { transcribing.delete(key); }
+      if (AppState.currentView === "videos") await refresh();
+    } catch (_) { toast(retry ? "重新转写失败，请重试" : "无法开始转写，请重试", "error"); }
+    finally { transcribing.delete(item.id); button.removeAttribute("aria-busy"); }
   }
   async function relinkMissingVideo(item) {
     try {
@@ -873,7 +869,7 @@ window.Videos = (() => {
         if (AppState.currentView === "videos") {
           if (Array.isArray(result.items)) { ++request; applyItems(result.items); }
           else await refresh();
-          const anchors = [...document.querySelectorAll(".video-menu-trigger")];
+          const anchors = [...document.querySelectorAll("#videoGrid .video-cover")];
           (anchors[Math.min(Math.max(index,0),anchors.length-1)] || document.getElementById("refreshVideos"))?.focus({preventScroll:true});
         }
         toast(result.message || "视频已删除");
@@ -887,15 +883,37 @@ window.Videos = (() => {
       }
     };
   }
+  // Delegate to the closest version. A folded original and its repaired copy
+  // share a card, but must never share their delete or transcription target.
+  function openVideoMenu(event) {
+    const keyboard = event.type === "keydown";
+    if (keyboard && event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+    const row = event.target.closest(".video-stack-item, .video-card");
+    const item = row && currentItems.get(row.dataset.videoId);
+    if (!item) return;
+    const anchor = event.target.closest("button") || row.querySelector(".video-cover, .video-stack-play");
+    event.preventDefault();
+    event.stopPropagation();
+    showMenu(item, anchor, keyboard ? null : {x: event.clientX, y: event.clientY});
+  }
   function showMenu(item, anchor, point) {
     if (!point && contextMenu && menuAnchor === anchor) { closeMenu(true); return; }
     closeMenu();
-    menuAnchor = anchor; anchor.setAttribute("aria-expanded", "true");
+    menuAnchor = anchor; anchor.classList.add("is-menu-target");
     const menu = document.createElement("div"); contextMenu = menu;
     menu.className = "ctx-menu video-context-menu"; menu.setAttribute("role","menu"); menu.setAttribute("aria-label", "视频操作"); menu.tabIndex = -1;
     const taskIds = Array.isArray(item.task_ids) ? item.task_ids : [];
     const jobIds = taskIds.filter(id => id.startsWith('job:'));
-    const visibleTasks = taskIds.filter(id => AppState.tasks.some(task => task.task_id === id));
+    const linked = new Set(taskIds);
+    const tasks = new Map();
+    if (linked.size) for (const task of AppState.tasks) {
+      if (linked.has(task.task_id)) tasks.set(task.task_id, task);
+    }
+    const activeJobs = jobIds.filter(id => ['queued', 'running', 'retryable'].includes(tasks.get(id)?.status));
+    // Archived documents are absent from the workbench. Keep them searchable,
+    // but don't link to jobs known to be queued, failed or missing their text.
+    const results = jobIds.filter(id => !tasks.has(id) || hasTranscript(tasks.get(id)));
+    const visibleTasks = activeJobs.length ? activeJobs : [...tasks.keys()];
     const coverButton = anchor.closest('.video-stack-item')?.querySelector('.video-stack-play')
       || anchor.closest('.video-card')?.querySelector('.video-cover');
     const sourceUrl = typeof item.source_url === 'string' ? item.source_url.trim() : '';
@@ -909,6 +927,17 @@ window.Videos = (() => {
         icon: '<polygon points="6 4 20 12 6 20 6 4"/>',
         run: () => play(item, coverButton || anchor),
       });
+      if (!activeJobs.length && item.deletable !== false) {
+        const busy = transcribing.has(item.id);
+        primaryGroup.push({
+          label: busy ? "正在提交…" : jobIds.length ? "重新转写" : "开始转写",
+          icon: jobIds.length
+            ? '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>'
+            : '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>',
+          disabled: busy,
+          run: () => submitTranscription(item, jobIds, coverButton),
+        });
+      }
       if (item.source_path) {
         primaryGroup.push({
           label: "用系统播放器打开",
@@ -931,15 +960,6 @@ window.Videos = (() => {
           run: () => repairVideo(item, {}),
         });
       }
-      primaryGroup.push(jobIds.length ? {
-        label: "重新转写",
-        icon: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
-        run: () => retranscribeVideo(item, jobIds),
-      } : {
-        label: "开始转写",
-        icon: '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>',
-        run: () => startTranscribe(item),
-      });
     }
     if (primaryGroup.length) groups.push(primaryGroup);
 
@@ -959,16 +979,16 @@ window.Videos = (() => {
     });
     if (visibleTasks.length) {
       locateGroup.push({
-        label: '在任务中定位',
+        label: activeJobs.length ? '查看任务' : '在任务中定位',
         icon: '<path d="M9 6h11M9 12h11M9 18h11M3 6h1M3 12h1M3 18h1"/>',
         run: () => MaterialNavigation.go('workbench', {taskIds: visibleTasks}),
       });
     }
-    if (jobIds.length) {
+    if (results.length) {
       locateGroup.push({
         label: '查看转写结果',
         icon: '<path d="M4 4h16v16H4zM8 8h8M8 12h8M8 16h5"/>',
-        run: () => MaterialNavigation.go('library', {taskIds: jobIds}),
+        run: () => MaterialNavigation.go('library', {taskIds: results}),
       });
     }
     groups.push(locateGroup);
@@ -1046,7 +1066,7 @@ window.Videos = (() => {
     }
     const buttons = [...menu.querySelectorAll("button:not(:disabled)")];
     menuEvents = new AbortController(); const signal = menuEvents.signal;
-    document.addEventListener("pointerdown", event => { if (!menu.contains(event.target) && !anchor.contains(event.target)) closeMenu(); }, {capture:true,signal});
+    document.addEventListener("pointerdown", event => { if (!menu.contains(event.target)) closeMenu(); }, {capture:true,signal});
     document.addEventListener("keydown", event => {
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeMenu(true); return; }
       if (event.key === "Tab") { closeMenu(true); return; }
@@ -1999,9 +2019,7 @@ window.Videos = (() => {
     const previous = active?.closest?.('.video-card');
     const focusId = previousStack?.dataset.videoId || previous?.dataset.videoId;
     const focusGroupKey = previous?.dataset.groupKey || "";
-    const focusCover = active?.classList.contains('video-cover');
     const focusRead = active?.classList.contains('video-read');
-    const focusStackPlay = active?.classList.contains('video-stack-play');
     const focusToggle = active?.classList.contains('video-stack-toggle');
     const allCards = () => [...grid.querySelectorAll('.video-card')];
     const oldIndex = allCards().indexOf(previous), scroll = grid.scrollTop;
@@ -2076,13 +2094,7 @@ window.Videos = (() => {
         button.append(combBadge);
       }
       button.onclick = () => play(item, button);
-      const more = document.createElement("button"); more.type = "button"; more.className = "icon-btn video-menu-trigger"; more.setAttribute("aria-label", "视频操作 " + (item.title || "未命名视频")); more.setAttribute("aria-haspopup","menu"); more.setAttribute("aria-expanded","false");
-      more.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
-      more.onclick = () => contextMenu && menuAnchor === more ? closeMenu(true) : showMenu(item,more);
-      wrap.oncontextmenu = event => { event.preventDefault(); showMenu(item,more,{x:event.clientX,y:event.clientY}); };
-      wrap.onkeydown = event => {
-        if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); event.stopPropagation(); showMenu(item,more); }
-      };
+      button.setAttribute("aria-keyshortcuts", "Shift+F10");
       const info = document.createElement("div"); info.className = "video-info";
       const title = document.createElement("h2"); title.className = "video-name"; title.textContent = item.title || "未命名视频"; title.title = title.textContent;
       const meta = document.createElement("div"); meta.className = "video-meta";
@@ -2115,7 +2127,7 @@ window.Videos = (() => {
         read.onclick = () => MaterialNavigation.go('library', {taskIds: linkedDocs});
         wrap.append(read);
       }
-      wrap.append(more, info); card.append(wrap);
+      wrap.append(info); card.append(wrap);
 
       if (folded.length > 0) {
         const isExpanded = expandedGroups.has(group.key);
@@ -2201,31 +2213,8 @@ window.Videos = (() => {
           subPlay.append(subThumbWrap, subCopy);
           subPlay.onclick = () => play(sub, subPlay);
 
-          const subMore = document.createElement("button");
-          subMore.type = "button";
-          subMore.className = "icon-btn video-stack-menu-trigger";
-          subMore.setAttribute("aria-label", "视频操作 " + (sub.title || "未命名视频"));
-          subMore.setAttribute("aria-haspopup", "menu");
-          subMore.setAttribute("aria-expanded", "false");
-          subMore.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
-          subMore.onclick = (e) => {
-            e.stopPropagation();
-            if (contextMenu && menuAnchor === subMore) closeMenu(true);
-            else showMenu(sub, subMore);
-          };
-          subRow.oncontextmenu = (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            showMenu(sub, subMore, { x: event.clientX, y: event.clientY });
-          };
-          subRow.onkeydown = (event) => {
-            if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-              event.preventDefault();
-              event.stopPropagation();
-              showMenu(sub, subMore);
-            }
-          };
-          subRow.append(subPlay, subMore);
+          subPlay.setAttribute("aria-keyshortcuts", "Shift+F10");
+          subRow.append(subPlay);
           drawer.append(subRow);
         });
         shell.append(toggle, drawer);
@@ -2240,20 +2229,16 @@ window.Videos = (() => {
     if (focusId) {
       const hit = findVideoNode(grid, focusId);
       if (hit?.stackItem) {
-        const control = hit.stackItem.querySelector(focusStackPlay ? '.video-stack-play:not(:disabled)' : '.video-stack-menu-trigger')
-          || hit.stackItem.querySelector('.video-stack-menu-trigger');
-        control?.focus({preventScroll:true});
+        hit.stackItem.querySelector('.video-stack-play')?.focus({preventScroll:true});
       } else if (hit?.card) {
-        const control = focusToggle
-          ? hit.card.querySelector('.video-stack-toggle')
-          : hit.card.querySelector(focusCover ? '.video-cover:not(:disabled)' : focusRead ? '.video-read' : '.video-menu-trigger');
-        (control || hit.card.querySelector('.video-menu-trigger'))?.focus({preventScroll:true});
+        const control = focusToggle ? hit.card.querySelector('.video-stack-toggle')
+          : focusRead ? hit.card.querySelector('.video-read') : null;
+        (control || hit.card.querySelector('.video-cover'))?.focus({preventScroll:true});
       } else {
         const rows = allCards();
         const sameGroup = focusGroupKey ? rows.find(card => card.dataset.groupKey === focusGroupKey) : null;
         const row = sameGroup || rows[Math.min(Math.max(oldIndex,0),rows.length-1)];
-        const control = row?.querySelector(focusCover ? '.video-cover:not(:disabled)' : '.video-menu-trigger') || row?.querySelector('.video-menu-trigger') || document.getElementById('refreshVideos');
-        control?.focus({preventScroll:true});
+        (row?.querySelector('.video-cover') || document.getElementById('refreshVideos'))?.focus({preventScroll:true});
       }
     }
   }
@@ -2318,6 +2303,9 @@ window.Videos = (() => {
     });
     gridObserver.observe(grid);
   }
+  function hasTranscript(task) {
+    return task.kind === 'transcription' && (task.final_path || task.raw_path) && (!task.retry_stage || task.readable_tab);
+  }
   function applyItems(items) {
     listState('');
     const safeItems = items.filter(item => item && typeof item.id === "string");
@@ -2328,12 +2316,11 @@ window.Videos = (() => {
       else activePlayer.onItemUpdate?.(latest);
     }
     const playable = safeItems.filter(item => item.available === true);
-    // An attached job can still be queued or have lost its text. Keep the full
-    // menu for archived jobs; only offer a shortcut for known readable results.
-    const readableIds = new Set((AppState.tasks || [])
-      .filter(task => task.kind === 'transcription' && (task.final_path || task.raw_path) && (!task.retry_stage || task.readable_tab))
-      .map(task => task.task_id));
-    const key = JSON.stringify([playable, [...readableIds]]);
+    const readableIds = new Set((AppState.tasks || []).filter(hasTranscript).map(task => task.task_id));
+    // Unrelated transcription completions must not recreate every cover or
+    // dismiss a menu while the user is reading it.
+    const linkedDocs = playable.flatMap(item => (item.task_ids || []).filter(id => readableIds.has(id)));
+    const key = JSON.stringify([playable, linkedDocs]);
     if (key !== lastItemsKey || !document.querySelector('#videoGrid > *')) { lastItemsKey = key; cards(playable, readableIds); }
     setStatus('');
     if (pendingContext) {
@@ -2343,7 +2330,7 @@ window.Videos = (() => {
       grid.scrollTop = target.scrollTop || 0;
       if (target.readId) {
         const card = findVideoNode(grid, target.readId)?.card;
-        (card?.querySelector('.video-read') || card?.querySelector('.video-menu-trigger'))?.focus({preventScroll:true});
+        (card?.querySelector('.video-read') || card?.querySelector('.video-cover'))?.focus({preventScroll:true});
       }
       if (target.videoId) {
         const hit = findVideoNode(grid, target.videoId);
@@ -2352,11 +2339,11 @@ window.Videos = (() => {
           setCardGroupExpanded(hit.card, true);
           hit.stackItem.classList.add('is-located');
           hit.stackItem.scrollIntoView({block: 'center'});
-          (hit.stackItem.querySelector('.video-stack-play:not(:disabled)') || hit.stackItem.querySelector('.video-stack-menu-trigger'))?.focus({preventScroll: true});
+          hit.stackItem.querySelector('.video-stack-play')?.focus({preventScroll: true});
         } else if (hit?.card) {
           locatedVideoId = target.videoId;
           hit.card.classList.add('is-located'); hit.card.scrollIntoView({block: 'center'});
-          (hit.card.querySelector('.video-cover:not(:disabled)') || hit.card.querySelector('.video-menu-trigger')).focus({preventScroll: true});
+          hit.card.querySelector('.video-cover')?.focus({preventScroll: true});
         } else if (currentItems.has(target.videoId)) {
           toast('该视频原文件已移走或不可用', 'error');
         } else {
@@ -2426,6 +2413,8 @@ window.Videos = (() => {
     host.innerHTML = '<div class="videos-layout"><div class="videos-toolbar" hidden><span id="videosStatus" class="videos-status" role="status" aria-live="polite"></span></div><div class="videos-content"><div id="videoGrid" class="video-grid" aria-label="已下载的视频"></div><div id="videosReadState" class="media-read-state" role="status" aria-live="polite" hidden><span class="media-read-symbol" aria-hidden="true">'+playIcon+'</span><h2>正在读取视频</h2><p>正在整理本地视频与封面</p><button class="btn small" type="button" hidden>重新读取</button></div></div></div>';
     const grid = document.getElementById('videoGrid');
     for (const event of ['wheel', 'pointerdown', 'keydown']) grid.addEventListener(event, stopLocating, {passive: true});
+    grid.addEventListener('contextmenu', openVideoMenu);
+    grid.addEventListener('keydown', openVideoMenu);
     // 刷新按钮上移顶栏：位于「视频」标题右侧的动作区（先生 2026-10-25）。
     const actions = document.getElementById("viewActions");
     actions.replaceChildren();

@@ -68,3 +68,33 @@ body[data-animations="off"] .toast-item button:active,
 body[data-animations="off"] .accent-swatch:hover,
 body[data-animations="off"] .video-card .video-cover .video-play { transform: none; }
 body[data-animations="off"] .video-stack-chevron { transition: none; }
+
+/* Give descriptions the space left by short ASR values and switches. */
+#settingsPane[data-section="recognition"] .set-hint { max-width: none; text-wrap: pretty; }
+#settingsPane[data-section="recognition"] input[aria-invalid="true"] { border-color: var(--danger); }
+#settingsPane[data-section="recognition"] .set-row > .set-left { padding-right: 0; }
+#settingsPane[data-section="recognition"] .set-ctrl:has(input[type="number"]) { flex: 0 1 7em; }
+#settingsPane[data-section="recognition"] .set-ctrl:has(select) { flex: 0 1 13em; }
+#settingsPane[data-section="recognition"] .set-ctrl:has(.toggle) { flex: none; }
+#settingsPane[data-section="recognition"] .toggle[aria-busy="true"] {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+#settingsPane :is(.glossary-empty, .glossary-meta) { font-size: var(--settings-type-note); }
+#settingsPane .glossary-row { flex-wrap: wrap; }
+#settingsPane .glossary-pair { flex: 1 1 10em; }
+#settingsPane .glossary-row .btn { min-height: 32px; }
+.modal:has(#dlgTransfer) .dlg-text { overflow-wrap: anywhere; font-size: 1rem; }
+.modal:has(#dlgTransfer) [data-subject] { font-weight: 600; color: var(--text); }
+@media (max-width: 700px) {
+  #settingsPane[data-section="model"] .set-ctrl:has([data-model-select]) { flex: 1 1 68%; }
+}
+@media (max-width: 500px) {
+  #settingsPane[data-section="recognition"] .set-ctrl:has(select) { flex: 1 1 100%; }
+  #settingsPane .glossary-pair { flex-basis: 100%; }
+  #settingsPane[data-section="model"] .set-row:has(.worker-dot) .set-ctrl { flex: 1 1 100%; justify-content: flex-start; }
+}
+@media (max-width: 450px) {
+  html:lang(en) #page-settings .settings-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  html:lang(en) #page-settings .sitem { padding-inline: 2px; }
+}

@@ -45,8 +45,8 @@ test('failed task deletion preserves selected task and avoids a false success me
 test('unchanged video refresh retains focused cover and a changed item restores focused menu trigger',async()=>{
   const p=await open('videos');try{
     const cover=p.locator('.video-cover').first();await cover.focus();await p.evaluate(async()=>{Videos.refreshLight();});await p.waitForTimeout(40);assert(await cover.evaluate(n=>n===document.activeElement));
-    const trigger=p.locator('.video-menu-trigger').first();await trigger.focus();await p.evaluate(()=>{const old=__MOCK__.get_downloaded_videos;__MOCK__.get_downloaded_videos=async()=>{const result=await old();return {...result,items:result.items.map((item,index)=>index===0?{...item,title:'更新后标题'}:item)};};document.getElementById('refreshVideos').click();});
-    await p.getByText('更新后标题',{exact:true}).waitFor();assert(await p.locator('.video-menu-trigger').first().evaluate(n=>n===document.activeElement));assert.deepEqual(p.errors,[]);
+    const trigger=p.locator('.video-cover').first();await trigger.focus();await p.evaluate(()=>{const old=__MOCK__.get_downloaded_videos;__MOCK__.get_downloaded_videos=async()=>{const result=await old();return {...result,items:result.items.map((item,index)=>index===0?{...item,title:'更新后标题'}:item)};};document.getElementById('refreshVideos').click();});
+    await p.getByText('更新后标题',{exact:true}).waitFor();assert(await p.locator('.video-cover').first().evaluate(n=>n===document.activeElement));assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
 test('failed bulk deletion retains all selected tasks and exposes failure',async()=>{

@@ -644,6 +644,35 @@ window.I18n = (() => {
     '结构整理（清晰成篇）':'Structured (clear article)','精炼改写（自由发挥）':'Rewrite (flexible editing)',
     '轻整理（保真）':'Light (faithful)','适度整理（平衡）':'Balanced',
     '结构整理（成篇）':'Structured','精炼改写（自由）':'Rewrite (flexible)',
+    "托管模式按订阅档位分配，切换至自带密钥后可调。":"Your plan sets this limit. Switch to your own key to edit it.",
+    "0 为自动（默认 8 路），修改后重启转写服务生效。":"0 selects 8 slots by default. Restart the transcription service to apply changes.",
+    "0 为自动（最多 2 路），实际不超过转写总并发。修改后重启转写服务生效。":"0 selects up to 2 slots, capped by worker concurrency. Restart the transcription service to apply changes.",
+    "误听原词":"Misheard word",
+    "正确写法":"Correction",
+    "下载中断后可重试续传。":"You can retry to resume an interrupted download.",
+    "导入文稿备份":"Import document backup",
+    "导入文稿备份会覆盖当前文稿、设置与任务库，导入前会自动备份现状。备份不包含视频文件。确定继续？":"Importing replaces documents, settings and tasks after creating a backup. Videos are excluded. Continue?",
+    "重试与转写":"Retry & transcribe",
+    "已在队列中或原文件不可用":"Already queued or source unavailable",
+    "已加入转写队列":"Queued for transcription",
+    "已提交重新转写":"Retranscription queued",
+    "开始转写":"Start transcription",
+    "在任务中定位":"Locate in Tasks",
+    "查看转写结果":"View transcript",
+    "视频操作":"Video actions",
+    "关联任务与媒体":"Related tasks and media",
+    "标题换行":"Title wrapping",
+    "自然换行":"Natural wrapping",
+    "均衡换行":"Balanced lines",
+    "单行省略":"Single line with ellipsis",
+    "原稿与 AI 整理稿":"Transcript and AI article",
+    "仅原稿":"Transcript only",
+    "下次直接使用本次选择":"Remember these choices and skip this dialog",
+    "生成原稿和整理稿，AI 整理会消耗额度。":"Creates a transcript and an article. AI editing uses credits.",
+    "仅生成原稿，不使用 AI 整理。":"Creates only the transcript. AI editing is off.",
+    "正在提交转写任务":"Submitting transcription",
+    "批量重新转写":"Retranscribe selection",
+    "开始批量转写":"Start batch",
     '沿用当前设置':'Use current settings','转写模式':'Transcription mode',
     '按当前设置（整理跟随全局开关）':'Use current settings (follow the editing switch)',
     '仅原稿（本次不跑 AI 整理，速度快）':'Transcript only (skip AI editing)',
@@ -979,7 +1008,6 @@ window.I18n = (() => {
     '已清除文末存疑清单':'Doubt checklist removed',
     '当前文稿不含存疑清单':'No doubt checklist found',
     '所有核验存疑项均已确认处理完毕。':'All flagged items have been reviewed and resolved.',
-    '尚未点开，点击打开操作菜单':'Not opened yet, click for actions',
     '已打开扩展页，但路径未能自动复制，请点击「复制路径」':'Opened extensions page, but the path could not be copied automatically. Click "Copy path".',
     '已打开扩展页':'Opened extensions page',
     '启用软字幕锚点':'Enable soft subtitle anchor',
@@ -1122,8 +1150,14 @@ window.I18n = (() => {
     if(replaceTip)return `Replace with "${replaceTip[1]}"`;
     const selectedItems=trimmed.match(/^已选 (\d+) 项$/);
     if(selectedItems)return `${selectedItems[1]} selected`;
-    const opened=trimmed.match(/^已点开 (\d+) 次(，点击打开操作菜单)?$/);
-    if(opened)return `Opened ${opened[1]} ${opened[1]==='1'?'time':'times'}` + (opened[2]?', click for actions':'');
+    const opened=trimmed.match(/^已点开 (\d+) 次$/);
+    if(opened)return `Opened ${opened[1]} ${opened[1]==='1'?'time':'times'}`;
+    const batchRetry=trimmed.match(/^已提交 (\d+) 篇重新转写(?:，跳过 (\d+) 篇)?$/);
+    if(batchRetry)return `Retranscription queued for ${batchRetry[1]}` + (batchRetry[2] ? `, skipped ${batchRetry[2]}` : '');
+    const batchTitle=trimmed.match(/^批量重新转写（(\d+) 篇）$/);
+    if(batchTitle)return `Retranscribe selection (${batchTitle[1]})`;
+    const skippedSources=trimmed.match(/^已跳过 (\d+) 篇缺少本机源文件的文稿。$/);
+    if(skippedSources)return `Skipped ${skippedSources[1]} with missing source files.`;
     return text;
   }
   function translateTextNode(node) {

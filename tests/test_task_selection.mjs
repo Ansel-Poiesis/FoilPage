@@ -479,3 +479,116 @@ test('header opens each picker in one click and cancel returns to the same list'
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
 });
+
+test('another task progressing preserves the focused confirmation, unrelated rows and current range order', async () => {
+  const page = await open();
+  try {
+    await page.evaluate(() => {
+      const base = {kind:'transcription', status:'done', raw_path:'draft.md', source_path:'local.mp4'};
+      AppState.tasks = [
+        {...base, task_id:'job:a', display_title:'晨光', updated_at:'03', retry_stage:'title', readable_tab:'raw'},
+        {...base, task_id:'job:b', display_title:'沿途', updated_at:'02'},
+        {...base, task_id:'job:c', display_title:'夜幕', updated_at:'01', status:'running', progress:.2},
+      ];
+      Workbench.enter({taskIds:['job:a']});
+      window.firstRows = [...document.querySelectorAll('.job')];
+    });
+    await page.getByRole('button', {name:'只重试标题'}).click();
+    await page.evaluate(() => {
+      AppState.tasks = structuredClone(AppState.tasks);
+      Object.assign(AppState.tasks[2], {updated_at:'04', progress:.56});
+      Workbench.render();
+    });
+    assert.deepEqual(await page.evaluate(() => firstRows.map(row => row.isConnected)), [true,true,false]);
+    assert.equal(await page.locator('.job').first().getAttribute('data-task-id'), 'job:c');
+    assert.match(await page.locator('.job').first().textContent(), /56%/);
+    assert.ok(await page.getByRole('button',{name:'确认重试'}).evaluate(el => document.activeElement === el));
+    await page.locator('.job-open').first().click({modifiers:['Shift']});
+    assert.deepEqual((await selected(page)).sort(), ['job:a','job:c']);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('batch transcription promotes downloads, resumes retryable work and never submits galleries or missing media', async () => {
+  const page = await open();
+  try {
+    await page.evaluate(() => {
+      window.calls = [];
+      const dl = {kind:'download',status:'done',downloaded_path:'download.mp4'};
+      const job = {kind:'transcription',status:'failed',source_path:'local.mp4'};
+      AppState.tasks = [
+        {...dl, task_id:'dl:movie'}, {...dl, task_id:'dl:album', is_gallery:true},
+        {...dl, task_id:'dl:retry', status:'failed', downloaded_path:''},
+        {...job, task_id:'job:pending', status:'retryable'}, {...job, task_id:'job:missing',download_saved:false},
+        {...job, task_id:'job:local',local_asr_only:true}, {...job, task_id:'job:media',download_saved:true,can_keep_download:true},
+        {...job, task_id:'job:refine',status:'done',retry_stage:'body'},
+      ];
+      __MOCK__.get_tasks = () => AppState.tasks;
+      __MOCK__.transcribe_download = id => { calls.push(['promote',id]); return {ok:true,created:['job:queued']}; };
+      __MOCK__.requeue_tasks = ids => { calls.push(['retry',ids]); return {ok:true,requeued:ids}; };
+      __MOCK__.retry_downloads = ids => { calls.push(['download',ids]); return {ok:true,retried:ids}; };
+      __MOCK__.retranscribe_tasks = (ids,mode) => { calls.push([mode,ids]); return {ok:true,created:ids}; };
+      __MOCK__.resolve_failed_transcription = (id,action) => { calls.push([action,id]); return {ok:true,task_id:'job:new'}; };
+      Workbench.enter({taskIds:['dl:album']});
+    });
+    const pane = page.locator('#inspector');
+    assert.equal(await pane.getByRole('button',{name:/^(播放|转写)$/}).count(), 0);
+    await page.locator('.job-open').first().press('Control+a');
+    await pane.getByRole('button',{name:'重试与转写'}).click();
+    await page.getByText('已提交 5，跳过 0，等待浏览器 0，未确认 0', {exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(() => calls), [
+      ['download',['dl:retry']], ['retry',['job:pending']], ['raw',['job:local']], ['retry','job:media'], ['promote','dl:movie'],
+    ]);
+    await page.locator('[data-task-id="job:pending"] .job-open').click();
+    await pane.getByRole('button',{name:'重试转写'}).click();
+    assert.deepEqual(await page.evaluate(() => calls.at(-1)), ['retry',['job:pending']]);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('a successful downloaded-only batch uses the transcription bridge once per file, even on a double click', async () => {
+  const page = await open();
+  try {
+    await page.evaluate(() => {
+      window.calls = [];
+      AppState.tasks = ['a','b'].map(id => ({task_id:'dl:'+id, kind:'download', status:'done', downloaded_path:id+'.mp4'}));
+      __MOCK__.transcribe_download = id => {
+        calls.push(id);
+        return id === 'dl:a' ? {ok:true, created:['job:local']} : {ok:false, already:true, skipped:1};
+      };
+      __MOCK__.get_tasks = () => AppState.tasks;
+      AppState.selected = new Set(AppState.tasks.map(t => t.task_id));
+      Workbench.render();
+    });
+    await page.getByRole('button',{name:'批量转写'}).evaluate(button => {button.click(); button.click();});
+    await page.getByText('已提交 1，跳过 1，等待浏览器 0，未确认 0', {exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(() => calls), ['dl:a','dl:b']);
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('a task submission finishing after a progress push releases its replacement button', async () => {
+  const page = await open();
+  try {
+    await page.evaluate(() => {
+      AppState.tasks = [{task_id:'dl:a',kind:'download',status:'done',downloaded_path:'asset.mp4',display_title:'第一次'}];
+      __MOCK__.get_tasks = () => AppState.tasks;
+      window.onSubmit = [];
+      __MOCK__.transcribe_download = id => {
+        onSubmit.push(id);
+        return new Promise(resolve => {window.finish = resolve;});
+      };
+      Workbench.enter({taskIds:['dl:a']});
+    });
+    const button = page.locator('#inspector').getByRole('button',{name:'转写',exact:true});
+    await button.click();
+    await page.evaluate(() => {AppState.tasks[0].display_title='第二次';Workbench.render();});
+    assert.equal(await button.getAttribute('aria-busy'), 'true');
+    assert.ok(await button.isDisabled());
+    await page.evaluate(() => finish({ok:false,error:'请重试'}));
+    await button.click();
+    assert.deepEqual(await page.evaluate(() => onSubmit), ['dl:a','dl:a']);
+    await page.evaluate(() => finish({ok:true,created:['job:b']}));
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});

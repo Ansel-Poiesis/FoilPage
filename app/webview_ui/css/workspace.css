@@ -136,7 +136,6 @@ body[data-animations="off"] .video-read { transition: none; }
 #libraryCommands .reader-actions :is(.btn,.icon-btn,button)[hidden] { display: none; }
 #libraryCommands .reader-actions #copyReaderBtn { display: inline-grid; padding: 0 3px 0 8px; }
 #libraryCommands .reader-actions #copyReaderFormat { min-width: 26px; padding: 0 5px; }
-#libraryCommands .reader-actions #readerMenuBtn { width: 36px; padding: 0; }
 #libraryCommands .reader-actions #distillReaderBtn, #libraryCommands #copyReaderBtn[data-copied] { color: var(--primary); }
 #libraryCommands .reader-actions #saveReaderBtn { background: var(--primary); color: var(--on-primary); }
 #libraryCommands .reader-save-status { align-self: center; padding-inline: 10px; }
@@ -277,7 +276,6 @@ body[data-animations="off"] .video-read { transition: none; }
 }
 #libBatchDock .dock-btn, #libBatchPopover[data-popover=more] .dock-btn { font-size: 14px; }
 #libBatchDock .dock-btn { min-height: 34px; }
-#libBatchDock .lib-dock-count { font-size: 14px; }
 #libBatchDock .lib-dock-actions { justify-content: center; }
 #libDockMoreBtn svg { fill: currentColor; }
 @container library-catalog (max-width: 295px) {
@@ -287,7 +285,7 @@ body[data-animations="off"] .video-read { transition: none; }
 }
 @media (max-width: 640px) {
   #libBatchDock .dock-btn { padding-inline: 6px; }
-  #libBatchDock .lib-dock-count, #libBatchDock .lib-dock-sep { display: none; }
+  #libBatchDock .lib-dock-sep { display: none; }
   #libBatchDock { gap: 2px; padding-inline: 5px; }
 }
 @media (max-width: 450px) {
@@ -323,3 +321,48 @@ body[data-animations="off"] .video-read { transition: none; }
 #commandResults button[aria-selected=true] { background:var(--primary-dim); color:var(--primary); }
 #commandResults button:hover { background:var(--hover); }
 #commandEmpty { padding:12px; color:var(--muted); }
+
+/* Secondary actions share the UI face, independently of the reading face. */
+:root {
+  --type-detail: clamp(14px, .92em, 18px);
+}
+.modal-head .t {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font: 600 clamp(17px, 1.12em, 22px)/1.4 var(--font-ui);
+}
+.modal-head .modal-x { flex: none; }
+.modal-field label, .modal-note, .modal-body .check-row {
+  font-size: var(--type-detail);
+  font-family: var(--font-ui);
+}
+.modal-field select.ctrl { width: 100%; max-width: 100%; }
+.modal-body:has(select[id$=Mode]) :is(.check-row, .modal-field select) { font-size: var(--type-detail); }
+.modal-body .check-row:has(#retranscribeNoRemind) { display: flex; gap: 10px; align-items: center; cursor: pointer; }
+.transcribe-target {
+  font-size: var(--type-detail);
+  text-wrap: balance;
+  margin-bottom: 1em;
+  overflow-wrap: anywhere;
+  color: var(--text2);
+  line-height: 1.5;
+}
+:is(.video-context-menu, .doc-context-menu) button.ctx-item {
+  font: 500 var(--type-detail)/1.45 var(--font-ui);
+}
+:is(.ctx-item, .dock-btn, .icon-btn, .job-open, .doc-open, .seg, .nav-row):enabled:active {
+  background-color: var(--primary-dim);
+  transition-duration: 45ms;
+}
+:is(.doc, .job):has(> :is(.doc-open, .job-open):active) {
+  background-color: var(--primary-dim);
+}
+@media (prefers-reduced-motion: no-preference) {
+  body:not([data-animations=off]) :is(.ctx-item, .dock-btn, .icon-btn):enabled > svg {
+    transition: scale 120ms var(--ease-out);
+  }
+  body:not([data-animations=off]) :is(.ctx-item, .dock-btn, .icon-btn):enabled:active > svg {
+    scale: .92;
+    transition-duration: 50ms;
+  }
+}

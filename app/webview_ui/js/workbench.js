@@ -15,6 +15,7 @@ window.Workbench = (() => {
   let rangeBaseline = null, rangeAnchor = null, visibleSelectionKey = "", tasksRequest = 0;
   let jobDragState = null, jobDragAbort = null, suppressJobCheckClickId = null;
   let savedContext = null;
+  let visibleRows = [];
   let inspectorAction = null;
   const receiptStorageKey = 'foilpage.batchReceipt.v1';
   let batchReceipt = null, batchTimer = null, batchChecking = false, batchStarting = false, batchSubmitting = false, batchCancelling = false;
@@ -61,14 +62,6 @@ window.Workbench = (() => {
     }).catch(() => {});
   }
 
-  function statusColor(status) {
-    if (status === "done") return "var(--primary)";
-    if (status === "failed") return "var(--danger)";
-    if (status === "cancelled") return "var(--faint)";
-    if (ACTIVE.includes(status)) return "var(--amber)";
-    return "var(--muted)";
-  }
-
   function percent(task) {
     return taskPercent(task);
   }
@@ -77,6 +70,7 @@ window.Workbench = (() => {
   const galleryCache = new Map();
   function ensureGallery(task, host) {
     if (!task.is_gallery || task.status !== "done") return;
+    host.dataset.galleryTask = task.task_id;
     const key = `${task.task_id}@${task.downloaded_path || ""}`;
     if (galleryCache.has(key)) {
       const cached = galleryCache.get(key);
@@ -85,7 +79,6 @@ window.Workbench = (() => {
       return;
     }
     setBoundedCache(galleryCache, key, []);
-    host.dataset.galleryTask = task.task_id;
     AppApi.taskGallery(task.task_id).then((res) => {
       if (!res || !res.ok || !Array.isArray(res.urls) || !res.urls.length) return;
       setBoundedCache(galleryCache, key, res.urls);
@@ -209,22 +202,30 @@ window.Workbench = (() => {
   function showSearch(rows) {
     const reason = document.getElementById('taskReason');
     reason.hidden = !reasonFilter;
-    reason.querySelector('span').textContent = TaskOverview.groups[reasonFilter] || '';
-    document.getElementById('taskMatches').textContent = query || reasonFilter ? String(rows.length) : '';
+    const label = reason.querySelector('span');
+    const matches = document.getElementById('taskMatches');
+    const title = TaskOverview.groups[reasonFilter] || '';
+    const count = query || reasonFilter ? String(rows.length) : '';
+    if (label.textContent !== title) label.textContent = title;
+    if (matches.textContent !== count) matches.textContent = count;
   }
 
   function renderFilters() {
     const wrap = document.getElementById("jobFilters");
     if (!wrap) return;
-    wrap.innerHTML = "";
     const filters = AppState.filter === IMPORT_FILTER ? [...FILTERS, IMPORT_FILTER] : FILTERS;
-    filters.forEach((f) => {
+    const counts = filters.map(countFor);
+    const key = JSON.stringify([AppState.filter, counts, AppState.summary]);
+    if (key === wrap._filterKey) return;
+    wrap._filterKey = key;
+    wrap.innerHTML = "";
+    filters.forEach((f, index) => {
       const el = document.createElement("button");
       el.type = 'button';
       el.className = "filter" + (f === AppState.filter ? " active" : "");
       el.setAttribute("aria-pressed", String(f === AppState.filter));
       el.dataset.filter = f;
-      el.innerHTML = `${f}<span class="filter-count">${countFor(f)}</span>`;
+      el.innerHTML = `${f}<span class="filter-count">${counts[index]}</span>`;
       el.onclick = () => { AppState.filter = f; reasonFilter = ''; render(); };
       wrap.appendChild(el);
     });
@@ -256,7 +257,6 @@ window.Workbench = (() => {
     cleanFailedBtn.title = "清理选中或当前列表中的失败和取消记录";
     cleanFailedBtn.onclick = cleanFailedTasks;
     wrap.append(clearBtn, cleanFailedBtn);
-    syncTaskSelectionControls();
   }
 
   // The confirmation owns a snapshot of visible IDs. A state push or a new
@@ -395,7 +395,7 @@ window.Workbench = (() => {
     const count = AppState.selected.size;
     const dock = document.getElementById('wbBatchDock');
     if (!dock) return;
-    const rows = filtered(AppState.tasks || []);
+    const rows = visibleRows;
     const scope = count ? rows.filter(task => AppState.selected.has(task.task_id)) : rows;
     document.querySelector('#jobFilters .clear-completed').hidden = !scope.some(archivable);
     document.getElementById('cleanFailedTasksBtn').hidden = !scope.some(cleanable);
@@ -403,12 +403,11 @@ window.Workbench = (() => {
     const list = document.getElementById('jobList');
     if (count < 2 && (!count || list.dataset.batch !== [...AppState.selected][0])) {
       delete list.dataset.batch;
-      dock.hidden = true;
-      dock.replaceChildren();
+      if (!dock.hidden) { dock.hidden = true; dock.replaceChildren(); }
       return;
     }
     const allChecked = rows.length === count;
-    const canDelVideos = scope.some(task => TERMINAL.includes(task.status));
+    const canDelVideos = scope.some(task => !task.is_gallery && TERMINAL.includes(task.status));
     const canDelTexts = scope.some(archivable);
     // Keep the active scope and keyboard focus intact during progress updates.
     const key = JSON.stringify([scope.map(t => t.task_id), allChecked, canDelVideos, canDelTexts, I18n.language]);
@@ -463,12 +462,60 @@ window.Workbench = (() => {
       dock.querySelector('#wbDockInvert').focus({preventScroll: true});
     };
     dock.querySelector('#wbDockDelVideos').onclick = () => {
-      const ids = selectedTasks().filter(t => TERMINAL.includes(t.status)).map(t => t.task_id);
+      const ids = selectedTasks().filter(t => !t.is_gallery && TERMINAL.includes(t.status)).map(t => t.task_id);
       deleteTaskVideosOnly(ids);
     };
     dock.querySelector('#wbDockDelTexts').onclick = () => deleteSelectedTextsOnly();
     dock.querySelector('#wbDockDelete').onclick = () => deleteSelectedTasks();
     dock.querySelector('#wbDockClear').onclick = () => clearSelection(false);
+  }
+
+  // A completed download must be promoted, not downloaded again. A retryable
+  // job still owns its source, so a new job would always be deduplicated.
+  function retryRoute(task) {
+    if (task.download_saved === false || task.retry_stage) return '';
+    if (task.kind === 'download') {
+      if (task.status === 'done') return task.is_gallery || !(task.downloaded_path || task.source_path) ? '' : 'promote';
+      return ['failed', 'cancelled', 'retryable'].includes(task.status) ? 'download' : '';
+    }
+    if (task.status === 'retryable') return 'requeue';
+    if (!TERMINAL.includes(task.status)) return '';
+    if (task.can_keep_download) return 'recover';
+    return task.local_asr_only ? 'raw' : 'default';
+  }
+
+  async function submitRetries(tasks, title) {
+    const ids = route => tasks.filter(task => retryRoute(task) === route).map(task => task.task_id);
+    const receipt = {kind: 'retry', title, taskIds: tasks.map(t => t.task_id),
+      done: 0, skipped: 0, needsPage: 0, unconfirmed: 0, errors: [], failedIds: []};
+    async function submit(group, invoke) {
+      if (!group.length) return;
+      try {
+        const res = await invoke(group);
+        if (res?.already) { receipt.skipped += group.length; return; }
+        if (!res?.ok) throw new Error(res?.error || '重试未确认');
+        const done = (res.retried || res.requeued || res.created)?.length || (res.task_id ? 1 : 0);
+        const needs = res.needs_page?.length || 0;
+        const skipped = Array.isArray(res.skipped) ? res.skipped.length : res.skipped || 0;
+        receipt.done += done;
+        receipt.needsPage += needs;
+        receipt.skipped += skipped;
+        receipt.unconfirmed += Math.max(0, group.length - done - needs - skipped);
+        if (needs) receipt.errors.push('部分下载需要回到视频页面重新点击下载。');
+        if (res.error) receipt.errors.push(res.error);
+      } catch (error) {
+        receipt.unconfirmed += group.length;
+        if (!receipt.errors.includes(error.message)) receipt.errors.push(error.message);
+      }
+    }
+    await submit(ids('download'), AppApi.retryDownloads);
+    await submit(ids('requeue'), AppApi.requeue);
+    await submit(ids('default'), AppApi.retranscribe);
+    await submit(ids('raw'), group => AppApi.retranscribe(group, 'raw'));
+    // These APIs take one ID at a time and perform their own media checks.
+    for (const id of ids('recover')) await submit([id], () => AppApi.resolveFailedTranscription(id, 'retry'));
+    for (const id of ids('promote')) await submit([id], () => AppApi.transcribeDownload(id));
+    return receipt;
   }
 
   // Keep processing actions in the inspector and selection controls in the dock.
@@ -478,7 +525,10 @@ window.Workbench = (() => {
     const doneN = sel.filter((t) => t.status === "done").length;
     const failedN = sel.filter(cleanable).length;
     const attentionN = sel.filter(t => t.status === 'awaiting_browser' || t.status === 'retryable').length;
-    const canRetry = sel.some((t) => TERMINAL.includes(t.status) || t.status === 'retryable');
+    const retryTasks = sel.filter(retryRoute);
+    const retryLabel = retryTasks.some(t => retryRoute(t) === 'promote')
+      ? retryTasks.every(t => retryRoute(t) === 'promote') ? '批量转写' : '重试与转写'
+      : '重试/重新转写';
     const canCancel = sel.some(task => ACTIVE.includes(task.status));
     const canAgent = sel.some(archivable);
     const stats = [['进行中', activeN], ['已完成', doneN], ['需处理', attentionN], ['失败/取消', failedN]];
@@ -500,40 +550,22 @@ window.Workbench = (() => {
       actions.appendChild(b);
       return b;
     };
-    const retryButton = addBtn("重试/重新转写", "ghost small", !canRetry || batchSubmitting, async () => {
-      if (batchSubmitting) return;
-      batchSubmitting = true; retryButton.disabled = true;
-      const selection = [...AppState.selected].sort().join(',');
-      const ids = selectedTasks().filter(task => TERMINAL.includes(task.status) || task.status === 'retryable').map(task => task.task_id);
-      const downs = ids.filter((id) => id.startsWith("dl:"));
-      const jobs = ids.filter((id) => id.startsWith("job:"));
-      const steps = [];
-      const receipt = {kind: 'retry', title: '重试提交回执', taskIds: ids, done: 0, skipped: 0, needsPage: 0, unconfirmed: 0, errors: [], failedIds: []};
-      if (downs.length) {
-        steps.push(AppApi.retryDownloads(downs).then((res) => {
-          if (!res?.ok) throw new Error(res?.error || '下载重试未确认');
-          receipt.done += res.retried?.length || 0;
-          receipt.skipped += res.skipped || 0;
-          receipt.needsPage += res.needs_page?.length || 0;
-          receipt.unconfirmed += Math.max(0, downs.length - (res.retried?.length || 0) - (res.skipped || 0) - (res.needs_page?.length || 0));
-          if (res.needs_page?.length) receipt.errors.push('部分下载需要回到视频页面重新点击下载。');
-        }).catch(error => { receipt.unconfirmed += downs.length; receipt.errors.push(error.message || '下载重试未确认'); }));
-      }
-      if (jobs.length) {
-        steps.push(AppApi.retranscribe(jobs).then((res) => {
-          if (!res?.ok) throw new Error(res?.error || '重新转写未确认');
-          receipt.done += res.created?.length || 0;
-          receipt.skipped += res.skipped?.length || 0;
-          receipt.unconfirmed += Math.max(0, jobs.length - (res.created?.length || 0) - (res.skipped?.length || 0));
-        }).catch(error => { receipt.unconfirmed += jobs.length; receipt.errors.push(error.message || '重新转写未确认'); }));
-      }
-      await Promise.all(steps);
-      batchSubmitting = false;
-      setReceipt(receipt);
-      if ([...AppState.selected].sort().join(',') === selection) AppState.selected.clear();
-      refreshAll();
-    });
-    retryButton.hidden = !canRetry;
+    if (retryTasks.length) {
+      const retryButton = addBtn(batchSubmitting ? '正在提交…' : retryLabel, "ghost small", batchSubmitting, async () => {
+        if (batchSubmitting) return;
+        const selection = [...AppState.selected].sort().join(',');
+        batchSubmitting = true;
+        retryButton.disabled = true;
+        retryButton.setAttribute('aria-busy', 'true');
+        retryButton.textContent = I18n.t('正在提交…');
+        const receipt = await submitRetries(retryTasks, retryLabel === '批量转写' ? retryLabel : '重试提交回执');
+        batchSubmitting = false;
+        if ([...AppState.selected].sort().join(',') === selection) AppState.selected.clear();
+        if (AppState.currentView === 'workbench') render();
+        setReceipt(receipt);
+        refreshAll();
+      });
+    }
     if (canAgent) addBtn("批量整理", "ghost small", batchStarting, () => {
       const ids = selectedTasks().filter(task => task.kind === 'transcription' && task.status === 'done').map(task => task.task_id);
       pickEditingLevel(level => startBatchAgent(ids, level));
@@ -554,6 +586,7 @@ window.Workbench = (() => {
       finally {
         batchCancelling = false;
         if (cancelBtn.isConnected) cancelBtn.disabled = !selectedTasks().some(task => ACTIVE.includes(task.status));
+        else if (AppState.currentView === 'workbench') render();
       }
     });
   }
@@ -949,11 +982,12 @@ window.Workbench = (() => {
     return button;
   }
 
-  function renderList() {
+  function renderList(force, rowKeys) {
     const list = document.getElementById("jobList");
     if (!list) return;
-    const rows = filtered(AppState.tasks || []);
+    const rows = visibleRows;
     showSearch(rows);
+    list.classList.toggle('has-rows', !!rows.length);
     if (!rows.length) {
       if (query || reasonFilter) {
         list.innerHTML = '<div class="empty"><div class="big">没有匹配的任务</div><button class="btn ghost small" type="button">清除筛选</button></div>';
@@ -965,9 +999,31 @@ window.Workbench = (() => {
       list.querySelectorAll("[data-goto]").forEach((b) => { b.onclick = () => switchView(b.dataset.goto); });
       return;
     }
-    list.innerHTML = "";
-    rows.forEach((task) => {
+    // A progress update belongs to one row. Reuse the other rows, even if the
+    // updated timestamp moves the active task above them in the sorted list.
+    const previous = new Map();
+    if (force) list.replaceChildren();
+    const ids = new Set(rows.map(task => task.task_id));
+    for (const row of [...list.children]) {
+      const id = row.dataset.taskId;
+      if (ids.has(id)) previous.set(id, row);
+      else row.remove();
+    }
+    let next = list.firstElementChild;
+    rows.forEach(task => {
+      const prior = previous.get(task.task_id);
+      const key = rowKeys.get(task.task_id);
+      if (prior && prior._taskKey === key) {
+        if (prior !== next) list.insertBefore(prior, next);
+        next = prior.nextElementSibling;
+        return;
+      }
+      if (prior) {
+        if (prior === next) next = prior.nextElementSibling;
+        prior.remove();
+      }
       const el = document.createElement("div");
+      el._taskKey = key;
       const isActive = ACTIVE.includes(task.status);
       el.className = "job" + (AppState.selected.has(task.task_id) ? " selected" : "") + (isActive ? " active" : "");
       el.dataset.status = task.status;
@@ -1017,7 +1073,7 @@ window.Workbench = (() => {
       });
       el.append(quickAction(task));
       const checkLabel = el.querySelector(".job-check");
-      checkLabel.onpointerdown = (e) => startJobDragSelect(rows, task.task_id, e);
+      checkLabel.onpointerdown = (e) => startJobDragSelect(visibleRows, task.task_id, e);
       const checkbox = el.querySelector(".job-check input");
       checkbox.setAttribute("aria-label", "选择任务 " + (task.display_title || "未命名"));
       checkbox.onclick = (e) => {
@@ -1028,15 +1084,15 @@ window.Workbench = (() => {
           checkbox.checked = AppState.selected.has(task.task_id);
           return;
         }
-        selectTask(rows, task.task_id, e, true);
+        selectTask(visibleRows, task.task_id, e, true);
       };
       el.onclick = (e) => {
         // A label forwards its own click to the checkbox; do not select twice.
         if (e.target.closest(".job-check")) return;
-        selectTask(rows, task.task_id, e, false);
+        selectTask(visibleRows, task.task_id, e, false);
         if (!e.target.closest('button')) el.querySelector('.job-open').focus({preventScroll: true});
       };
-      list.appendChild(el);
+      list.insertBefore(el, next);
     });
   }
 
@@ -1068,6 +1124,7 @@ window.Workbench = (() => {
   function renderInspector() {
     const host = document.getElementById("inspector");
     if (!host) return;
+    delete host.dataset.galleryTask;
     const selectedId = AppState.selected.size === 1 ? [...AppState.selected][0] : null;
     if (inspectorAction?.taskId !== selectedId) inspectorAction = null;
     if (AppState.selected.size > 1) {
@@ -1091,6 +1148,9 @@ window.Workbench = (() => {
     const saved = task.download_saved === true;
     const missing = task.download_saved === false;
     const completed = task.status === 'done' && task.kind === 'transcription';
+    const localRecovery = saved || missing || task.local_asr_only;
+    const foldError = localRecovery && errorDetails && (missing || ['no_speech','suspected_noise','repetitive_hallucination'].includes(errorDetails.code));
+    const hasCategory = task.result_category && task.result_category !== '未分类';
     const incompleteRefinement = errorDetails?.diagnostic?.transcript_preserved;
     const errorCode = String(errorDetails?.code || "unknown").replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 64);
     host.innerHTML = `
@@ -1103,13 +1163,12 @@ window.Workbench = (() => {
         <div class="pct"></div>
         <div class="prog-track"><i></i></div>
         <div class="pipeline"></div>`}
-        <div class="inspector-meta${completed ? ' task-result-meta' : ''}">
-          ${completed ? '' : '<div class="meta-line"><span>状态</span><span class="ml-status"></span></div>'}
-          <div class="meta-line"><span>分类</span><span class="ml-cat"></span></div>
-          <div class="meta-line"><span>更新时间</span><span class="ml-time"></span></div>
+        <div class="inspector-meta task-result-meta">
+          ${hasCategory ? '<div class="meta-line"><span>分类</span><span class="ml-cat"></span></div>' : ''}
+          ${task.updated_at ? '<div class="meta-line"><span>更新时间</span><span class="ml-time"></span></div>' : ''}
         </div>
-        ${err ? `<div class="err"></div>` : ""}
-        ${err && errorDetails ? `<details class="task-error-details"><summary>诊断详情（${errorCode}）</summary><div class="task-error-tools"></div><pre class="task-error-json"></pre></details>` : ""}
+        ${err && !foldError ? '<div class="err"></div>' : ''}
+        ${err && errorDetails ? `<details class="task-error-details"><summary>诊断详情（${errorCode}）</summary>${foldError ? '<div class="err"></div>' : ''}<div class="task-error-tools"></div><pre class="task-error-json"></pre></details>` : ""}
         <div class="actions task-detail-actions">
           <div class="task-action-group task-primary-actions" role="group" aria-label="主要操作"></div>
           <div class="task-action-group task-media-actions" role="group" aria-label="媒体操作"></div>
@@ -1145,11 +1204,8 @@ window.Workbench = (() => {
         pctEl.appendChild(unit);
       }
       host.querySelector('.prog-track').hidden = !measurable;
-      host.querySelector('.pipeline').hidden = task.status === 'done';
+      host.querySelector('.pipeline').hidden = task.status === 'done' || !!recovery || localRecovery;
       host.querySelector(".prog-track i").style.width = percent(task) + "%";
-      const mlStatus = host.querySelector(".ml-status");
-      mlStatus.style.color = statusColor(task.status);
-      mlStatus.textContent = recovery ? steps[0].detail : saved ? '转写未完成' : task.progress_text || "-";
       const pipe = host.querySelector(".pipeline");
       steps.forEach((s) => {
         const row = document.createElement("div");
@@ -1158,8 +1214,8 @@ window.Workbench = (() => {
         pipe.appendChild(row);
       });
     }
-    host.querySelector(".ml-cat").textContent = task.result_category || "未分类";
-    host.querySelector(".ml-time").textContent = task.updated_at || "-";
+    if (hasCategory) host.querySelector(".ml-cat").textContent = task.result_category;
+    if (task.updated_at) host.querySelector(".ml-time").textContent = task.updated_at;
     if (err) host.querySelector(".err").textContent = err;
     ensureGallery(task, host);
     if (err && errorDetails) {
@@ -1195,6 +1251,28 @@ window.Workbench = (() => {
       group.appendChild(b);
       return b;
     }
+    function addTaskAction(action, label, css, invoke, group, icon) {
+      const key = task.task_id + ':' + action;
+      const paint = (button, busy) => {
+        button.disabled = busy;
+        button.setAttribute('aria-busy', String(busy));
+        button.querySelector('svg').outerHTML = AppIcons(busy ? 'pending' : icon);
+      };
+      const button = addBtn(label, css, async () => {
+        if (taskActionBusy.has(key)) return;
+        taskActionBusy.add(key);
+        paint(button, true);
+        try { await invoke(); }
+        finally {
+          taskActionBusy.delete(key);
+          // A push or round trip to a different row can replace the inspector
+          // before the bridge replies. Re-enable only this task's action.
+          document.querySelectorAll(`[data-task-action="${CSS.escape(key)}"]`).forEach(b => paint(b, false));
+        }
+      }, group, icon);
+      button.dataset.taskAction = key;
+      if (taskActionBusy.has(key)) paint(button, true);
+    }
     function addFileAction(label, invoke, group, icon) {
       return addBtn(label, 'ghost small', () => runInspectorAction(task.task_id, label, invoke), group, icon);
     }
@@ -1205,10 +1283,10 @@ window.Workbench = (() => {
       }
     }, saved ? primaryActions : mediaActions, 'play');
     bindPlayback(play, task);
-    play.disabled = missing || !playbackPath(task);
+    if (missing || task.is_gallery || !playbackPath(task)) play.remove();
     const mediaPath = task.kind === 'download'
       ? task.downloaded_path || task.source_path : task.source_path || task.downloaded_path;
-    addFileAction('定位媒体文件', () => AppApi.openPath(mediaPath || ''), fileActions, 'folder');
+    if (mediaPath) addFileAction('定位媒体文件', () => AppApi.openPath(mediaPath), fileActions, 'folder');
     const resultPath = task.final_path || task.raw_path;
     const target = readingTarget(task);
     if (target) {
@@ -1227,14 +1305,14 @@ window.Workbench = (() => {
         : recovery === 'verify'
           ? '正在获取视频地址。如果需要登录或验证，请在原视频页完成。视频播放后会自动续下，无需再次提交。'
           : '等待浏览器提供视频地址，请回到视频页面继续下载。';
-      actions.before(next);
+      host.querySelector('.inspector-meta').before(next);
       if (recovery !== 'capture') {
         const openLabel = recovery === 'verify' ? '打开原视频验证' : '前往视频页面';
         addBtn(openLabel, 'primary small', () => runInspectorAction(task.task_id, openLabel,
           () => AppApi.openVideoPage(task.task_id)), primaryActions, 'browser');
       }
     }
-    if (saved || missing || task.local_asr_only) {
+    if (localRecovery) {
       const note = document.createElement('div');
       note.className = 'task-next-action';
       note.textContent = missing ? '下载文件已移走，请先核对文件位置。'
@@ -1242,7 +1320,7 @@ window.Workbench = (() => {
         : ['suspected_noise','repetitive_hallucination'].includes(errorCode)
           ? '声音不清或重复过多。请先试听，确认有人声再重试。'
           : '原文件仍在本机，重试转写无需重新下载。';
-      actions.before(note);
+      host.querySelector('.inspector-meta').before(note);
       const resolve = async action => {
         const result = await AppApi.resolveFailedTranscription(task.task_id, action);
         if (!result?.ok) return result;
@@ -1293,11 +1371,8 @@ window.Workbench = (() => {
           return result;
         });
       }, primaryActions, 'retry');
-    } else if (task.kind === "download" && task.status === "done") {
-      const transcribeBtn = addBtn("转写", "primary small", async () => {
-        const key = `${task.task_id}:transcribe`;
-        if (taskActionBusy.has(key)) return;
-        taskActionBusy.add(key); transcribeBtn.disabled = true;
+    } else if (retryRoute(task) === 'promote') {
+      addTaskAction('transcribe', "转写", "primary small", async () => {
         try {
           const res = await AppApi.transcribeDownload(task.task_id);
           if (res && res.ok) toast("已加入转写队列");
@@ -1306,12 +1381,8 @@ window.Workbench = (() => {
           refreshAll();
         } catch (err) {
           toast(err?.message || "无法开始转写，请重试", "error");
-        } finally {
-          taskActionBusy.delete(key);
-          if (transcribeBtn.isConnected) transcribeBtn.disabled = false;
         }
       }, primaryActions, 'document');
-      if (taskActionBusy.has(`${task.task_id}:transcribe`)) transcribeBtn.disabled = true;
     } else if (task.kind === "download" && ["failed", "retryable", "cancelled"].includes(task.status)) {
       if (task.platform === 'douyin' && task.status === 'failed' && !task.is_gallery && !task.downloaded_path) {
         addBtn('恢复原任务', 'primary small', () => runInspectorAction(task.task_id, '恢复原任务', async () => {
@@ -1322,27 +1393,17 @@ window.Workbench = (() => {
           return {ok: true};
         }), primaryActions, 'retry');
       } else if (task.platform === "douyin") {
-        const openPageBtn = addBtn("回视频页重下", "primary small", async () => {
-          const key = `${task.task_id}:open-page`;
-          if (taskActionBusy.has(key)) return;
-          taskActionBusy.add(key); openPageBtn.disabled = true;
+        addTaskAction('open-page', "回视频页重下", "primary small", async () => {
           try {
             const res = await AppApi.openVideoPage(task.task_id);
             if (res && res.ok) toast("已打开视频页：请点页面上的下载按钮（视频地址有时效，建议先收藏）");
             else toast((res && res.error) || "无法打开视频页", "error");
           } catch (_) {
             toast("无法打开视频页", "error");
-          } finally {
-            taskActionBusy.delete(key);
-            if (openPageBtn.isConnected) openPageBtn.disabled = false;
           }
         }, primaryActions, 'browser');
-        if (taskActionBusy.has(`${task.task_id}:open-page`)) openPageBtn.disabled = true;
       } else {
-        const retryDlBtn = addBtn("重试下载", "primary small", async () => {
-          const key = `${task.task_id}:retry-dl`;
-          if (taskActionBusy.has(key)) return;
-          taskActionBusy.add(key); retryDlBtn.disabled = true;
+        addTaskAction('retry-dl', "重试下载", "primary small", async () => {
           try {
             const res = await AppApi.retryDownloads([task.task_id]);
             const n = res && res.retried ? res.retried.length : 0;
@@ -1353,53 +1414,36 @@ window.Workbench = (() => {
             refreshAll();
           } catch (_) {
             toast("重试失败", "error");
-          } finally {
-            taskActionBusy.delete(key);
-            if (retryDlBtn.isConnected) retryDlBtn.disabled = false;
           }
         }, primaryActions, 'retry');
-        if (taskActionBusy.has(`${task.task_id}:retry-dl`)) retryDlBtn.disabled = true;
       }
-    } else if (["failed", "retryable", "cancelled", "done"].includes(task.status)) {
+    } else if (task.kind === "transcription" && retryRoute(task)) {
       const retryGroup = task.status === 'done' || resultPath ? managementActions : primaryActions;
-      const retransBtn = addBtn(task.status === "done" ? "重新转写" : "重试转写", retryGroup === primaryActions ? 'primary small' : 'ghost small', async () => {
-        const key = `${task.task_id}:retranscribe`;
-        if (taskActionBusy.has(key)) return;
-        taskActionBusy.add(key); retransBtn.disabled = true;
+      addTaskAction('retranscribe', task.status === "done" ? "重新转写" : "重试转写", retryGroup === primaryActions ? 'primary small' : 'ghost small', async () => {
         try {
-          const res = await AppApi.retranscribe([task.task_id]);
-          const n = res && res.created ? res.created.length : 0;
-          if (n) toast(`已重建 ${n} 个转写任务`);
-          else toast((res && res.error) || "没有可重建的转写任务", "error");
+          const res = task.status === 'retryable'
+            ? await AppApi.requeue([task.task_id])
+            : await AppApi.retranscribe([task.task_id]);
+          if (res?.created?.length || res?.requeued?.length) toast("已加入转写队列");
+          else toast(res?.error || "已在队列中或原文件不可用", "error");
           refreshAll();
         } catch (err) {
           toast(err?.message || "重新转写失败，请重试", "error");
-        } finally {
-          taskActionBusy.delete(key);
-          if (retransBtn.isConnected) retransBtn.disabled = false;
         }
       }, retryGroup, 'retry');
-      if (taskActionBusy.has(`${task.task_id}:retranscribe`)) retransBtn.disabled = true;
     }
     if (ACTIVE.includes(task.status)) {
-      const cancelOneBtn = addBtn("取消", "ghost small", async () => {
-        const key = `${task.task_id}:cancel`;
-        if (taskActionBusy.has(key)) return;
-        taskActionBusy.add(key); cancelOneBtn.disabled = true;
+      addTaskAction('cancel', "取消", "ghost small", async () => {
         try {
           const res = await AppApi.cancel([task.task_id]);
           if (res && res.ok === false) toast(res.error || "取消请求未确认", "error");
           refreshAll();
         } catch (err) {
           toast(err?.message || "取消请求未确认", "error");
-        } finally {
-          taskActionBusy.delete(key);
-          if (cancelOneBtn.isConnected) cancelOneBtn.disabled = false;
         }
       }, primaryActions, 'stop');
-      if (taskActionBusy.has(`${task.task_id}:cancel`)) cancelOneBtn.disabled = true;
     }
-    if (TERMINAL.includes(task.status) && (task.kind === "download" || task.final_path || task.raw_path)) {
+    if (!task.is_gallery && TERMINAL.includes(task.status) && ((task.kind === "download" && task.downloaded_path) || task.final_path || task.raw_path)) {
       addBtn("仅删原视频（保留文稿）", "ghost small", () => deleteTaskVideosOnly([task.task_id], task.display_title || "该任务"), managementActions, 'video');
     }
     addBtn("删除", "danger small", () => deleteTask(task), managementActions, 'trash');
@@ -1412,7 +1456,11 @@ window.Workbench = (() => {
         secondary.forEach(original => {
           const button = original.cloneNode(true);
           button.classList.remove('task-secondary-action');
-          button.onclick = () => { closeModal(); original.click(); };
+          button.onclick = () => {
+            closeModal();
+            if (original.isConnected) original.click();
+            else toast('任务状态已改变，请刷新后重试', 'error');
+          };
           list.append(button);
         });
       }, actions);
@@ -1433,26 +1481,28 @@ window.Workbench = (() => {
     }).catch(() => { if (serial === tasksRequest && AppState.currentView === 'workbench') toast('刷新任务失败，请重试', 'error'); });
   }
 
-  /* 渲染门控：桌面端每 2s 推送一次全量状态。数据指纹（不含选中集）没变
-     就跳过列表重建——~250 行任务列表每 2 秒推倒重来会把 WebView2 的 JS
-     线程周期性打满，按钮点击在渲染窗口内排队，体感即「点了没反应」。
-     选中集单独走 syncSelection（类名/勾选框就地更新），点选一行不再触发
-     全量重建；检查器/批量条只随「选中或数据」变化重绘。进度取整到百分
-     点：下载中的任务仍按推送节奏刷新，静止任务零重绘。 */
-  function dataKey(state) {
+  function taskKey(t) {
+    return JSON.stringify([
+      t.task_id, t.kind, t.status, Math.round((Number(t.progress) || 0) * 100), t.progress_text, t.error,
+      t.display_title, t.platform, t.result_category, t.updated_at,
+      t.final_path, t.raw_path, t.downloaded_path, t.source_path,
+      t.download_saved, t.can_keep_download, t.local_asr_only, t.retry_stage, t.readable_tab,
+      t.cover_path, t.is_gallery, t.error_details,
+    ]);
+  }
+
+  function dataKey(state, rowKeys) {
     const s = state || AppState;
     const tasks = s.tasks || [];
-    const parts = tasks.map((t) => [
-      t.task_id, t.status, Math.round((Number(t.progress) || 0) * 100), t.error || "",
-      t.display_title || "", t.platform || "", t.result_category || "", t.updated_at || "",
-      t.final_path || "", t.raw_path || "", t.downloaded_path || "", t.source_path || "",
-      t.download_saved, t.can_keep_download, t.local_asr_only, t.retry_stage, t.readable_tab, t.error_details?.code,
-      t.cover_path || "", t.is_gallery ? "gallery" : "", t.error_details?.diagnostic?.recovery_stage || "",
-    ].join("|"));
+    const parts = tasks.map(t => {
+      const key = taskKey(t);
+      rowKeys?.set(t.task_id, key);
+      return key;
+    });
     return [
       s.currentView, s.filter, query, reasonFilter, new Date().toDateString(), (s.settings || {}).task_sort_order || "newest",
       tasks.length, parts.join(";"),
-      (s.summary && s.summary.text) || "",
+      JSON.stringify(s.summary || {}),
       s.worker && s.worker.running ? 1 : 0,
     ].join("#");
   }
@@ -1462,6 +1512,7 @@ window.Workbench = (() => {
     if (!list) return;
     list.querySelectorAll(".job").forEach((el) => {
       const on = AppState.selected.has(el.dataset.taskId);
+      if (el.classList.contains("selected") === on) return;
       el.classList.toggle("selected", on);
       el.querySelector(".job-open")?.setAttribute("aria-pressed", String(on));
       const cb = el.querySelector(".job-check-input");
@@ -1480,9 +1531,12 @@ window.Workbench = (() => {
     const inspectorFocus = focused?.closest?.('#inspector button')?.textContent;
     const detailFocus = focused?.matches?.('#inspector .task-extra summary') ? '.task-extra'
       : focused?.matches?.('#inspector .task-error-details summary') ? '.task-error-details' : '';
-    const detailOpen = document.querySelector('#inspector .task-error-details')?.open;
-    reconcileSelection(filtered(AppState.tasks || []));
-    const key = dataKey();
+    const detailOpen = document.querySelector('#inspector .task-error-details')?.open &&
+      AppState.selected.has(document.querySelector('#inspector .task-extra')?.dataset.taskId);
+    visibleRows = filtered(AppState.tasks || []);
+    reconcileSelection(visibleRows);
+    const rowKeys = new Map();
+    const key = dataKey(AppState, rowKeys);
     const structural = Boolean(force) || key !== render._lastKey;
     if (structural) {
       render._lastKey = key;
@@ -1496,18 +1550,21 @@ window.Workbench = (() => {
         : focused?.classList?.contains("job-check-input") ? ".job-check-input" : null;
       buildLayout();
       renderFilters();
-      renderList();
+      renderList(force, rowKeys);
       const fresh = document.getElementById("jobList");
       if (fresh && scrollTop > 0) fresh.scrollTop = scrollTop;
       if (focusTaskId && focusControl && fresh) {
         [...fresh.querySelectorAll(".job")].find(row => row.dataset.taskId === focusTaskId)
           ?.querySelector(focusControl)?.focus({ preventScroll:true });
       }
-    } else {
-      syncSelection();
     }
-    const selectionKey = [...AppState.selected].sort().join(",") + "@" + key;
-    if (structural || selectionKey !== render._lastSelectionKey) {
+    syncSelection();
+    // Keep pending confirmations, focus and disclosure state during unrelated
+    // downloads. Only the overview depends on every task.
+    const selectionKey = AppState.selected.size
+      ? [batchSubmitting, batchCancelling, ...[...AppState.selected].map(id => rowKeys.get(id))].join(";")
+      : key;
+    if (force || selectionKey !== render._lastSelectionKey) {
       render._lastSelectionKey = selectionKey;
       renderInspector();
       const inspector = document.getElementById('inspector');

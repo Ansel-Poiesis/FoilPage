@@ -210,18 +210,18 @@ test('out of order filter responses never replace the latest filtered list',asyn
     assert.deepEqual(await p.locator('.doc-title').allTextContents(),['文本乙']);assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
-test('idle library hides noisy document count and menu trigger toggles cleanly on reclick',async()=>{
+test('idle library hides noisy document count and restores focus after keyboard context actions',async()=>{
   const p=await open();try{
     assert.equal(await p.locator('#libResultsBar').isHidden(),true);
     assert.equal(await p.locator('#libSearch').isVisible(),true);
     assert.equal(await p.locator('#libSearch').inputValue(),'');
-    await p.locator('#readerMenuBtn').click();
+    await p.locator('#readerBody').press('Shift+F10');
     await p.waitForSelector('.doc-context-menu');
-    assert.equal(await p.locator('#readerMenuBtn').getAttribute('aria-expanded'),'true');
-    await p.locator('#readerMenuBtn').click();
+    assert.equal(await p.locator('#readerBody').getAttribute('aria-expanded'),'true');
+    await p.keyboard.press('Escape');
     assert.equal(await p.locator('.doc-context-menu').count(),0);
-    assert.equal(await p.locator('#readerMenuBtn').getAttribute('aria-expanded'),'false');
-    assert(await p.locator('#readerMenuBtn').evaluate(node=>node===document.activeElement));
+    assert.equal(await p.locator('#readerBody').getAttribute('aria-expanded'),'false');
+    assert(await p.locator('#readerBody').evaluate(node=>node===document.activeElement));
     assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
@@ -494,10 +494,10 @@ test('saving errors preserve the draft and editing can retry with focus restored
 });
 test('text-only toolbar and row deletion never call destructive task/file APIs, errors preserve selection',async()=>{
   const p=await open();try{
-    await p.evaluate(()=>__MOCK__.delete_texts=()=>({ok:false,error:'删除被拒绝',removed:[]}));await p.locator('#readerMenuBtn').click();await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();await p.locator('#dlgOk').click();await p.locator('#toast.err').waitFor();
+    await p.evaluate(()=>__MOCK__.delete_texts=()=>({ok:false,error:'删除被拒绝',removed:[]}));await p.locator('#readerBody').press('Shift+F10');await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();await p.locator('#dlgOk').click();await p.locator('#toast.err').waitFor();
     assert.equal(await p.locator('.doc.selected .doc-title').textContent(),'文本甲');assert.equal(await p.locator('#readerBody h1').textContent(),'文本甲');
     await p.evaluate(()=>__MOCK__.delete_texts=ids=>{__deletedTexts=ids;__docs=__docs.filter(d=>!ids.includes(d.task_id));return {ok:true,removed:ids};});
-    await p.locator('.doc.selected .doc-menu-trigger').click();await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();
+    await p.locator('.doc.selected .doc-open').click({button:'right'});await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();
     assert.match(await p.locator('#dlgText').textContent(),/视频和任务记录保留/);await p.locator('#dlgOk').click();await p.waitForFunction(()=>document.querySelectorAll('.doc').length===1);
     assert.deepEqual(await p.evaluate(()=>__deletedTexts),['a']);assert.equal(await p.locator('.doc-title').textContent(),'文本乙');assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
@@ -511,20 +511,21 @@ test('toolbar, row and right-click share file actions and send the chosen deleti
         return {ok:false,removed:[],error:'测试保留资料'};
       };
     });
-    const top=p.locator('#readerMenuBtn'), row=p.locator('.doc.selected .doc-menu-trigger');
+    const top=p.locator('#readerBody'), row=p.locator('.doc.selected .doc-open');
     const labels=()=>p.getByRole('menu',{name:'文本操作'}).getByRole('menuitem').allTextContents();
-    await top.click();const expected=await labels();assert.equal(await top.getAttribute('aria-expanded'),'true');
+    await top.press('Shift+F10');const expected=await labels();assert.equal(await top.getAttribute('aria-expanded'),'true');
     await p.keyboard.press('Escape');assert.equal(await top.getAttribute('aria-expanded'),'false');
     assert(!expected.includes('复制纯文本（去格式）'), 'the reader has a dedicated copy menu');
-    await row.click();const rowActions=await labels();
+    await row.press('Shift+F10');const rowActions=await labels();
     assert(rowActions.includes('复制纯文本（去格式）'));
-    assert.deepEqual(rowActions.filter(label=>label!=='复制纯文本（去格式）'),expected);
+    assert(expected.includes('标题换行'));
+    assert.deepEqual(rowActions.filter(label=>label!=='复制纯文本（去格式）'),expected.filter(label=>!['标题换行','复制全部 Markdown'].includes(label)));
     await p.keyboard.press('Escape');
     await doc(p,'a').click({button:'right'});assert.deepEqual(await labels(),rowActions);
     await p.locator('[data-act=files]').click();
     await p.getByRole('menuitem',{name:'定位文稿文件'}).click();assert.equal(await p.evaluate(()=>__located),'fixture.mp4');
     for(const [label,keepRecords] of [['删除文稿和下载视频',true],['删除文件并移除任务',false]]){
-      await row.click();await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:label,exact:true}).click();
+      await row.press('Shift+F10');await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:label,exact:true}).click();
       const effects=await p.locator('#dlgText').textContent();
       assert.match(effects,/手动导入的源文件保留/);
       assert.equal(effects.includes('任务记录和'),keepRecords);
@@ -537,9 +538,12 @@ test('toolbar, row and right-click share file actions and send the chosen deleti
 test('externally removed media no longer offers playback, file location or retranscription',async()=>{
   const p=await open();try{
     await p.evaluate(async()=>{__docs[0].source_available=false;await Library.refreshLight();});
-    await p.locator('#readerMenuBtn').click();
+    await p.locator('#readerBody').press('Shift+F10');
+    const related = p.locator('[data-act=related]');
+    if (await related.count()) await related.click();
     assert.equal(await p.locator('[data-act="open-video"]').count(),0);
     assert.equal(await p.locator('[data-act="view-video"]').count(),1);
+    if (await p.locator('[data-act=back]').count()) await p.keyboard.press('Escape');
     await p.locator('[data-act=process]').click();
     assert.equal(await p.locator('[data-act=retranscribe]').count(),0);
     await p.keyboard.press('ArrowLeft');
@@ -601,7 +605,7 @@ test('background metadata refresh retains row and tag-editor focus and updates a
 test('subtitle save dialog retains the original document identity after another document is selected',async()=>{
   const p=await open();try{
     await p.evaluate(()=>{__MOCK__.pick_save_file=()=>new Promise(resolve=>window.__pickSubtitle=()=>resolve({ok:true,path:'fixture.srt'}));__MOCK__.export_subtitles=(...args)=>{window.__exportArgs=args;return {ok:true,count:1,path:'fixture.srt'};};});
-    await p.locator('#readerMenuBtn').click();await p.getByRole('menuitem',{name:'导出转写字幕…',exact:true}).click();
+    await p.locator('#readerBody').press('Shift+F10');await p.getByRole('menuitem',{name:'导出转写字幕…',exact:true}).click();
     await p.getByRole('menuitem',{name:'导出 SRT（通用字幕）',exact:true}).click();await p.waitForFunction(()=>window.__pickSubtitle);await doc(p,'b').click();await p.evaluate(()=>__pickSubtitle());await p.waitForFunction(()=>window.__exportArgs);
     assert.deepEqual(await p.evaluate(()=>__exportArgs),['a','srt','fixture.srt']);assert.equal(await p.locator('.modal').count(),0);assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
@@ -613,9 +617,9 @@ test('a legacy document without a subtitle timeline explains the issue before op
       __MOCK__.get_reader=(id,tab)=>({...get(id,tab),has_subtitle_timeline:false});
       __MOCK__.pick_save_file=()=>{window.__attemptedPick=true;};
     });
-    await p.locator('#readerMenuBtn').click();await p.getByRole('menuitem',{name:'导出转写字幕…',exact:true}).click();
+    await p.locator('#readerBody').press('Shift+F10');await p.getByRole('menuitem',{name:'导出转写字幕…',exact:true}).click();
     await p.getByText('这篇文稿没有转写时间轴，重新转写后可导出字幕',{exact:true}).waitFor();
-    assert(await p.locator('#readerMenuBtn').evaluate(button=>button===document.activeElement));
+    assert(await p.locator('#readerBody').evaluate(button=>button===document.activeElement));
     assert.equal(await p.evaluate(()=>Boolean(window.__attemptedPick)),false);
     assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
@@ -647,12 +651,15 @@ test('context menu copies the markdown address and opens the video when present'
     await p.evaluate(()=>{window.__menuToasts=[];const o=window.toast;window.toast=(m,k)=>{window.__menuToasts.push(m);return o(m,k);};});
     // 文本甲带源视频：两项都出现且可用
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=related]').click();
     assert.equal(await p.locator('.ctx-menu [data-act="open-video"]').count(),1);
+    await p.keyboard.press('Escape');
     await p.locator('[data-act=files]').click();
     assert.equal(await p.locator('.ctx-menu [data-act="copy-md"]').count(),1);
     await p.locator('.ctx-menu [data-act="copy-md"]').click();
     await p.waitForFunction(()=>window.__menuToasts.some(m=>/Markdown 地址已复制/.test(m)));
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=related]').click();
     await p.locator('.ctx-menu [data-act="open-video"]').click();
     await p.waitForFunction(()=>window.__fixtureCalls.includes('play_media'));
     assert.ok(await p.evaluate(()=>!window.__menuToasts.some(m=>/无法打开/.test(m))));
@@ -709,6 +716,7 @@ test('doc context menu exposes retranscribe, translate and copy video path', asy
 test('reader body right-click copies the video path without a selection', async () => {
   const p = await open();try{
     await p.locator('#readerBody').click({button:'right'});
+    await p.locator('[data-act=files]').click();
     const item = p.locator('.ctx-menu .ctx-item', {hasText:'复制视频地址'});
     await item.waitFor();
     await p.evaluate(()=>{window.__copied=null;navigator.clipboard.writeText=t=>{window.__copied=t;return Promise.resolve();};});
@@ -743,8 +751,9 @@ test('remembered retranscribe choices take effect without sharing the bridge set
     await doc(p,'a').click({button:'right'});
     await p.locator('[data-act=process]').click();
     await p.locator('.ctx-menu .ctx-item',{hasText:'重新转写'}).click();
-    await p.locator('#retranscribeMode').selectOption('raw');
     await p.locator('#retranscribeLevel').selectOption('rewrite');
+    await p.locator('#retranscribeMode').selectOption('raw');
+    assert(await p.locator('#retranscribeLevel').isHidden());
     await p.locator('#retranscribeNoRemind').check();
     await p.locator('#retranscribeStart').click();
     await p.waitForFunction(() => __retranscribes.length === 1);
@@ -753,7 +762,7 @@ test('remembered retranscribe choices take effect without sharing the bridge set
     await p.locator('.ctx-menu .ctx-item',{hasText:'重新转写'}).click();
     await p.waitForFunction(() => __retranscribes.length === 2);
     assert.equal(await p.locator('#retranscribeStart').count(),0);
-    assert.deepEqual(await p.evaluate(() => __retranscribes[1]),{ids:['a'],mode:'raw',level:'rewrite'});
+    assert.deepEqual(await p.evaluate(() => __retranscribes[1]),{ids:['a'],mode:'raw',level:''});
     const translations = await p.evaluate(() => {
       I18n.setLanguage('en');
       return ['精炼改写（自由）','提示音','系统提示音','清脆（短促双音）'].map(x => I18n.t(x));
@@ -1128,7 +1137,7 @@ test('library verification panel supports apply replacement, dismiss, dismiss-al
   } finally { await p.close(); }
 });
 
-test('library row menu button renders Zheng tally strokes on the right without overlapping title and records opens', async () => {
+test('topic rows retain the passive tally below titles and only open actions on context request', async () => {
   const p = await open();
   try {
     await p.evaluate(() => {
@@ -1151,45 +1160,42 @@ test('library row menu button renders Zheng tally strokes on the right without o
     await p.click('#libFilterToggle');
     const rowA = p.locator('.doc[data-doc-id="a"]');
     const rowB = p.locator('.doc[data-doc-id="b"]');
-    const triggerA = rowA.locator('.doc-menu-trigger');
-    const triggerB = rowB.locator('.doc-menu-trigger');
+    const tallyA = rowA.locator('.doc-tally');
+    const tallyB = rowB.locator('.doc-tally');
 
-    // Non-overlapping right-side geometry check against the title box
-    const titleBox = await rowA.locator('.doc-title').boundingBox();
-    const triggerBox = await triggerA.boundingBox();
-    assert.ok(titleBox && triggerBox);
-    assert.ok(triggerBox.x >= titleBox.x + titleBox.width - 1, `trigger x=${triggerBox.x} must be right of title right=${titleBox.x + titleBox.width}`);
+    const titleBox = await rowB.locator('.doc-title').boundingBox();
+    const tallyBox = await tallyB.boundingBox();
+    assert.ok(tallyBox.y >= titleBox.y + titleBox.height - 1);
+    assert.equal(await tallyB.evaluate(node=>node.tagName),'SPAN');
 
     // Initial strokes: A has 0, B has 4
-    assert.equal(await triggerA.getAttribute('data-open-count'), '0');
-    assert.equal(await triggerA.locator('.zheng-stroke').count(), 0);
-    assert.equal(await triggerB.getAttribute('data-open-count'), '4');
-    assert.equal(await triggerB.locator('.zheng-stroke').count(), 4);
+    assert.equal(await tallyA.getAttribute('data-open-count'), '0');
+    assert.equal(await tallyA.locator('.zheng-stroke').count(), 0);
+    assert.equal(await tallyB.getAttribute('data-open-count'), '4');
+    assert.equal(await tallyB.locator('.zheng-stroke').count(), 4);
 
     // Clicking B opens it and completes the 5th stroke of 正 (no numeric badge at 5)
     await rowB.locator('.doc-open').click();
-    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="b"] .doc-menu-trigger')?.dataset.openCount === '5');
-    assert.equal(await triggerB.locator('.zheng-stroke').count(), 5);
-    assert.equal(await triggerB.locator('.doc-tally-count').count(), 0);
+    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="b"] .doc-tally')?.dataset.openCount === '5');
+    assert.equal(await tallyB.locator('.zheng-stroke').count(), 5);
+    assert.equal(await tallyB.locator('.doc-tally-count').count(), 0);
 
     // Clicking A opens it and draws stroke 1
     await rowA.locator('.doc-open').click();
-    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="a"] .doc-menu-trigger')?.dataset.openCount === '1');
-    assert.equal(await triggerA.locator('.zheng-stroke').count(), 1);
+    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="a"] .doc-tally')?.dataset.openCount === '1');
+    assert.equal(await tallyA.locator('.zheng-stroke').count(), 1);
 
-    // Clicking B again brings count to 6: 1 stroke of next 正 + compact count badge "6"
     await rowB.locator('.doc-open').click();
-    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="b"] .doc-menu-trigger')?.dataset.openCount === '6');
-    assert.equal(await triggerB.locator('.zheng-stroke').count(), 1);
-    assert.equal(await triggerB.locator('.doc-tally-count').textContent(), '6');
+    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="b"] .doc-tally')?.dataset.openCount === '6');
+    assert.equal(await tallyB.locator('.zheng-stroke').count(), 1);
+    assert.match(await tallyB.getAttribute('title'),/6/);
 
-    // Clicking the 正 button opens the context menu to the right (never covering list titles) and does NOT increment A's open count
-    await triggerA.click();
+    await rowA.locator('.doc-open').press('Shift+F10');
     const menu = p.getByRole('menu', {name: '文本操作'});
     await menu.waitFor({state: 'visible'});
     const menuBox = await menu.boundingBox();
-    assert.ok(menuBox && menuBox.x >= triggerBox.x + triggerBox.width - 1, `menu x=${menuBox?.x} must open right of trigger right=${triggerBox.x + triggerBox.width}`);
-    assert.equal(await triggerA.getAttribute('data-open-count'), '1');
+    assert.ok(menuBox && menuBox.x >= titleBox.x + titleBox.width - 1);
+    assert.equal(await tallyA.getAttribute('data-open-count'), '1');
     assert.deepEqual(await p.evaluate(() => window.__openCalls), ['b', 'a', 'b']);
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }

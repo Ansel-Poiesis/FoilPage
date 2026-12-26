@@ -66,8 +66,8 @@ async function library(page, taskId = 'job:one') {
 }
 
 async function followReaderVideo(page) {
-  const trigger = page.locator('#readerMenuBtn');
-  if (await trigger.getAttribute('aria-expanded') === 'false') await trigger.click();
+  if (!await page.locator('.doc-context-menu').isVisible()) await page.locator('#readerBody').press('Shift+F10');
+  if (await page.locator('[data-act=related]').isVisible()) await page.click('[data-act=related]');
   await page.getByRole('menuitem', {name: '在视频库定位', exact: true}).click();
 }
 
@@ -114,10 +114,11 @@ test('video links include archived text and choose the latest matching transcrip
   const page = await open();
   try {
     await page.locator('[data-page=videos]').click();
-    await page.locator('.video-card[data-video-id=video-two] .video-menu-trigger').click();
+    await page.locator('.video-card[data-video-id=video-two]').click({button:'right'});
     await page.getByRole('menuitem', {name: '查看转写结果', exact: true}).click();
     await page.waitForFunction(() => document.querySelector('#readerBody h1')?.textContent === '整理稿 job:archived');
-    await page.locator('#readerMenuBtn').click();
+    await page.locator('#readerBody').press('Shift+F10');
+    if (await page.locator('[data-act=related]').isVisible()) await page.click('[data-act=related]');
     assert.equal(await page.getByRole('menuitem', {name: '查看任务', exact: true}).count(), 0);
     await followReaderVideo(page);
     await page.locator('.video-card.is-located[data-video-id=video-two]').waitFor();
@@ -131,12 +132,14 @@ test('a different document row can locate its video while the current document s
   const page = await open();
   try {
     await library(page);
-    await page.locator('.doc[data-doc-id="job:two"] .doc-menu-trigger').click();
+    await page.locator('.doc[data-doc-id="job:two"] .doc-open').click({button:'right'});
+    if (await page.locator('[data-act=related]').isVisible()) await page.click('[data-act=related]');
     await page.getByRole('menuitem', {name: '在视频库定位', exact: true}).click();
     await page.locator('.video-card.is-located[data-video-id=video-two]').waitFor();
     await page.locator('#materialBack').click();
     await page.waitForFunction(() => Library.currentTaskId() === 'job:one');
-    await page.locator('#readerMenuBtn').click();
+    await page.locator('#readerBody').press('Shift+F10');
+    if (await page.locator('[data-act=related]').isVisible()) await page.click('[data-act=related]');
     await page.getByRole('menuitem', {name: '查看任务', exact: true}).click();
     await page.waitForFunction(() => AppState.currentView === 'workbench' && AppState.selected.has('job:one'));
     assert.deepEqual(page.errors, []);

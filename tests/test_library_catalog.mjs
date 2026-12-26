@@ -79,7 +79,8 @@ test('date view groups identical calendar days once and keeps the active documen
   assert.doesNotMatch(await info.innerText(), /秋天/);
 
   await row(page, 'a').hover();
-  await row(page, 'a').locator('.doc-menu-trigger').click();
+  assert.equal(await page.locator('.doc-menu-trigger,#readerMenuBtn').count(), 0);
+  await row(page, 'a').locator('.doc-open').click({button:'right'});
   await page.waitForSelector('.doc-context-menu');
   await page.keyboard.press('Escape');
   assert.equal(await page.evaluate(() => Library.currentTaskId()), 'b');
@@ -143,4 +144,60 @@ test('topic view prioritises the filtered tag, keeps warnings and returns from b
   await expandFilters(page);
   await view(page, 'date').click();
   assert.equal(await page.locator('#docList > .doc-day:visible + .doc[data-doc-id="b"]').count(), 1);
+});
+
+test('title wrapping is a persistent reader preference and never edits the document', async t => {
+  const page = await open(t);
+  const title = '长标题 ' + 'A'.repeat(95) + ' 中文与标点。';
+  await page.evaluate(async title => {
+    const get = __MOCK__.get_documents;
+    __MOCK__.get_documents = () => get().map(d => ({...d,title}));
+    await Library.refreshLight();
+  }, title);
+  const heading = page.locator('.reader-doc-title');
+  const body = page.locator('#readerBody');
+  assert.equal(await heading.textContent(), title);
+  const checkLayout = async wrapped => {
+    const result = await heading.evaluate(el => ({
+      lines:Math.round(el.clientHeight / parseFloat(getComputedStyle(el).lineHeight)),
+      overflow:el.scrollWidth > el.clientWidth + 1,
+    }));
+    assert.equal(result.lines > 1, wrapped);
+    assert.equal(result.overflow, !wrapped);
+    assert.equal(await body.evaluate(el => el.scrollWidth > el.clientWidth + 1), false);
+  };
+  await checkLayout(true);
+  await heading.click({button:'right'});
+  await page.locator('[data-act=wrap]').press('ArrowRight');
+  assert.equal(await page.locator('[data-act=wrap-balance]').getAttribute('aria-checked'), 'true');
+  await page.click('[data-act=wrap-nowrap]');
+  await checkLayout(false);
+  assert.equal(await heading.textContent(), title);
+  assert.equal(await heading.getAttribute('title'), title);
+  await enterLibrary(page);
+  assert.equal(await body.getAttribute('data-title-wrap'), 'nowrap');
+  await body.press('Shift+F10');
+  await page.click('[data-act=wrap]');
+  assert.equal(await page.locator('[data-act=wrap-nowrap]').getAttribute('aria-checked'), 'true');
+  await page.click('[data-act=wrap-wrap]');
+  assert.equal(await heading.evaluate(el => getComputedStyle(el).textWrapStyle), 'auto');
+  assert.equal(await body.getAttribute('data-title-wrap'), 'wrap');
+  assert(await body.evaluate(el => el === document.activeElement));
+});
+
+test('batch selection keeps its action controls stable and removes deselected items from selected results', async t => {
+  const page = await open(t);
+  await page.click('#toggleLibSelect');
+  await row(page, 'a').locator('input').check();
+  const action = await page.locator('#libBatchExportBtn').elementHandle();
+  await row(page, 'b').locator('input').check();
+  assert.ok(await action.evaluate(button => button.isConnected && button.title.includes('2')));
+  assert.equal(await page.getByText('已选 2 篇', {exact:true}).count(), 1);
+  assert.equal(await page.locator('.doc-quick-delete,.doc-menu-trigger').count(), 0);
+  await page.click('[data-quick-filter=selected]');
+  // The selected-only filter removes the checkbox as soon as it is unchecked.
+  await row(page, 'b').locator('input').click();
+  assert.equal(await row(page, 'b').count(), 0);
+  assert.ok(await row(page, 'a').locator('input').isChecked());
+  assert.equal(await row(page,'a').locator('input').evaluate(el=>getComputedStyle(el,'::after').content), 'none');
 });

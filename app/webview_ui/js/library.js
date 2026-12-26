@@ -10,6 +10,15 @@ window.Library = (() => {
   const pendingSaves = new Set(), deleting = new Set(), archiving = new Set();
   let menuEvents = null, activeMenu = null;
   const catalogViewKey = 'foilpage.libCatalogView.v1';
+  const wrapKey = 'foilpage.readerTitleWrap.v1';
+  const wrapModes = {balance: '均衡换行', wrap: '自然换行', nowrap: '单行省略'};
+  let titleWrap = 'balance';
+  try {
+    const saved = localStorage.getItem(wrapKey);
+    if (Object.hasOwn(wrapModes, saved)) titleWrap = saved;
+  } catch (_) { /* Session only. */ }
+  const docRows = new Map();
+  let currentRow = null;
   const readingStorageKey = 'foilpage.readerState.v1';
   let reading = {selectedId: null, documents: {}};
   try {
@@ -477,8 +486,16 @@ window.Library = (() => {
     const status = row.querySelector('.doc-status');
     status.hidden = doc.has_final || !doc.has_raw;
     const meta = row.querySelector('.doc-meta');
-    if (grouped && !verifyBadge.hidden) row.querySelector('.doc-caption').prepend(verifyBadge);
-    meta.hidden = tagGroup.hidden && status.hidden && sourceFlag.hidden && (grouped || verifyBadge.hidden) && date.hidden;
+    meta.hidden = tagGroup.hidden && status.hidden && sourceFlag.hidden && verifyBadge.hidden && date.hidden;
+    if (!state.selectMode && !grouped) {
+      let tally = meta.querySelector('.doc-tally');
+      if (!tally) {
+        tally = document.createElement('span');
+        tally.className = 'doc-tally';
+        meta.insertBefore(tally, date);
+      }
+      renderTally(tally, doc.open_count);
+    }
   }
 
   function renderListStatus() {
@@ -518,9 +535,26 @@ window.Library = (() => {
   function createDocRowNode() {
     if (!docRowTemplate) {
       docRowTemplate = document.createElement('template');
-      docRowTemplate.innerHTML = '<div class="doc" role="listitem"><button class="doc-open" type="button"><span class="doc-caption"><span class="doc-title"></span></span><span class="doc-meta"><span class="doc-status">仅原始转写</span><span class="doc-verify-flag" hidden></span><span class="doc-source-flag" hidden>含视频</span><span class="doc-tags" data-i18n-skip><span class="doc-tag-label"></span></span><time class="doc-date"></time></span></button></div>';
+      docRowTemplate.innerHTML = '<div class="doc" role="listitem"><button class="doc-open" type="button"><span class="doc-caption"><span class="doc-title" data-i18n-skip></span></span><span class="doc-meta"><span class="doc-status">仅原始转写</span><span class="doc-verify-flag" hidden></span><span class="doc-source-flag" hidden>含视频</span><span class="doc-tags" data-i18n-skip><span class="doc-tag-label"></span></span><time class="doc-date"></time></span></button></div>';
     }
     return docRowTemplate.content.firstElementChild.cloneNode(true);
+  }
+
+  // Keep word boundaries out of the saved title, clipboard and search strings.
+  const titleWords = new Intl.Segmenter('zh-CN', {granularity:'word'});
+  function setListTitle(title, doc) {
+    const text = doc.title || '';
+    title.title = doc.tags?.length ? text + '\n' + I18n.t('标签：') + doc.tags.join('、') : text;
+    title.textContent = text;
+    if (state.selectMode || text.length < 10 || !/\p{Script=Han}/u.test(text)) return;
+    const parts = document.createDocumentFragment();
+    let previousWord = false;
+    for (const {segment, isWordLike} of titleWords.segment(text)) {
+      if (isWordLike && previousWord) parts.append(document.createElement('wbr'));
+      parts.append(segment);
+      previousWord = isWordLike;
+    }
+    title.replaceChildren(parts);
   }
 
   function renderDocList() {
@@ -529,12 +563,14 @@ window.Library = (() => {
     if (activeMenu && list.contains(activeMenu._returnFocus)) closeContextMenu(true);
     const focused = document.activeElement, oldRow = focused?.closest?.('.doc');
     const focusedId = oldRow?.dataset.docId;
-    const focusControl = focused?.classList.contains('doc-menu-trigger') ? '.doc-menu-trigger'
-      : focused?.classList.contains('doc-check-input') ? '.doc-check-input' : '.doc-open';
+    const focusControl = focused?.classList.contains('doc-check-input') ? '.doc-check-input' : '.doc-open';
     const scroll = list.scrollTop;
+    docRows.clear();
+    currentRow = null;
     list.innerHTML = "";
     const days = catalogDays();
     list.dataset.today = days.today;
+    list.classList.toggle('long-list', state.docs.length >= 60);
     list.dataset.view = state.selectMode ? 'batch' : state.catalogView;
     syncCatalogInfo();
     renderListStatus();
@@ -586,23 +622,23 @@ window.Library = (() => {
       if (duplicates.has(identity(doc))) el.classList.add('same-title');
       const selected = doc.task_id === state.selectedId;
       const checked = state.selectMode && state.selectedIds.has(doc.task_id);
+      if (selected) currentRow = el;
       if (selected && !state.selectMode) el.classList.add("selected");
       if (selected && state.selectMode && state.selectPreviewOpen) el.classList.add("is-previewing");
       if (checked) el.classList.add("is-checked");
       el.dataset.docId = doc.task_id;
       el.querySelector('.doc-open').setAttribute('aria-current', String(selected));
-      const title = el.querySelector('.doc-title');
-      title.textContent = doc.title;
-      title.title = doc.tags?.length ? doc.title + '\n' + I18n.t('标签：') + doc.tags.join('、') : doc.title;
+      setListTitle(el.querySelector('.doc-title'), doc);
       renderDocMetadata(el, doc, stamp);
       if (state.query) search.preview(el, searchCache?.hits.get(doc.task_id));
+      docRows.set(doc.task_id, el);
       bindDocRow(el, doc);
       frag.appendChild(el);
     });
     list.appendChild(frag);
     list.scrollTop = scroll;
     if (focusedId) {
-      const row = [...list.querySelectorAll('.doc')].find(el => el.dataset.docId === focusedId) || list.querySelector('.doc');
+      const row = docRows.get(focusedId) || list.querySelector('.doc');
       row?.querySelector(focusControl)?.focus({preventScroll:true});
     }
     if (state.selectMode) renderBatchDock();
@@ -954,7 +990,7 @@ window.Library = (() => {
       if (doc.has_final || doc.has_raw) actions.push(
         ['AI 提炼 / 按字数改写…', () => showDistillDialog(doc)],
         ['翻译…', () => showTranslateDialog(doc)],
-        ['导出转写字幕…', () => read(() => showSubtitleMenu(doc, document.getElementById('readerMenuBtn')))],
+        ['导出转写字幕…', () => read(() => showSubtitleMenu(doc, document.getElementById('readerBody')).catch(error => toast(error.message, 'error')))],
         ['归档语料', () => archiveCorpus(doc).catch(error => toast(error.message,'error'))],
       );
       if (hasSource(doc)) actions.push(['播放源文件', () => show('readerPlaySource')], ['定位源文件', () => locateFile(doc.source_path)]);
@@ -1037,7 +1073,7 @@ window.Library = (() => {
               <button class="btn ghost small" id="locateFullDocument" type="button">定位完整文稿</button>
             </div>
           </div>
-          <div class="reader-body" id="readerBody" tabindex="0">
+          <div class="reader-body" id="readerBody" tabindex="0" aria-haspopup="menu" aria-expanded="false" data-title-wrap="${titleWrap}" aria-keyshortcuts="Shift+F10">
             <header class="reader-heading" id="readerHeading" hidden>
               <h2 class="reader-doc-title" tabindex="-1" data-i18n-skip></h2>
               <div class="reader-doc-meta">
@@ -1088,7 +1124,7 @@ window.Library = (() => {
         <span class="reader-save-status" id="readerSaveStatus" role="status" hidden></span>
         <button class="btn primary small" id="saveReaderBtn" type="button" hidden>保存修改</button>
         <button class="btn ghost small" id="cancelReaderBtn" type="button" hidden>取消</button>
-        <button class="icon-btn reader-menu-trigger" id="readerMenuBtn" type="button" aria-label="文本操作" title="更多操作" aria-haspopup="menu" aria-expanded="false" disabled>${AppIcons('more')}</button>
+
         <button class="icon-btn lib-preview-close" id="libPreviewClose" type="button" aria-label="关闭预览" title="关闭预览返回全宽多选" hidden>${ICONS.close}</button>
       </div>`;
     commands.onkeydown = handleLibrarySelectionKeydown;
@@ -1127,10 +1163,6 @@ window.Library = (() => {
       if (state.comparing) loadReader(state.selectedId, false);
       else loadComparison();
     });
-    document.getElementById('readerMenuBtn').onclick = event => {
-      const doc = currentDoc();
-      if (doc) showContextMenu(doc, event.currentTarget);
-    };
     document.getElementById('libReorgAlertsBtn').onclick = startReview;
     document.getElementById('libPreviewClose').onclick = () => setSelectPreviewOpen(false);
     document.getElementById('readerBack').onclick = () => {
@@ -1177,18 +1209,22 @@ window.Library = (() => {
     document.getElementById("editReaderBtn").onclick = beginEditing;
     document.getElementById("saveReaderBtn").onclick = saveEditing;
     document.getElementById("cancelReaderBtn").onclick = cancelEditing;
-    // 先生 2026-10-19：正文选中后右键可复制——WebView2 默认右键菜单仅在
-    // debug 构建 enabled，生产环境在此补齐；编辑态不弹菜单。
-    // 先生 2026-10-25：无选中时也提供「复制视频地址」「复制全部 Markdown」。
-    const readerBodyEl = document.getElementById("readerBody");
-    if (readerBodyEl) {
-      readerBodyEl.oncontextmenu = (e) => {
-        if (e.target.closest(".reader-editor, .reader-doc-meta, button")) return;
-        if (!state.readerReady || state.editing || state.comparing) return;
-        e.preventDefault();
-        showReaderCopyMenu(null, e);
-      };
+    const reader = document.getElementById('readerBody');
+    function readerContext(event, point) {
+      if (event.target.closest('button,input,textarea,select,a,summary,.reader-doc-meta,[contenteditable]')) return;
+      const doc = currentDoc();
+      if (!doc || state.comparing) return;
+      if (state.editing && !hasSource(doc) && !MaterialNavigation.isVideo(doc.source_path)
+          && !AppState.tasks.some(task => task.task_id === doc.task_id)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!state.editing && readerSelection()) showReaderCopyMenu(null, point);
+      else showContextMenu(doc, reader, point, {forceSingle:true});
     }
+    reader.oncontextmenu = event => readerContext(event, event);
+    reader.onkeydown = event => {
+      if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) readerContext(event, null);
+    };
     loadTagIndex();
     initResizer();
   }
@@ -1257,7 +1293,7 @@ window.Library = (() => {
       rz.setAttribute('aria-valuenow', width);
       if (width > 0) library.style.setProperty('--lib-list-w', width + 'px');
     };
-    const resize = width => { list.style.width = Math.min(maximum(), Math.max(min, width)) + 'px'; refresh(); };
+    const resize = width => { list.style.width = Math.min(maximum(), Math.max(min, width)) + 'px'; };
     const persist = () => {
       try {
         if (list.style.width) localStorage.setItem('shengjian.libWidth', String(Math.round(list.getBoundingClientRect().width)));
@@ -1274,15 +1310,28 @@ window.Library = (() => {
       listResizeObserver.observe(list);
     }
     refresh();
-    let drag;
+    let drag, frame = 0;
+    function applyWidth() {
+      frame = 0;
+      resize(drag.next);
+    }
     rz.addEventListener('pointerdown', e => {
       if (e.button !== 0) return;
       e.preventDefault();
       drag = {x: e.clientX, width: list.getBoundingClientRect().width};
       rz.setPointerCapture(e.pointerId);
     });
-    rz.onpointermove = e => { if (drag) resize(drag.width + e.clientX - drag.x); };
-    rz.onlostpointercapture = () => { if (drag) { drag = null; persist(); } };
+    rz.onpointermove = e => {
+      if (!drag) return;
+      drag.next = drag.width + e.clientX - drag.x;
+      if (!frame) frame = requestAnimationFrame(applyWidth);
+    };
+    rz.onlostpointercapture = () => {
+      if (!drag) return;
+      if (frame) { cancelAnimationFrame(frame); applyWidth(); }
+      drag = null;
+      persist();
+    };
     const reset = () => { list.style.removeProperty('width'); refresh(); persist(); };
     rz.ondblclick = reset;
     rz.onfocus = refresh;
@@ -1292,7 +1341,7 @@ window.Library = (() => {
       if (!Object.hasOwn(sizes, e.key) && e.key !== 'Enter') return;
       e.preventDefault();
       if (e.key === 'Enter') reset();
-      else { resize(sizes[e.key]); persist(); }
+      else { resize(sizes[e.key]); refresh(); persist(); }
     };
   }
 
@@ -1307,9 +1356,14 @@ window.Library = (() => {
       return;
     }
     const rect = anchor.getBoundingClientRect();
-    if (anchor.classList?.contains('doc-menu-trigger') && rect.right + gap + mw <= window.innerWidth - pad) {
+    if (anchor.classList?.contains('doc-open') && rect.right + gap + mw <= window.innerWidth - pad) {
       menu.style.left = (rect.right + gap) + 'px';
       menu.style.top = Math.max(pad, Math.min(rect.top, window.innerHeight - mh - pad)) + 'px';
+      return;
+    }
+    if (anchor.id === 'readerBody') {
+      menu.style.left = Math.max(pad, Math.min(rect.left + gap, window.innerWidth - mw - pad)) + 'px';
+      menu.style.top = Math.max(pad, Math.min(rect.top + gap, window.innerHeight - mh - pad)) + 'px';
       return;
     }
     const preferBelow = rect.bottom + gap + mh <= window.innerHeight - pad || rect.top - gap - mh < pad;
@@ -1447,6 +1501,7 @@ window.Library = (() => {
     const menu = document.createElement('div');
     menu.className = 'ctx-menu doc-context-menu';
     menu.setAttribute('aria-label', '文本操作');
+    const inReader = anchor.id === 'readerBody';
     const available = hasSource(doc), hasDocument = doc.has_final || doc.has_raw;
     const selectedId = state.selectedId;
     const selectActions = state.selectMode && !forceSingle && !state.selectedIds.has(doc.task_id)
@@ -1457,7 +1512,11 @@ window.Library = (() => {
       MaterialNavigation.isVideo(doc.source_path) && {key: 'view-video', label: '在视频库定位', icon: AppIcons('video'), run: button => MaterialNavigation.openVideo(doc.task_id, button, selectedId)},
       available && {key: 'open-video', label: '播放源文件', icon: AppIcons('play'), run: () => playSource(doc)},
     ];
+    const related = sourceActions.filter(Boolean);
+    const links = related.length > 1
+      ? [{key:'related', label:'关联任务与媒体', icon:AppIcons('video'), items:related}] : related;
     const fileActions = [
+      hasDocument && {key: 'archive-corpus', label: '归档语料', icon: AppIcons('archive'), run: () => archiveCorpus(doc)},
       available && {key: 'locate-source', label: '定位源文件', icon: ICONS.folder, run: () => locateFile(doc.source_path)},
       hasDocument && {key: 'locate-md', label: '定位文稿文件', icon: ICONS.folder, run: () => useDocumentFile(doc, path => locateFile(path))},
       hasDocument && {key: 'copy-md', label: '复制 Markdown 地址', icon: ICONS.copy, run: () => useDocumentFile(doc, path => copyText(path, 'Markdown 地址已复制'))},
@@ -1466,12 +1525,12 @@ window.Library = (() => {
     ];
     const output = [
       !state.selectMode && !state.editing && state.readerReady && doc.task_id === state.selectedId &&
-        {key: 'focus', label: '专注阅读', icon: ICONS.eye, run: () => {
+        {key: 'focus', label: document.querySelector('#page-library.focus-reading') ? '退出专注阅读' : '专注阅读', icon: ICONS.eye, run: () => {
           document.querySelector('#page-library .lib').classList.add('reading');
-          setFocusReading(true);
+          setFocusReading(!document.querySelector('#page-library.focus-reading'));
         }},
-      anchor.id !== 'readerMenuBtn' && hasDocument && doc.task_id === state.selectedId && {key: 'copy-plain', label: '复制纯文本（去格式）', icon: ICONS.copy, run: () => copyReaderText({plain: true})},
-      hasDocument && {key: 'archive-corpus', label: '归档语料', icon: AppIcons('archive'), run: () => archiveCorpus(doc)},
+      inReader && state.readerReady && {key:'copy-all', label:readerCopyLabel(), icon:ICONS.copy, run:() => copyReaderText()},
+      !inReader && !state.readerTruncated && !state.comparing && state.readerReady && hasDocument && doc.task_id === state.selectedId && {key: 'copy-plain', label: '复制纯文本（去格式）', icon: ICONS.copy, run: () => copyReaderText({plain: true})},
       hasDocument && {key: 'subtitle', label: '导出转写字幕…', icon: ICONS.subtitles, run: () => showSubtitleMenu(doc, anchor)},
     ];
     const processing = [
@@ -1489,13 +1548,20 @@ window.Library = (() => {
         remove: id => AppApi.deleteLibraryItems([id], true), done: '任务及相关文件已删除'},
     ].map(action => ({...action, icon: AppIcons('trash'), danger: true, run: () => confirmDocumentDelete(doc, action)}));
     const tools = [
+      inReader && {key:'wrap', label:'标题换行', icon:ICONS.rows, items:Object.entries(wrapModes).map(([value, label]) => ({
+        key:'wrap-' + value, label, icon:'', checked: titleWrap === value, run:() => {
+          titleWrap = value;
+          anchor.dataset.titleWrap = value;
+          try { localStorage.setItem(wrapKey, value); } catch (_) { /* Session only. */ }
+        },
+      }))},
       processing.some(Boolean) && {key:'process', label:'处理文稿', icon:ICONS.spark, items:processing},
       {key:'files', label:'文件与导出', icon:ICONS.folder, items:fileActions},
       {key:'remove', label:'删除选项', icon:AppIcons('trash'), items:deletion, danger:true},
     ];
-    const groups = state.editing && anchor.id === 'readerMenuBtn'
+    const groups = inReader && state.editing
       ? [[...sourceActions, ...fileActions.filter(action => action.key === 'locate-source')]]
-      : [selectActions, sourceActions, output, tools];
+      : [selectActions, output, [...links, ...tools]];
     const list = document.createElement('div');
     list.className = 'menu-list';
     menu.append(list);
@@ -1535,6 +1601,10 @@ window.Library = (() => {
           button.dataset.act = action.key;
           button.innerHTML = action.icon;
           button.append(I18n.t(action.label));
+          if ('checked' in action) {
+            button.setAttribute('role', 'menuitemradio');
+            button.setAttribute('aria-checked', String(action.checked));
+          }
           if (action.key === 'archive-corpus') {
             button.dataset.taskId = doc.task_id;
             button.disabled = archiving.has(doc.task_id);
@@ -1587,7 +1657,13 @@ window.Library = (() => {
     return text.trim() ? text : '';
   }
 
-  // The format arrow always acts on the whole draft. Right-click also exposes selection and source.
+  function readerCopyLabel() {
+    if (state.translationView !== 'off') return '复制译文';
+    if (state.tab === 'timeline') return '复制时间轴原句';
+    return state.readerTruncated ? '复制可见部分' : '复制全部 Markdown';
+  }
+
+  // The format arrow acts on the full version. A selection gets its own copy menu.
   function showReaderCopyMenu(anchor, point = null) {
     closeContextMenu();
     const doc = currentDoc();
@@ -1595,7 +1671,7 @@ window.Library = (() => {
     const translated = state.translationView !== 'off';
     const preview = !translated && state.readerTruncated;
     const timeline = !translated && state.tab === 'timeline';
-    const label = translated ? '复制译文' : timeline ? '复制时间轴原句' : preview ? '复制可见部分' : '复制全部 Markdown';
+    const label = readerCopyLabel();
     const menu = document.createElement('div');
     menu.className = 'ctx-menu doc-context-menu';
     menu.setAttribute('aria-label', I18n.t('复制格式'));
@@ -1626,7 +1702,7 @@ window.Library = (() => {
       add('copy-video-path', '复制视频地址', AppIcons('video'), () => copyText(doc.source_path, '视频地址已复制'));
     }
     document.body.appendChild(menu);
-    positionMenu(menu, anchor, point);
+    positionMenu(menu, anchor || document.getElementById('readerBody'), point);
     bindMenuKeyboard(menu, anchor || document.activeElement, anchor);
   }
 
@@ -1646,19 +1722,13 @@ window.Library = (() => {
     return `<svg class="doc-tally-svg" viewBox="0 0 24 24" aria-hidden="true">${guides}${active}</svg>`;
   }
 
-  function renderZhengTallyButton(button, openCount) {
+  function renderTally(tally, openCount) {
     const n = Math.max(0, Math.floor(Number(openCount) || 0));
     const strokes = n === 0 ? 0 : ((n - 1) % 5) + 1;
-    button.classList.toggle('has-opens', n > 0);
-    button.dataset.openCount = String(n);
-    button.dataset.strokes = String(strokes);
-    button.title = n > 0 ? I18n.t(`已点开 ${n} 次，点击打开操作菜单`) : I18n.t('尚未点开，点击打开操作菜单');
-    if (!state.selectMode && state.catalogView === 'date') {
-      button.innerHTML = AppIcons('more');
-      return;
-    }
-    button.innerHTML = tallyIcon(strokes)
-      + (n > 5 ? `<span class="doc-tally-count" aria-hidden="true">${n}</span>` : '');
+    tally.hidden = !n;
+    tally.dataset.openCount = String(n);
+    tally.title = I18n.t(n ? `已点开 ${n} 次` : '尚未点开');
+    tally.innerHTML = n ? tallyIcon(strokes) : '';
   }
 
   function applyDocOpenCount(taskId, count) {
@@ -1668,11 +1738,8 @@ window.Library = (() => {
     const cached = state.allDocsById.get(taskId);
     if (cached && cached !== listed) cached.open_count = safe;
     if (state.activeDoc?.task_id === taskId) state.activeDoc.open_count = safe;
-    const list = document.getElementById('docList');
-    if (!list) return;
-    const row = [...list.children].find(el => el.dataset?.docId === taskId);
-    const btn = row?.querySelector('.doc-menu-trigger');
-    if (btn) renderZhengTallyButton(btn, safe);
+    const tally = docRows.get(taskId)?.querySelector('.doc-tally');
+    if (tally) renderTally(tally, safe);
     if (taskId === state.selectedId) syncCatalogInfo();
   }
 
@@ -1720,6 +1787,7 @@ window.Library = (() => {
         const id = state.docs[i].task_id;
         if (checked) state.selectedIds.add(id);
         else state.selectedIds.delete(id);
+        syncDocCheck(id);
       }
     };
     window.addEventListener('pointermove', moveEvent => {
@@ -1738,7 +1806,8 @@ window.Library = (() => {
       }
       if (!hitId || hitId === dragSelectState.lastId) {
         if (justStarted) {
-          syncDocCheckboxes();
+          syncDocCheck(hitId);
+          renderSelectionBar();
           renderBatchDock();
         }
         return;
@@ -1748,7 +1817,7 @@ window.Library = (() => {
       state.selectAnchorId = hitId;
       state.selectRangeBaseline = null;
       state.selectRangeAnchor = null;
-      syncDocCheckboxes();
+      renderSelectionBar();
       renderBatchDock();
     }, { signal });
     const finish = endEvent => {
@@ -1761,8 +1830,7 @@ window.Library = (() => {
         suppressCheckClickId = startId;
         setTimeout(() => { if (suppressCheckClickId === startId) suppressCheckClickId = null; }, 0);
         window.AppSound?.playCheck(targetChecked);
-        syncDocCheckboxes();
-        renderBatchDock();
+        if (state.selectQuickFilter === 'selected' && !targetChecked) recomputeVisibleDocsFromCache();
       }
     };
     window.addEventListener('pointerup', finish, { signal });
@@ -1800,6 +1868,7 @@ window.Library = (() => {
 
   function bindDocRow(el, doc) {
     const open = el.querySelector('.doc-open');
+    open.setAttribute('aria-keyshortcuts', 'Shift+F10');
     if (state.selectMode) {
       const checkLabel = document.createElement('label');
       checkLabel.className = 'doc-check';
@@ -1878,20 +1947,11 @@ window.Library = (() => {
     el.oncontextmenu = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      showContextMenu(doc, e.target.closest('.doc-menu-trigger') || open, e);
+      showContextMenu(doc, open, e);
     };
     el.ondblclick = (e) => {
       if (!state.selectMode || e.target.closest('button, .doc-check')) return;
       previewDocumentInSelectMode(doc, el, { openNarrowReader: true, ensureOpen: true });
-    };
-    const actions = document.createElement('button');
-    actions.type = 'button'; actions.className = 'icon-btn doc-menu-trigger doc-tally-trigger';
-    actions.setAttribute('aria-label', '文本操作');
-    actions.setAttribute('aria-haspopup', 'menu'); actions.setAttribute('aria-expanded', 'false');
-    renderZhengTallyButton(actions, doc.open_count);
-    actions.onclick = e => {
-      e.stopPropagation();
-      showContextMenu(doc, actions);
     };
     if (state.selectMode) {
       const cluster = document.createElement('div');
@@ -1906,25 +1966,8 @@ window.Library = (() => {
         e.stopPropagation();
         previewDocumentInSelectMode(doc, el, { openNarrowReader: true, ensureOpen: true });
       };
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'icon-btn doc-quick-delete';
-      delBtn.innerHTML = AppIcons('trash');
-      delBtn.setAttribute('aria-label', I18n.t('删除文稿 ') + (doc.title || '未命名文稿'));
-      delBtn.title = I18n.t('删除此篇文稿');
-      delBtn.disabled = deleting.has(doc.task_id);
-      delBtn.onclick = e => {
-        e.stopPropagation();
-        confirmDocumentDelete(doc, {
-          effects: '原稿、整理稿、译文和转写过程文件将删除。视频和任务记录保留。',
-          remove: id => AppApi.deleteTexts([id]),
-          done: '文稿已删除',
-        });
-      };
-      cluster.append(previewBtn, delBtn, actions);
+      cluster.append(previewBtn);
       el.append(cluster);
-    } else {
-      el.append(actions);
     }
   }
 
@@ -2069,7 +2112,10 @@ window.Library = (() => {
     }
     const hiddenSelected = Math.max(0, totalSelected - visibleSelected);
     const countEl = document.getElementById('libSelCount');
-    if (countEl) countEl.textContent = I18n.t(`已选 ${totalSelected} 篇`);
+    if (countEl) {
+      countEl.textContent = I18n.t(`已选 ${totalSelected} 篇`);
+      if (!totalSelected) countEl.removeAttribute('title');
+    }
     const hiddenPill = document.getElementById('libSelHiddenPill');
     if (hiddenPill) {
       hiddenPill.hidden = hiddenSelected === 0;
@@ -2107,23 +2153,21 @@ window.Library = (() => {
         const active = state.selectQuickFilter === key;
         pill.classList.toggle('is-active', active);
         pill.setAttribute('aria-selected', String(active));
-        if (key === 'selected') {
-          pill.textContent = totalSelected > 0 ? I18n.t(`已选 ${totalSelected}`) : I18n.t('已选');
-        }
       }
     }
   }
 
+  function syncDocCheck(id) {
+    const row = docRows.get(id);
+    if (!row) return;
+    const checked = state.selectedIds.has(id);
+    row.classList.toggle('is-checked', checked);
+    const cb = row.querySelector('.doc-check-input');
+    if (cb && cb.checked !== checked) cb.checked = checked;
+  }
+
   function syncDocCheckboxes() {
-    const list = document.getElementById('docList');
-    if (!list) return;
-    for (const row of list.querySelectorAll('.doc')) {
-      const id = row.dataset.docId;
-      const checked = state.selectMode && state.selectedIds.has(id);
-      row.classList.toggle('is-checked', checked);
-      const cb = row.querySelector('.doc-check-input');
-      if (cb) cb.checked = checked;
-    }
+    for (const id of docRows.keys()) syncDocCheck(id);
     renderSelectionBar();
   }
 
@@ -2131,16 +2175,12 @@ window.Library = (() => {
     const list = document.getElementById('docList');
     if (!list || !ids?.length) return;
     const idSet = new Set(ids);
-    for (const row of list.querySelectorAll('.doc')) {
-      const id = row.dataset.docId;
-      if (!idSet.has(id)) continue;
+    for (const id of idSet) {
+      const row = docRows.get(id);
+      if (!row) continue;
       const doc = state.allDocsById.get(id) || state.docs.find(d => d.task_id === id);
       if (!doc) continue;
-      const title = row.querySelector('.doc-title');
-      if (title) {
-        title.textContent = doc.title;
-        title.title = doc.tags?.length ? doc.title + '\n' + I18n.t('标签：') + doc.tags.join('、') : doc.title;
-      }
+      setListTitle(row.querySelector('.doc-title'), doc);
       renderDocMetadata(row, doc);
     }
     if (idSet.has(state.selectedId)) syncCatalogInfo();
@@ -2270,7 +2310,15 @@ window.Library = (() => {
     if (isNowSelected !== wasSelected || state.selectedIds.size !== beforeSize) {
       window.AppSound?.playCheck(isNowSelected || state.selectedIds.size > beforeSize);
     }
-    syncDocCheckboxes();
+    if (state.selectQuickFilter === 'selected' && !isNowSelected) {
+      recomputeVisibleDocsFromCache();
+      return;
+    }
+    if (event?.shiftKey) syncDocCheckboxes();
+    else {
+      syncDocCheck(docId);
+      renderSelectionBar();
+    }
     renderBatchDock();
   }
 
@@ -2698,52 +2746,7 @@ window.Library = (() => {
       toast('所选文稿均缺少本机源文件，无法重新转写', 'error');
       return;
     }
-    const s = AppState.settings || {};
-    const mask = openModal(
-      `批量重新转写（${eligible.length} 篇）`,
-      `<div class="modal-field"><label for="batchRetranscribeMode">转写模式</label>
-        <select id="batchRetranscribeMode" class="ctrl" style="width:100%">
-          <option value="default">按当前设置（整理跟随全局开关）</option>
-          <option value="raw">仅原稿（本次不跑 AI 整理，速度快）</option>
-          <option value="article">原稿＋AI 整理稿（本次强制整理，消耗 AI 额度）</option>
-        </select></div>
-       <div class="modal-field"><label for="batchRetranscribeLevel">整理力度</label>
-        <select id="batchRetranscribeLevel" class="ctrl" style="width:100%">
-          <option value="">沿用当前设置</option>
-          <option value="auto">智能（按内容自选）</option>
-          <option value="light">轻整理（保真）</option>
-          <option value="balanced">适度整理（平衡）</option>
-          <option value="structured">结构整理（成篇）</option>
-          <option value="rewrite">精炼改写（自由）</option>
-        </select></div>
-       <p class="modal-note">${eligible.length < docs.length ? `已自动跳过 ${docs.length - eligible.length} 篇源文件不在本机的文稿。` : ''}提交后可在「工作台」查看转写进度。</p>`,
-      `<button class="btn ghost" id="batchRetranscribeCancel" type="button">取消</button><button class="btn primary" id="batchRetranscribeStart" type="button">开始批量转写</button>`,
-    );
-    mask.querySelector('#batchRetranscribeMode').value = s.reorganize_last_mode || 'article';
-    mask.querySelector('#batchRetranscribeLevel').value = s.reorganize_last_level || 'auto';
-    mask.querySelector('#batchRetranscribeCancel').onclick = closeModal;
-    const startBtn = mask.querySelector('#batchRetranscribeStart');
-    startBtn.onclick = async () => {
-      const mode = mask.querySelector('#batchRetranscribeMode').value;
-      const level = mask.querySelector('#batchRetranscribeLevel').value;
-      startBtn.disabled = true;
-      try {
-        const res = await AppApi.retranscribe(eligible.map(d => d.task_id), mode, level);
-        if (!res?.ok) throw new Error(res?.error || '批量重新转写失败');
-        closeModal();
-        const created = Array.isArray(res.created) ? res.created.length : 0;
-        const skipped = Array.isArray(res.skipped) ? res.skipped.length : 0;
-        if (created > 0) {
-          toast(skipped > 0 ? `已提交 ${created} 篇重新转写，跳过 ${skipped} 篇` : `已提交 ${created} 篇重新转写，进度见工作台`, 'success');
-          if (typeof refreshAll === 'function') refreshAll();
-        } else {
-          toast('未能重新转写：源文件可能已移走，或同源任务正在处理', 'error');
-        }
-      } catch (error) {
-        if (startBtn.isConnected) startBtn.disabled = false;
-        toast(error?.message || '批量重新转写失败', 'error');
-      }
-    };
+    retranscribeDialog(eligible, docs.length - eligible.length, true);
   }
 
   function batchDeleteScopeCopy(scope, count, recycle) {
@@ -3166,7 +3169,7 @@ window.Library = (() => {
     }
 
     const key = JSON.stringify([
-      selected.map(d => [d.task_id, d.tags, d.has_final, d.has_raw, d.source_available, d.verify_status, d.verify_verdict, d.verify_issue_count, d.asr_low_confidence]),
+      state.batchPopover && selected.map(d => [d.task_id, d.tags, d.has_final, d.has_raw, d.source_available, d.verify_status, d.verify_verdict, d.verify_issue_count, d.asr_low_confidence]),
       state.batchBusy,
       state.batchDeleteScope,
       state.batchPopover,
@@ -3176,9 +3179,6 @@ window.Library = (() => {
       Boolean(state.batchAgentReceipt?.running),
       state.batchTagIndex.slice(0, 10),
     ]);
-    if (!force && key === lastBatchDockKey) return;
-    lastBatchDockKey = key;
-
     const total = selected.length;
     const finalCount = selected.filter(d => d.has_final).length;
     const rawOnlyCount = selected.filter(d => !d.has_final && d.has_raw).length;
@@ -3191,14 +3191,19 @@ window.Library = (() => {
       doubtCount ? `存疑 ${doubtCount}` : '',
     ].filter(Boolean).join('，');
 
+    document.getElementById('libSelCount').title = breakdown;
+    const exportTitle = I18n.t(`导出所选 ${total} 篇为 ZIP`);
+    if (!force && key === lastBatchDockKey) {
+      dock.querySelector('#libBatchExportBtn').title = exportTitle;
+      return;
+    }
+    lastBatchDockKey = key;
     dock.hidden = false;
     dock.innerHTML = `
-      <span class="lib-dock-count" id="libDockCount" title="${breakdown}">${I18n.t(`已选 ${total} 篇`)}${doubtCount ? '<span class="lib-dock-warn-dot" aria-hidden="true"></span>' : ''}</span>
-      <span class="lib-dock-sep" aria-hidden="true"></span>
       <div class="lib-dock-actions">
         <button class="dock-btn${state.batchPopover === 'tags' ? ' is-active' : ''}" id="libDockTagsBtn" type="button" aria-expanded="${state.batchPopover === 'tags'}" title="${I18n.t('批量添加、移除或替换标签')}">${ICONS.tag}<span>${I18n.t('标签')}</span></button>
         <button class="dock-btn" id="libBatchAgentBtn" type="button"${state.batchBusy || batchAgentStarting || state.batchAgentReceipt?.running ? ' disabled' : ''} title="${I18n.t('批量 AI 整理所选文稿')}">${ICONS.spark}<span>${I18n.t('AI 整理')}</span></button>
-        <button class="dock-btn" id="libBatchExportBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${I18n.t(`导出所选 ${total} 篇为 ZIP`)}">${ICONS.folder}<span>${I18n.t('导出')}</span></button>
+        <button class="dock-btn" id="libBatchExportBtn" type="button"${state.batchBusy ? ' disabled' : ''} title="${exportTitle}">${ICONS.folder}<span>${I18n.t('导出')}</span></button>
         <button class="dock-btn" id="libDockMoreBtn" type="button" aria-expanded="${state.batchPopover === 'more'}" aria-controls="libBatchPopover">${AppIcons('more')}<span>${I18n.t('更多')}</span></button>
       </div>
       <span class="lib-dock-sep" aria-hidden="true"></span>
@@ -3209,11 +3214,12 @@ window.Library = (() => {
     dock.querySelector('#libDockTagsBtn').onclick = () => setBatchPopover('tags', { focusInput: state.batchPopover !== 'tags' });
     dock.querySelector('#libBatchAgentBtn').onclick = () => {
       setBatchPopover(null);
-      pickBatchEditingLevel(level => startLibraryBatchAgent(selected.map(d => d.task_id), level));
+      const ids = selectedLibraryDocs().map(d => d.task_id);
+      pickBatchEditingLevel(level => startLibraryBatchAgent(ids, level));
     };
     dock.querySelector('#libBatchExportBtn').onclick = () => {
       setBatchPopover(null);
-      showBatchExportDialog(selected.map(d => d.task_id));
+      showBatchExportDialog(selectedLibraryDocs().map(d => d.task_id));
     };
     dock.querySelector('#libDockDeleteBtn').onclick = () => setBatchPopover('delete', { focusDelete: state.batchPopover !== 'delete' });
     dock.querySelector('#libDockMoreBtn').onclick = () => setBatchPopover('more');
@@ -4546,22 +4552,29 @@ window.Library = (() => {
   }
 
   /* 重新转写…（TASK-8.24：可选模式）与 翻译… 弹窗 */
+  const retranscribing = new Set();
+
   function showRetranscribeDialog(doc) {
-    const s = AppState.settings || {};
-    const noRemind = s.reorganize_no_remind === true;
-    const lastMode = s.reorganize_last_mode || "article";
-    const lastLevel = s.reorganize_last_level || "auto";
-    if (noRemind) { startRetranscribe(doc, lastMode, lastLevel); return; }
-    const mask = openModal(
-      `重新转写「${doc.title || '当前文本'}」`,
-      `<div class="modal-field"><label for="retranscribeMode">转写模式</label>
-        <select id="retranscribeMode" class="ctrl" style="width:100%">
-          <option value="default">按当前设置（整理跟随全局开关）</option>
-          <option value="raw">仅原稿（本次不跑 AI 整理，速度快）</option>
-          <option value="article">原稿＋AI 整理稿（本次强制整理，消耗 AI 额度）</option>
+    const settings = AppState.settings || {};
+    if (settings.reorganize_no_remind === true) {
+      submitRetranscription([doc], settings.reorganize_last_mode || 'article', settings.reorganize_last_level ?? 'auto');
+    } else retranscribeDialog([doc], 0, false);
+  }
+
+  function retranscribeDialog(docs, omitted, batch) {
+    const settings = AppState.settings || {};
+    const id = batch ? 'batchRetranscribe' : 'retranscribe';
+    const title = batch ? `批量重新转写（${docs.length} 篇）` : '重新转写';
+    const mask = openModal(title,
+      `${batch ? '' : '<p class="transcribe-target" data-i18n-skip></p>'}
+       <div class="modal-field"><label for="${id}Mode">转写模式</label>
+        <select id="${id}Mode" class="ctrl">
+          <option value="default">沿用当前设置</option>
+          <option value="raw">仅原稿</option>
+          <option value="article">原稿与 AI 整理稿</option>
         </select></div>
-       <div class="modal-field"><label for="retranscribeLevel">整理力度</label>
-        <select id="retranscribeLevel" class="ctrl" style="width:100%">
+       <div class="modal-field"><label for="${id}Level">整理力度</label>
+        <select id="${id}Level" class="ctrl">
           <option value="">沿用当前设置</option>
           <option value="auto">智能（按内容自选）</option>
           <option value="light">轻整理（保真）</option>
@@ -4569,48 +4582,67 @@ window.Library = (() => {
           <option value="structured">结构整理（成篇）</option>
           <option value="rewrite">精炼改写（自由）</option>
         </select></div>
-       <div class="modal-field" style="flex-direction:row;align-items:center;gap:8px">
-         <input type="checkbox" id="retranscribeNoRemind" style="width:auto" />
-         <label for="retranscribeNoRemind" style="margin:0;cursor:pointer">不再每次提醒，下次直接按本次选择执行</label>
-       </div>
-       <p class="modal-note">需要视频文件仍在本机；转写进度见工作台。整理力度在本次转写跑 AI 整理时生效。</p>`,
-      `<button class="btn ghost" id="retranscribeCancel" type="button">取消</button><button class="btn primary" id="retranscribeStart" type="button">开始转写</button>`,
-    );
-    mask.querySelector("#retranscribeMode").value = lastMode;
-    mask.querySelector("#retranscribeLevel").value = lastLevel;
-    mask.querySelector("#retranscribeCancel").onclick = closeModal;
-    mask.querySelector("#retranscribeStart").onclick = async () => {
-      const mode = mask.querySelector("#retranscribeMode").value;
-      const level = mask.querySelector("#retranscribeLevel").value;
-      const skip = mask.querySelector("#retranscribeNoRemind").checked;
-      const button = mask.querySelector("#retranscribeStart");
-      button.disabled = true;
-      try {
-        const patch = { reorganize_no_remind: skip, reorganize_last_mode: mode, reorganize_last_level: level };
-        const saved = await AppApi.saveSettings(patch);
-        if (saved?.ok === false) throw new Error(saved.error || "保存失败");
-        AppState.settings = { ...AppState.settings, ...patch };
-        await startRetranscribe(doc, mode, level);
-      } catch (error) {
-        toast(error.message || "保存失败", "error");
-      } finally {
-        if (button.isConnected) button.disabled = false;
-      }
+       ${batch ? '' : '<label class="check-row"><input type="checkbox" id="retranscribeNoRemind">下次直接使用本次选择</label>'}
+       <p class="modal-note" role="status"></p>
+       ${omitted ? `<p class="modal-note">已跳过 ${omitted} 篇缺少本机源文件的文稿。</p>` : ''}`,
+      `<button class="btn ghost" id="${id}Cancel" type="button">取消</button>
+       <button class="btn primary" id="${id}Start" type="button">${batch ? '开始批量转写' : '开始转写'}</button>`);
+    if (!batch) mask.querySelector('.transcribe-target').textContent = docs[0].title || '当前文本';
+    const mode = mask.querySelector('#' + id + 'Mode');
+    const level = mask.querySelector('#' + id + 'Level');
+    const start = mask.querySelector('#' + id + 'Start');
+    mode.value = settings.reorganize_last_mode || 'article';
+    level.value = settings.reorganize_last_level ?? 'auto';
+    mask.querySelector('#' + id + 'Cancel').onclick = closeModal;
+    const sync = () => {
+      const withAI = mode.value === 'article' || (mode.value === 'default' && !!settings.agent_enabled);
+      level.parentElement.hidden = !withAI;
+      level.disabled = !withAI;
+      mask.querySelector('[role=status]').textContent = I18n.t(withAI
+        ? '生成原稿和整理稿，AI 整理会消耗额度。' : '仅生成原稿，不使用 AI 整理。');
     };
+    mode.onchange = sync;
+    sync();
+    start.onclick = () => submitRetranscription(docs, mode.value, level.value, mask, batch);
   }
 
-  async function startRetranscribe(doc, mode, level) {
+  async function submitRetranscription(docs, mode, level, mask = null, batch = false) {
+    const ids = docs.map(doc => doc.task_id);
+    if (ids.some(id => retranscribing.has(id))) {
+      toast('正在提交转写任务');
+      return;
+    }
+    ids.forEach(id => retranscribing.add(id));
+    const start = mask?.querySelector('.modal-foot .primary');
+    if (start) start.disabled = true;
     try {
-      const result = await AppApi.retranscribe([doc.task_id], mode, level);
-      if (!result?.ok) throw new Error(result?.error || "重新转写失败");
-      closeModal();
-      if (Array.isArray(result.created) && result.created.length) {
-        toast("已开始重新转写，进度见工作台");
-      } else {
-        toast("未能重新转写：视频文件可能已不在本机，或同源任务正在处理", "error");
+      if (!batch && mask) {
+        const skip = mask.querySelector('#retranscribeNoRemind').checked;
+        const patch = {reorganize_no_remind:skip, reorganize_last_mode:mode, reorganize_last_level:level};
+        const saved = await AppApi.saveSettings(patch);
+        if (saved?.ok === false) throw new Error(saved.error || '保存失败');
+        AppState.settings = {...AppState.settings, ...patch};
+        if (!mask.isConnected) return;
       }
+      const result = await AppApi.retranscribe(ids, mode, mode === 'raw' ? '' : level);
+      if (!result?.ok) throw new Error(result?.error || '重新转写失败');
+      if (!result.created?.length) throw new Error('已在队列中或原文件不可用');
+      if (mask?.isConnected) closeModal();
+      const taskIds = result.created.map(id => 'job:' + id);
+      const skipped = result.skipped?.length || 0;
+      const detail = batch ? `已提交 ${taskIds.length} 篇重新转写` + (skipped ? `，跳过 ${skipped} 篇` : '') : '已提交重新转写';
+      toast(I18n.t(detail), 'success', {
+        title: batch ? I18n.t('批量重新转写') : docs[0].title,
+        targetKey: taskIds,
+        actionLabel: '查看任务',
+        onAction: () => MaterialNavigation.go('workbench', {taskIds}),
+      });
+      await Workbench.refreshAll();
     } catch (error) {
-      toast(error.message || "重新转写失败", "error");
+      toast(error.message || '重新转写失败', 'error');
+    } finally {
+      ids.forEach(id => retranscribing.delete(id));
+      if (start?.isConnected) start.disabled = false;
     }
   }
 
@@ -4652,16 +4684,18 @@ window.Library = (() => {
   }
 
   function renderDocs() {
-    const list = document.getElementById("docList");
-    if (!list) return;
     syncCatalogInfo();
-    list.querySelectorAll('.doc').forEach((el, i) => {
-      const doc = state.docs[i];
-      const isCurrent = !!doc && doc.task_id === state.selectedId;
-      el.classList.toggle("selected", isCurrent && !state.selectMode);
-      el.classList.toggle("is-previewing", isCurrent && state.selectMode && state.selectPreviewOpen);
-      el.querySelector(".doc-open")?.setAttribute("aria-current", String(isCurrent));
-    });
+    const next = docRows.get(state.selectedId);
+    if (currentRow && next !== currentRow) {
+      currentRow.classList.remove('selected', 'is-previewing');
+      currentRow.querySelector('.doc-open').setAttribute('aria-current', 'false');
+    }
+    if (next) {
+      next.classList.toggle('selected', !state.selectMode);
+      next.classList.toggle('is-previewing', state.selectMode && state.selectPreviewOpen);
+      if (next !== currentRow) next.querySelector('.doc-open').setAttribute('aria-current', 'true');
+    }
+    currentRow = next;
   }
 
   function openMatch(doc, index, direction = 0) {
@@ -4913,14 +4947,9 @@ window.Library = (() => {
     const inTranslation = state.translationView !== "off";
     const editable = ready && state.tab !== 'timeline' && !state.readerTruncated && !state.readerFullOverLimit && !inTranslation && !state.comparing;
     const preview = ready && state.readerTruncated && !inTranslation && !state.comparing;
-    const menu = document.getElementById('readerMenuBtn');
     const selected = currentDoc();
     document.getElementById('readerPlaySource').hidden = !hasSource(selected) || state.editing || state.comparing;
     document.querySelector('#libraryCommands .reader-actions').hidden = state.selectMode ? !state.selectPreviewOpen : !selected;
-    const hasRelatedActions = selected && (hasSource(selected) || MaterialNavigation.isVideo(selected.source_path)
-      || AppState.tasks.some(item => item.task_id === selected.task_id));
-    menu.hidden = state.editing && !hasRelatedActions;
-    menu.disabled = !selected;
     if (distill) {
       distill.hidden = state.editing || state.comparing;
       distill.disabled = !selected || !(selected.has_raw || selected.has_final);
@@ -5594,6 +5623,7 @@ window.Library = (() => {
     if (!doc) return;
     const title = heading.querySelector('.reader-doc-title');
     if (title.textContent !== doc.title) title.textContent = doc.title;
+    title.title = doc.title;
     const versionNote = document.getElementById('readerVersionNote');
     versionNote.hidden = state.tab !== 'timeline' && (doc.has_raw === doc.has_final || doc.has_replay_timeline);
     versionNote.textContent = I18n.t(state.tab === 'timeline' ? '字幕原句（只读）' : doc.has_final ? '仅有整理稿' : '仅有原始转写');
@@ -5630,6 +5660,7 @@ window.Library = (() => {
     );
     if (exactMatch) {
       first.className = 'reader-doc-title';
+      first.title = docTitle;
       first.tabIndex = -1;
       first.dataset.i18nSkip = '';
       title.replaceWith(first);
@@ -5638,6 +5669,7 @@ window.Library = (() => {
       if (title.tagName !== 'H1') {
         const nextTitle = document.createElement('h1');
         nextTitle.className = title.className;
+        nextTitle.title = docTitle;
         nextTitle.tabIndex = -1;
         nextTitle.dataset.i18nSkip = '';
         title.replaceWith(nextTitle);
