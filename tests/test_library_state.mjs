@@ -336,17 +336,21 @@ test('same-title documents show identifying metadata and sorting preserves the o
     const rows=p.locator('.doc');
     assert.deepEqual(await rows.locator('.doc-title').allTextContents(),['同名文稿','同名文稿']);
     assert.equal(await rows.locator('.doc-source').count(),0);
-    assert.deepEqual(await rows.locator('.doc-date').allTextContents(),['2004/11/20 14:30','2004/11/19 13:00']);
-    assert.deepEqual(await rows.first().locator('.doc-tag').allTextContents(),['生活','心理健康','访谈','口述']);
+    assert.deepEqual(await p.locator('#docList .doc-day').allTextContents(),['2004/11/20','2004/11/19']);
+    assert.deepEqual(await p.locator('#libDocInfo button').allTextContents(),['生活','心理健康','访谈','口述']);
+    assert.match(await p.locator('#libDocInfo time').innerText(), /2004\/11\/20 14:30/);
+    await p.click('#libFilterToggle');
+    await p.click('#libCatalogView [data-view=topic]');
+    assert.deepEqual(await rows.first().locator('.doc-tag').allTextContents(),['生活','心理健康']);
     assert.equal(await rows.first().locator('.doc-tag-more').count(),0);
     assert.match(await rows.first().locator('.doc-tags').getAttribute('title'),/生活、心理健康、访谈、口述/);
     assert.deepEqual(await p.locator('.reader-tag-preview .reader-tag-pill').allTextContents(),['生活','心理健康','访谈','口述']);
     assert(await p.locator('.reader-tag-preview').isVisible());
     await p.locator('.tag-details summary').click();
     assert.deepEqual(await p.locator('.tag-pills .tag span').allTextContents(),['生活','心理健康','访谈','口述']);
-    await p.click('#libFilterToggle');
     await p.locator('#libSort').selectOption('oldest');
-    assert.deepEqual(await rows.locator('.doc-date').allTextContents(),['2004/11/19 13:00','2004/11/20 14:30']);
+    assert.deepEqual(await rows.locator('.doc-date').allTextContents(),['2004/11/19','2004/11/20']);
+    assert.equal(await rows.first().locator('.doc-date').getAttribute('title'),'2004-11-19 13:00:00');
     assert.equal(await p.evaluate(()=>Library.currentTaskId()),'a');assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
@@ -1142,6 +1146,9 @@ test('library row menu button renders Zheng tally strokes on the right without o
     });
     await p.evaluate(() => Library.render());
 
+    await p.click('#libFilterToggle');
+    await p.click('#libCatalogView [data-view=topic]');
+    await p.click('#libFilterToggle');
     const rowA = p.locator('.doc[data-doc-id="a"]');
     const rowB = p.locator('.doc[data-doc-id="b"]');
     const triggerA = rowA.locator('.doc-menu-trigger');

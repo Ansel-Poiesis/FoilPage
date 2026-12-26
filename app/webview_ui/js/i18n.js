@@ -41,6 +41,8 @@ window.I18n = (() => {
     "退出专注阅读":"Exit focus",
     "取消编辑":"Cancel editing",
     "选段":"Selection",
+    "列表视图":"List view","按日期":"By date","按主题":"By topic","日期未知":"Unknown date",
+    "尚未点开":"Unopened","更新于":"Updated",
     "已筛选":"Filtered",
     "筛选":"Filter",
     "标签与排序":"Tags and sort",
@@ -1088,8 +1090,8 @@ window.I18n = (() => {
     if(remainVerify)return `${remainVerify[1]} item(s) still need review.`;
     const replaceTip=trimmed.match(/^替换为「(.+)」$/);
     if(replaceTip)return `Replace with "${replaceTip[1]}"`;
-    const openedTip=trimmed.match(/^已点开 (\d+) 次，点击打开操作菜单$/);
-    if(openedTip)return `Opened ${openedTip[1]} ${openedTip[1]==='1'?'time':'times'}, click for actions`;
+    const opened=trimmed.match(/^已点开 (\d+) 次(，点击打开操作菜单)?$/);
+    if(opened)return `Opened ${opened[1]} ${opened[1]==='1'?'time':'times'}` + (opened[2]?', click for actions':'');
     return text;
   }
   function translateTextNode(node) {

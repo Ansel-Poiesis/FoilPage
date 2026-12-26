@@ -9,6 +9,7 @@ window.Library = (() => {
   let docsRequest = 0, readerRequest = 0, tagRequest = 0, pageObserver = null;
   const pendingSaves = new Set(), deleting = new Set(), archiving = new Set();
   let menuEvents = null, activeMenu = null;
+  const catalogViewKey = 'foilpage.libCatalogView.v1';
   const readingStorageKey = 'foilpage.readerState.v1';
   let reading = {selectedId: null, documents: {}};
   try {
@@ -51,6 +52,10 @@ window.Library = (() => {
     readerVersionParam: "",
     verifyMeta: null,
     verifyOpen: false,
+    catalogView: (() => {
+      try { return localStorage.getItem(catalogViewKey) === 'topic' ? 'topic' : 'date'; }
+      catch (_) { return 'date'; }
+    })(),
     selectMode: false,
     selectLayout: (() => {
       try { return localStorage.getItem('foilpage.libSelectLayout.v1') === 'cards' ? 'cards' : 'rows'; }
@@ -334,17 +339,86 @@ window.Library = (() => {
     select.value = state.tagFilter;
   }
 
-  function renderDocMetadata(row, doc) {
-    const date = row.querySelector('.doc-date');
+  function catalogDays() {
+    const today = new Date(), yesterday = new Date(today);
+    yesterday.setDate(today.getDate() - 1);
+    const key = date => [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
+    return {today: key(today), yesterday: key(yesterday)};
+  }
+
+  function catalogDate(doc, days) {
     const timestamp = String(doc.updated_at || '');
-    const parts = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}:\d{2}))?/.exec(timestamp);
-    date.hidden = !parts;
-    if (parts) {
-      const [, year, month, day, time] = parts;
-      date.dateTime = timestamp.replace(' ', 'T');
-      const yearPrefix = Number(year) === new Date().getFullYear() ? '' : year + '/';
-      date.textContent = `${yearPrefix}${month}/${day}${time ? ' ' + time : ''}`;
-      date.title = timestamp;
+    const match = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?/.exec(timestamp);
+    if (!match) return {key:'', day:I18n.t('日期未知'), time:'', full:'', compact:''};
+    const [, key, time = ''] = match;
+    const date = (key.slice(0, 4) === days.today.slice(0, 4) ? key.slice(5) : key).replaceAll('-', '/');
+    const day = key === days.today ? I18n.t('今天') : key === days.yesterday ? I18n.t('昨天') : date;
+    return {key, day, time, full: [date, time].filter(Boolean).join(' '), compact: key === days.today && time ? time : day};
+  }
+
+  function topicTags(tags, limit) {
+    const query = state.query.toLowerCase();
+    const priority = state.tagFilter || (query && tags.find(tag => tag.toLowerCase().includes(query)));
+    if (!priority || !tags.includes(priority)) return tags.slice(0, limit);
+    return [priority, ...tags.filter(tag => tag !== priority)].slice(0, limit);
+  }
+
+  function renderCatalogInfo(host, doc, interactive) {
+    host.replaceChildren();
+    const line = document.createElement('div');
+    line.className = 'catalog-stamp';
+    const count = document.createElement('span');
+    const n = doc.open_count || 0;
+    count.innerHTML = tallyIcon(n ? (n - 1) % 5 + 1 : 0);
+    count.append(I18n.t(n ? `已点开 ${n} 次` : '尚未点开'));
+    line.append(count);
+    const {full} = catalogDate(doc, catalogDays());
+    if (full) {
+      const time = document.createElement('time');
+      time.dateTime = doc.updated_at.replace(' ', 'T');
+      time.title = doc.updated_at;
+      time.textContent = I18n.t('更新于') + ' ' + full;
+      line.append(time);
+    }
+    host.append(line);
+    if (!doc.tags?.length) return;
+    const tags = document.createElement('div');
+    tags.className = 'catalog-tags';
+    tags.setAttribute('data-i18n-skip', '');
+    for (const tag of doc.tags) {
+      const item = document.createElement(interactive ? 'button' : 'span');
+      item.textContent = tag;
+      if (interactive) {
+        item.type = 'button';
+        item.dataset.tag = tag;
+        item.setAttribute('aria-pressed', String(state.tagFilter === tag));
+        item.title = I18n.t('按标签筛选') + ' ' + tag;
+      }
+      tags.append(item);
+    }
+    host.append(tags);
+  }
+
+  function syncCatalogInfo() {
+    const host = document.getElementById('libDocInfo');
+    if (!host) return;
+    const doc = !state.selectMode && state.catalogView === 'date' && state.docs.find(d => d.task_id === state.selectedId);
+    host.hidden = !doc;
+    if (!doc) { host.replaceChildren(); return; }
+    const focused = host.contains(document.activeElement) && document.activeElement.dataset.tag;
+    renderCatalogInfo(host, doc, true);
+    if (focused) Array.from(host.querySelectorAll('button')).find(btn => btn.dataset.tag === focused)?.focus({preventScroll:true});
+  }
+
+  function renderDocMetadata(row, doc, stamp = catalogDate(doc, catalogDays())) {
+    const grouped = !state.selectMode && state.catalogView === 'date';
+    const date = row.querySelector('.doc-date');
+    const duplicate = row.classList.contains('same-title');
+    date.hidden = !stamp.key || (grouped && (!duplicate || !stamp.time));
+    if (stamp.key) {
+      date.dateTime = doc.updated_at.replace(' ', 'T');
+      date.textContent = state.selectMode ? stamp.full : grouped ? stamp.time : duplicate ? stamp.full : stamp.compact;
+      date.title = doc.updated_at;
     }
     const verifyBadge = row.querySelector('.doc-verify-flag');
     if (verifyBadge) {
@@ -376,10 +450,11 @@ window.Library = (() => {
       sourceFlag.hidden = !state.selectMode || !hasSource(doc);
     }
     const tags = doc.tags || [];
+    if (!state.selectMode) row.querySelector('.doc-open').setAttribute('aria-description', grouped ? [stamp.full, ...tags].filter(Boolean).join('、') : stamp.full);
     const tagGroup = row.querySelector('.doc-tags');
     tagGroup.querySelectorAll('.doc-tag, .doc-tag-more').forEach(node => node.remove());
-    tagGroup.hidden = tags.length === 0;
-    if (tags.length) {
+    tagGroup.hidden = grouped || tags.length === 0;
+    if (!tagGroup.hidden) {
       const allTags = I18n.t('标签：') + tags.join('、');
       tagGroup.title = allTags;
       tagGroup.querySelector('.doc-tag-label').textContent = allTags;
@@ -390,7 +465,7 @@ window.Library = (() => {
         summary.setAttribute('aria-hidden', 'true');
         tagGroup.appendChild(summary);
       } else {
-        for (const tag of tags) {
+        for (const tag of topicTags(tags, verifyBadge.hidden ? 2 : 1)) {
           const chip = document.createElement('span');
           chip.className = 'doc-tag';
           chip.textContent = tag;
@@ -401,7 +476,9 @@ window.Library = (() => {
     }
     const status = row.querySelector('.doc-status');
     status.hidden = doc.has_final || !doc.has_raw;
-    row.querySelector('.doc-meta').hidden = tagGroup.hidden && status.hidden && (!sourceFlag || sourceFlag.hidden) && (!verifyBadge || verifyBadge.hidden) && date.hidden;
+    const meta = row.querySelector('.doc-meta');
+    if (grouped && !verifyBadge.hidden) row.querySelector('.doc-caption').prepend(verifyBadge);
+    meta.hidden = tagGroup.hidden && status.hidden && sourceFlag.hidden && (grouped || verifyBadge.hidden) && date.hidden;
   }
 
   function renderListStatus() {
@@ -441,7 +518,7 @@ window.Library = (() => {
   function createDocRowNode() {
     if (!docRowTemplate) {
       docRowTemplate = document.createElement('template');
-      docRowTemplate.innerHTML = '<div class="doc" role="listitem"><button class="doc-open" type="button"><span class="doc-title"></span><span class="doc-meta"><span class="doc-status">仅原始转写</span><span class="doc-verify-flag" hidden></span><span class="doc-source-flag" hidden>含视频</span><span class="doc-tags" data-i18n-skip><span class="doc-tag-label"></span></span><time class="doc-date"></time></span></button></div>';
+      docRowTemplate.innerHTML = '<div class="doc" role="listitem"><button class="doc-open" type="button"><span class="doc-caption"><span class="doc-title"></span></span><span class="doc-meta"><span class="doc-status">仅原始转写</span><span class="doc-verify-flag" hidden></span><span class="doc-source-flag" hidden>含视频</span><span class="doc-tags" data-i18n-skip><span class="doc-tag-label"></span></span><time class="doc-date"></time></span></button></div>';
     }
     return docRowTemplate.content.firstElementChild.cloneNode(true);
   }
@@ -456,6 +533,10 @@ window.Library = (() => {
       : focused?.classList.contains('doc-check-input') ? '.doc-check-input' : '.doc-open';
     const scroll = list.scrollTop;
     list.innerHTML = "";
+    const days = catalogDays();
+    list.dataset.today = days.today;
+    list.dataset.view = state.selectMode ? 'batch' : state.catalogView;
+    syncCatalogInfo();
     renderListStatus();
     reconcileLibrarySelection();
     renderSelectionBar();
@@ -481,8 +562,28 @@ window.Library = (() => {
       return;
     }
     const frag = document.createDocumentFragment();
+    // A duplicate title on the same day needs its time even when dates are grouped.
+    const seen = new Set(), duplicates = new Set();
+    const identity = doc => String(doc.updated_at || '').slice(0, 10) + doc.title;
+    for (const doc of state.docs) {
+      const key = identity(doc);
+      if (seen.has(key)) duplicates.add(key);
+      seen.add(key);
+    }
+    let previousDay;
     state.docs.forEach((doc) => {
+      const stamp = catalogDate(doc, days);
+      if (list.dataset.view === 'date' && stamp.key !== previousDay) {
+        const day = document.createElement('div');
+        day.className = 'doc-day';
+        day.setAttribute('aria-hidden', 'true');
+        day.textContent = stamp.day;
+        day.title = stamp.key;
+        frag.append(day);
+        previousDay = stamp.key;
+      }
       const el = createDocRowNode();
+      if (duplicates.has(identity(doc))) el.classList.add('same-title');
       const selected = doc.task_id === state.selectedId;
       const checked = state.selectMode && state.selectedIds.has(doc.task_id);
       if (selected && !state.selectMode) el.classList.add("selected");
@@ -493,7 +594,7 @@ window.Library = (() => {
       const title = el.querySelector('.doc-title');
       title.textContent = doc.title;
       title.title = doc.tags?.length ? doc.title + '\n' + I18n.t('标签：') + doc.tags.join('、') : doc.title;
-      renderDocMetadata(el, doc);
+      renderDocMetadata(el, doc, stamp);
       if (state.query) search.preview(el, searchCache?.hits.get(doc.task_id));
       bindDocRow(el, doc);
       frag.appendChild(el);
@@ -577,9 +678,12 @@ window.Library = (() => {
     const btn = document.getElementById('libFilterToggle');
     const filtered = state.tagFilter || listSortOrder() === 'oldest';
     btn.classList.toggle('has-filter', !!filtered);
-    btn.title = [state.tagFilter, I18n.t(listSortOrder() === 'oldest' ? '最早更新' : '最近更新')].filter(Boolean).join(' / ');
+    btn.title = [!state.selectMode && I18n.t(state.catalogView === 'date' ? '按日期' : '按主题'), state.tagFilter, I18n.t(listSortOrder() === 'oldest' ? '最早更新' : '最近更新')].filter(Boolean).join(' / ');
     btn.querySelector('span').textContent = I18n.t(filtered ? '已筛选' : '筛选');
     btn.hidden = state.selectMode;
+    const view = document.getElementById('libCatalogView');
+    view.hidden = state.selectMode || btn.getAttribute('aria-expanded') !== 'true';
+    for (const choice of view.children) choice.setAttribute('aria-pressed', String(choice.dataset.view === state.catalogView));
     document.getElementById('libFacets').hidden = !state.selectMode && btn.getAttribute('aria-expanded') !== 'true';
   }
 
@@ -599,6 +703,24 @@ window.Library = (() => {
       syncFilters();
     };
     syncFilters();
+    document.getElementById('libCatalogView').onclick = event => {
+      const choice = event.target.closest('button[data-view]');
+      if (!choice || choice.dataset.view === state.catalogView) return;
+      state.catalogView = choice.dataset.view;
+      try { localStorage.setItem(catalogViewKey, state.catalogView); } catch (_) { /* Session only. */ }
+      syncFilters();
+      renderDocList();
+      const list = document.getElementById('docList');
+      list.querySelector('.doc.selected')?.scrollIntoView({block:'nearest'});
+    };
+    document.getElementById('libDocInfo').onclick = event => {
+      const tag = event.target.closest('button[data-tag]')?.dataset.tag;
+      if (!tag) return;
+      const next = tag === state.tagFilter ? '' : tag;
+      if (next && !Array.from(tags.options).some(option => option.value === next)) tags.add(new Option(next, next));
+      tags.value = next;
+      tags.onchange();
+    };
     tags.onchange = () => { targetIds = null; state.tagFilter = tags.value; reloadList(); };
     sort.onchange = () => {
       state.sortOrder = sort.value;
@@ -852,7 +974,7 @@ window.Library = (() => {
             <div class="lib-tools-head">
               <div class="lib-manage" role="group" aria-label="管理文本库">
                 <button type="button" id="toggleLibSelect" aria-pressed="false" title="多选文稿批量编辑标签、AI 整理、导出或清理（也支持 Ctrl/Shift 点击）">${AppIcons('select')}<span>多选</span></button>
-                <button type="button" id="libFilterToggle" aria-controls="libFacets" aria-expanded="false" title="标签与排序"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4"/></svg><span>筛选</span></button>
+                <button type="button" id="libFilterToggle" aria-controls="libCatalogView libFacets" aria-expanded="false" title="标签与排序"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M6 12h12M10 18h4"/></svg><span>筛选</span></button>
                 <button type="button" id="openLibraryCleaner" hidden aria-label="批量清理" title="按时间、关键词或是否含本地视频批量清理文稿与空壳记录">${AppIcons('sweep')}<span>批量清理</span></button>
                 <div id="libAlertBar" hidden>
                   <button id="libReorgAlertsBtn" type="button">${AppIcons('verify')}<span>存疑</span><b></b></button>
@@ -868,6 +990,10 @@ window.Library = (() => {
                   <button class="btn ghost tiny" id="libSelInvert" type="button">反选</button>
                   <button class="btn ghost tiny" id="libSelClear" type="button">清空</button>
                 </div>
+              </div>
+              <div id="libCatalogView" role="group" aria-label="列表视图" hidden>
+                <button type="button" data-view="date">按日期</button>
+                <button type="button" data-view="topic">按主题</button>
               </div>
               <div class="lib-facets" id="libFacets" hidden>
                 <select id="libTagFilter" class="lib-tag-filter" title="按标签筛选" aria-label="按标签筛选"><option value="">全部标签</option></select>
@@ -885,6 +1011,7 @@ window.Library = (() => {
             </div>
           </div>
           <div class="doc-list" id="docList" role="list" aria-label="文本列表"></div>
+          <div id="libDocInfo" class="catalog-info" hidden></div>
         </div>
         <div class="lib-resizer" id="libResizer" role="separator" tabindex="0" aria-label="文稿列表宽度" aria-orientation="vertical" aria-controls="libList" title="拖动或按左右方向键调宽，双击恢复"></div>
         <div class="reader">
@@ -1376,6 +1503,12 @@ window.Library = (() => {
     // Keep one positioned surface. Switching groups never obscures a second menu.
     function display(branch = null, restore = null) {
       list.replaceChildren();
+      if (!branch && !state.selectMode && anchor.closest('.doc')) {
+        const details = document.createElement('div');
+        details.className = 'catalog-info';
+        renderCatalogInfo(details, doc, false);
+        list.append(details);
+      }
       const back = () => display(null, branch.key);
       const sections = branch ? [[{key:'back', label:'返回', icon:AppIcons('back')}], branch.items] : groups;
       menu.setAttribute('aria-label', I18n.t(branch?.label || '文本操作'));
@@ -1507,16 +1640,24 @@ window.Library = (() => {
     'M3.5 19.5H20.5',
   ];
 
+  function tallyIcon(strokes) {
+    const guides = ZHENG_STROKES.map(d => `<path class="zheng-guide" d="${d}"/>`).join('');
+    const active = ZHENG_STROKES.slice(0, strokes).map(d => `<path class="zheng-stroke" d="${d}"/>`).join('');
+    return `<svg class="doc-tally-svg" viewBox="0 0 24 24" aria-hidden="true">${guides}${active}</svg>`;
+  }
+
   function renderZhengTallyButton(button, openCount) {
     const n = Math.max(0, Math.floor(Number(openCount) || 0));
     const strokes = n === 0 ? 0 : ((n - 1) % 5) + 1;
-    const guides = ZHENG_STROKES.map(d => `<path class="zheng-guide" d="${d}"/>`).join('');
-    const active = ZHENG_STROKES.slice(0, strokes).map(d => `<path class="zheng-stroke" d="${d}"/>`).join('');
     button.classList.toggle('has-opens', n > 0);
     button.dataset.openCount = String(n);
     button.dataset.strokes = String(strokes);
     button.title = n > 0 ? I18n.t(`已点开 ${n} 次，点击打开操作菜单`) : I18n.t('尚未点开，点击打开操作菜单');
-    button.innerHTML = `<svg class="doc-tally-svg" viewBox="0 0 24 24" aria-hidden="true">${guides}${active}</svg>`
+    if (!state.selectMode && state.catalogView === 'date') {
+      button.innerHTML = AppIcons('more');
+      return;
+    }
+    button.innerHTML = tallyIcon(strokes)
       + (n > 5 ? `<span class="doc-tally-count" aria-hidden="true">${n}</span>` : '');
   }
 
@@ -1532,6 +1673,7 @@ window.Library = (() => {
     const row = [...list.children].find(el => el.dataset?.docId === taskId);
     const btn = row?.querySelector('.doc-menu-trigger');
     if (btn) renderZhengTallyButton(btn, safe);
+    if (taskId === state.selectedId) syncCatalogInfo();
   }
 
   function recordDocumentOpen(doc) {
@@ -2001,6 +2143,7 @@ window.Library = (() => {
       }
       renderDocMetadata(row, doc);
     }
+    if (idSet.has(state.selectedId)) syncCatalogInfo();
   }
 
   function closeBatchPopoverOutsideListener() {
@@ -3322,7 +3465,7 @@ window.Library = (() => {
     const previous = currentDoc();
     // A tag filter cannot prove a document was removed. Keep the open record even when the results exclude it.
     state.activeDoc = selection || ((filter || state.editing) ? previous : null);
-    if (light && repeat && !hitsChanged && fingerprint(matching) === fingerprint(state.docs)
+    if (light && repeat && !hitsChanged && list.dataset.today === catalogDays().today && fingerprint(matching) === fingerprint(state.docs)
         && fingerprint([state.activeDoc]) === fingerprint([previous])) {
       if (state.selectMode) { reconcileLibrarySelection(); renderSelectionBar(); renderBatchDock(); }
       return;
@@ -4511,7 +4654,8 @@ window.Library = (() => {
   function renderDocs() {
     const list = document.getElementById("docList");
     if (!list) return;
-    Array.from(list.children).forEach((el, i) => {
+    syncCatalogInfo();
+    list.querySelectorAll('.doc').forEach((el, i) => {
       const doc = state.docs[i];
       const isCurrent = !!doc && doc.task_id === state.selectedId;
       el.classList.toggle("selected", isCurrent && !state.selectMode);

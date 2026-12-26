@@ -1,0 +1,145 @@
+/* Copyright (c) 2026 Ansel
+ * SPDX-License-Identifier: MPL-2.0 */
+#libCatalogView:not([hidden]) {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  box-shadow: var(--neo-inset-soft);
+}
+#libCatalogView button, .catalog-tags button {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+#libCatalogView button {
+  flex: 1;
+  min-height: 32px;
+  font: inherit;
+  font-size: .94rem;
+  color: var(--text2);
+  white-space: nowrap;
+  border-radius: calc(var(--radius-control) - 3px);
+}
+#libCatalogView button:hover { background: var(--hover); }
+#libCatalogView button[aria-pressed=true] {
+  background: var(--primary-dim);
+  box-shadow: var(--neo-select);
+  color: var(--primary);
+  font-weight: 600;
+}
+#docList .doc-day {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 20px;
+  margin-top: 4px;
+  color: var(--primary);
+  font-size: .94rem;
+  font-weight: 550;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+#docList .doc-day::after { content: ""; flex: 1; height: 1px; background: var(--border); }
+#docList .doc-day:first-child { margin-top: 0; }
+#docList:not([data-view=batch]) .doc {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 10px 12px;
+}
+#docList:not([data-view=batch]) .doc-caption {
+  display: block;
+  margin-inline-end: 26px;
+  text-wrap: balance;
+}
+#docList:not([data-view=batch]) .doc-title {
+  font: inherit;
+  line-height: 1.5;
+  font-weight: 550;
+}
+#docList:not([data-view=batch]) .doc-menu-trigger {
+  position: absolute;
+  inset-inline-end: 3px;
+  top: 7px;
+  margin: 0;
+  color: var(--text2);
+  transition: opacity .12s var(--ease-out), background-color .12s var(--ease-out);
+}
+#docList:not([data-view=batch]) .doc-menu-trigger svg:not(.doc-tally-svg) {
+  width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7;
+}
+@media (hover:hover) and (pointer:fine) {
+  #docList:not([data-view=batch]) .doc:not(:is(.selected,:focus-within,:hover)) .doc-menu-trigger:not([aria-expanded=true]) { opacity: 0; }
+}
+#docList:not([data-view=batch]) .doc-meta:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: .94rem;
+  color: var(--muted);
+  line-height: 1.5;
+}
+#docList:not([data-view=batch]) .doc-date { margin-inline-start: auto; }
+#docList:not([data-view=batch]) .doc-verify-flag {
+  padding: 0;
+  background: transparent;
+  flex: none;
+  font-size: .94rem;
+}
+#docList[data-view=date] .doc-caption:has(.doc-verify-flag:not([hidden])) {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  line-height: 1.5;
+}
+#docList[data-view=date] .doc-verify-flag:not([hidden]) { margin-inline-end: 9px; }
+#docList[data-view=date] .doc-verify-flag:not([hidden]) + .doc-title { display: inline; }
+#docList[data-view=topic] .doc-tags { flex-wrap: nowrap; gap: 10px; }
+#docList[data-view=topic] .doc-tag { padding: 0; background: transparent; color: inherit; }
+#docList[data-view=topic] .doc-tally-count { display: none; }
+#docList[data-view=topic] .doc-meta:has(.doc-status:not([hidden])) { flex-wrap: wrap; }
+#docList[data-view=topic] .doc-status { white-space: nowrap; }
+
+.catalog-info {
+  color: var(--text2);
+  font-size: .94rem;
+  line-height: 1.5;
+}
+#libDocInfo {
+  flex: none;
+  border-block-start: 1px solid var(--border);
+  background: var(--lib-page);
+  padding: 12px 16px;
+  max-height: min(30%, 11rem);
+  overflow: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+.catalog-info .catalog-stamp {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.catalog-stamp > span { display: inline-flex; align-items: center; gap: 6px; color: var(--primary); }
+.catalog-stamp svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
+.catalog-stamp .zheng-guide { opacity: .24; stroke-width: 1.5; }
+.catalog-stamp .zheng-stroke { stroke-width: 2; }
+.catalog-info .catalog-tags { display: flex; flex-wrap: wrap; gap: 0 12px; margin-top: 6px; }
+.catalog-tags > * { overflow-wrap: anywhere; white-space: normal; }
+.catalog-tags button { font: inherit; color: var(--text); line-height: 1.8; text-align: start; border-radius: 4px; }
+.catalog-tags button:is(:hover,[aria-pressed=true]) { color: var(--primary); text-decoration: underline; text-underline-offset: 3px; }
+.doc-context-menu .catalog-info { padding: 6px 10px; min-width: min(17rem, 75vw); max-width: 19rem; white-space: normal; }
+@media (max-height: 560px) {
+  #libDocInfo { padding-block: 6px; max-height: 23%; }
+  #libList:has(#libCatalogView:not([hidden])) #libDocInfo { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #docList:not([data-view=batch]) .doc-menu-trigger { transition: none; }
+}
