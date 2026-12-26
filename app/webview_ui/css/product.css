@@ -1,5 +1,5 @@
 /* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
-/* FoilPage 3.0 product language: crisp 1px surfaces, dual-voice typography,
+/* FoilPage 3.0 product language: crisp 1px surfaces,
    2px active rail indicators, zero neumorphic bloat, hover-guarded controls. */
 
 /* ============ 设置页字号样本与强调色 ============ */
@@ -897,7 +897,7 @@ body[data-keyboard-navigation="true"] .nav-row, body[data-keyboard-navigation="t
   color: var(--muted);
 }
 
-/* ============ 文本库与阅读面（Reading 声道：霞鹜文楷） ============ */
+/* ============ 文本库与阅读面 ============ */
 .lib {
   position: relative;
   --lib-catalog: var(--bg);

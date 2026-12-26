@@ -1,10 +1,8 @@
 /* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
-/* ============ FoilPage WebView2 视觉体系 3.0：现代双声道工作台 ============
-   Operate 外壳使用清晰的现代无衬线与低噪中性色，Reading 文本面保留霞鹜文楷。
-   所有 10 套主题均在此文件以单一事实源定义，确保对比度与滚动条可读性。 */
+/* FoilPage WebView2 全局字体与主题。 */
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
-/* 霞鹜文楷（屏幕优化版）：文本库阅读面专属字体 */
+/* 桌面端使用内置霞鹜文楷屏幕版。 */
 @font-face {
   font-family: "LXGW WenKai Screen";
   src: url("../assets/fonts/LXGWWenKaiScreen.woff2") format("woff2");
@@ -26,13 +24,13 @@
   --sidebar-w: 196px;
   --header-h: 66px;
 
-  /* ---------- 双声道排印：Operate 清晰无衬线 / Reading 霞鹜文楷 / 等宽数据 ---------- */
-  --font-ui: "HarmonyOS Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", system-ui, -apple-system, sans-serif;
+  /* 所有主题、阅读区及时间、路径等数据统一使用同一套字体。 */
+  --font-ui: "LXGW WenKai Screen", "霞鹜文楷", "Microsoft YaHei UI", "Segoe UI", serif;
+  --font-reading: var(--font-ui);
+  --font-serif: var(--font-ui);
+  --font-mono: var(--font-ui);
   --weight-control: 400;
   --weight-heading: 500;
-  --font-reading: "LXGW WenKai Screen", "霞鹜文楷", "Noto Serif SC", Georgia, serif;
-  --font-serif: var(--font-reading);
-  --font-mono: "Cascadia Mono", "Cascadia Code", ui-monospace, Consolas, monospace;
 
   /* ---------- 动效（克制敏捷，单曲线） ---------- */
   --dur-fast: 0.14s;
@@ -954,7 +952,7 @@ body[data-animations="off"] *::after {
 .tag-input { flex: 1; min-width: 140px; height: 30px; border: 1px dashed var(--border-hover); border-radius: var(--radius-badge); background: transparent; color: var(--text); font-size: 12.5px; font-family: var(--font-ui); padding: 0 10px; outline: none; }
 .tag-input:focus { border-color: var(--primary); }
 
-/* 阅读面：独享霞鹜文楷书卷质感 */
+/* 阅读区 */
 .reader-body {
   flex: 1;
   overflow: auto;
