@@ -181,7 +181,7 @@ def test_default_zh_prompt_is_neutral_and_hotwords_forwarded() -> None:
     transcribe_audio("sample.wav", model, model_name="tiny", language="zh")
     prompt = model.calls[0]["initial_prompt"]
     # 内置默认提示只做标点引导，不得夹带话题偏向（任何领域的视频都可能出现）。
-    assert "标点符号" in prompt
+    assert "标点符号" in prompt and "停顿" in prompt
     assert "产品评测" not in prompt and "生活分享" not in prompt
 
     model = _capturing_model()
@@ -197,6 +197,68 @@ def test_empty_prompt_disables_prompt_and_non_zl_default_has_no_prompt() -> None
     model = _capturing_model()
     transcribe_audio("sample.wav", model, model_name="tiny", language="zh", initial_prompt="")
     assert model.calls[0]["initial_prompt"] is None
+
+
+def test_merge_title_hotwords_prioritizes_user_and_ignores_placeholders() -> None:
+    from engine.asr import merge_title_hotwords
+
+    merged = merge_title_hotwords(
+        "实测 DeepSeek V4.1 与 Colab 运行 Qwen3.5 35B 无审查模型",
+        user_hotwords="FoilPage, deepseek",
+    )
+    tokens = merged.split()
+    assert tokens[0] == "FoilPage"
+    assert tokens[1] == "deepseek"  # 保留用户大小写并按大小写不敏感去重
+    assert "V4.1" in tokens or "Colab" in tokens
+    assert "35B" in tokens
+    assert len(merged) <= 160
+
+    # Synthetic placeholder titles must not pollute hotwords.
+    assert merge_title_hotwords("browser-media-1797334534000", "") == ""
+    assert merge_title_hotwords("browser-media-1797334534000", "Whisper") == "Whisper"
+    assert merge_title_hotwords("video_12345.mp4", "") == ""
+
+
+def test_run_engine_forwards_none_prompt_and_merged_title_hotwords(tmp_path) -> None:
+    from app import run_engine
+
+    audio_file = tmp_path / "demo.wav"
+    audio_file.write_bytes(b"fake-wav")
+    captured: dict = {}
+
+    def fake_transcribe(_wav, _model, _device, _lang, _model_dir, _cancel, _progress, **kwargs):
+        captured.update(kwargs)
+        return {
+            "text": "这是一段测试语音内容。",
+            "language": "zh",
+            "language_probability": 0.99,
+            "duration_sec": 3.0,
+            "avg_logprob": -0.1,
+            "no_speech_prob": 0.01,
+            "backend": "local",
+            "model": "tiny",
+            "segments": [{"start": 0.0, "end": 3.0, "text": "这是一段测试语音内容。"}],
+        }, "cpu"
+
+    with mock.patch("app.run_engine._transcribe_with_device_fallback", side_effect=fake_transcribe), mock.patch(
+        "app.run_engine.dll.add_runtime_dll_dirs"
+    ):
+        run_engine.run(
+            str(audio_file),
+            str(tmp_path / "out"),
+            "tiny",
+            "cpu",
+            "zh",
+            "",
+            job_id="asrprompt01",
+            source_title="DeepSeek Flash 实测",
+            initial_prompt=None,
+            hotwords="FoilPage",
+        )
+
+    assert captured["initial_prompt"] is None
+    assert "FoilPage" in captured["hotwords"]
+    assert "DeepSeek" in captured["hotwords"]
 
     model = _capturing_model()
     transcribe_audio("sample.wav", model, model_name="tiny", language="en")

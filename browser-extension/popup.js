@@ -108,6 +108,7 @@ async function noteVersion(health) {
   const el = $("#versionNote");
   const textEl = $("#versionNoteText");
   const reloadBtn = $("#reloadExtension");
+  unlockPopupBtnWidth(reloadBtn);
   el.hidden = true;
   reloadBtn.hidden = true;
   pendingReloadMeta = null;
@@ -166,6 +167,7 @@ async function noteVersion(health) {
 // 兜底入口：即使页面内按钮未注入，也可从弹窗对当前标签页发起下载。
 // activeTab 权限在用户点击扩展图标时授予，弹窗打开即可读取当前页 URL。
 let currentPageKey;
+let pageReceiptTimer;
 async function detectCurrentPage() {
   const panel = $("#pagePanel");
   try {
@@ -235,7 +237,9 @@ async function detectCurrentPage() {
     $("#pagePlatform").hidden = !platform;
     $("#pageActions").hidden = !platform;
     $("#pageHint").hidden = Boolean(platform);
+    clearTimeout(pageReceiptTimer);
     $("#pageState").hidden = true;
+    panel.append($("#pageState"));
     panel.classList.toggle("is-idle", !platform);
     const title = tab?.title
       ?.replace(/\s*[-_]\s*(YouTube|哔哩哔哩|抖音).*$/u, "")
@@ -257,24 +261,38 @@ async function detectCurrentPage() {
       return same;
     };
     globalThis.FoilPageActions?.watchLibrary?.(panel, submitUrl, () => currentPageKey === pageKey, $("#pageLibrary"), stillCurrent);
+    const controls = [$("#pageDownload"), $("#pageTranscribe")];
+    let target;
     const onPageState = (message, error = false) => {
       const state = $("#pageState");
+      clearTimeout(pageReceiptTimer);
+      // Leave the action name and icon intact for keyboard focus and for
+      // promotion to the reader by a concurrent library lookup.
+      if (target && !error && message.length <= 6 && !target.dataset.reader) target.prepend(state);
+      else panel.append(state);
       state.textContent = message;
       state.hidden = false;
       state.classList.toggle("err", error);
+      if (!error && !submitting) {
+        pageReceiptTimer = setTimeout(() => { state.hidden = true; }, 3200);
+      }
     };
-    const controls = [$("#pageDownload"), $("#pageTranscribe")];
     let submitting = false;
-    const setSubmitting = (value) => {
-      submitting = value;
-      controls.forEach(button => button.setAttribute("aria-disabled", String(value)));
+    const setSubmitting = (active) => {
+      submitting = Boolean(active);
+      for (const button of controls) {
+        button.setAttribute("aria-disabled", String(submitting));
+        button.setAttribute("aria-busy", String(button === active));
+      }
     };
-    setSubmitting(false);
-    const submitPage = (transcribe) => {
+    setSubmitting();
+    const submitPage = (transcribe, trusted) => {
       if (submitting) return;
-      setSubmitting(true);
+      target = controls[transcribe ? 1 : 0];
+      if (transcribe && globalThis.FoilPageActions.readDocument(controls[1], trusted, onPageState)) return;
+      setSubmitting(target);
       onPageState("正在提交…");
-      const restore = () => setSubmitting(false);
+      const restore = () => { if (currentPageKey === pageKey) setSubmitting(); };
       // 抖音必须带页面捕获的直链：无直链的提交会撞平台签名墙必败。
       // B 站走本地 yt-dlp 轨，不需要这一步。
       const begin = (mediaUrl, playUrl = "", mediaCandidates = [], fresh = {}) => chrome.runtime.sendMessage({
@@ -285,6 +303,7 @@ async function detectCurrentPage() {
         candidateAgesMs: fresh.candidateAgesMs, coverUrl: fresh.coverUrl,
         transcribe,
       }, (response) => {
+        if (currentPageKey !== pageKey) return;
         restore();
         if (chrome.runtime.lastError || !response?.ok) {
           onPageState((response?.message) || (chrome.runtime.lastError?.message) || "提交失败", true);
@@ -293,9 +312,13 @@ async function detectCurrentPage() {
         }
         if (response.job?.queued || response.job?.waiting_connection) {
           showConnectionRecovery("打开 FoilPage，连接恢复后继续处理任务。", false);
-          onPageState(response.job.queued ? "任务已暂存，打开 FoilPage 后自动提交"
-            : "任务已保留，打开 FoilPage 后继续处理");
-        } else onPageState("已提交下载");
+          onPageState(response.job.queued ? "任务已暂存" : "任务已保留");
+        } else if (response.job?.status === "failed") {
+          onPageState("任务失败，请在 FoilPage 查看原因。", true);
+        } else if (response.job?.status === "done") {
+          onPageState(response.job.transcription_label || (response.job.job_id ? "转写成功" : "下载成功"),
+            Boolean(response.job.transcription_error));
+        } else onPageState(transcribe ? "已提交转写" : "已提交下载");
         globalThis.FoilPageActions?.refreshLibrary?.(submitUrl);
         void loadJobs();
       });
@@ -318,13 +341,12 @@ async function detectCurrentPage() {
         if (unavailable) { startBegin(); return; }
         if (transcribe && check.document) {
           restore();
-          globalThis.FoilPageActions?.refreshLibrary?.(submitUrl);
-          onPageState("已有文稿，点「打开文稿」查看");
+          globalThis.FoilPageActions.readDocument(controls[1], trusted, onPageState, submitUrl);
           return;
         }
         if (check.active && (!transcribe || check.activeTranscribing)) {
           restore();
-          onPageState("该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）");
+          onPageState("已在处理中");
           return;
         }
         if (check.done && !transcribe) {
@@ -339,7 +361,7 @@ async function detectCurrentPage() {
       });
     };
     $("#pageDownload").onclick = () => submitPage(false);
-    $("#pageTranscribe").onclick = () => submitPage(true);
+    $("#pageTranscribe").onclick = event => submitPage(true, event.isTrusted);
   } catch {
     panel.hidden = true;
   }
@@ -361,13 +383,51 @@ function createJobRow(id) {
   row.className = "job-row";
   row.dataset.jobId = id;
   row.tabIndex = -1;
-  row.innerHTML = `<div>
-    <h3 class="job-title"></h3>
-    <p class="job-status"></p>
-    <div class="job-track" aria-hidden="true" hidden><div class="job-fill"></div></div>
-  </div><button class="job-cancel" type="button">取消</button><p class="job-error" role="status"></p>`;
-  row.querySelector(".job-cancel").onclick = () => cancelJob(id);
+
+  const info = document.createElement("div");
+  info.className = "job-info";
+
+  const title = document.createElement("h3");
+  title.className = "job-title";
+
+  const status = document.createElement("p");
+  status.className = "job-status";
+
+  const track = document.createElement("div");
+  track.className = "job-track";
+  track.setAttribute("aria-hidden", "true");
+  track.hidden = true;
+
+  const fill = document.createElement("div");
+  fill.className = "job-fill";
+  track.append(fill);
+
+  info.append(title, status, track);
+
+  const cancel = document.createElement("button");
+  cancel.className = "job-cancel";
+  cancel.type = "button";
+  cancel.textContent = "取消";
+  cancel.onclick = () => cancelJob(id);
+
+  const error = document.createElement("p");
+  error.className = "job-error";
+  error.setAttribute("role", "status");
+
+  row.append(info, cancel, error);
   return row;
+}
+
+function lockPopupBtnWidth(btn) {
+  if (!btn || !btn.getBoundingClientRect) return;
+  const w = Math.ceil(btn.getBoundingClientRect().width);
+  if (w > 0) {
+    const prev = parseFloat(btn.style.minWidth) || 0;
+    btn.style.minWidth = Math.max(prev, w) + "px";
+  }
+}
+function unlockPopupBtnWidth(btn) {
+  if (btn && btn.style) btn.style.minWidth = "";
 }
 
 function paintJob(row, job) {
@@ -380,16 +440,21 @@ function paintJob(row, job) {
   title.title = name;
   const recovery = job.status === "awaiting_browser" && job.error?.diagnostic?.recovery_stage;
   const label = recovery === "verify" ? "等待原视频播放后自动续下" : "正在获取视频地址";
-  setText(row.querySelector(".job-status"), recovery && !waiting ? label : progressLabelFor(job));
+  const status = recovery && !waiting ? label : progressLabelFor(job);
+  setText(row.querySelector(".job-status"), status);
+  row.classList.toggle("is-detailed", status.length > 9);
   row.querySelector(".job-track").hidden = Boolean(recovery) || !measurable.has(job.status) || job.progress == null;
   row.querySelector(".job-fill").style.width = `${Math.round(progressFor(job) * 100)}%`;
   const cancel = row.querySelector(".job-cancel");
+  const isCancelling = cancelling.has(job.id);
   cancel.hidden = terminal.has(job.status);
-  cancel.setAttribute("aria-disabled", String(cancelling.has(job.id) || Boolean(job.cancel_requested)));
+  cancel.setAttribute("aria-disabled", String(isCancelling || Boolean(job.cancel_requested)));
   cancel.setAttribute("aria-label", `取消任务：${name}`);
-  setText(cancel, cancelling.has(job.id) ? "取消中…" : "取消");
-  const issue = job.status === "failed" || job.transcription_error
-    ? "打开 FoilPage 查看原因，回到视频页后可以重试。" : "";
+  if (isCancelling) lockPopupBtnWidth(cancel);
+  else unlockPopupBtnWidth(cancel);
+  setText(cancel, isCancelling ? "取消中" : "取消");
+  const issue = job.status === "failed" && job.error?.code !== "douyin_verification_required"
+    ? "在 FoilPage 查看原因，回到视频页后可重试。" : "";
   setText(row.querySelector(".job-error"), cancelErrors.get(job.id) || issue);
 }
 
@@ -403,16 +468,17 @@ function renderJobs(jobs) {
     && !(job.status === "failed" && !job.download_complete && pendingDownloads.has(job.url)));
   const visible = [...active, ...history].slice(0, MAX_VISIBLE_JOBS);
   const count = $("#jobsCount");
-  count.hidden = jobs.length === 0;
   const total = active.length + history.length;
+  count.hidden = !total || total > visible.length;
   count.textContent = total > visible.length ? `${visible.length} / ${total} 项` : `${visible.length} 项`;
   const overflow = $("#jobsOverflow");
   const hiddenCount = Math.max(0, total - visible.length);
   if (hiddenCount > 0) {
     const canOpen = connectionMode === "online";
     overflow.dataset.clickable = String(canOpen);
+    overflow.disabled = !canOpen;
     overflow.textContent = canOpen
-      ? `还有 ${hiddenCount} 项 · 在 FoilPage 查看全部 ↗`
+      ? `还有 ${hiddenCount} 项，在 FoilPage 查看全部 ↗`
       : `仅显示最近 ${MAX_VISIBLE_JOBS} 条（另有 ${hiddenCount} 项）`;
     overflow.hidden = false;
   } else {
@@ -455,7 +521,7 @@ async function cancelJob(id) {
     }
     await loadJobs();
   } catch (error) {
-    cancelErrors.set(id, `取消未完成 · ${error.message || "请重试"}`);
+    cancelErrors.set(id, `取消未完成：${error.message || "请重试"}`);
   } finally {
     cancelling.delete(id);
     renderJobs(lastJobs);
@@ -484,7 +550,7 @@ function loadJobs({ fresh = false } = {}) {
         // 如果本次状态读取发起于刚连通之前，绝不能用过期的 offline 回执把刚连通的界面打回未连接。
         if (epochAtStart !== connectionEpoch) return;
         if (connectionMode === "online") showConnectionRecovery("打开 FoilPage，连接恢复后可查看桌面任务。", false);
-        showJobsStatus("离线 · 仅显示此浏览器保存的任务", false, true);
+        showJobsStatus("仅显示本浏览器保存的任务", false, true);
       } else {
         showJobsStatus(lastJobs.length ? "" : "还没有任务");
         if (data.connection === "online" && connectionMode === "offline" && !checking) void checkConnection();
@@ -590,9 +656,11 @@ $("#jobsOverflow").addEventListener("click", ({ currentTarget }) => {
 });
 
 function resetReloadButton(message) {
+  const btn = $("#reloadExtension");
   $("#versionNoteText").textContent = message;
-  $("#reloadExtension").textContent = "立即重载";
-  $("#reloadExtension").removeAttribute("aria-disabled");
+  btn.textContent = "立即重载";
+  unlockPopupBtnWidth(btn);
+  btn.removeAttribute("aria-disabled");
 }
 
 chrome.runtime.onMessage?.addListener(message => {
@@ -606,6 +674,7 @@ $("#reloadExtension").addEventListener("click", async () => {
   const button = $("#reloadExtension");
   const textEl = $("#versionNoteText");
   if (button.getAttribute("aria-disabled") === "true" || !pendingReloadMeta) return;
+  lockPopupBtnWidth(button);
   button.setAttribute("aria-disabled", "true");
   button.textContent = "重载中…";
   try {

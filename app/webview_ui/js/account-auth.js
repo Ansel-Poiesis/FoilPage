@@ -148,8 +148,8 @@ window.AccountAuth = (() => {
     };
     send.onclick = submitEmail; verify.onclick = submitCode;
     retryService.onclick = () => { if (!busy()) options.onRetry?.(); };
-    email.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); submitEmail(); } };
-    code.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); submitCode(); } };
+    email.onkeydown = event => { if (window.isImeEnter?.(event)) return; if (event.key === 'Enter') { event.preventDefault(); submitEmail(); } };
+    code.onkeydown = event => { if (window.isImeEnter?.(event)) return; if (event.key === 'Enter') { event.preventDefault(); submitCode(); } };
     form.onsubmit = event => { event.preventDefault(); if (state.step === 'email') submitEmail(); else submitCode(); };
     back.onclick = () => { if (busy()) return; state.step = 'email'; state.code = ''; state.error = ''; session.refresh(); focusStep(); };
     session.refresh = () => {

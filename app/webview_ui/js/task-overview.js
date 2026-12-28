@@ -53,16 +53,19 @@ window.TaskOverview = (() => {
     return button;
   }
 
-  function render(host, tasks, {quick, narrow, activeGroup, locate, processing}) {
+  function render(host, tasks, {narrow, activeGroup, locate, processing}) {
     const panel = element('div', 'task-overview');
     panel.append(element('h2', '', '任务概览'));
-    const quickBar = element('div', 'overview-quick');
-    for (const [tab, label, icon] of [['links', '粘贴链接', 'link'], ['import', '导入媒体', 'import']]) {
-      const button = action(tab, label, icon, () => quick(tab));
-      button.dataset.quick = tab;
-      quickBar.append(button);
-    }
-    panel.append(quickBar);
+    const toggle = element('button', 'overview-toggle', '任务概览');
+    toggle.type = 'button';
+    toggle.dataset.overview = 'toggle';
+    toggle.setAttribute('aria-expanded', String(host.dataset.expanded === 'true'));
+    toggle.onclick = () => {
+      host.dataset.expanded = String(host.dataset.expanded !== 'true');
+      toggle.setAttribute('aria-expanded', host.dataset.expanded);
+      host.scrollTop = 0;
+    };
+    panel.append(toggle);
     const rows = [...tasks].sort((a, b) => String(b.updated_at || '').localeCompare(a.updated_at || ''));
     const sections = new Map();
     const recent = [], running = [];
@@ -131,7 +134,7 @@ window.TaskOverview = (() => {
       }
     }
     const bottom = element('div', 'overview-hints');
-    bottom.innerHTML = '<div>勾选多项，批量处理。</div><div><kbd>Ctrl+A</kbd> 全选当前列表 <span>·</span> <kbd>Esc</kbd> 清空</div>';
+    bottom.innerHTML = '<div>勾选多项，批量处理。</div><div class="overview-hint-keys"><span><kbd>Ctrl+A</kbd> 全选当前列表</span><span><kbd>Esc</kbd> 清空</span></div>';
     panel.append(bottom);
     host.replaceChildren(panel);
   }

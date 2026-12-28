@@ -110,11 +110,59 @@
   function clearLibrary() {
     if (!library) return;
     clearTimeout(library.timer);
+    clearTaskReceipt();
+    setReader(library, false);
     library.node?.remove();
     window.removeEventListener("scroll", positionLibrary, true);
     window.removeEventListener("resize", positionLibrary);
     document.removeEventListener("visibilitychange", visibilityChanged);
     library = null;
+  }
+
+  // One transient receipt per video. Leave actionable errors and recovery links
+  // in the existing dismissible notice, never in a clipped button.
+  function clearTaskReceipt() {
+    const receipt = library?.receipt;
+    if (!receipt) return;
+    const {button, title, label, timer} = receipt;
+    clearTimeout(timer);
+    delete library.receipt;
+    delete button.dataset.receipt;
+    button.style.removeProperty("--fp-progress");
+    button.lastElementChild.textContent = label;
+    button.removeAttribute("aria-description");
+    button.title = title;
+  }
+
+  function showTaskReceipt(message, status) {
+    const state = library;
+    if (!state || !state.current()) return false;
+    clearTaskReceipt();
+    if (status.mode === "error") return false;
+    let label;
+    if (status.mode === "percent") label = status.percent + "%";
+    else if (/^(下载成功|正在转写|正在下载|正在解析|等待下载|已导入)$/.test(message)) label = message;
+    else if (status.mode === "done" && /转写成功$/.test(message)) label = "转写成功";
+    else if (/已复用.*转写/.test(message)) label = "复用下载";
+    else if (message === "转写排队中") label = "已排队";
+    else if (/已提交|已接收/.test(message)) label = "已提交";
+    else if (/已在处理中|本次点击已合并/.test(message)) label = "处理中";
+    else return false;
+    const submitting = label === "已提交" && state.anchor.querySelector('button[data-foilpage][aria-busy="true"]:not([data-reader])');
+    const action = /转写/.test(message) ? "transcribe" : "download";
+    const button = submitting || state.anchor.querySelector('button[data-foilpage="' + action + '"]');
+    if (!button || !button.isConnected) return false;
+    // A verified document always wins over a transient transcript receipt.
+    if (button.dataset.reader) return true;
+    const timed = status.mode === "percent" || /^正在|^等待|排队中$/.test(message);
+    state.receipt = {button, title:button.title, label:button.lastElementChild.textContent,
+      timer:setTimeout(clearTaskReceipt, timed ? 60000 : 2400)};
+    button.title = message;
+    button.setAttribute("aria-description", message);
+    button.dataset.receipt = status.mode;
+    if (status.mode === "percent") button.style.setProperty("--fp-progress", status.percent + "%");
+    button.lastElementChild.textContent = label;
+    return true;
   }
 
   function positionLibrary() {
@@ -125,24 +173,20 @@
       library.positionPending = false;
       const {node, anchor} = library;
       if (!node || !anchor?.isConnected) { if (node) node.hidden = true; return; }
-      const first = anchor.querySelector("[data-foilpage='download']");
-      const last = anchor.querySelector("[data-foilpage='transcribe']");
+      // Keep shortcuts in the toolbar flow, even while the progress indicator
+      // is changing width. Only native player controls need an independent dock.
+      if (anchor.matches(".shengjian-bili-host.above-player, .shengjian-x-host:not(.fallback-floating), .shengjian-yt-host:not(.fallback-floating)")) {
+        const row = anchor.matches(".shengjian-yt-host.in-controls")
+          ? document.querySelector(".shengjian-yt-feedback") : anchor;
+        if (row && node.parentElement !== row) row.prepend(node);
+        node.hidden = false;
+        return;
+      }
+      if (node.parentElement !== document.body) document.body.append(node);
       const rect = anchor.getBoundingClientRect();
       node.hidden = !rect.width || !rect.height || rect.bottom < 0 || rect.top > innerHeight
         || rect.right < 0 || rect.left > innerWidth || anchor.checkVisibility?.({checkOpacity:true, checkVisibilityCSS:true}) === false;
       if (node.hidden) return;
-      // In a regular toolbar the free space to the left is preferable to
-      // covering the picture or its subtitles. Leave player controls alone.
-      if (first && last && !anchor.matches(".in-controls, .fallback-floating")) {
-        const start = first.getBoundingClientRect();
-        const end = last.getBoundingClientRect();
-        const left = Math.min(start.left, end.left) - node.offsetWidth - 8;
-        if (left >= 6 && !anchor.querySelector(":scope > [class*='-pill']:not(.is-hidden):not([hidden])")) {
-          node.style.left = left + "px";
-          node.style.top = Math.max(4, start.top + (start.height - node.offsetHeight) / 2) + "px";
-          return;
-        }
-      }
       node.style.left = Math.max(6, Math.min(rect.right - node.offsetWidth, innerWidth - node.offsetWidth - 6)) + "px";
       node.style.top = (rect.top >= 40 ? rect.top - node.offsetHeight - 6 : rect.bottom + 6) + "px";
     });
@@ -152,49 +196,118 @@
     if (!document.hidden && library) refreshLibrary(library.url, false);
   }
 
+  // The original button owns focus and geometry throughout. Only promote it
+  // after the desktop confirms a document for this exact video.
+  function setReader(state, available) {
+    const old = state.reader;
+    const button = available && state.anchor.querySelector('button[data-foilpage="transcribe"], #pageTranscribe');
+    if (old && old.button === button) return;
+    if (old) {
+      const {button, label, icon, title, aria} = old;
+      if (old.opening) button.removeAttribute("aria-busy");
+      delete button.dataset.reader;
+      button.lastElementChild.textContent = label;
+      button.querySelector("svg path").setAttribute("d", icon);
+      button.title = title;
+      if (aria) button.setAttribute("aria-label", aria);
+      else button.removeAttribute("aria-label");
+      state.reader = null;
+    }
+    if (!button) return;
+    if (state.receipt?.button === button) clearTaskReceipt();
+    const path = button.querySelector("svg path");
+    const aria = button.getAttribute("aria-label");
+    state.reader = {button, aria, title: aria || button.title, icon: path.getAttribute("d"),
+      label: button.dataset.feedback ? "转写" : button.lastElementChild.textContent};
+    delete button.dataset.feedback;
+    button.dataset.reader = "true";
+    button.lastElementChild.textContent = state.inline ? "打开文稿" : "阅读";
+    button.title = "在 FoilPage 打开文稿";
+    button.setAttribute("aria-label", state.inline ? button.title : "阅读，" + button.title);
+    path.setAttribute("d", state.inline
+      ? "M12 6Q7 2 2 5v14q5-2 10 1 5-3 10-1V5q-5-3-10 1v14"
+      : "M10 5Q6 2 2 4v12q4-2 8 1 4-3 8-1V4q-4-2-8 1v12");
+  }
+
+  // A click on the reader must never fall through to a fresh submission,
+  // even if a swipe or deletion has just invalidated the displayed record.
+  function readDocument(button, trusted, report, confirmedUrl) {
+    const state = library;
+    if (confirmedUrl) {
+      if (state?.url !== confirmedUrl || !state.current()) return true;
+      setReader(state, true);
+      refreshLibrary(confirmedUrl); // Invalidate any older, still-pending lookup.
+    }
+    const reader = state?.reader;
+    if (reader?.button !== button) return false;
+    if (trusted && !reader.opening && button.isConnected && state.current()) {
+      void openDocument(state, reader, report);
+    }
+    return true;
+  }
+
+  async function openExisting(state, destination) {
+    if (state.verify && !await state.verify()) return;
+    if (library !== state || !state.current()) return;
+    return chrome.runtime.sendMessage({type:"shengjian-open-existing", url:state.url, destination});
+  }
+
+  async function openDocument(state, reader, report) {
+    const current = () => library === state && state.reader === reader && state.current() && reader.button.isConnected;
+    reader.opening = true;
+    reader.button.setAttribute("aria-busy", "true");
+    try {
+      const reply = await openExisting(state, "document");
+      if (!current()) return;
+      if (reply?.missing) {
+        setReader(state, false);
+        refreshLibrary(state.url);
+        report("文稿已移除，可重新转写", true);
+      } else if (!reply?.ok) report("未能打开文稿，请检查 FoilPage 连接", true);
+      else report("已打开文稿", false);
+    } catch {
+      if (current()) report("未能打开文稿，请重新连接 FoilPage", true);
+    } finally {
+      if (state.reader === reader) {
+        reader.opening = false;
+        reader.button.removeAttribute("aria-busy");
+      }
+    }
+  }
+
   function renderLibrary(state, result) {
     if (library !== state || !state.current()) return;
-    const actions = [];
-    if (result?.saved || result?.audio || result?.active) {
-      actions.push(["download", result.saved ? "已保存" : result.audio ? "已有音频" : "处理中", "查看任务"]);
-    }
-    if (result?.document) actions.push(["document", "打开文稿", "打开文稿"]);
-    const key = JSON.stringify(actions);
-    if (state.key === key && state.node?.isConnected) return;
-    state.key = key;
+    if (result?.ok && !state.reader?.opening) setReader(state, result.document);
+    const label = result?.saved ? "已保存" : result?.audio ? "已有音频" : result?.active ? "处理中" : "";
+    if (state.key === label && state.node?.isConnected) return;
+    state.key = label;
     state.node?.remove();
     state.node = null;
-    if (!actions.length) return;
+    if (!label) return;
     const group = document.createElement("div");
     group.className = "foilpage-library" + (state.inline ? " is-inline" : "");
-    for (const [destination, label, hint] of actions) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = label + " ↗";
-      button.title = "在 FoilPage " + hint;
-      button.setAttribute("aria-label", destination === "document" ? button.title : label + "，" + button.title);
-      button.addEventListener("click", async event => {
-        event.stopPropagation();
-        event.preventDefault();
-        if (!event.isTrusted || button.disabled || state !== library || !state.current()) return;
-        button.disabled = true;
-        try {
-          if (state.verify && !await state.verify()) {
-            if (state === library) clearLibrary();
-            return;
-          }
-          if (library !== state || !state.current()) return;
-          const reply = await chrome.runtime.sendMessage({type:"shengjian-open-existing", url:state.url, destination});
-          if (reply?.ok) return;
-          if (reply?.missing) { refreshLibrary(state.url); button.textContent = "记录已变更"; return; }
-          state.key = "";
-          button.textContent = "请打开 FoilPage";
-        } catch { state.key = ""; button.textContent = "请重新连接"; }
-        finally { button.disabled = false; }
-      });
-      group.append(button);
-    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label + " ↗";
+    button.title = "在 FoilPage 查看任务";
+    button.setAttribute("aria-label", label + "，" + button.title);
+    button.addEventListener("click", async event => {
+      event.stopPropagation();
+      event.preventDefault();
+      if (!event.isTrusted || button.disabled || state !== library || !state.current()) return;
+      button.disabled = true;
+      try {
+        const reply = await openExisting(state, "download");
+        if (reply?.ok || state !== library || !state.current()) return;
+        if (reply?.missing) { refreshLibrary(state.url); button.textContent = "记录已变更"; return; }
+        state.key = "";
+        button.textContent = "请打开 FoilPage";
+      } catch { state.key = ""; button.textContent = "请重新连接"; }
+      finally { button.disabled = false; }
+    });
+    group.append(button);
     state.node = group;
+    group.hidden = !state.inline;
     (state.inline || document.body).append(group);
     positionLibrary();
   }
@@ -231,6 +344,6 @@
   }
 
   global.FoilPageActions?.clearLibrary?.();
-  global.FoilPageActions = Object.freeze({ drawIcon, setProgress, confirmDownload, closeConfirmDialogs, dockInGutter,
-    watchLibrary, clearLibrary, refreshLibrary });
+  global.FoilPageActions = Object.freeze({ drawIcon, setProgress, showTaskReceipt, clearTaskReceipt, confirmDownload, closeConfirmDialogs, dockInGutter,
+    watchLibrary, clearLibrary, refreshLibrary, readDocument });
 })(globalThis);

@@ -4,6 +4,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: http://127.0.0.1:*; media-src 'self' data: blob: http://127.0.0.1:*; font-src 'self' data:; connect-src 'self' http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'self'">
 <title>FoilPage</title>
 <meta name="description" content="在本机下载视频、转写声音，整理成可阅读的文字。">
 <link rel="icon" href="assets/foilpage.png">
@@ -16,6 +17,13 @@
 <link rel="stylesheet" href="css/brand.css">
 <link rel="stylesheet" href="css/document-search.css">
 <link rel="stylesheet" href="css/task-overview.css">
+<link rel="stylesheet" href="css/workspace.css">
+<link rel="stylesheet" href="css/task-catalog.css">
+<link rel="stylesheet" href="css/video-catalog.css">
+<link rel="stylesheet" href="css/tool-actions.css">
+<link rel="stylesheet" href="css/library-catalog.css">
+<link rel="stylesheet" href="css/library-clips.css">
+<link rel="stylesheet" href="css/library-review.css">
 </head>
 <body data-theme="dark">
 <a class="skip-link" href="#content">跳到主要内容</a>
@@ -34,10 +42,10 @@
   <aside class="sidebar" aria-label="FoilPage 主界面导航">
     <div class="brand window-drag-region" aria-label="FoilPage">
       <img class="mark" src="assets/foilpage.png" alt="FoilPage 标志">
-      <div class="brand-name"><span class="brand-product">FoilPage</span><span class="brand-ver" hidden id="brandVer">v0.1.12</span></div>
+      <div class="brand-name"><span class="brand-product">FoilPage</span><span class="brand-ver" hidden id="brandVer">v0.2.0</span></div>
     </div>
     <nav class="nav" id="nav" aria-label="主要导航"></nav>
-    <a class="author-credit" id="authorCredit" href="https://keeppoiesis.com/" target="_blank" rel="noopener noreferrer" aria-label="访问 Ansel 的个人网站 keeppoiesis.com" title="Ansel · keeppoiesis.com">
+    <a class="author-credit" id="authorCredit" href="https://keeppoiesis.com/" target="_blank" rel="noopener noreferrer" aria-label="访问 Ansel 的个人网站 keeppoiesis.com" title="Ansel（keeppoiesis.com）">
       <span class="author-credit-copy"><span class="author-credit-name">Ansel</span><span class="author-credit-site">keeppoiesis.com</span></span>
       <svg class="author-credit-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M7 7h10v10"/></svg>
     </a>
@@ -49,6 +57,7 @@
         <h1 class="title" id="pageTitle" tabindex="-1">任务</h1>
       </div>
       <div class="actions" id="viewActions"></div>
+      <div id="libraryCommands"></div>
       <div id="windowChrome" class="window-chrome" hidden role="group" aria-label="窗口控制">
         <div class="window-controls">
           <button id="windowMinimize" class="window-control" type="button" aria-label="最小化" title="最小化"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"/></svg></button>
@@ -89,6 +98,8 @@
 <script src="js/library-model.js"></script>
 <script src="js/document-search.js"></script>
 <script src="js/transcript-replay.js"></script>
+<script src="js/library-clips.js"></script>
+<script src="js/library-review.js"></script>
 <script src="js/library.js"></script>
 <script src="js/videos.js"></script>
 <script src="js/faq-data.js"></script>

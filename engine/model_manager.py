@@ -3,14 +3,39 @@
 """Whisper model cache inspection, download, verification and removal."""
 from __future__ import annotations
 
-import os
 import json
+import os
 import shutil
 import struct
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+
+_VERIFY_CACHE_LOCK = threading.RLock()
+_VERIFY_CACHE_MAX = 64
+_VERIFY_CACHE: dict[tuple, str] = {}
+_VERIFY_TLS = threading.local()
+
+
+def _file_stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def _invalidate_verify_cache(prefix: Path) -> None:
+    try:
+        resolved = os.path.normcase(str(prefix.resolve()))
+    except OSError:
+        resolved = os.path.normcase(str(prefix))
+    with _VERIFY_CACHE_LOCK:
+        stale = [key for key in _VERIFY_CACHE if os.path.normcase(key[0]).startswith(resolved)]
+        for key in stale:
+            _VERIFY_CACHE.pop(key, None)
 
 
 @dataclass(frozen=True)
@@ -54,16 +79,20 @@ class ModelManager:
         self.hub_cache_root = self.cache_root if cache_root else self.cache_root / "hub"
         self.endpoint = endpoint.strip()
 
-    def list_models(self) -> list[ModelState]:
-        return [self.state(spec.name) for spec in MODELS]
+    def list_models(self, *, verify: bool = True) -> list[ModelState]:
+        return [self.state(spec.name, verify=verify) for spec in MODELS]
 
-    def state(self, name: str) -> ModelState:
+    def state(self, name: str, *, verify: bool = True) -> ModelState:
         spec = self._spec(name)
         repo_root = self._repo_root(spec)
         snapshot = self._resolve_snapshot(repo_root)
         installed = snapshot is not None
-        error = self._verification_error(snapshot) if snapshot else "未下载"
-        verified = snapshot is not None and not error
+        if not verify:
+            error = "" if installed else "未下载"
+            verified = False
+        else:
+            error = self._verification_error(snapshot) if snapshot else "未下载"
+            verified = snapshot is not None and not error
         return ModelState(
             spec=spec,
             installed=installed,
@@ -132,6 +161,7 @@ class ModelManager:
         # Verify this attempt before changing the pointer; an older valid cache
         # must never turn a broken new download into a successful upgrade.
         snapshot = repo_root / "snapshots" / revision
+        _invalidate_verify_cache(snapshot)
         error = self._verification_error(snapshot)
         if error:
             raise ModelManagerError(f"模型 {name} 缓存不完整: {error}")
@@ -172,12 +202,13 @@ class ModelManager:
         except ValueError as exc:
             raise ModelManagerError("拒绝删除缓存根目录之外的路径") from exc
         shutil.rmtree(resolved)
+        _invalidate_verify_cache(resolved)
         return True
 
     def delete_all(self) -> int:
         """删除缓存根内所有已安装模型（含不完整缓存），返回删除数量。"""
         removed = 0
-        for state in self.list_models():
+        for state in self.list_models(verify=False):
             if not state.installed:
                 continue
             try:
@@ -194,20 +225,63 @@ class ModelManager:
         return preferred if preferred.exists() or not legacy.exists() else legacy
 
     @staticmethod
+    def _snapshot_cache_key(snapshot: Path, resolved_snapshot: str) -> tuple:
+        return (
+            resolved_snapshot,
+            _file_stat_sig(snapshot / "model.bin"),
+            _file_stat_sig(snapshot / "tokenizer.json"),
+            _file_stat_sig(snapshot / "config.json"),
+            _file_stat_sig(snapshot / "vocabulary.json"),
+            _file_stat_sig(snapshot / "vocabulary.txt"),
+        )
+
+    @staticmethod
     def _verification_error(snapshot: Path) -> str:
         """Inspect local structure without loading or hashing tensor payloads.
 
         This catches missing files, invalid metadata and truncated serialized
         tensors. Successful runtime loading remains the final compatibility
         check; this is not a claim that every weight byte is authentic.
+        Results are cached by snapshot path and stat fingerprints so repeated
+        readiness polls avoid re-parsing model.bin and tokenizer.json.
         """
+        try:
+            resolved_snapshot = str(snapshot.resolve())
+        except OSError:
+            resolved_snapshot = str(snapshot)
+        cache_key = ModelManager._snapshot_cache_key(snapshot, resolved_snapshot)
+        with _VERIFY_CACHE_LOCK:
+            cached = _VERIFY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        _VERIFY_TLS.last_transient_os_error = False
+        try:
+            result = ModelManager._verify_snapshot_uncached(snapshot)
+        except OSError:
+            return "缓存不完整或损坏，请重新下载"
+        if getattr(_VERIFY_TLS, "last_transient_os_error", False):
+            return result
+        after_key = ModelManager._snapshot_cache_key(snapshot, resolved_snapshot)
+        if after_key == cache_key:
+            with _VERIFY_CACHE_LOCK:
+                if len(_VERIFY_CACHE) >= _VERIFY_CACHE_MAX and cache_key not in _VERIFY_CACHE:
+                    _VERIFY_CACHE.clear()
+                _VERIFY_CACHE[cache_key] = result
+        return result
+
+    @staticmethod
+    def _verify_snapshot_uncached(snapshot: Path) -> str:
+        _VERIFY_TLS.last_transient_os_error = False
         try:
             config = snapshot / "config.json"
             if not config.is_file() or config.stat().st_size > 1024 * 1024:
                 return "模型配置缺失或损坏，请重新下载"
             if not isinstance(json.loads(config.read_text(encoding="utf-8")), dict):
                 return "模型配置损坏，请重新下载"
-            ModelManager._check_binary(snapshot / "model.bin")
+            model_bin = snapshot / "model.bin"
+            if not model_bin.is_file():
+                return "缓存不完整或损坏，请重新下载"
+            ModelManager._check_binary(model_bin)
             tokenizer = snapshot / "tokenizer.json"
             if not tokenizer.is_file() or tokenizer.stat().st_size > 16 * 1024 * 1024:
                 return "分词器缺失或损坏，请重新下载"
@@ -229,7 +303,10 @@ class ModelManager:
                     return "词表缺失或损坏，请重新下载"
                 if not vocabulary.read_text(encoding="utf-8").strip():
                     return "词表损坏，请重新下载"
-        except (OSError, ValueError, UnicodeError, ImportError, RuntimeError):
+        except OSError:
+            _VERIFY_TLS.last_transient_os_error = True
+            return "缓存不完整或损坏，请重新下载"
+        except (ValueError, UnicodeError, ImportError, RuntimeError):
             return "缓存不完整或损坏，请重新下载"
         except Exception:
             # tokenizers raises its own exception for malformed tokenizer data.

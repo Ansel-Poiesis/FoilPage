@@ -237,32 +237,64 @@ const REINJECT_SPECS = [
   },
 ];
 
-async function reinjectSupportedVideoTabs() {
+const REINJECT_BATCH_SIZE = 4;
+const REINJECT_STAGGER_BASE_MS = 45;
+let reinjectInFlight = null;
+
+function jitteredDelay(baseMs, ratio = 0.25, maxMs = Infinity) {
+  const safeBase = Math.max(0, Number(baseMs) || 0);
+  const safeRatio = Math.max(0, Math.min(0.5, Number(ratio) || 0));
+  const factor = 1 - safeRatio + Math.random() * (safeRatio * 2);
+  return Math.min(maxMs, Math.max(1, Math.round(safeBase * factor)));
+}
+
+async function reinjectSupportedVideoTabs(options = {}) {
   if (typeof chrome.scripting?.executeScript !== "function"
       || typeof chrome.tabs?.query !== "function") return 0;
-  let count = 0;
-  for (const spec of REINJECT_SPECS) {
-    let tabs = [];
-    try {
-      const queried = await chrome.tabs.query({ url: spec.urls });
-      tabs = Array.isArray(queried) ? queried : [];
-    } catch {
-      continue;
+  if (reinjectInFlight) return reinjectInFlight;
+  const batchSize = Number.isInteger(options.batchSize) && options.batchSize > 0
+    ? options.batchSize : REINJECT_BATCH_SIZE;
+  const baseDelayMs = Number.isFinite(options.baseDelayMs) && options.baseDelayMs >= 0
+    ? options.baseDelayMs : REINJECT_STAGGER_BASE_MS;
+  reinjectInFlight = (async () => {
+    const work = [];
+    for (const spec of REINJECT_SPECS) {
+      let tabs = [];
+      try {
+        const queried = await chrome.tabs.query({ url: spec.urls });
+        tabs = Array.isArray(queried) ? queried : [];
+      } catch {
+        continue;
+      }
+      for (const tab of tabs) {
+        if (typeof tab?.id !== "number" || tab.discarded) continue;
+        work.push({ spec, tabId: tab.id });
+      }
     }
-    for (const tab of tabs) {
-      if (typeof tab?.id !== "number" || tab.discarded) continue;
+    let count = 0;
+    for (let index = 0; index < work.length; index += 1) {
+      if (index > 0 && index % batchSize === 0 && baseDelayMs > 0) {
+        const delay = jitteredDelay(baseDelayMs, 0.35, 250);
+        await new Promise((resolve) => {
+          const timer = setTimeout(resolve, delay);
+          timer?.unref?.();
+        });
+      }
+      const { spec, tabId } = work[index];
       try {
         if (typeof chrome.scripting.insertCSS === "function" && spec.css.length) {
-          await chrome.scripting.insertCSS({ target: { tabId: tab.id }, files: spec.css });
+          await chrome.scripting.insertCSS({ target: { tabId }, files: spec.css });
         }
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: spec.js });
+        await chrome.scripting.executeScript({ target: { tabId }, files: spec.js });
         count += 1;
       } catch {
         // 单页可能正在跳转、受限或已关闭，忽略并继续其余标签。
       }
     }
-  }
-  return count;
+    return count;
+  })();
+  try { return await reinjectInFlight; }
+  finally { reinjectInFlight = null; }
 }
 
 const DOUYIN_DOMAIN = "douyin.com";
@@ -575,15 +607,20 @@ async function handleDesktopDouyinDownload(message) {
 const PROBE_TIMEOUT_MS = 2500;
 const DESKTOP_RECONNECT_INITIAL_MS = 2000;
 const DESKTOP_RECONNECT_MAX_MS = 15000;
+const DESKTOP_RECONNECT_JITTER_RATIO = 0.2;
 let desktopEventsLastSeen = 0;
 let desktopEventsConnectPromise = null;
 let desktopEventsReconnectDelay = DESKTOP_RECONNECT_INITIAL_MS;
 let desktopConnectionState = "offline";
 let lastFocusPokeAt = 0;
+function jitteredReconnectDelay(baseMs) {
+  return Math.max(500, jitteredDelay(baseMs, DESKTOP_RECONNECT_JITTER_RATIO, DESKTOP_RECONNECT_MAX_MS));
+}
 function scheduleDesktopEventsReconnect() {
   if (desktopEventsReconnectTimer) return;
-  const delay = desktopEventsReconnectDelay;
-  desktopEventsReconnectDelay = Math.min(DESKTOP_RECONNECT_MAX_MS, delay * 2);
+  const baseDelay = desktopEventsReconnectDelay;
+  desktopEventsReconnectDelay = Math.min(DESKTOP_RECONNECT_MAX_MS, baseDelay * 2);
+  const delay = jitteredReconnectDelay(baseDelay);
   desktopEventsReconnectTimer = setTimeout(() => {
     desktopEventsReconnectTimer = null;
     void connectDesktopEvents().catch(() => {});
@@ -1020,7 +1057,8 @@ function localTaskProgressMessage(job) {
   }
   if (status === "cancelled") return '任务已取消';
   if (status === "downloading") return `正在下载 ${percent}%`;
-  if (["imported", "queued", "transcribing"].includes(status)) return '正在转写';
+  if (["imported", "queued"].includes(status)) return globalThis.FoilPageContract.progressLabelFor(job);
+  if (status === "transcribing") return "正在转写";
   if (["received", "resolving"].includes(status)) return '正在解析';
   if (status === "awaiting_browser") return job?.error?.diagnostic?.fallback_pending ? "正在下载" : `浏览器下载中 ${percent}%`;
   return '正在处理';
@@ -2287,7 +2325,104 @@ function pageSubmissionFailure(error) {
   };
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+const EXTENSION_PAGE_ONLY_TYPES = new Set([
+  "shengjian-reload-extension",
+  "shengjian-cancel-task",
+  "shengjian-authorized-status",
+  "shengjian-desktop-online",
+]);
+const DOUYIN_TAB_ONLY_TYPES = new Set([
+  "shengjian-authorized-download",
+  "shengjian-capture-diagnostic",
+]);
+const PLATFORM_SCOPED_CONTENT_TYPES = new Set([
+  "shengjian-page-submit",
+  "shengjian-library-status",
+  "shengjian-open-existing",
+  "shengjian-check-existing",
+  "shengjian-task-state",
+]);
+
+function supportedPlatformForHost(hostname, { strictTab = false } = {}) {
+  const host = String(hostname || "").toLowerCase();
+  if (host === DOUYIN_DOMAIN || host.endsWith(`.${DOUYIN_DOMAIN}`)) return "douyin";
+  if (host === "bilibili.com" || host.endsWith(".bilibili.com")
+      || (!strictTab && (host === "b23.tv" || host.endsWith(".b23.tv")))) return "bilibili";
+  if (strictTab
+      ? (host === "www.youtube.com" || host === "m.youtube.com" || host === "youtu.be")
+      : (host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be")) return "youtube";
+  if (strictTab
+      ? (host === "x.com" || host === "twitter.com" || host === "mobile.x.com" || host === "mobile.twitter.com")
+      : (host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com"))) return "x";
+  return "";
+}
+
+function platformFromUrl(rawUrl, options = {}) {
+  try {
+    const parsed = new URL(String(rawUrl || ""));
+    if (parsed.protocol !== "https:") return "";
+    if (parsed.username || parsed.password) return "";
+    return supportedPlatformForHost(parsed.hostname, options);
+  } catch {
+    return "";
+  }
+}
+
+function isExtensionPageSender(sender) {
+  if (!sender || sender.tab) return false;
+  if (typeof chrome.runtime?.getURL !== "function") return false;
+  const baseUrl = String(chrome.runtime.getURL("") || "");
+  return Boolean(baseUrl) && typeof sender.url === "string" && sender.url.startsWith(baseUrl);
+}
+
+function contentTabPlatform(sender) {
+  if (!sender || !sender.tab || typeof sender.tab !== "object") return "";
+  if (sender.frameId != null && sender.frameId !== 0) return "";
+  const tabPlatform = platformFromUrl(sender.tab.url, { strictTab: true });
+  if (!tabPlatform) return "";
+  if (typeof sender.url === "string" && sender.url) {
+    const framePlatform = platformFromUrl(sender.url, { strictTab: true });
+    if (framePlatform !== tabPlatform) return "";
+  }
+  return tabPlatform;
+}
+
+function authorizeMessageSender(message, sender) {
+  const runtimeId = String(chrome.runtime?.id || "");
+  if (!runtimeId || !sender || sender.id !== runtimeId) {
+    return { allowed: false, isExtensionPage: false, tabPlatform: "" };
+  }
+  const isExtensionPage = isExtensionPageSender(sender);
+  const tabPlatform = isExtensionPage ? "" : contentTabPlatform(sender);
+  if (!isExtensionPage && !tabPlatform) {
+    return { allowed: false, isExtensionPage: false, tabPlatform: "" };
+  }
+  const type = String(message?.type || "");
+  if (EXTENSION_PAGE_ONLY_TYPES.has(type)) {
+    return { allowed: isExtensionPage, isExtensionPage, tabPlatform };
+  }
+  if (DOUYIN_TAB_ONLY_TYPES.has(type)) {
+    return { allowed: tabPlatform === "douyin", isExtensionPage, tabPlatform };
+  }
+  if (!isExtensionPage && PLATFORM_SCOPED_CONTENT_TYPES.has(type)) {
+    const targetPlatform = platformFromUrl(message?.url);
+    if (!targetPlatform || targetPlatform !== tabPlatform) {
+      return { allowed: false, isExtensionPage, tabPlatform };
+    }
+  }
+  return { allowed: true, isExtensionPage, tabPlatform };
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!sender || !chrome.runtime?.id || sender.id !== chrome.runtime.id) {
+    sendResponse({ ok: false, error: "forbidden_sender" });
+    return false;
+  }
+  const auth = authorizeMessageSender(message, sender);
+  if (!auth.allowed) {
+    sendResponse({ ok: false, error: "forbidden_sender" });
+    return false;
+  }
   if (message?.type === "shengjian-library-status" || message?.type === "shengjian-open-existing") {
     void videoLibrary(message).then(sendResponse).catch(() => sendResponse({ok: false}));
     return true;
@@ -2317,6 +2452,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message?.type === "shengjian-launch-attempt") {
+    const fromPopup = auth.isExtensionPage && message?.source === "popup";
     // 唤醒 FoilPage 后立即结束长退避并每 600ms 探测 /health，本地服务一就绪就立刻连回
     // WebSocket 并冲刷队列；同时保留 20s 启动失败兜底提示定时器。
     let probeDone = false;
@@ -2354,7 +2490,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         reconnectDesktopNow({ flush: true });
         return;
       } catch { /* 仍离线 */ }
-      if (message?.source === "popup") return;
+      if (fromPopup) return;
       await notifyTabs(
         "未能自动启动 FoilPage：请从开始菜单手动打开 FoilPage（刚安装/更新过的话，重启浏览器后再试）。暂存的任务会在连接恢复后自动提交。",
         true, null, "failure",
@@ -2401,4 +2537,5 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 globalThis.__shengjianBackgroundInternals = {
   safeRelativeFilename, flushPendingImports, restoreWatchedTasks,
   submissionFailureNotice, handleManualReloadExtension, reinjectSupportedVideoTabs,
+  authorizeMessageSender, jitteredReconnectDelay,
 };

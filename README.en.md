@@ -29,13 +29,13 @@
 
 **FoilPage** is a local-first Windows desktop workbench that turns videos and recordings into searchable, editable documents: download videos, run local Whisper transcription without an account, keep raw transcripts alongside polished drafts and AI-distilled summaries, and integrate with your Chrome/Edge browser or AI coding agents via CLI & MCP.
 
-Source version **0.1.12** · Licensed under **MPL-2.0**.
+Source version **0.2.0** · Licensed under **MPL-2.0**.
 
 ## Highlights
 
 | Local-First · No Account Needed | Three-Layer Library · AI Distill | Browser Companion & Agent MCP |
 | --- | --- | --- |
-| Start immediately in **Guest Mode** — import local audio/video, download public links by quality tier or audio-only, and run unlimited local Whisper transcription (CPU included, NVIDIA GPU optional) without uploading media, with idle/timed resource curbing, storage slimmer, scheduled cleanup, and Recycle Bin protection. | Keep **Raw Transcript**, **Polished Draft**, and **Distilled (with version history)** views side by side. Distill key takeaways or rewrite to an exact target length (100–10,000 chars), optionally verify transcripts with AI, copy plain text, or batch-export ZIP archives. | Local unpacked Chrome/Edge companion extension for Douyin, Bilibili, YouTube, and X; waterfall video library with space cleaner, deinterlace export, and file relinking; revision-safe **Agent CLI & MCP** server. |
+| Start immediately in **Guest Mode** — import local audio/video, download public links by quality tier or audio-only, and run unlimited local Whisper transcription (CPU included, NVIDIA GPU optional) without uploading media, with idle/timed resource curbing, storage slimmer, scheduled cleanup, and Recycle Bin protection. | Keep **Raw Transcript**, **Polished Draft**, and **Distilled (with version history)** views side by side. Distill key takeaways or rewrite to an exact target length (100–10,000 chars), optionally verify transcripts with AI, copy plain text, or batch-export ZIP archives. | Local unpacked Chrome/Edge companion extension for Douyin, Bilibili, YouTube, and X; waterfall video library with space cleaner, automatic combing detection, live de-comb playback, repair export, and file relinking; revision-safe **Agent CLI & MCP** server. |
 
 ## Preview
 
@@ -74,7 +74,7 @@ Source version **0.1.12** · Licensed under **MPL-2.0**.
 Community open-source installers without a commercial Authenticode certificate may trigger Windows SmartScreen on first launch. Verify the installer hash against `SHA256SUMS.txt` on the matching GitHub Release:
 
 ```powershell
-Get-FileHash .\FoilPage-Setup-0.1.12.exe -Algorithm SHA256
+Get-FileHash .\FoilPage-Setup-0.2.0.exe -Algorithm SHA256
 ```
 
 Once verified, choose **More info → Run anyway**. You can also build directly from source below.
@@ -99,7 +99,7 @@ Requires Windows 10/11 (64-bit), Python 3.11, Microsoft Edge WebView2 Runtime, a
 ```powershell
 git clone https://github.com/Ansel-Poiesis/FoilPage.git
 cd FoilPage
-git checkout v0.1.12
+git checkout v0.2.0
 
 py -3.11 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-base.lock.txt

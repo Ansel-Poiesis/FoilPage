@@ -47,24 +47,150 @@ test('video right click opens an accessible menu, fills row width, and location 
 });
 test('video menu supports keyboard navigation, escape, outside clicks and page departure',async()=>{
   const page=await open({}, {width:560,height:500});try{
-    const anchor=card(page).locator('.video-menu-trigger');await anchor.focus();await page.keyboard.press('Shift+F10');
+    const anchor=card(page).locator('.video-cover');await anchor.focus();await page.keyboard.press('Shift+F10');
     assert.equal(await page.evaluate(()=>document.activeElement.textContent),'播放视频');
     await page.keyboard.press('End');assert.equal(await page.evaluate(()=>document.activeElement.textContent),'删除视频');
     await page.keyboard.press('Home');assert.equal(await page.evaluate(()=>document.activeElement.textContent),'播放视频');
     await page.keyboard.press('End');await page.keyboard.press('Escape');assert.equal(await page.locator('.video-context-menu').count(),0);assert(await anchor.evaluate(node=>node===document.activeElement));
-    await anchor.click();const box=await page.locator('.video-context-menu').boundingBox();assert(box.x>=0&&box.y>=0&&box.x+box.width<=560&&box.y+box.height<=500);
+    await anchor.click({button:'right'});const box=await page.locator('.video-context-menu').boundingBox();assert(box.x>=0&&box.y>=0&&box.x+box.width<=560&&box.y+box.height<=500);
     await page.keyboard.press('Tab');assert.equal(await page.locator('.video-context-menu').count(),0);
-    await anchor.click();await page.locator('#pageTitle').click();assert.equal(await page.locator('.video-context-menu').count(),0);
-    await anchor.click();await page.evaluate(()=>switchView('workbench'));await page.waitForFunction(()=>!document.querySelector('.video-context-menu'));
+    await anchor.click({button:'right'});await page.locator('#pageTitle').click();assert.equal(await page.locator('.video-context-menu').count(),0);
+    await anchor.click({button:'right'});await page.evaluate(()=>switchView('workbench'));await page.waitForFunction(()=>!document.querySelector('.video-context-menu'));
     assert.equal(await calls(page,'delete_video'),0);assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
+test('read a matching transcript directly from a video and return to the same button',async()=>{
+  const videoItems=Array.from({length:15},(_,i)=>({
+    id:'video:'+i,title:'同名素材',available:true,task_ids:i===9?['dl:9','job:1','job:2']:['job:1'],
+  }));
+  const page=await open({videoItems},{width:560,height:500});try{
+    const read=page.locator('.video-read');
+    assert.equal(await read.count(),1,'download-only or unfinished jobs do not offer Read');
+    assert.equal(await read.evaluate(el=>el.closest('.video-card').dataset.videoId),'video:9');
+    await read.evaluate(el=>el.scrollIntoView({block:'center'}));
+    const scroll=await page.locator('#videoGrid').evaluate(grid=>grid.scrollTop);
+    assert(scroll>0);
+    await read.click();
+    await page.waitForFunction(()=>AppState.currentView==='library' && Library.currentTaskId()==='job:2');
+    assert.equal(await calls(page,'get_video_preview'),0);
+    await page.locator('#materialBack').click();
+    await page.waitForSelector('.video-read:focus');
+    assert.equal(await page.locator('#videoGrid').evaluate(grid=>grid.scrollTop),scroll);
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(()=>AppState.currentView==='library' && Library.currentTaskId()==='job:2');
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+test('video shortcut tracks text availability without changing the cover or intercepting playback',async()=>{
+  const page=await open();try{
+    const video=page.locator('.video-card[data-video-id="download:two"]');
+    const wrap=video.locator('.video-cover-wrap');
+    await video.locator('.video-cover img.is-loaded').waitFor();
+    const size=()=>wrap.evaluate(el=>[el.clientWidth,el.clientHeight]);
+    const before=await size();
+    await page.evaluate(()=>{
+      const original=__MOCK__.get_downloaded_videos;
+      __MOCK__.get_downloaded_videos=async()=>{
+        const result=await original();
+        result.items[1].task_ids=['job:0'];
+        return result;
+      };
+    });
+    await page.click('#refreshVideos');
+    const read=video.locator('.video-read');
+    await read.waitFor();
+    await video.locator('.video-cover img.is-loaded').waitFor();
+    await wrap.hover();
+    await page.waitForFunction(()=>getComputedStyle(document.querySelector('.video-read')).opacity==='1');
+    assert.deepEqual(await size(),before);
+    await read.focus();
+    await page.keyboard.press('Shift+F10');
+    await page.getByRole('menuitem',{name:'查看转写结果',exact:true}).waitFor();
+    await page.keyboard.press('Escape');
+    assert.ok(await read.evaluate(node=>node===document.activeElement));
+    await page.evaluate(()=>{
+      Object.assign(AppState.tasks.find(task=>task.task_id==='job:0'),{raw_path:'',final_path:''});
+      Videos.refreshLight();
+    });
+    await read.waitFor({state:'detached'});
+    await video.click({button:'right'});
+    assert.equal(await page.getByRole('menuitem',{name:'查看转写结果',exact:true}).count(),0);
+    await page.keyboard.press('Escape');
+    await video.locator('.video-cover').click();await page.waitForSelector('video');
+    assert.equal(await calls(page,'get_video_preview'),1);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+test('unrelated completed jobs keep the current video menu, covers and focus',async()=>{
+  const page=await open();try{
+    await card(page).click({button:'right'});
+    const first = page.getByRole('menuitem',{name:'播放视频', exact:true});
+    const original=await first.elementHandle();
+    const count=await calls(page,'get_downloaded_videos');
+    await page.evaluate(()=>{
+      AppState.tasks.push({task_id:'job:unlinked',kind:'transcription',status:'done',raw_path:'raw.md'});
+      Videos.refreshLight();
+    });
+    await page.waitForFunction(n=>__fixtureCalls.filter(name=>name==='get_downloaded_videos').length>n,count);
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>resolve())));
+    assert.ok(await original.evaluate(node=>node===document.activeElement));
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
+test('queued videos route to the active task and do not offer duplicate transcription or empty text',async()=>{
+  const videoItems=[{id:'download:one',title:'一段访谈',available:true,deletable:false,task_ids:['job:0','job:2']}];
+  const page=await open({videoItems});try{
+    await page.evaluate(()=>{
+      Object.assign(AppState.tasks.find(t=>t.task_id==='job:0'),{status:'running',raw_path:'',final_path:''});
+      Object.assign(AppState.tasks.find(t=>t.task_id==='job:2'),{status:'failed',raw_path:'',final_path:''});
+    });
+    await card(page).click({button:'right'});
+    assert.equal(await page.getByRole('menuitem',{name:/开始转写|重新转写|查看转写结果/}).count(),0);
+    await page.getByRole('menuitem',{name:'查看任务',exact:true}).click();
+    assert.deepEqual(await page.evaluate(()=>[...AppState.selected]),['job:0']);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
+for(const retry of [false,true]) test((retry?'repeat':'first')+' transcription submits once, then opens the created task from its receipt', async()=>{
+  const videoItems=[{id:'download:one',title:'同名访谈',available:true,deletable:true,task_ids:retry?['job:2']:[]}];
+  const page=await open({videoItems});try{
+    await page.evaluate(()=>{
+      const created={task_id:'job:abcdef012345',kind:'transcription',status:'queued',display_title:'同名访谈'};
+      const tasks=[...AppState.tasks,created];
+      window.submissions=[];
+      for (const method of ['transcribe_video','retranscribe_tasks']) {
+        __MOCK__[method]=(...args)=>new Promise(resolve=>{
+          submissions.push([method,...args]);
+          window.finish=()=>resolve(method==='transcribe_video'
+            ? {ok:true,created:[created.task_id],tasks} : {ok:true,created:['abcdef012345']});
+        });
+      }
+      __MOCK__.get_tasks=()=>tasks;
+    });
+    await card(page).click({button:'right'});
+    await page.getByRole('menuitem',{name:retry?'重新转写':'开始转写',exact:true}).click();
+    await card(page).locator('.video-cover[aria-busy=true]').waitFor();
+    await card(page).click({button:'right'});
+    assert.ok(await page.getByRole('menuitem',{name:'正在提交…',exact:true}).isDisabled());
+    await page.keyboard.press('Escape');
+    await page.evaluate(()=>window.finish());
+    await page.getByRole('button',{name:'查看任务',exact:true}).click();
+    await page.waitForFunction(()=>AppState.currentView==='workbench');
+    assert.deepEqual(await page.evaluate(()=>[...AppState.selected]),['job:abcdef012345']);
+    assert.deepEqual(await page.evaluate(()=>submissions),
+      retry?[['retranscribe_tasks',['job:2'],'default','']]:[['transcribe_video','download:one']]);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
 test('video deletion always asks for confirmation and cancel preserves the card',async()=>{
   const page=await open({settings:{confirm_delete:false}});try{
     await confirmDialog(page);assert.equal(await calls(page,'delete_video'),0);
     assert.match(await page.locator('.video-delete-note').textContent(),/保留.*文本/);
     await page.locator('#videoDeleteCancel').click();assert.equal(await page.locator('.modal').count(),0);assert(await card(page).isVisible());assert.equal(await calls(page,'delete_video'),0);
-    assert(await card(page).locator('.video-menu-trigger').evaluate(node=>node===document.activeElement));assert.deepEqual(page.errors,[]);
+    assert(await card(page).locator('.video-cover').evaluate(node=>node===document.activeElement));assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
 test('confirmed deletion is single flight and removes only the chosen card',async()=>{
@@ -80,7 +206,7 @@ test('confirmed deletion is single flight and removes only the chosen card',asyn
 });
 test('delete failures preserve the media and allow a later retry; open errors are concise',async()=>{
   const page=await open({deleteVideoFail:true,openVideoFail:true});try{
-    await card(page).locator('.video-menu-trigger').click();await page.getByRole('menuitem',{name:'打开所在位置',exact:true}).click();await page.locator('#toast.err').waitFor();
+    await card(page).click({button:'right'});await page.getByRole('menuitem',{name:'打开所在位置',exact:true}).click();await page.locator('#toast.err').waitFor();
     assert.notEqual(await page.locator('#toast').textContent(),'');await confirmDialog(page);await page.locator('#videoDeleteConfirm').click();
     await page.waitForFunction(()=>document.querySelector('.video-delete-error').textContent.length>0);
     assert(await card(page).isVisible());assert.equal(await page.locator('#videoDeleteConfirm').isDisabled(),false);assert.equal(await calls(page,'delete_video'),1);
@@ -97,8 +223,8 @@ test('active video protection disables deletion while imported media uses explic
     assert.equal(await page.locator('#videoAvailabilityFilter').count(),0);
     assert.equal(await page.locator('#videoBatchToggle').count(),0);
     assert.equal(await page.locator('.video-card').count(),2,'only playable videos are shown on the video wall');
-    await page.locator('.video-card').nth(0).locator('.video-menu-trigger').click();assert(await page.getByRole('menuitem',{name:'删除视频',exact:true}).isDisabled());assert(await page.getByText('视频正在转写，任务结束后再删除。',{exact:true}).isVisible());await page.keyboard.press('Escape');
-    await page.locator('.video-card').nth(1).locator('.video-menu-trigger').click();await page.getByRole('menuitem',{name:'从视频库移除',exact:true}).click();assert.equal(await page.locator('#modalTitle').textContent(),'从视频库移除');assert.match(await page.locator('.video-delete-note').textContent(),/保留原文件/);await page.keyboard.press('Escape');
+    await page.locator('.video-card').nth(0).click({button:'right'});assert(await page.getByRole('menuitem',{name:'删除视频',exact:true}).isDisabled());assert(await page.getByText('视频正在转写，任务结束后再删除。',{exact:true}).isVisible());await page.keyboard.press('Escape');
+    await page.locator('.video-card').nth(1).click({button:'right'});await page.getByRole('menuitem',{name:'从视频库移除',exact:true}).click();assert.equal(await page.locator('#modalTitle').textContent(),'从视频库移除');assert.match(await page.locator('.video-delete-note').textContent(),/保留原文件/);await page.keyboard.press('Escape');
     assert.equal(await calls(page,'delete_video'),0);assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
@@ -116,7 +242,7 @@ test('a stale refresh cannot resurrect a deleted card or open a late delete moda
     await page.evaluate(()=>{const original=__MOCK__.get_downloaded_videos;let first=true;__MOCK__.get_downloaded_videos=async()=>{const result=await original();if(first){first=false;const snapshot=structuredClone(result);await new Promise(resolve=>window.__resolveStaleRefresh=resolve);window.__staleRefreshDelivered=true;return snapshot;}return result;};});
     await page.locator('#refreshVideos').click();await page.waitForFunction(()=>typeof __resolveStaleRefresh==='function');await confirmDialog(page);await page.locator('#videoDeleteConfirm').click();
     await page.waitForFunction(()=>!document.querySelector('.video-card[data-video-id="download:one"]'));await page.evaluate(()=>__resolveStaleRefresh());await page.waitForFunction(()=>__staleRefreshDelivered);assert.equal(await card(page).count(),0);assert.equal(await page.locator('.modal').count(),0);
-    await page.locator('.video-menu-trigger').first().click();await page.getByRole('menuitem',{name:'删除视频',exact:true}).click();
+    await page.locator('.video-cover').first().click({button:'right'});await page.getByRole('menuitem',{name:'删除视频',exact:true}).click();
     await page.evaluate(()=>{const original=__MOCK__.delete_video;__MOCK__.delete_video=async id=>{await new Promise(resolve=>setTimeout(resolve,100));return original(id);};});
     await page.locator('#videoDeleteConfirm').click();await page.keyboard.press('Escape');await page.evaluate(()=>switchView('workbench'));await page.waitForTimeout(180);assert.equal(await page.locator('.modal').count(),0);assert.equal(await page.locator('.video-context-menu').count(),0);assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
@@ -161,6 +287,34 @@ test('portrait cover playback stays in the first visible area of narrow and shor
     }finally{await page.close();}
   }
 });
+test('a single portrait keeps play and duration visible even when its only column fills the window',async()=>{
+  const page=await open();try{
+    await page.evaluate(()=>{
+      const original=__MOCK__.get_downloaded_videos;
+      __MOCK__.get_downloaded_videos=async()=>{
+        const result=await original();
+        return {...result,items:result.items.slice(0,1)};
+      };
+    });
+    await page.click('#refreshVideos');
+    await page.waitForSelector('.video-col:only-child .video-cover img.is-loaded');
+    for (const size of [{width:1272,height:774},{width:960,height:650},{width:560,height:500}]) {
+      await page.setViewportSize(size);
+      const layout=await card(page).evaluate(node=>{
+        const frame=node.closest('.video-grid').getBoundingClientRect();
+        return {
+          fit:getComputedStyle(node.querySelector('.video-cover img')).objectFit,
+          inside:['.video-play','.video-duration'].every(selector=>{
+            const r=node.querySelector(selector).getBoundingClientRect();
+            return r.top>=frame.top && r.bottom<=frame.bottom;
+          })
+        };
+      });
+      assert.deepEqual(layout,{fit:'contain',inside:true});
+    }
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
 test('masonry scrolls vertically and never horizontally when overflowing',async()=>{
   const vertical='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADwAAABpCAAAAABD1B/qAAAAf0lEQVR4nGNgYOHgERSVlFNS09Y3trBxcPX0DQqLik9OzykoqaxtbO3qmzR99vwlK9Zs3Lpz36Fjp89fvnHnwdOXbz99+/WfYVTzqOZRzaOaRzWPah7VPKp5VPOo5lHNo5pHNY9qHtU8qnlU86jmUc2jmkc1j2oe1TyqeZBqBgBmATaCT64IVgAAAABJRU5ErkJggg==';
   const horizontal='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABaCAAAAAAarQKOAAABKElEQVR4nO3O4SpDAQCA0SvSRIsmTZOIRLSsSUSLSEQiWSSytEUiEk1rskS0iEQkIpGIRCSaRJZoWhOJSDSJSDStSbyGH995giMIXt4+viI//wBxYJAkOEQaKgsLj4iMio6JjYtPkCcqlEnJKalp6aqMzKzsnNy8/ILCouKSUnVZeUVlVbWmRqurratvaGxqbmlt07cbjB2dpq7unt4+c//A4NDwyOjY+MTk1PTM7Nz8wuLS8srq2vrG5tb2jmV3b//g0Hp0fGI7tTvOzi8ur65vbu/uH5yPT88vr2/vH5+uL7fn++dXIEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAn+n+AfV/rqCpmW7FgAAAAASUVORK5CYII=';
@@ -192,8 +346,8 @@ test('refresh button lives in the topbar beside the page title',async()=>{
 
 test('missing and failed covers keep titles visible on playable cards',async()=>{
   const page=await open({videoItems:[
-    {id:'cover:none',title:'保留没有封面的本地视频',source:'本地视频',available:true,deletable:true},
-    {id:'cover:broken',title:'封面读取失败仍可识别',source:'B站',available:true,deletable:true,thumbnail_url:'data:image/png;base64,AAAA'},
+    {id:'cover:none',title:'保留没有封面的本地视频',source:'本地视频',duration_seconds:93,downloaded_at:'2003-03-01',available:true,deletable:true},
+    {id:'cover:broken',title:'封面读取失败仍可识别',source:'B站',duration_seconds:93,available:true,deletable:true,thumbnail_url:'data:image/png;base64,AAAA'},
     {id:'file:missing',title:'已经移走的视频',available:false,deletable:true},
   ]});
   try{
@@ -208,6 +362,51 @@ test('missing and failed covers keep titles visible on playable cards',async()=>
     assert(layout.every(item=>item.opacity==='1' && item.position==='static' && item.below),'fallback text is always readable below the cover '+JSON.stringify(layout));
     assert(layout.every(item=>Math.abs(item.ratio-16/9)<0.04),'fallbacks reserve the landscape cover area');
     assert.equal(await page.locator('.video-cover-note:visible').count(),2);
+    assert.equal(await page.locator('.video-meta-duration:visible').count(),0);
+    assert.equal(await page.locator('.video-duration:visible').count(),2);
+    assert.equal(await page.locator('.video-meta span').nth(1).textContent(),'2003-03-01');
+    const cover=page.locator('.video-cover').first();
+    await cover.hover(); await cover.focus();
+    assert.equal(await page.locator('.video-menu-trigger,.video-stack-menu-trigger').count(),0);
+    await page.locator('.video-name').first().click({button:'right',force:true});
+    assert.ok(await page.locator('.video-context-menu').isVisible());
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
+test('an empty video cleaner keeps missing-index repair and an accessible exit without disabled controls',async()=>{
+  const page=await open();try{
+    await page.evaluate(()=>{
+      const original=__MOCK__.list_cleanup_candidates;
+      __MOCK__.list_cleanup_candidates=async()=>({...await original(),missing_count:2});
+    });
+    await page.click('#openVideoCleaner');
+    await page.waitForSelector('#vcList .cleaner-empty');
+    assert.equal(await page.locator('#vcFilters').isVisible(),false);
+    assert.equal(await page.locator('#vcDelete').isVisible(),false);
+    assert.equal(await page.locator('#vcCleanMissingBtn').isEnabled(),true);
+    assert.equal(await page.locator('#vcCleanMissingBtn').isVisible(),true);
+    assert.equal(await page.locator('.modal-x').evaluate(el=>el===document.activeElement),true);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#openVideoCleaner').evaluate(el=>el===document.activeElement),true);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
+test('an empty video filter does not remove the controls needed to return to all videos',async()=>{
+  const page=await open();try{
+    await page.evaluate(()=>{
+      __MOCK__.list_cleanup_candidates=(_,mode)=>({ok:true,all_count:1,items:mode==='all'?[{id:'video:1',title:'短片'}]:[]});
+    });
+    await page.click('#openVideoCleaner');
+    await page.waitForSelector('#vcList .cleaner-row');
+    await page.fill('#vcSearch','不存在');
+    assert(await page.locator('#vcSearch').isVisible());
+    await page.fill('#vcSearch','');
+    await page.click('#vcFilters [data-filter="older_30d"]');
+    await page.waitForSelector('#vcList .cleaner-empty');
+    await page.click('#vcFilters [data-filter="all"]');
+    await page.waitForSelector('#vcList .cleaner-row');
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });
@@ -366,14 +565,238 @@ test('player proactively uses compat_url when needs_compat is true and falls bac
   }finally{await p3.close();}
 });
 
-test('video context menu exposes on-demand deinterlace copy repair action',async()=>{
+test('video context menu exposes on-demand de-comb copy repair action',async()=>{
   const page=await open();try{
-    await card(page).locator('.video-menu-trigger').click();
-    const item=page.getByRole('menuitem',{name:'去拉丝修复（导出副本）',exact:true});
+    await card(page).click({button:'right'});
+    const item=page.getByRole('menuitem',{name:'去横纹修复（导出副本）',exact:true});
     assert.equal(await item.isVisible(),true);
     await item.click();
     await page.waitForFunction(()=>__fixtureCalls.includes('deinterlace_video'));
-    assert.match(await page.locator('#toast').textContent(),/去拉丝修复/);
+    assert.match(await page.locator('#toast').textContent(),/去横纹修复/);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
+test('player exposes permanent de-comb toggle, auto-enables when combing detected, and exports copy',async()=>{
+  const sampleMp4=Buffer.from('AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMYbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAkN0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAB4AAAAQ4AAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAAAAABAAAAAAG7bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAQABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABZm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAASZzdGJsAAAAwnN0c2QAAAAAAAAAAQAAALJhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDAgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAAOGF2Y0MBZAAo/+EAG2dkACis2UB4AiflwEQAAAMABAAAAwAIPGDGWAEABmjr4GUsi/34+AAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAi0AAAItAAAAAYc3R0cwAAAAAAAAABAAAAAQAAQAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAEWgAAAAEAAAAUc3RjbwAAAAAAAAABAAADSAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuNy4xMDAAAAAIZnJlZQAABGJtZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzE5MiBjMjRlMDZjIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNCAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTI3IGxvb2thaGVhZF90aHJlYWRzPTQgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0xIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAABpGWIhAAV//6kfwKMAplS6ZT9ZqquFPNpDi/QAAADAAADAAADAAADADviT0GKUXtuNAAAAwAAAwABgQAAAwC9AAADAG8AAAMAWIAAAFQAAAMAVwAAAwB/AAADAJkAAAMBDQAAAwICAAADAxQAAAdgAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAACAgQ==','base64');
+
+  // 1) Normal video: toggle starts off, clicking switches live to decomb=1 stream & reveals export copy button.
+  const p1=await open({
+    previewMeta:{combing:{detected:false,kind:'none',period_px:0}},
+  });
+  try{
+    const hits=[];
+    await p1.route('http://127.0.0.1:18765/v1/media/**',route=>{
+      hits.push(route.request().url());
+      return route.fulfill({status:200,contentType:'video/mp4',body:sampleMp4});
+    });
+    await card(p1).locator('.video-cover').click();
+    const toggle=p1.locator('#videoDecombToggle');
+    const exp=p1.locator('#videoDecombExport');
+    await toggle.waitFor({state:'visible'});
+    assert.equal(await toggle.getAttribute('aria-pressed'),'false');
+    assert.equal(await exp.isHidden(),true);
+    const respDecomb=p1.waitForResponse(res=>res.url().includes('decomb=1'));
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-pressed'),'true');
+    assert.equal(await exp.isVisible(),true);
+    await respDecomb;
+    assert.ok(hits.some(u=>u.includes('decomb=1')),'switches to live decomb stream when toggled');
+    await exp.click();
+    await p1.waitForFunction(()=>__fixtureCalls.includes('deinterlace_video'));
+    assert.equal(await exp.isDisabled(),true);
+    assert.equal(await exp.textContent(),'导出中…');
+    assert.deepEqual(p1.errors,[]);
+  }finally{await p1.close();}
+
+  // 2) Pre-detected rescaled combing: badge visible on card, player opens directly on rescaled decomb stream.
+  const p2=await open({
+    videoItems:[{
+      id:'download:combed',title:'老剧横纹样片',source:'youtube',
+      source_path:'C:\\fixture\\downloads\\old.mp4',downloaded_at:'2026-12-23',
+      available:true,deletable:true,combing_detected:true,combing_kind:'rescaled_combing',combing_period_px:7.5,
+    }],
+    previewMeta:{combing:{detected:true,kind:'rescaled_combing',period_px:7.5}},
+  });
+  try{
+    const hits=[];
+    await p2.route('http://127.0.0.1:18765/v1/media/**',route=>{
+      hits.push(route.request().url());
+      return route.fulfill({status:200,contentType:'video/mp4',body:sampleMp4});
+    });
+    assert.equal(await p2.locator('.video-combing-badge').textContent(),'检测到横纹');
+    const preview=p2.waitForResponse(res=>res.url().includes('decomb=1'));
+    await p2.locator('.video-cover').first().click();
+    await p2.waitForFunction(()=>document.querySelector('#videoDecombToggle')?.getAttribute('aria-pressed')==='true');
+    await preview;
+    assert.ok(hits.some(u=>u.includes('decomb=1') && u.includes('mode=rescaled') && u.includes('period=7.50')));
+    assert.equal(await p2.locator('#videoDecombExport').isVisible(),true);
+    assert.deepEqual(p2.errors,[]);
+  }finally{await p2.close();}
+});
+
+test('player repair popover exposes HDR, black-bar crop, audio, geometry controls and exports combined repair copy',async()=>{
+  const sampleMp4=Buffer.from('AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAMYbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAkN0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAB4AAAAQ4AAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAAAAABAAAAAAG7bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAQABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABZm1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAASZzdGJsAAAAwnN0c2QAAAAAAAAAAQAAALJhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAB4AEOABIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDAgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAAOGF2Y0MBZAAo/+EAG2dkACis2UB4AiflwEQAAAMABAAAAwAIPGDGWAEABmjr4GUsi/34+AAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAi0AAAItAAAAAYc3R0cwAAAAAAAAABAAAAAQAAQAAAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAEWgAAAAEAAAAUc3RjbwAAAAAAAAABAAADSAAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuNy4xMDAAAAAIZnJlZQAABGJtZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzE5MiBjMjRlMDZjIC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyNCAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTI3IGxvb2thaGVhZF90aHJlYWRzPTQgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0xIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj01MS4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAABpGWIhAAV//6kfwKMAplS6ZT9ZqquFPNpDi/QAAADAAADAAADAAADADviT0GKUXtuNAAAAwAAAwABgQAAAwC9AAADAG8AAAMAWIAAAFQAAAMAVwAAAwB/AAADAJkAAAMBDQAAAwICAAADAxQAAAdgAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAAADAACAgQ==','base64');
+  const page=await open({
+    videoItems:[{
+      id:'download:hdr',title:'iPhone HDR 竖屏样片',source:'本地导入',
+      source_path:'C:\\fixture\\downloads\\hdr.mp4',downloaded_at:'2026-12-23',
+      available:true,deletable:true,
+      combing_detected:false,
+      video_issues:['hdr','black_bars','audio_one_sided'],
+      video_health:{
+        checked:true,combing:false,hdr:true,hdr_transfer:'smpte2084',
+        black_bars:true,crop_rect:'480:360:80:0',
+        audio_one_sided:true,audio_channel:'left',audio_low_volume:false,
+      },
+    }],
+    previewMeta:{
+      health:{
+        detected:false,kind:'none',period_px:0,
+        hdr:{detected:true,transfer:'smpte2084'},
+        black_bars:{detected:true,crop:'480:360:80:0',bar_ratio:0.25},
+        audio:{one_sided:true,active_channel:'left',low_volume:false,lufs:-16},
+      },
+    },
+  });
+  try{
+    const hits=[];
+    await page.route('http://127.0.0.1:18765/v1/media/**',route=>{
+      hits.push(route.request().url());
+      return route.fulfill({status:200,contentType:'video/mp4',body:sampleMp4});
+    });
+    assert.equal(await page.locator('.video-combing-badge').textContent(),'HDR 泛白');
+    const initialRepair=page.waitForResponse(res=>res.url().includes('repair=1') && res.url().includes('hdr=1') && res.url().includes('audio_mono=1'));
+    await page.locator('.video-cover').first().click();
+    await initialRepair;
+    // Black bars are NOT auto-enabled (per policy).
+    assert.ok(!hits[hits.length-1].includes('crop='),'black bars should not be auto-cropped');
+
+    // Open repair popover, verify detected tags, enable crop + rotate 90 + flip_h + 4:3 aspect.
+    await page.locator('#videoRepairToggle').click();
+    await page.locator('#videoRepairPopover').waitFor({state:'visible'});
+    assert.equal(await page.locator('#videoRepairPopover [data-tag="hdr"]').isVisible(),true);
+    assert.equal(await page.locator('#videoRepairPopover [data-tag="black_bars"]').isVisible(),true);
+    assert.equal(await page.locator('#videoRepairPopover [data-tag="audio_one_sided"]').isVisible(),true);
+
+    const cropResp=page.waitForResponse(res=>res.url().includes('crop=480%3A360%3A80%3A0') || res.url().includes('crop=480:360:80:0'));
+    await page.locator('#vrCrop').check();
+    await cropResp;
+
+    await page.locator('#vrRotate').click();
+    await page.locator('#vrFlipH').click();
+    await page.locator('.video-repair-seg-btn[data-aspect="4:3"]').click();
+    const transform=await page.locator('.modal.is-video-player video').evaluate(v=>v.style.transform);
+    assert.match(transform,/scaleX\(-1\).*rotate\(90deg\)/);
+
+    await page.locator('#vrExport').click();
+    await page.waitForFunction(()=>__fixtureCalls.includes('repair_video'));
+    const repairArgs=await page.evaluate(()=>window.__fixtureCallArgs.filter(a=>a[0]==='repair_video').at(-1));
+    assert.equal(repairArgs[1],'download:hdr');
+    assert.equal(repairArgs[2].hdr_to_sdr,true);
+    assert.equal(repairArgs[2].crop_bars,true);
+    assert.equal(repairArgs[2].crop_rect,'480:360:80:0');
+    assert.equal(repairArgs[2].audio_mono_fix,true);
+    assert.equal(repairArgs[2].rotate,90);
+    assert.equal(repairArgs[2].flip_h,true);
+    assert.equal(repairArgs[2].aspect,'4:3');
+
+    // Escape closes popover first without closing video player modal.
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#videoRepairPopover').isHidden(),true);
+    assert.equal(await page.locator('.modal.is-video-player').isVisible(),true);
+    assert.deepEqual(page.errors,[]);
+  }finally{await page.close();}
+});
+
+test('repaired videos fold originals by default, surface newest repaired copy first, expand cleanly, and locate folded originals',async()=>{
+  const vertical='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADwAAABpCAAAAABD1B/qAAAAf0lEQVR4nGNgYOHgERSVlFNS09Y3trBxcPX0DQqLik9OzykoqaxtbO3qmzR99vwlK9Zs3Lpz36Fjp89fvnHnwdOXbz99+/WfYVTzqOZRzaOaRzWPah7VPKp5VPOo5lHNo5pHNY9qHtU8qnlU86jmUc2jmkc1j2oe1TyqeZBqBgBmATaCT64IVgAAAABJRU5ErkJggg==';
+  const horizontal='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABaCAAAAAAarQKOAAABKElEQVR4nO3O4SpDAQCA0SvSRIsmTZOIRLSsSUSLSEQiWSSytEUiEk1rskS0iEQkIpGIRCSaRJZoWhOJSDSJSDStSbyGH995giMIXt4+viI//wBxYJAkOEQaKgsLj4iMio6JjYtPkCcqlEnJKalp6aqMzKzsnNy8/ILCouKSUnVZeUVlVbWmRqurratvaGxqbmlt07cbjB2dpq7unt4+c//A4NDwyOjY+MTk1PTM7Nz8wuLS8srq2vrG5tb2jmV3b//g0Hp0fGI7tTvOzi8ur65vbu/uH5yPT88vr2/vH5+uL7fn++dXIEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAkSJEiQIEGCBAn+n+AfV/rqCpmW7FgAAAAASUVORK5CYII=';
+  const items=[
+    {id:'rep:comb',title:'老剧横纹样片（去横纹）',source:'douyin',downloaded_at:'2026-12-25T12:47:34',duration_seconds:125,available:true,deletable:true,delete_label:'删除视频',thumbnail_url:vertical,source_path:'C:\\fixture\\downloads\\clip-a-去横纹.mp4',is_repaired_copy:true,repair_source_id:'orig:comb',repair_label:'已去横纹'},
+    {id:'orig:comb',title:'老剧横纹样片',source:'douyin',downloaded_at:'2026-12-25T12:47:15',duration_seconds:125,available:true,deletable:true,delete_label:'删除视频',thumbnail_url:vertical,source_path:'C:\\fixture\\downloads\\clip-a.mp4',combing_detected:true,video_issues:['combing'],is_repaired_copy:false,repair_source_id:'',repair_label:''},
+    {id:'rep:hdr2',title:'HDR 访谈（已修复）',source:'本地导入',downloaded_at:'2026-12-25T11:20:00',duration_seconds:320,available:true,deletable:true,delete_label:'从视频库移除',thumbnail_url:horizontal,source_path:'C:\\fixture\\local\\hdr-已修复-2.mp4',is_repaired_copy:true,repair_source_id:'orig:hdr',repair_label:'已修复'},
+    {id:'rep:hdr1',title:'HDR 访谈（已修复）',source:'本地导入',downloaded_at:'2026-12-25T11:10:00',duration_seconds:320,available:true,deletable:true,delete_label:'从视频库移除',thumbnail_url:horizontal,source_path:'C:\\fixture\\local\\hdr-已修复.mp4',is_repaired_copy:true,repair_source_id:'orig:hdr',repair_label:'已转 SDR'},
+    {id:'orig:hdr',title:'HDR 访谈',source:'本地导入',downloaded_at:'2026-12-25T11:00:00',duration_seconds:320,available:true,deletable:true,delete_label:'从视频库移除',thumbnail_url:horizontal,source_path:'C:\\fixture\\local\\hdr.mp4',video_issues:['hdr'],video_health:{checked:true,hdr:true},is_repaired_copy:false,repair_source_id:'',repair_label:''},
+    {id:'legacy:rep',title:'历史去横纹（去横纹）',source:'本地导入',downloaded_at:'2026-12-24T09:05:00',duration_seconds:90,available:true,deletable:true,thumbnail_url:horizontal,source_path:'C:\\fixture\\legacy\\old-去横纹.mp4'},
+    {id:'legacy:orig',title:'历史去横纹',source:'本地导入',downloaded_at:'2026-12-24T09:00:00',duration_seconds:90,available:true,deletable:true,thumbnail_url:horizontal,source_path:'C:\\fixture\\legacy\\old.mp4',combing_detected:true},
+    {id:'plain:one',title:'正常视频',source:'B站',downloaded_at:'2026-12-23T08:00:00',duration_seconds:60,available:true,deletable:true,thumbnail_url:horizontal,source_path:'C:\\fixture\\downloads\\clean.mp4'},
+  ];
+  const page=await open({videoItems:items},{width:1280,height:800});
+  try{
+    // 8 raw media items collapse cleanly into 4 top-level cards, each surfacing the latest repaired version.
+    assert.equal(await page.locator('#videoGrid .video-card').count(),4);
+    const topIds=await page.locator('#videoGrid .video-card').evaluateAll(nodes=>nodes.map(n=>n.dataset.videoId));
+    assert.deepEqual(new Set(topIds),new Set(['rep:comb','rep:hdr2','legacy:rep','plain:one']));
+
+    const combCard=page.locator('.video-card[data-video-id="rep:comb"]');
+    assert.equal(await combCard.locator('.video-combing-badge.is-repaired').textContent(),'已去横纹');
+    assert.equal(await combCard.locator('.video-stack-toggle').getAttribute('aria-expanded'),'false');
+    assert.equal(await combCard.locator('.video-stack-toggle-text').textContent(),'原片已折叠');
+    assert.equal(await combCard.locator('.video-stack-drawer').isHidden(),true);
+
+    const hdrCard=page.locator('.video-card[data-video-id="rep:hdr2"]');
+    assert.equal(await hdrCard.locator('.video-combing-badge.is-repaired').textContent(),'已修复');
+    assert.equal(await hdrCard.locator('.video-stack-toggle-text').textContent(),'原片等 2 个版本');
+
+    // Zero middot (U+00B7) anywhere in the video wall (FE-08.7).
+    const middots=await page.locator('#videoGrid').evaluate(root=>root.innerText.includes('\u00b7'));
+    assert.equal(middots,false,'video wall must not use middot separators');
+
+    // Clicking the main card plays the repaired copy directly.
+    await combCard.locator('.video-cover').click();
+    await page.waitForFunction(()=>__fixtureCallArgs.some(a=>a[0]==='get_video_preview' && a[1]==='rep:comb'));
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(()=>!document.querySelector('.modal'));
+
+    // Expand single-original group -> reveals original row with issue tag and independent play/menu actions.
+    await combCard.locator('.video-stack-toggle').click();
+    assert.equal(await combCard.locator('.video-stack-toggle').getAttribute('aria-expanded'),'true');
+    assert.equal(await combCard.locator('.video-stack-toggle-text').textContent(),'收起原片');
+    const origRow=combCard.locator('.video-stack-item[data-video-id="orig:comb"]');
+    assert.equal(await origRow.isVisible(),true);
+    assert.equal(await origRow.locator('.video-stack-role').textContent(),'原片');
+    assert.equal(await origRow.locator('.video-stack-issue').textContent(),'检测到横纹');
+
+    await origRow.locator('.video-stack-play').click();
+    await page.waitForFunction(()=>__fixtureCallArgs.some(a=>a[0]==='get_video_preview' && a[1]==='orig:comb'));
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(()=>!document.querySelector('.modal'));
+
+    // Delete folded original via its own menu -> repaired card stays intact and loses fold shell.
+    assert.equal(await combCard.locator('.video-stack-menu-trigger, .video-menu-trigger').count(),0);
+    const originalPlay = origRow.locator('.video-stack-play');
+    await originalPlay.focus();
+    await page.keyboard.press('Shift+F10');
+    await page.getByRole('menuitem',{name:'打开所在位置',exact:true}).click();
+    assert.deepEqual(await page.evaluate(()=>__fixtureCallArgs.filter(a=>a[0]==='open_video_location')), [['open_video_location','orig:comb']]);
+    assert.ok(await originalPlay.evaluate(node=>node===document.activeElement));
+    await origRow.click({button:'right'});
+    await page.getByRole('menuitem',{name:'删除视频',exact:true}).click();
+    await page.locator('#videoDeleteConfirm').click();
+    await page.waitForFunction(()=>document.querySelectorAll('.video-card[data-video-id="rep:comb"] .video-stack-shell').length===0);
+    assert.equal(await page.locator('.video-card[data-video-id="rep:comb"]').isVisible(),true);
+
+    // Multi-version group expands with older repaired copy first and original last.
+    await hdrCard.locator('.video-stack-toggle').click();
+    const hdrSubIds=await hdrCard.locator('.video-stack-item').evaluateAll(nodes=>nodes.map(n=>n.dataset.videoId));
+    assert.deepEqual(hdrSubIds,['rep:hdr1','orig:hdr']);
+    assert.equal(await hdrCard.locator('.video-stack-item[data-video-id="rep:hdr1"] .video-stack-role').textContent(),'已转 SDR');
+    assert.equal(await hdrCard.locator('.video-stack-item[data-video-id="orig:hdr"] .video-stack-role').textContent(),'原片');
+    assert.equal(await hdrCard.locator('.video-stack-item[data-video-id="orig:hdr"] .video-stack-issue').textContent(),'HDR 泛白');
+
+    // Collapse back, then locate folded original via MaterialNavigation -> auto-expands and highlights it.
+    await hdrCard.locator('.video-stack-toggle').click();
+    assert.equal(await hdrCard.locator('.video-stack-drawer').isHidden(),true);
+    await page.evaluate(()=>MaterialNavigation.go('videos',{videoId:'orig:hdr'}));
+    await page.waitForSelector('.video-stack-item[data-video-id="orig:hdr"].is-located');
+    assert.equal(await page.locator('.video-card[data-video-id="rep:hdr2"] .video-stack-drawer').isVisible(),true);
+
+    // i18n check in English mode.
+    await page.evaluate(()=>I18n.setLanguage('en'));
+    await page.waitForFunction(()=>document.querySelector('.video-card[data-video-id="rep:comb"] .video-combing-badge')?.textContent==='De-combed');
+    assert.equal(await page.locator('.video-card[data-video-id="legacy:rep"] .video-stack-toggle-text').textContent(),'Original folded');
+    await page.evaluate(()=>I18n.setLanguage('zh-CN'));
     assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });

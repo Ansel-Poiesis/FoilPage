@@ -3,8 +3,78 @@
 /* FoilPage 应用壳：导航、路由、状态流、Toast、Modal、删除确认、顶栏操作 */
 'use strict';
 
-window.APP_VERSION = "0.1.12";
+window.APP_VERSION = "0.2.0";
 window.BASE_FONT_SIZE = 15;
+window.isImeEnter = (e) => Boolean(e && (e.isComposing || e.keyCode === 229));
+window.safeHttpsUrl = (value) => {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return "";
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" ? parsed.href : "";
+  } catch (_) {
+    return "";
+  }
+};
+window.safeImageDataUrl = (value, maxLen = 131072) => {
+  if (typeof value !== "string" || value.length > maxLen) return "";
+  return /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : "";
+};
+window.bindRovingKeys = (container, selector, onSelect, { wrap = true, vertical = false } = {}) => {
+  if (!container) return;
+  const itemsOf = () => [...container.querySelectorAll(selector)].filter(
+    (el) => !el.hidden && !el.disabled && el.getClientRects().length,
+  );
+  const syncTabIndex = (activeEl = null) => {
+    const items = [...container.querySelectorAll(selector)];
+    if (!items.length) return;
+    const current = activeEl || items.find(
+      (el) => el.getAttribute("aria-selected") === "true"
+        || el.getAttribute("aria-checked") === "true"
+        || el.classList.contains("is-active")
+        || el.classList.contains("active"),
+    ) || items[0];
+    items.forEach((el) => { el.tabIndex = el === current ? 0 : -1; });
+  };
+  syncTabIndex();
+  container.addEventListener("keydown", (event) => {
+    const prevKey = vertical ? "ArrowUp" : "ArrowLeft";
+    const nextKey = vertical ? "ArrowDown" : "ArrowRight";
+    const altPrev = vertical ? "ArrowLeft" : "ArrowUp";
+    const altNext = vertical ? "ArrowRight" : "ArrowDown";
+    if (![prevKey, nextKey, altPrev, altNext, "Home", "End"].includes(event.key)) return;
+    const current = event.target?.closest?.(selector);
+    if (!current || !container.contains(current)) return;
+    const items = itemsOf();
+    if (items.length < 2) return;
+    const index = items.indexOf(current);
+    if (index < 0) return;
+    let nextIdx = index;
+    if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = items.length - 1;
+    else if (event.key === nextKey || event.key === altNext) nextIdx = wrap ? (index + 1) % items.length : Math.min(items.length - 1, index + 1);
+    else if (event.key === prevKey || event.key === altPrev) nextIdx = wrap ? (index - 1 + items.length) % items.length : Math.max(0, index - 1);
+    if (nextIdx === index) return;
+    event.preventDefault();
+    const target = items[nextIdx];
+    syncTabIndex(target);
+    target.focus({ preventScroll: true });
+    if (typeof onSelect === "function") onSelect(target);
+  });
+  return syncTabIndex;
+};
+window.lockButtonWidth = (btn) => {
+  if (!btn || !btn.getBoundingClientRect) return;
+  const w = Math.ceil(btn.getBoundingClientRect().width);
+  if (w > 0) {
+    const prev = parseFloat(btn.style.minWidth) || 0;
+    btn.style.minWidth = Math.max(prev, w) + "px";
+  }
+};
+window.unlockButtonWidth = (btn) => {
+  if (btn && btn.style) btn.style.minWidth = "";
+};
 
 window.AppState = {
   settings: null,
@@ -133,8 +203,8 @@ const TOAST_ICONS = {
 };
 
 const toastManager = (() => {
-  const shortWindow = matchMedia("(max-height: 650px)");
   const clocks = new WeakMap();
+  const batches = new WeakMap();
 
   function ensureStack() {
     let stack = document.getElementById("toastStack");
@@ -180,13 +250,18 @@ const toastManager = (() => {
     const now = performance.now();
     if (clock.timer) {
       clearTimeout(clock.timer);
+      item.classList.remove('is-fading');
       clock.remaining -= now - clock.started;
       clock.timer = null;
     }
     if (reset) clock.remaining = clock.duration;
     if (item.hidden || document.hidden || item.matches(':hover, :focus-within')) return;
     clock.started = now;
-    clock.timer = setTimeout(() => dismiss(item), Math.max(0, clock.remaining));
+    const fade = Math.min(150, Math.max(0, clock.remaining));
+    clock.timer = setTimeout(() => {
+      item.classList.add('is-fading');
+      clock.timer = setTimeout(() => dismiss(item), fade);
+    }, Math.max(0, clock.remaining - fade));
   }
 
   function isDialogOpen() {
@@ -205,13 +280,14 @@ const toastManager = (() => {
     // Keep an action reachable while a person is using it. Background results
     // wait for the current dialog to close and do not use up their timeout.
     const held = items.filter(node => node.matches(':focus-within, :hover'));
-    const results = items.filter(node => node.classList.contains('is-actionable'));
-    const feedback = items.filter(node => !node.classList.contains('is-actionable')).at(-1);
-    const slots = shortWindow.matches ? 2 : 3;
+    const results = items.filter(node => node.classList.contains('is-rich'));
+    const feedback = items.findLast(node => !node.classList.contains('is-rich'));
     const visible = new Set(modal ? [] : held);
     if (feedback) visible.add(feedback);
+    // An error should not spend its entire lifetime behind successful jobs.
+    results.sort((a, b) => Number(b.matches('.err')) - Number(a.matches('.err')));
     if (!modal) for (const result of results) {
-      if (visible.size >= slots) break;
+      if (visible.size >= 2) break;
       visible.add(result);
     }
     for (const item of items) {
@@ -220,15 +296,58 @@ const toastManager = (() => {
     }
     syncPrimaryId(stack);
   }
-  shortWindow.addEventListener('change', layout);
   document.addEventListener('visibilitychange', layout);
 
-  function dismiss(item) {
+  function dismiss(item, restoreFocus = false) {
     if (!item?.isConnected) return;
-    clearTimeout(clocks.get(item)?.timer);
+    const clock = clocks.get(item);
+    clearTimeout(clock?.timer);
     clocks.delete(item);
     item.remove();
     layout();
+    if (restoreFocus && clock?.origin?.isConnected) clock.origin.focus({preventScroll:true});
+  }
+
+  // The desktop already batches concurrent jobs. Consecutive single-job
+  // pushes share a receipt, but each keeps its own destination.
+  function renderBatch(item) {
+    const entries = [...batches.get(item).values()];
+    const first = entries[0];
+    const many = entries.length > 1;
+    const label = item.dataset.group === 'download' ? '下载' : '转写';
+    const title = item.querySelector('.toast-title');
+    title.title = title.textContent = I18n.t(many ? `已完成 ${entries.length} 项${label}任务` : first.title);
+    const msg = item.querySelector('.toast-msg');
+    msg.title = msg.textContent = entries.slice(-2).map(entry => entry.text).join('、');
+    const action = item.querySelector('.toast-action');
+    action.textContent = I18n.t(many ? '查看全部' : first.actionLabel);
+    if (many) action.setAttribute('aria-haspopup', 'dialog');
+    else action.removeAttribute('aria-haspopup');
+  }
+
+  function chooseResult(item, batch) {
+    const mask = openModal(item.querySelector('.toast-title').textContent, '');
+    const body = mask.querySelector('.modal-body');
+    body.classList.add('toast-results');
+    item.dataset.choosing = '';
+    mask._onClose = () => { delete item.dataset.choosing; };
+    for (const [key, entry] of batch) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.i18nSkip = '';
+      const name = document.createElement('span');
+      name.textContent = entry.text || entry.title;
+      button.appendChild(name);
+      button.onclick = () => {
+        closeModal();
+        if (entry.onAction() === false) return;
+        batch.delete(key);
+        renderBatch(item);
+        schedule(item, true);
+      };
+      body.appendChild(button);
+    }
+    body.firstElementChild.focus({preventScroll:true});
   }
 
   function show(message, kind, options = null) {
@@ -238,12 +357,23 @@ const toastManager = (() => {
     const text = String(message ?? "");
     const titleText = opts.title ? String(opts.title) : "";
     const dedupeKey = JSON.stringify([opts.targetKey, tone, titleText, text]);
-    const existing = [...stack.querySelectorAll('.toast-item')].find(n => n.dataset.dedupe === dedupeKey);
+    const items = [...stack.querySelectorAll('.toast-item')];
+    const existing = items.find(n => batches.get(n)?.has(dedupeKey) ?? n.dataset.dedupe === dedupeKey);
     if (existing && (opts.targetKey || !opts.onAction)) {
       schedule(existing, true);
       return existing;
     }
-    if (!opts.onAction) dismissTransient();
+    const entry = {title:titleText, text, actionLabel:opts.actionLabel, onAction:opts.onAction};
+    if (opts.group) {
+      const group = items.find(n => n.dataset.group === opts.group && !n.matches(':focus-within, :hover, [data-choosing]'));
+      if (group) {
+        batches.get(group).set(dedupeKey, entry);
+        renderBatch(group);
+        schedule(group, true);
+        return group;
+      }
+    }
+    if (!opts.onAction && !titleText) dismissTransient();
 
     // Remove the idle placeholder if present
     stack.querySelector(".toast-placeholder")?.remove();
@@ -267,7 +397,7 @@ const toastManager = (() => {
     if (titleText) {
       const head = document.createElement("div");
       head.className = "toast-title";
-      head.textContent = titleText;
+      head.title = head.textContent = titleText;
       body.appendChild(head);
     }
     const msgNode = document.createElement("div");
@@ -281,8 +411,14 @@ const toastManager = (() => {
 
     if (typeof opts.onAction === "function") {
       item.classList.add("is-actionable");
+      if (opts.group) {
+        item.dataset.group = opts.group;
+        batches.set(item, new Map([[dedupeKey, entry]]));
+      }
       const invokeAction = () => {
-        const result = opts.onAction();
+        const batch = batches.get(item);
+        if (batch?.size > 1) return chooseResult(item, batch);
+        const result = (batch ? batch.values().next().value : entry).onAction();
         if (result !== false) dismiss(item);
       };
       if (opts.actionLabel) {
@@ -308,32 +444,33 @@ const toastManager = (() => {
     closeBtn.innerHTML = TOAST_ICONS.close;
     closeBtn.onclick = (event) => {
       event.stopPropagation();
-      dismiss(item);
+      dismiss(item, true);
     };
     item.appendChild(closeBtn);
 
-    const duration = Number(opts.duration) || (tone === "error" ? 9500 : hasRich ? 7600 : 3400);
+    const duration = Number(opts.duration) || (tone === "error" ? 11000 : hasRich ? 7600 : 2800);
     clocks.set(item, {duration, remaining:duration});
     item.addEventListener("pointerenter", () => schedule(item));
-    item.addEventListener("pointerleave", () => schedule(item));
-    item.addEventListener("focusin", () => schedule(item));
-    item.addEventListener("focusout", () => queueMicrotask(() => schedule(item)));
+    item.addEventListener("pointerleave", layout);
+    item.addEventListener("focusin", event => {
+      if (event.relatedTarget && !stack.contains(event.relatedTarget)) clocks.get(item).origin = event.relatedTarget;
+      schedule(item);
+    });
+    item.addEventListener("focusout", () => queueMicrotask(layout));
     item.addEventListener("keydown", event => {
-      if (event.key === "Escape") { event.stopPropagation(); dismiss(item); }
+      if (event.key === "Escape") { event.stopPropagation(); dismiss(item, true); }
     });
 
     item.hidden = true;
     stack.appendChild(item);
     layout();
-    const waiting = stack.querySelectorAll('.toast-item[hidden]');
-    if (waiting.length > 12) dismiss(waiting[0]);
     return item;
   }
 
   function dismissTransient() {
     const stack = document.getElementById("toastStack");
     if (!stack) return;
-    const items = [...stack.querySelectorAll(".toast-item:not(.is-actionable)")];
+    const items = [...stack.querySelectorAll(".toast-item:not(.is-rich)")];
     items.forEach((item) => dismiss(item));
   }
 
@@ -378,17 +515,18 @@ function openModal(title, bodyHtml, footHtml) {
   mask.addEventListener("mousedown", (e) => { if (e.target === mask) closeModal(); });
   const app = document.querySelector(".app");
   if (app) app.inert = true;
-  dialog.addEventListener("keydown", (e) => {
+  const trapKeydown = (e) => {
     if (e.key === "Escape") { e.preventDefault(); closeModal(); return; }
     if (e.key !== "Tab") return;
-    const focusable = [...dialog.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]')]
-      .filter(el => !el.hidden && el.getClientRects().length);
+    const focusable = [...mask.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], summary, [tabindex]:not([tabindex="-1"])')]
+      .filter(el => !el.hidden && !el.closest("[hidden]") && el.getClientRects().length);
     const first = focusable[0], last = focusable[focusable.length - 1];
     if (!first) { e.preventDefault(); dialog.focus(); }
-    else if (document.activeElement === dialog) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+    else if (document.activeElement === dialog || !mask.contains(document.activeElement)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
     else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-  });
+  };
+  mask.addEventListener("keydown", trapKeydown);
   const initial = dialog.querySelector("#dlgCancel, [autofocus], .modal-foot button:not(:disabled)") || dialog;
   initial.focus({ preventScroll:true });
   toastManager.layout();
@@ -410,21 +548,25 @@ function closeModal(options = null) {
   if (!root.firstElementChild) {
     const app = document.querySelector(".app");
     if (app) app.inert = false;
+    if (!skipLayout) toastManager.layout();
     if (savedReturnFocus && savedReturnFocus.isConnected && modalReturnFocus === savedReturnFocus) {
       savedReturnFocus.focus({ preventScroll:true });
     }
     if (modalReturnFocus === savedReturnFocus) modalReturnFocus = null;
-    if (!skipLayout) toastManager.layout();
   }
 }
 
-function copyText(text, tip) {
-  const done = () => toast(tip || "已复制");
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
-  } else {
-    fallbackCopy(text, done);
+async function copyText(text, tip, {silent = false} = {}) {
+  let copied = false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch (_) { /* WebView2 may deny the async API. Use the same fallback as older hosts. */ }
   }
+  if (!copied) fallbackCopy(text, () => { copied = true; });
+  if (copied && !silent) toast(tip || "已复制", "success");
+  return copied;
 }
 function fallbackCopy(text, done) {
   const returnFocus = document.activeElement;
@@ -501,6 +643,8 @@ const KNOWN_THEMES = new Set([
   "gruvbox", "rose-pine", "latte", "nord-light",
 ]);
 
+let themeSwitchSeq = 0;
+
 function applyTheme() {
   window.I18n?.setLanguage(AppState.settings?.ui_language || "zh-CN");
   const s = AppState.settings || {};
@@ -515,18 +659,25 @@ function applyTheme() {
   const prevAccent = document.body.dataset.accent;
   const visualChanged = Boolean(prevTheme && (prevTheme !== theme || prevAccent !== accent));
   const root = document.documentElement;
+  const scheme = LIGHT_THEMES.has(theme) ? "light" : "dark";
   if (visualChanged) root.classList.add("theme-switching");
+  root.style.colorScheme = scheme;
   document.body.dataset.theme = theme;
   document.body.dataset.accent = accent;
   document.body.dataset.backgroundStyle = ['plain','glow','texture'].includes(s.background_style) ? s.background_style : 'glow';
   if (visualChanged) {
+    const seq = ++themeSwitchSeq;
     void root.offsetWidth;
-    root.classList.remove("theme-switching");
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (seq === themeSwitchSeq) root.classList.remove("theme-switching");
+      });
+    });
   }
   /* 通知原生标题栏随主题变色（浏览器 mock 下静默忽略） */
   try {
     if (window.AppApi && window.AppApi.inWebview) {
-      AppApi.setNativeTheme(LIGHT_THEMES.has(theme) ? "light" : "dark").catch(() => {});
+      AppApi.setNativeTheme(scheme).catch(() => {});
     }
   } catch (e) { /* ignore */ }
 }
@@ -574,6 +725,12 @@ function switchView(key, navigation = null) {
       && !window.Library.canLeave(() => switchView(key, navigation))) return false;
   if (AppState.currentView === "subscription" && key !== "subscription") window.Subscription.leave();
   if (AppState.currentView === "setup" && key !== "setup") window.Setup.leave();
+  if (AppState.currentView === "workbench" && key !== "workbench") window.Workbench?.leave?.();
+  if (AppState.currentView === "settings" && key !== "settings") window.Settings?.leave?.();
+  if (AppState.currentView === "videos" && key !== "videos") window.Videos?.leave?.();
+  if (["browser", "import", "links"].includes(AppState.currentView) && AppState.currentView !== key) {
+    window.Tools?.leave?.();
+  }
   window.MaterialNavigation.entered(key, navigation);
   AppState.currentView = key;
   document.querySelectorAll(".page").forEach((el) => el.classList.remove("active"));
@@ -615,15 +772,27 @@ function renderTopActions(viewKey) {
   if (!host) return;
   if (viewKey === "workbench" && window.Workbench?.openQuickAdd) {
     if (!host.querySelector("#quickAddBtn")) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.id = "quickAddBtn";
-      btn.className = "btn primary small top-quick-add";
-      btn.setAttribute("aria-label", "添加内容");
-      btn.title = "粘贴链接或导入本地媒体";
-      btn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span class="quick-add-label">添加内容</span>`;
-      btn.onclick = () => window.Workbench.openQuickAdd();
-      host.replaceChildren(btn);
+      const pair = document.createElement('div');
+      pair.className = 'quick-add-pair';
+      pair.setAttribute('role', 'group');
+      pair.setAttribute('aria-label', I18n.t('添加内容'));
+      for (const [id, icon, label, tab] of [
+        ['quickAddBtn', 'link', '粘贴链接', 'links'],
+        ['quickFilesBtn', 'import', '选择文件', 'files'],
+        ['quickFolderBtn', 'folder', '选择文件夹', 'folder'],
+      ]) {
+        const btn = document.createElement('button');
+        btn.id = id;
+        btn.type = 'button';
+        btn.className = 'btn primary small top-quick-add';
+        btn.title = I18n.t(label);
+        btn.setAttribute('aria-label', btn.title);
+        btn.innerHTML = AppIcons(icon) + '<span class="quick-add-label"></span>';
+        btn.querySelector('span').textContent = btn.title;
+        btn.onclick = () => window.Workbench.openQuickAdd(tab);
+        pair.append(btn);
+      }
+      host.replaceChildren(pair);
       syncWindowDragRegion();
     }
   } else if (host.childElementCount) {
@@ -746,22 +915,29 @@ window.__onState = (payload) => {
       if (targetView === 'videos' && targetIds) target.videoId = targetIds[0];
       else if (targetIds) target.taskIds = targetIds;
       if (targetTab) target.tab = targetTab;
-      if (window.MaterialNavigation && typeof MaterialNavigation.go === "function") {
-        return MaterialNavigation.go(targetView, target);
+      const opened = window.MaterialNavigation && typeof MaterialNavigation.go === "function"
+        ? MaterialNavigation.go(targetView, target)
+        : switchView(targetView, { target });
+      if (opened !== false && document.activeElement?.closest('#toastStack')) {
+        document.getElementById('content').focus({preventScroll:true});
       }
-      return switchView(targetView, { target });
+      return opened;
     } : null;
     const message = String(event.message || "");
     toast(targetView === "workbench" && isFail ? message.replace(/，请在任务页查看详情$/, "") : message, isFail ? "error" : "success", {
       title: event.title || "",
       symbol,
       targetKey: [targetView, targetTab, targetIds, event.kind],
+      group: !isFail && event.kind === 'terminal' && targetIds?.length === 1 && !event.count
+        && onAction && actionLabel && event.title && ['transcription','download'].includes(event.task_kind)
+        ? event.task_kind : '',
       actionLabel,
       onAction,
     });
   }
   if (payload.launch_context) AppState.launchContext = payload.launch_context;
   if (payload.tasks) AppState.tasks = payload.tasks;
+  if (typeof payload.video_revision === "number") AppState.videoRevision = payload.video_revision;
   if (payload.window_chrome) renderWindowChrome(payload.window_chrome);
   if (payload.summary) AppState.summary = payload.summary;
   if (payload.worker) AppState.worker = payload.worker;
@@ -848,10 +1024,91 @@ function initialView() {
   return AppState.settings?.setup_completed === true || AppState.launchContext.mode === 'background' ? 'workbench' : 'setup';
 }
 
+function openCommandSearch() {
+  if (document.querySelector('.modal')) return;
+  const actions = AppState.currentView === 'library' ? Library.commands() : [];
+  const seen = new Set(actions.map(([name]) => name));
+  const addAction = (name, run) => {
+    if (seen.has(name)) return;
+    seen.add(name);
+    actions.push([name, run]);
+  };
+  const isLightTheme = () => ['paper', 'latte', 'nord-light'].includes(AppState.settings?.theme || document.body.dataset.theme);
+  addAction('切换深色或白岩主题', () => {
+    const next = isLightTheme() ? 'dark' : 'paper';
+    if (window.Settings?.save) Settings.save({ theme: next }, false);
+    else {
+      if (AppState.settings) AppState.settings.theme = next;
+      applyTheme();
+      AppApi.saveSettings?.({ theme: next }).catch(() => {});
+    }
+  });
+  addAction('前往链接下载', () => {
+    switchView('links');
+    requestAnimationFrame(() => document.getElementById('linkUrl')?.focus());
+  });
+  addAction('导入本地媒体', () => switchView('import'));
+  addAction('打开设置', () => switchView('settings'));
+  for (const page of [...PAGES, ...BOTTOM_PAGES]) {
+    if (page.key !== AppState.currentView) addAction(page.label, () => switchView(page.key));
+  }
+  addAction('键盘快捷键', window.showShortcutsModal);
+  const mask = openModal(I18n.t('查找操作'),
+    '<input id="commandQuery" type="search" class="ctrl" role="combobox" aria-autocomplete="list" aria-controls="commandResults" aria-expanded="true" autocomplete="off" autofocus>' +
+    '<div id="commandResults" role="listbox"></div><div id="commandEmpty" hidden></div>');
+  const input = mask.querySelector('#commandQuery');
+  const list = mask.querySelector('#commandResults');
+  input.placeholder = I18n.t('搜索操作或跳转页面');
+  input.setAttribute('aria-label', input.placeholder);
+  const empty = mask.querySelector('#commandEmpty');
+  empty.textContent = I18n.t('没有匹配的操作');
+  let index = 0;
+  const highlight = i => {
+    const count = list.children.length;
+    if (!count) { input.removeAttribute('aria-activedescendant'); return; }
+    list.children[index]?.setAttribute('aria-selected', 'false');
+    index = (i + count) % count;
+    const item = list.children[index];
+    item.setAttribute('aria-selected','true');
+    input.setAttribute('aria-activedescendant',item.id);
+    item.scrollIntoView({block:'nearest'});
+  };
+  input.oninput = () => {
+    list.replaceChildren();
+    const query = input.value.trim().toLowerCase();
+    for (const [name, run] of actions) {
+      const label = I18n.t(name);
+      if (!(label + ' ' + name).toLowerCase().includes(query)) continue;
+      const button = document.createElement('button');
+      button.type = 'button'; button.tabIndex = -1;
+      button.id = 'command-' + list.children.length;
+      button.setAttribute('role','option');
+      button.textContent = label;
+      button.onclick = () => { closeModal(); run(); };
+      list.append(button);
+    }
+    empty.hidden = !!list.children.length;
+    highlight(0);
+  };
+  input.onkeydown = event => {
+    if (event.isComposing || window.isImeEnter?.(event)) return;
+    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      event.preventDefault();
+      highlight(index + (event.key === 'ArrowDown' ? 1 : -1));
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      list.children[index]?.click();
+    }
+  };
+  input.oninput();
+}
+
 window.showShortcutsModal = function showShortcutsModal() {
   if (document.getElementById('modalRoot')?.firstElementChild) return;
   const rows = [
     ['Ctrl + K', '跳转到文本库并聚焦筛选'],
+    ['Ctrl + P', '查找操作'],
+    ['双击正文留白', '专注阅读'],
     ['Ctrl + F', '在任务页搜索任务'],
     ['Alt + 1 / 2 / 3', '快速切换 任务 / 视频 / 文本库'],
     ['Alt + 4 / 5', '快速切换 浏览器连接 / 链接下载'],
@@ -874,6 +1131,12 @@ document.addEventListener('keydown', (event) => {
     || target.isContentEditable
   );
   const modalOpen = Boolean(document.getElementById('modalRoot')?.firstElementChild || document.querySelector('[aria-modal="true"]'));
+  if (!modalOpen && !event.isComposing && (event.ctrlKey || event.metaKey) && !event.altKey &&
+      !event.shiftKey && event.key.toLowerCase() === 'p') {
+    event.preventDefault();
+    if (!event.repeat) openCommandSearch();
+    return;
+  }
   if (AppState.currentView === 'workbench' && !modalOpen && (event.ctrlKey || event.metaKey) &&
       !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
     event.preventDefault();
@@ -886,10 +1149,7 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault();
     switchView('library');
     requestAnimationFrame(() => {
-      const field = document.getElementById('libSearch');
-      if (!field || AppState.currentView !== 'library') return;
-      if (!field.getClientRects().length) document.getElementById('readerBack')?.click();
-      field.focus(); field.select();
+      if (AppState.currentView === 'library' && document.getElementById('libSearch')) Library.revealSearch();
     });
     return;
   }

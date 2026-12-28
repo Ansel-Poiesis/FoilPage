@@ -86,7 +86,7 @@
         paper: "#e7ece5", surface: "#eaf0e8", wash: "#dee7da", line: "#c4d0bf",
         ink: "#27362b", muted: "#52624e", accent: "#326a45", primary: "#326a45",
         primaryHover: "#285838", onPrimary: "#ffffff", successBg: "#dbe6d7",
-        warn: "#996612", warnBg: "#f3ead5", error: "#b53d47", errorBg: "#f5e2e4",
+        warn: "#7b4f08", warnBg: "#f3ead5", error: "#b53d47", errorBg: "#f5e2e4",
       }),
       dark: Object.freeze({
         paper: "#2b342e", surface: "#354039", wash: "#414d44", line: "#46524a",

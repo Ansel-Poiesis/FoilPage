@@ -18,7 +18,7 @@ from test_agent_operations import operation_arguments
 TASK = "job:123456abcdef"
 REVISION = "a" * 64
 READ_TOOLS = {"shengjian_info", "list_tasks", "get_task", "list_documents", "read_document", "get_document_metadata"}
-APP_TOOLS = {"list_application_operations", "read_application_state", "call_application_operation"}
+APP_TOOLS = {"list_application_operations", "read_application_state", "read_application_operation", "call_application_operation"}
 WRITE_TOOLS = {"update_document", "update_document_metadata", "cancel_task", "retry_task"}
 
 

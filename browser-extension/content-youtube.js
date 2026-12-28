@@ -10,20 +10,21 @@
   // 只在顶层页面运行（iframe 内不注入，与抖音/B 站脚本一致）。
   if (window.top !== window) return;
 
+  const PLATFORM = "youtube";
   const SCRIPT_EPOCH = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const INITIAL_RUNTIME_ID = String(chrome?.runtime?.id || "");
   let disposed = false;
   const isContextInvalidated = () => Boolean(INITIAL_RUNTIME_ID && !chrome?.runtime?.id);
+  const activeTeardowns = (globalThis.__fpActiveTeardown && typeof globalThis.__fpActiveTeardown === "object")
+    ? globalThis.__fpActiveTeardown
+    : (globalThis.__fpActiveTeardown = Object.create(null));
+  try {
+    const prevTeardown = activeTeardowns[PLATFORM];
+    if (typeof prevTeardown === "function") prevTeardown();
+  } catch { /* ignore */ }
   try { globalThis.__shengjianYoutubeCleanup?.(); } catch { /* ignore */ }
   try {
-    if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
-      window.dispatchEvent(new CustomEvent("shengjian-content-superseded", {
-        detail: { platform: "youtube", epoch: SCRIPT_EPOCH },
-      }));
-    }
-  } catch { /* ignore in minimal test sandboxes */ }
-  try {
-    document.querySelectorAll?.(".shengjian-yt-host, .shengjian-yt-pill")?.forEach?.((el) => el.remove());
+    document.querySelectorAll?.(".shengjian-yt-host, .shengjian-yt-pill, .shengjian-yt-feedback")?.forEach?.((el) => el.remove());
   } catch { /* ignore */ }
 
   const HOST_CLASS = "shengjian-yt-host";
@@ -103,20 +104,91 @@
     return document.querySelector?.("#player-container-outer, #player-container, ytd-player") || null;
   }
 
+  let feedbackRow = null;
+  let resizeObserver = null;
+  let watched = [];
+  function watchControls(nodes) {
+    if (typeof ResizeObserver !== "function") return;
+    if (nodes.length === watched.length && nodes.every((node, i) => node === watched[i])) return;
+    resizeObserver?.disconnect();
+    watched = nodes;
+    if (!nodes.length) return;
+    resizeObserver = new ResizeObserver(queueCheck);
+    for (const node of nodes) resizeObserver.observe(node);
+  }
+
+  // Only use a verified gap inside the native control strip. A narrow watch
+  // column can coexist with a wide viewport (playlist, chat, split screen).
+  function compactSlot(player) {
+    const bar = player?.querySelector?.(".ytp-chrome-controls");
+    const left = bar?.querySelector(".ytp-left-controls");
+    const right = bar?.querySelector(".ytp-right-controls");
+    if (!bar || !left || !right) {
+      watchControls(player ? [player] : []);
+      return null;
+    }
+    const controls = [...bar.children].filter(el => !el.classList.contains(HOST_CLASS));
+    // The left flex group often fills all remaining width. Its actual
+    // children (including time and volume) determine where free space starts.
+    const occupied = controls.flatMap(el => el === left && el.childElementCount ? [...el.children] : [el]);
+    watchControls([bar, ...occupied]);
+    const bounds = bar.getBoundingClientRect();
+    if (bounds.width > 760 || bounds.height < 30 || !right.offsetWidth || !left.offsetWidth) return null;
+    const edge = Math.min(innerWidth, bounds.right, right.getBoundingClientRect().left);
+    const x = edge - 8 - 60; // Two 28px buttons with a 4px gap.
+    if (x < Math.max(0, bounds.left) + 8) return null;
+    for (const control of occupied) {
+      const rect = control.getBoundingClientRect();
+      if (rect.width && rect.height && rect.bottom > bounds.top && rect.top < bounds.bottom &&
+          rect.left < edge && rect.right > x - 8) return null;
+    }
+    return {bar, x, y: bounds.top + (bounds.height - 28) / 2};
+  }
+
   function mountHost(host) {
-    const isShorts = /^\/shorts\//.test(String(location.pathname || ""));
-    const player = isShorts ? null : findVisibleYoutubePlayer();
+    const player = /^\/shorts\//.test(String(location.pathname || "")) ? null : findVisibleYoutubePlayer();
+    const slot = compactSlot(player);
+    const focused = host.contains?.(document.activeElement) && document.activeElement;
+    host.classList.toggle("in-controls", Boolean(slot));
+    host.classList.toggle("fp-compact", Boolean(slot));
     if (player?.parentElement) {
       host.classList.remove("fallback-floating");
-      if (host.parentElement !== player.parentElement || host.previousElementSibling !== player) {
-        player.parentElement.insertBefore(host, player.nextSibling);
+      if (slot) {
+        if (host.parentElement !== slot.bar) slot.bar.append(host);
+        const parent = host.offsetParent || slot.bar;
+        const rect = parent.getBoundingClientRect();
+        host.style.left = slot.x - rect.left - parent.clientLeft + "px";
+        host.style.top = slot.y - rect.top - parent.clientTop + "px";
+        // Keep long errors and library links outside the progress bar.
+        if (!feedbackRow) {
+          feedbackRow = document.createElement("div");
+          feedbackRow.className = "shengjian-yt-feedback";
+        }
+        for (const info of host.querySelectorAll(".shengjian-yt-pill, .foilpage-library")) feedbackRow.append(info);
       }
-      return;
+      const row = slot ? feedbackRow : host;
+      if (row.previousElementSibling !== player) player.parentElement.insertBefore(row, player.nextSibling);
+    } else {
+      const body = document.body || document.documentElement;
+      if (body && host.parentElement !== body) body.append(host);
+      host.classList.add("fallback-floating");
+      globalThis.FoilPageActions?.dockInGutter(host);
     }
-    const body = document.body || document.documentElement;
-    if (body && host.parentElement !== body) body.append(host);
-    host.classList.add("fallback-floating");
-    globalThis.FoilPageActions?.dockInGutter(host);
+    if (!slot && feedbackRow) {
+      host.style.removeProperty("left");
+      host.style.removeProperty("top");
+      host.prepend(...feedbackRow.children);
+      feedbackRow.remove();
+      feedbackRow = null;
+    }
+    if (focused && document.activeElement !== focused) focused.focus({preventScroll:true});
+  }
+
+  function clearControls() {
+    watchControls([]);
+    feedbackRow?.remove();
+    feedbackRow = null;
+    findHost()?.remove();
   }
 
   function ensureHost() {
@@ -125,6 +197,8 @@
       mountHost(host);
       return host;
     }
+    // A player rebuild can detach the native bar but leave its sibling.
+    if (feedbackRow) clearControls();
     host = document.createElement("div");
     host.className = HOST_CLASS;
     const pill = document.createElement("div");
@@ -177,10 +251,9 @@
       dismissPill();
     });
     pill.addEventListener("focusout", () => {
-      if (!pill.classList.contains("is-hidden") && !pill.classList.contains("has-launch")) {
-        clearTimeout(pillTimers.hide);
-        armPillHide(2400);
-      }
+      if (pill.inert || pill.classList.contains("has-launch")) return;
+      clearTimeout(pillTimers.hide);
+      armPillHide(2400);
     });
     host.append(pill);
     mountHost(host);
@@ -196,17 +269,25 @@
     }
     pill.inert = true;
     pill.classList.add("is-fading");
-    pillTimers.fade = setTimeout(() => pill.classList.add("is-hidden"), 420);
+    pillTimers.fade = setTimeout(() => pill.classList.add("is-hidden"), 240);
   }
 
   function armPillHide(ms) {
     pillTimers.hide = setTimeout(() => {
-      if (!findPill()?.contains(document.activeElement)) dismissPill();
+      const pill = findPill();
+      if (!pill) return;
+      if (pill.matches(":hover, :focus-within")) {
+        armPillHide(2400);
+        return;
+      }
+      dismissPill();
     }, ms);
   }
 
   function showPillText(text, options = {}) {
-    const pill = findPill() || ensureHost().querySelector(".shengjian-yt-pill");
+    globalThis.FoilPageActions?.clearTaskReceipt?.();
+    if (!findPill()) ensureHost();
+    const pill = findPill();
     if (!pill) return;
     for (const key of ["hide", "fade"]) clearTimeout(pillTimers[key]);
     pill.inert = false;
@@ -216,13 +297,18 @@
     pill.classList.toggle("has-launch", Boolean(launch));
     pill.querySelector(".sj-text").textContent = String(text || "");
     pill.title = String(options.title || text || "");
-    if (!options.launch) {
+    if (!launch) {
       armPillHide(options.autoHideMs || pillHoldFor(text, options.error ? "error" : "text"));
     }
   }
 
   function applyPillStatus(message, error = false) {
     const status = pillStatusFor(message, error);
+    if (globalThis.FoilPageActions?.showTaskReceipt?.(message, status)) {
+      const previous = findPill();
+      if (previous && !previous.classList.contains("is-hidden") && !previous.inert) dismissPill();
+      return;
+    }
     const pill = findPill();
     if (!pill) {
       // 后台广播到达时控件可能尚未创建（如任务页完成回调）：只显错误/完成。
@@ -275,34 +361,41 @@
     button.dataset.foilpage = action;
     globalThis.FoilPageActions?.drawIcon(icon, action);
     const text = document.createElement("span");
+    text.setAttribute("aria-live", "polite");
     text.textContent = label;
     button.append(icon, text);
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      submit(button, action);
+      if (button.getAttribute("aria-disabled") !== "true") submit(button, action, event.isTrusted);
     });
     return button;
   }
 
-  function submit(button, action) {
+  let pendingSubmit = null;
+  function submit(button, action, trusted) {
+    const report = (message, error) => showPillText(message, { error });
+    if (action === "transcribe" && globalThis.FoilPageActions?.readDocument?.(button, trusted, report)) return;
     const videoId = videoIdFromLocation();
     if (!videoId) {
       showPillText("未识别当前视频，请在视频播放页重试", { error: true });
       return;
     }
+    const targetUrl = canonicalUrl(videoId);
+    if (pendingSubmit && pendingSubmit.target === targetUrl) return;
+    pendingSubmit?.restore?.();
     const revision = ++feedbackRevision;
     const siblings = Array.from(findHost()?.querySelectorAll?.(".shengjian-yt-button") || [button]);
-    siblings.forEach((btn) => { btn.disabled = true; });
+    siblings.forEach(btn => btn.setAttribute("aria-disabled", "true"));
+    globalThis.FoilPageActions?.clearTaskReceipt?.();
     button.setAttribute("aria-busy", "true");
-    button.classList.add("is-busy");
     const restore = () => {
-      siblings.forEach((btn) => { btn.disabled = false; });
+      if (pendingSubmit?.restore === restore) pendingSubmit = null;
+      siblings.forEach(btn => btn.removeAttribute("aria-disabled"));
       button.removeAttribute("aria-busy");
-      button.classList.remove("is-busy");
     };
+    pendingSubmit = { target: targetUrl, restore };
     const beginSubmission = () => {
-      showPillText("正在提交…");
       sendRuntimeMessage({
         type: "shengjian-page-submit",
         url: canonicalUrl(videoId),
@@ -323,7 +416,8 @@
           const job = response.job;
           if (job?.status === "failed") showPillText("任务失败，请在 FoilPage 查看", { error: true, launch: true });
           else if (job?.status === "done") applyPillStatus(job.transcription_label || (job.job_id ? "转写成功" : "下载成功"), Boolean(job.transcription_error));
-          else showPillText(job?.download_complete && action === "transcribe" ? "已复用下载，正在转写" : "已提交下载");
+          else applyPillStatus(job?.download_complete && action === "transcribe" ? "已复用下载，正在转写"
+            : action === "transcribe" ? "已提交转写" : "已提交下载");
           return;
         }
         if (!response?.ok) {
@@ -348,15 +442,14 @@
       if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
       if (action === "transcribe" && check.document) {
         restore();
-        globalThis.FoilPageActions?.refreshLibrary?.(canonicalUrl(videoId));
-        showPillText("已有文稿，点「打开文稿」查看");
+        globalThis.FoilPageActions?.readDocument?.(button, trusted, report, canonicalUrl(videoId));
         return;
       }
       if (check.active && (action === "download" || check.activeTranscribing)) {
         restore();
-        showPillText(check.activeTranscribing && action === "transcribe"
-          ? "该视频已在处理中，转写会自动接续（进度见 FoilPage 任务页）"
-          : "该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）");
+        applyPillStatus(check.activeTranscribing && action === "transcribe"
+          ? "已在处理中，转写会自动接续"
+          : "已在处理中");
         return;
       }
       if (check.done && action === "download") {
@@ -403,8 +496,8 @@
       else if (job.status === "failed") showPillText(job.download_complete ? "转写失败，请在 FoilPage 查看" : "下载失败，请在 FoilPage 查看",{error:true});
       else if (job.status === "cancelled") showPillText("任务已取消");
       else if (job.queued || job.waiting_connection) showPillText("任务已保留，等待 FoilPage 连接", { launch: true });
-      else if (["transcribing","queued","imported"].includes(job.status)) showPillText("正在转写");
-      else applyPillStatus(job.status === "downloading" ? `正在下载 ${Math.round(Number(job.progress || 0)*100)}%` : "正在下载");
+      else if (job.status === "transcribing") applyPillStatus("正在转写");
+      else applyPillStatus(globalThis.FoilPageContract.progressLabelFor(job));
     });
   }
   let lastKey = location.pathname + location.search;
@@ -413,16 +506,20 @@
   let checkScheduled = false;
   const teardown = () => {
     if (disposed) return;
+    pendingSubmit?.restore?.();
     globalThis.FoilPageActions?.clearLibrary?.();
     disposed = true;
     for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
     if (checkTimer != null) clearInterval(checkTimer);
     observer?.disconnect?.();
+    clearControls();
     globalThis.FoilPageActions?.closeConfirmDialogs?.();
     window.removeEventListener?.("popstate", queueCheck);
     window.removeEventListener?.("yt-navigate-finish", queueCheck);
-    window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
+    window.removeEventListener?.("resize", queueCheck);
     chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+    if (activeTeardowns[PLATFORM] === teardown) delete activeTeardowns[PLATFORM];
+    if (globalThis.__shengjianYoutubeCleanup === teardown) delete globalThis.__shengjianYoutubeCleanup;
   };
   const check = () => {
     checkScheduled = false;
@@ -430,13 +527,14 @@
     const key = location.pathname + location.search;
     if (key !== lastKey) {
       lastKey = key;
+      pendingSubmit?.restore?.();
       restoredVideoId = "";
       for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
       globalThis.FoilPageActions?.closeConfirmDialogs?.();
-      findHost()?.remove();
+      clearControls();
     }
     if (!ensureControls() && !videoIdFromLocation()) {
-      findHost()?.remove();
+      clearControls();
     }
     restoreTaskFeedback();
   };
@@ -447,13 +545,17 @@
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(check);
     else setTimeout(check, 16);
   };
-  const onSuperseded = (event) => {
-    if (event?.detail?.platform === "youtube" && event?.detail?.epoch !== SCRIPT_EPOCH) {
-      teardown();
-    }
-  };
-  const onRuntimeMessage = (message, _sender, sendResponse) => {
+  const onRuntimeMessage = (message, sender, sendResponse) => {
     if (disposed || isContextInvalidated()) { teardown(); return undefined; }
+    if (message?.type === "shengjian-content-superseded") {
+      if ((!INITIAL_RUNTIME_ID || sender?.id === INITIAL_RUNTIME_ID)
+          && (!message.platform || message.platform === PLATFORM)
+          && message.epoch !== SCRIPT_EPOCH) {
+        teardown();
+        sendResponse?.({ ok: true });
+      }
+      return undefined;
+    }
     if (message?.type === "shengjian-toast") {
       if (message.taskUrl && message.taskUrl !== canonicalUrl(videoIdFromLocation())) return undefined;
       if (["submitted", "download", "transcribe", "failure"].includes(message.stage)) globalThis.FoilPageActions?.refreshLibrary?.(message.taskUrl);
@@ -472,8 +574,9 @@
   });
   window.addEventListener("popstate", queueCheck, { passive: true });
   window.addEventListener("yt-navigate-finish", queueCheck, { passive: true });
-  window.addEventListener?.("shengjian-content-superseded", onSuperseded);
+  window.addEventListener("resize", queueCheck, { passive: true });
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  activeTeardowns[PLATFORM] = teardown;
   globalThis.__shengjianYoutubeCleanup = teardown;
 
   // Test/diagnostics hook（与 content.js / content-bili.js 一致，Node vm 可用）。

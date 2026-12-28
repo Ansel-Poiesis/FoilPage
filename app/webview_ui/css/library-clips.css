@@ -1,0 +1,76 @@
+/* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
+#libClipsBtn:not([hidden]), .lib-clip-surface button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 34px; padding: 6px 10px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--text); cursor: pointer;
+  font: var(--weight-control) 15px/1.4 var(--font-ui); white-space: nowrap;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+#libClipsBtn:not([hidden]) { color: var(--primary); background: var(--primary-dim); }
+#libClipsBtn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; }
+#libClipsBtn b { font-variant-numeric: tabular-nums; font-weight: var(--weight-control); }
+#libClipsBtn:not([hidden]):is(:hover, :focus-visible, [aria-expanded=true]),
+.lib-clip-surface button:is(:hover, :focus-visible) { color: var(--primary); background: var(--hover); }
+#libClipsBtn:active, .lib-clip-surface button:active { box-shadow: var(--neo-inset-soft); }
+.lib-clip-surface {
+  position: fixed; z-index: calc(var(--z-modal) - 1);
+  border: 1px solid var(--border-hover); border-radius: var(--radius-panel);
+  background: var(--surface); box-shadow: var(--neo-popover);
+  font: 15px/1.5 var(--font-ui); color: var(--text); -webkit-app-region: no-drag;
+}
+#libClipActions {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 3px;
+  max-width: calc(100vw - 16px); padding: 5px;
+}
+#libClipActions [data-clip-action="copy"] { min-width: 5em; }
+#libClipActions::after {
+  content: ""; position: absolute; width: 9px; height: 9px; bottom: -6px;
+  left: var(--clip-tip); transform: translateX(-50%) rotate(45deg);
+  border: solid var(--border-hover); border-width: 0 1px 1px 0; background: var(--surface);
+}
+#libClipActions.is-below::after { top: -6px; bottom: auto; transform: translateX(-50%) rotate(225deg); }
+#libClipActions [data-clip-action="distill"] { color: var(--primary); }
+.lib-clip-surface :is([data-clip-action="all"], [data-clip-action="add"]) {
+  color: var(--on-primary); background: var(--primary);
+}
+.lib-clip-surface :is([data-clip-action="all"], [data-clip-action="add"]):is(:hover, :focus-visible) {
+  color: var(--on-primary); background: var(--primary-hover);
+}
+#libClipsPanel {
+  width: min(448px, calc(100vw - 16px)); max-height: min(560px, 72vh);
+  display: flex; flex-direction: column; padding: 12px 18px 16px;
+}
+#libClipsPanel :is(header, footer, section > div) {
+  display: flex; gap: 10px; justify-content: space-between; align-items: center;
+}
+#libClipsPanel strong { font-size: 17px; }
+#libClipsPanel footer { padding-top: 14px; border-top: 1px solid var(--border); }
+.lib-clip-list { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+.lib-clip-list section { padding: 14px 1px 10px; }
+.lib-clip-list section + section { border-top: 1px solid var(--border); }
+.lib-clip-list p {
+  white-space: pre-wrap; overflow-wrap: anywhere; font: 17px/1.7 var(--font-reading);
+  margin: 0 0 4px; user-select: text; -webkit-user-select: text;
+}
+#libClipsPanel [data-clip-action="jump"] {
+  flex: 1 1 0; min-width: 0; padding-inline: 3px; white-space: normal; text-align: left; justify-content: flex-start;
+  overflow-wrap: anywhere; color: var(--primary);
+}
+#libClipsPanel [data-clip-action="remove"] { flex: none; color: var(--text2); }
+.reader-body .lib-clip-target {
+  border-radius: 5px; background-color: var(--primary-dim); box-shadow: 0 0 0 5px var(--primary-dim);
+}
+@container library-reader (max-width: 530px) {
+  #libClipsBtn span { display: none; }
+  #libClipsBtn:not([hidden]) { padding-inline: 7px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes clip-enter { from { opacity: 0; transform: translateY(3px); } }
+  .lib-clip-surface { animation: clip-enter 130ms var(--ease-out); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #libClipsBtn, .lib-clip-surface button { transition: none; }
+}
+@media (forced-colors: active) {
+  .reader-body .lib-clip-target, .lib-clip-surface button { outline: 1px solid ButtonText; }
+}

@@ -87,6 +87,7 @@ def test_agent_service_preserves_raw_and_writes_article_manifest() -> None:
         assert updated["source_title"] == "原视频", "正文整理不得隐式优化标题"
         saved = json.loads((root / "原视频_manifest.json").read_text(encoding="utf-8"))
         assert saved["agent_profile"] == "knowledge"
+        assert saved["agent_prompt_version"] == saved["prompt_version"] == "agent-v7-faithful-editing"
         assert saved["agent_tags"] == ["复盘", "访谈"]
         assert saved["agent_fidelity_fallback"] is False and saved["agent_fidelity_fallback_reason"] == ""
 

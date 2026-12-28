@@ -5,6 +5,84 @@
 'use strict';
 window.I18n = (() => {
   const en = new Map(Object.entries({
+    '双击正文留白':'Double-click reader margin',
+    "本轮待核对":"Pending",
+    "AI 重整":"AI refinement",
+    "返回阅读":"Back to reading",
+    "撤销上一步":"Undo last",
+    "核对原文":"Review passage",
+    "暂跳过":"Skip",
+    "保留原文":"Keep text",
+    "手动修改":"Edit manually",
+    "采纳建议":"Apply suggestion",
+    "保存并继续":"Save and continue",
+    "待核对文稿":"Review list",
+    "本轮已核对完":"Review complete",
+    "只记录本轮处理进度，原核验标记保留。":"Review progress applies to this session. Original flags remain.",
+    "未找到唯一对应的原句，请手动核对。":"The quoted text could not be matched uniquely. Check the draft manually.",
+    "核验摘句":"Flagged quote",
+    "核验建议":"Suggestion",
+    "仅供核对，当前文稿不可编辑。":"Read-only document.",
+    "缺少可定位的原句，请核对全文。":"No matching passage. Review the document.",
+    "仅显示部分文稿，暂不可编辑。":"This is a preview. Editing is unavailable.",
+    "文稿已更新，请重新读取后再核对。":"Document changed. Reload it to continue.",
+    "正在保存，请稍候。":"Saving. Please wait.",
+    "文稿已更新，未撤销之前的修改。":"Document changed. The previous edit was not undone.",
+    "未能撤销修改":"Could not undo the edit",
+    "已保留原文":"Original text kept",
+    "修改已保存":"Edit saved",
+    "已撤销上一步":"Last step undone",
+    "返回核对":"Back to review",
+    "未能读取文稿":"Could not load document",
+    "查找操作":"Find a command",
+    "搜索操作或跳转页面":"Search commands or pages",
+    "没有匹配的操作":"No matching commands",
+    "专注阅读":"Focus reading",
+    "退出专注阅读":"Exit focus",
+    "取消编辑":"Cancel editing",
+    "选段":"Selection",
+    "重试/重新转写":"Retry / retranscribe",
+    "取消选择":"Deselect",
+    "批量整理":"Refine selection",
+    "失败/取消":"Failed / canceled",
+    "仅删除所选任务对应的托管原视频，保留文稿":"Delete only managed videos for these tasks and keep documents",
+    "仅删除所选任务生成的文稿，保留视频与记录":"Delete documents for these tasks and keep videos and records",
+    "删除所选任务及相关文件（快捷键 Delete）":"Delete selected tasks and related files (Delete)",
+    "FoilPage 扩展":"FoilPage extension",
+    "请粘贴视频链接":"Paste a video link",
+    "粘贴 B 站、YouTube、X 或抖音链接":"Paste a Bilibili, YouTube, X or Douyin link",
+    "默认画质可在设置的数据页调整":"Change default quality under Settings → Data",
+    "抖音链接识别失败时，可从浏览器视频页直接添加。":"If the Douyin link is not recognized, add it from the video page in your browser.",
+    "留空自动获取标题":"Leave blank to use the original title",
+    "可选多个文件，自动去重，原文件保留在原位置。":"Choose multiple files. Duplicates are skipped and original files stay in place.",
+    "加入队列后，可在任务页查看转写进度。":"Follow transcription progress in Tasks.",
+    "配对后可在 B 站、抖音、YouTube 和 X 视频页下载或转写。":"After pairing, download or transcribe from Bilibili, Douyin, YouTube and X video pages.",
+    "正在提交…":"Submitting…",
+    "复制路径":"Copy path",
+    "点击扩展完成配对":"Finish pairing in the extension",
+    "加载本地扩展（只需一次）":"Load the local extension once",
+    "固定扩展目录":"Extension folder",
+    "进入任务 →":"Go to Tasks →",
+    "下一步 →":"Next →",
+    "列表视图":"List view","按日期":"By date","按主题":"By topic","日期未知":"Unknown date",
+    "尚未点开":"Unopened","更新于":"Updated",
+    "已筛选":"Filtered",
+    "筛选":"Filter",
+    "标签与排序":"Tags and sort",
+    "批量操作":"Batch actions",
+    "摘录":"Clips",
+    "核对存疑文稿":"Review flagged drafts",
+    "仅提炼选中文字":"Process selected text only",
+    "提炼全文":"Distill full draft",
+    "请重新选择要提炼的文字":"Select text to distill",
+    "退出核对":"Exit review",
+    "更多":"More",
+    '查看存疑文稿并选择重整范围':'Review flagged documents and choose which to refine',
+    '多选':'Select',
+    '当前文稿操作':'Document actions',
+    '管理文本库':'Library actions',
+    '任务详情':'Task details',
+    '阅读':'Read',
     '字号预览':'Type preview','声音笔记':'Sound notes','雨停了，檐下还有水声。':'The rain has stopped. Water still drips from the eaves.',
     '试听失败':'Sound preview failed','选择成功提示音':'Choose a success sound','试听成功提示音':'Preview the success sound',
     '选择失败提示音':'Choose a failure sound','试听失败提示音':'Preview the failure sound',
@@ -228,7 +306,7 @@ window.I18n = (() => {
     "已停止":"Stopped",
     "正在读取缓存状态…":"Loading cache status…",
     "临时文件与日志":"Temporary files and logs",
-    "清理":"Clear",
+    "清理":"Clean up",
     "未完成":"Incomplete",
     "前往下载":"Go to download",
     "检查中…":"Checking…",
@@ -332,7 +410,7 @@ window.I18n = (() => {
     '按标签筛选':'Filter by tag','全部标签':'All tags','文本列表':'Documents','清空文本筛选':'Clear document filters',
     '当前文稿不在筛选结果中':'Current document is outside filtered results',
     '搜索全文、标题或标签':'Search text, titles or tags','清空搜索词':'Clear search',
-    '原声时间轴':'Transcript cues','字幕原句 · 只读':'Subtitle text · read only',
+    '原声时间轴':'Transcript cues','字幕原句（只读）':'Subtitle text (read only)',
     '复制时间轴原句':'Copy transcript text','已复制时间轴原句':'Transcript text copied',
     '正文未定位，请重新搜索':'Passage not found. Search again.',
     '上一匹配':'Previous hit','下一匹配':'Next hit','关闭定位':'Dismiss match',
@@ -346,7 +424,7 @@ window.I18n = (() => {
     '加入任务':'Add to queue','前往浏览器配对':'Pair browser','文稿排序':'Sort documents',
     '最近更新':'Newest first','最早更新':'Oldest first','仅原始转写':'Transcript only',
     '没有找到文本':'No matching documents','还没有文稿':'No documents yet','清除筛选':'Clear filters',
-    '重新读取':'Reload','正在查找文稿':'Searching documents','读取文本失败':'Unable to read documents',
+    '重新读取':'Reload','重新加载':'Reload','正在查找文稿':'Searching documents','读取文本失败':'Unable to read documents',
     '读取文本列表失败':'Unable to load the document list','读取失败，显示上次结果':'Load failed. Showing previous results.',
     '拖动调整宽度':'Drag to resize','返回文本列表':'Back to documents','整理稿':'Edited draft',
     '原稿':'Transcript','源文件':'Source file','标签':'Tags','标签：':'Tags: ',
@@ -364,7 +442,7 @@ window.I18n = (() => {
     '导出 SRT（通用字幕）':'Export SRT subtitles','导出 VTT（Web 字幕）':'Export WebVTT subtitles',
     '这篇文稿没有转写时间轴，重新转写后可导出字幕':'This document has no subtitle timeline. Transcribe it again to export subtitles.',
     '字幕已导出':'Subtitles exported','在资源管理器中显示':'Show in File Explorer',
-    '正在保存':'Saving','未保存':'Unsaved','无未保存修改':'No unsaved changes',
+    '正在保存':'Saving','未保存':'Unsaved','未改动':'Unchanged',
     '待核对版本':'Review version','修改尚未写入，可以重试':'Changes were not written. You can try again.',
     '保存结果待确认，请查看当前稿件':'The save result is unknown. Check the current document.',
     '复制草稿':'Copy draft','查看最新稿':'View latest','最新稿件':'Latest version',
@@ -376,11 +454,16 @@ window.I18n = (() => {
     '当前显示部分文稿':'Showing part of the document','展开完整文稿':'Load full document','复制可见部分':'Copy visible text',
     '定位完整文稿':'Locate full document','已复制可见部分':'Visible text copied',
     '关闭通知':'Dismiss notification','查看文稿':'Open document','查看任务':'Open task','查看视频':'Open videos',
+    '下载成功':'Downloaded','下载失败':'Download failed','转写成功':'Transcribed','转写失败':'Transcription failed',
+    '正文与标题转写成功':'Text and title ready','正文转写成功':'Text ready','标题转写成功':'Title ready',
     'AI 提炼与改写':'AI Distill & Rewrite','提取精华':'Extract Essence','按字数重写':'Rewrite to Length','微调重跑':'Refine & Rerun','复制纯文本':'Copy plain text',
-    '核验转写':'Verify transcript','重新核验':'Re-verify','正在核验转写…':'Verifying transcript…','已核验 · 准确':'Verified · Accurate','核验存疑':'Needs review','核验异常 · 建议复核':'Issues found','建议复核':'Review needed','低置信度':'Low confidence','收起':'Hide',
+    '核验转写':'Verify transcript','重新核验':'Re-verify','正在核验转写…':'Verifying transcript…','已核验：准确':'Verified: Accurate','核验存疑':'Needs review','核验异常（建议复核）':'Issues found (review needed)','建议复核':'Review needed','低置信度':'Low confidence','收起':'Hide',
     '下载完成系统提醒':'Desktop alert on download','转写完成系统提醒':'Desktop alert on transcription','二次改写、翻译与核验提醒':'Desktop alert on rewrite/verify','启用转写二次核验':'Auto-verify transcriptions',
-    '默认下载画质':'Default download quality','下载画质':'Download quality','原画最高（YouTube 开放 2K/4K）':'Best available (up to 2K/4K on YouTube)','1080p 优先（MP4 兼容）':'1080p preferred (MP4 compatible)','720p 省流':'720p data saver','480p 轻量':'480p compact','仅下载音频':'Audio only','去拉丝修复（导出副本）':'Deinterlace copy (fix combing)',
+    '默认下载画质':'Default download quality','下载画质':'Download quality','原画最高（YouTube 开放 2K/4K）':'Best available (up to 2K/4K on YouTube)','1080p 优先（MP4 兼容）':'1080p preferred (MP4 compatible)','720p 省流':'720p data saver','480p 轻量':'480p compact','仅下载音频':'Audio only','去拉丝修复（导出副本）':'Deinterlace copy (fix combing)','去横纹修复（导出副本）':'De-comb copy (remove stripes)','正在去横纹…':'De-combing…','去横纹中…':'De-combing…','去横纹':'De-comb','切换去横纹播放':'Toggle de-comb playback','导出副本':'Export copy','导出中…':'Exporting…','画面修复':'Video repair','打开画面修复面板':'Open video repair panel','画质与声音':'Picture & audio','画面几何':'Geometry','HDR 转 SDR':'HDR to SDR','裁去黑边':'Crop black bars','单边声道修复':'Fix one-sided audio','音量增强':'Boost quiet audio','已检出':'Detected','旋转 90°':'Rotate 90°','旋转 180°':'Rotate 180°','旋转 270°':'Rotate 270°','左右镜像':'Flip horizontal','画面比例':'Aspect ratio','原始比例':'Original','重置':'Reset','导出修复副本':'Export repaired copy','修复中…':'Repairing…','正在修复…':'Repairing…','HDR 泛白':'HDR washed out','单边声道':'One-sided audio','音量偏小':'Quiet audio','检测到黑边':'Black bars','已去横纹':'De-combed','已转 SDR':'Converted to SDR','已裁黑边':'Bars cropped','已修音频':'Audio repaired','已调画面':'Geometry adjusted','已修复':'Repaired','原片已折叠':'Original folded','收起原片':'Hide original','收起旧版本':'Hide older versions','原片':'Original','已折叠的旧版本':'Folded older versions','检测到视频黑边':'Black bars detected','检测到 HDR 画面泛白':'HDR washout detected','检测到单边声道静音':'One-sided silent audio detected','检测到视频音量偏小':'Low audio volume detected','一键音频修复':'Fix audio','一键画质修复（导出副本）':'Auto repair copy','视频画质体检与修复':'Video health check & repair','下载或导入视频后自动检测横纹、HDR 泛白、黑边与单声道/音量过小；正常视频跳过无损耗，自动导出仅针对确定性硬伤并始终保留原片':'Automatically check videos for combing, HDR washout, black bars, and one-sided or quiet audio; clean videos are skipped losslessly, and auto-export applies only to deterministic defects while keeping originals','检出硬伤时自动导出修复副本（横纹/HDR/音频）':'Auto-export copy on hard defects (combing/HDR/audio)','仅自动检测并提示（播放器可一键修复）':'Detect and notify only (one-click preview in player)','正在生成修复预览，请稍候…':'Preparing repaired preview…','检测到画质问题，正在准备修复预览…':'Issue detected, preparing repaired preview…','正在裁剪黑边预览，请稍候…':'Cropping black bars preview…','正在检测画面黑边…':'Detecting black bars…','当前视频未检测到明显黑边':'No significant black bars detected','正在生成 HDR 转 SDR 预览，请稍候…':'Preparing HDR to SDR preview…','正在生成双声道修复预览…':'Preparing dual-channel audio preview…','正在生成音量增强预览…':'Preparing loudness-boosted preview…','修复预览暂时不可用，已切回原画面':'Repaired preview unavailable, switched back to original','已开始视频修复，完成后将自动加入视频库并通知你':'Video repair started. The repaired copy will appear in Videos when ready.','暂时无法启动视频修复，请重试':'Unable to start video repair. Please try again.','导出修复后的 MP4 副本（保留原视频）':'Export repaired MP4 copy (keeps original)','导出无横纹 MP4 副本（保留原视频）':'Export a de-combed MP4 copy (keeps original)','检测到横纹':'Stripes detected','检测到视频横纹':'Horizontal combing detected','开启去横纹':'Enable de-comb','正在生成去横纹预览，请稍候…':'Preparing de-combed preview…','检测到横纹，正在准备去横纹预览…':'Stripes detected, preparing de-combed preview…','正在切回兼容原画面…':'Switching back to original stream…','去横纹预览暂时不可用，已切回原画面':'De-combed preview unavailable, switched back to original','已开启强力去横纹预览（点击切回原画面）':'Rescaled de-comb preview active (click to switch back)','已开启去横纹预览（点击切回原画面）':'De-comb preview active (click to switch back)','开启去横纹实时预览（不改动原视频）':'Enable live de-comb preview (original untouched)','已开始去横纹修复，完成后将自动加入视频库并通知你':'De-combing started. The repaired copy will be added to Videos when ready.','暂时无法启动去横纹修复，请重试':'Unable to start de-combing. Please try again.','视频横纹检测与修复':'Video combing detection & repair','下载或导入视频后自动检测隔行拉丝与缩放横纹；正常视频直接跳过无损耗，修复始终导出副本保留原片':'Automatically check downloaded or imported videos for interlacing and rescaled horizontal stripes; clean videos are skipped losslessly, and repairs always export a copy keeping the original','检出横纹时自动导出修复副本':'Auto-export repaired copy when detected','仅自动检测并提示（播放器可一键去横纹）':'Detect and notify only (one-click preview in player)','仅手动触发（关闭自动检测）':'Manual only (disable auto-detection)',
     '无法定位文稿文件':'Unable to locate the document file',
+    '复制格式':'Copy format','复制全部 Markdown':'Copy all Markdown','复制全文为纯文本':'Copy all as plain text',
+    '复制译文为纯文本':'Copy translation as plain text','复制失败':'Copy failed','已复制选中文字':'Selection copied',
+    '译文已复制':'Translation copied','Markdown 已复制':'Markdown copied','纯文本已复制（已去除 Markdown 符号）':'Plain text copied',
     '复制选中文字':'Copy selection','编辑':'Edit','编辑正文':'Edit document','导出':'Export',
     '导出文本':'Export text','打开文件位置':'Open file location','打开文件夹':'Open folder',
     '删除文稿':'Delete document','删除文本':'Delete document','删除此文本':'Delete document',
@@ -428,7 +511,14 @@ window.I18n = (() => {
     '验证码':'Verification code','发送验证码':'Send code','验证并登录':'Verify & sign in',
     '验证':'Verify','账户':'Account','账户信息':'Account','昵称':'Display name','头像':'Avatar',
     '登录状态':'Sign-in status','已登录':'Signed in','未登录':'Not signed in',
-    '环境检测':'Environment','模型下载':'Download models','检查环境':'Check environment',
+    '配置登录服务':'Set up sign-in','登录 FoilPage':'Sign in to FoilPage','邮箱登录':'Sign in with email','进入任务':'Go to Tasks',
+    '登录服务尚未配置（可直接使用游客模式）':'Sign-in is unavailable. You can continue as a guest.',
+    '等待浏览器配对':'Not paired','正在检查配对…':'Checking…',
+    '在扩展页开启右上角「开发者模式」，将打开的':'Enable Developer mode and drag the',
+    '文件夹直接拖进扩展页（或点「加载已解压的扩展」并':'folder onto the extensions page. You can also choose “Load unpacked” and press',
+    '粘贴路径）。':'to paste the path.',
+    '点击下方「允许连接」，再点击浏览器右上角 FoilPage 图标 → 点击「连接 FoilPage」。':'Choose Allow connection, then open the FoilPage extension and select Connect FoilPage.',
+    '环境检测':'Environment','模型下载':'Models','检查环境':'Check environment',
     '重新检查':'Check again','一键配置环境':'Configure environment','下载模型':'Download model',
     '默认模型':'Default model','识别模型':'Transcription model','识别语言':'Transcription language',
     '运行设备':'Compute device','设备':'Device','自动':'Auto','自动检测':'Auto-detect',
@@ -522,10 +612,30 @@ window.I18n = (() => {
     en.set(`${name}（已就绪）`, `${name} (ready)`);
     for (const [state, stateEn] of modelStates) {
       en.set(`${name}（约 ${size}，${state}）`, `${name} (about ${size}, ${stateEn})`);
-      en.set(`${label}（${state}）`, `${labelEn} · ${stateEn}`);
+      en.set(`${label}（${state}）`, `${labelEn} (${stateEn})`);
+      en.set(`${label.slice(0, -1)}，${state}）`, `${labelEn.slice(0, -1)}, ${stateEn})`);
       if (state === '未下载' || state === '缓存不完整，请重新下载') {
         en.set(`${description}（${state}）`, `${descriptionEn} (${stateEn})`);
       }
+    }
+  }
+  const setupTierModels = [
+    ['tiny', '极速档', 'turbo tier', '75 MB'],
+    ['base', '轻量档', 'lightweight tier', '145 MB'],
+    ['small', '均衡档', 'balanced tier', '488 MB'],
+    ['medium', '进阶档', 'advanced tier', '1.5 GB'],
+    ['large-v3-turbo', '高速旗舰档', 'turbo flagship', '1.6 GB'],
+    ['large-v3', '旗舰档', 'flagship tier', '3 GB'],
+  ];
+  const setupModelStates = [
+    ['下载中', 'downloading'],
+    ['缓存不完整', 'incomplete cache'],
+    ['未下载', 'not downloaded'],
+  ];
+  for (const [name, tierZh, tierEn, size] of setupTierModels) {
+    en.set(`${name}（${tierZh}，约 ${size}）`, `${name} (${tierEn}, about ${size})`);
+    for (const [state, stateEn] of setupModelStates) {
+      en.set(`${name}（${tierZh}，约 ${size}，${state}）`, `${name} (${tierEn}, about ${size}, ${stateEn})`);
     }
   }
   for (const [source, value] of Object.entries({
@@ -534,6 +644,35 @@ window.I18n = (() => {
     '结构整理（清晰成篇）':'Structured (clear article)','精炼改写（自由发挥）':'Rewrite (flexible editing)',
     '轻整理（保真）':'Light (faithful)','适度整理（平衡）':'Balanced',
     '结构整理（成篇）':'Structured','精炼改写（自由）':'Rewrite (flexible)',
+    "托管模式按订阅档位分配，切换至自带密钥后可调。":"Your plan sets this limit. Switch to your own key to edit it.",
+    "0 为自动（默认 8 路），修改后重启转写服务生效。":"0 selects 8 slots by default. Restart the transcription service to apply changes.",
+    "0 为自动（最多 2 路），实际不超过转写总并发。修改后重启转写服务生效。":"0 selects up to 2 slots, capped by worker concurrency. Restart the transcription service to apply changes.",
+    "误听原词":"Misheard word",
+    "正确写法":"Correction",
+    "下载中断后可重试续传。":"You can retry to resume an interrupted download.",
+    "导入文稿备份":"Import document backup",
+    "导入文稿备份会覆盖当前文稿、设置与任务库，导入前会自动备份现状。备份不包含视频文件。确定继续？":"Importing replaces documents, settings and tasks after creating a backup. Videos are excluded. Continue?",
+    "重试与转写":"Retry & transcribe",
+    "已在队列中或原文件不可用":"Already queued or source unavailable",
+    "已加入转写队列":"Queued for transcription",
+    "已提交重新转写":"Retranscription queued",
+    "开始转写":"Start transcription",
+    "在任务中定位":"Locate in Tasks",
+    "查看转写结果":"View transcript",
+    "视频操作":"Video actions",
+    "关联任务与媒体":"Related tasks and media",
+    "标题换行":"Title wrapping",
+    "自然换行":"Natural wrapping",
+    "均衡换行":"Balanced lines",
+    "单行省略":"Single line with ellipsis",
+    "原稿与 AI 整理稿":"Transcript and AI article",
+    "仅原稿":"Transcript only",
+    "下次直接使用本次选择":"Remember these choices and skip this dialog",
+    "生成原稿和整理稿，AI 整理会消耗额度。":"Creates a transcript and an article. AI editing uses credits.",
+    "仅生成原稿，不使用 AI 整理。":"Creates only the transcript. AI editing is off.",
+    "正在提交转写任务":"Submitting transcription",
+    "批量重新转写":"Retranscribe selection",
+    "开始批量转写":"Start batch",
     '沿用当前设置':'Use current settings','转写模式':'Transcription mode',
     '按当前设置（整理跟随全局开关）':'Use current settings (follow the editing switch)',
     '仅原稿（本次不跑 AI 整理，速度快）':'Transcript only (skip AI editing)',
@@ -609,6 +748,8 @@ window.I18n = (() => {
     '首次选择「加载已解压的扩展」，加载下方固定目录；以后保留此路径。':'Choose Load unpacked and select the folder below. Keep this folder for future updates.',
     '以后随桌面升级更新扩展文件；任务完成、弹窗关闭后，插件空闲重载。已打开的视频页请刷新。':'Desktop updates replace the extension files. The extension reloads when idle, after tasks finish and its popup closes. Refresh open video pages.',
     '若版本仍不一致，请重新加载本页目录并配对。':'If the versions still differ, reload the extension from this folder and pair again.',
+    '如需在多个浏览器或隔离窗口同时使用，在各窗口加载同一扩展目录并依次点「重新配对」即可共存。':'To use FoilPage across multiple browsers or isolated profiles simultaneously, load the same extension folder in each window and click Pair again.',
+    '配对窗口已结束，原有配对仍有效；如需继续配对，请再点击「重新配对」。':'Pairing window ended; your existing browser connection remains active. Click Pair again to add or re-pair another browser.',
     '本地服务与资源收束':'Local services & resource curbing',
     '资源状态':'Resource status',
     '本地连接服务':'Local API',
@@ -696,10 +837,37 @@ window.I18n = (() => {
     '批量清理':'Batch cleanup',
     '多选编辑':'Multi-select',
     '退出多选':'Exit selection',
+    '横向':'Rows',
+    '卡片':'Cards',
+    '预览':'Preview',
+    '预览正文':'Preview content',
+    '删除此篇文稿':'Delete this document',
+    '关闭预览':'Close preview',
+    '仅删视频':'Videos only',
     '反选':'Invert',
     '处理':'Actions',
+    '已选':'Selected',
+    '存疑':'Doubts',
+    '未读':'Unread',
+    '无标签':'Untagged',
+    '含视频':'Has video',
+    'AI 整理':'AI organize',
+    '清存疑':'Clear doubts',
+    '重转写':'Retranscribe',
+    '保存中…':'Saving…',
+    '不改排序':'Keeps order',
+    '添加':'Add',
+    '替换':'Replace',
+    '常用：':'Frequent: ',
+    '收起部分标签':'Show fewer tags',
+    '加入已选':'Add to selection',
+    '仅操作此篇 ▸':'Single document ▸',
+    '批量文本操作':'Batch document actions',
+    '暂无已选文稿':'No selected documents',
+    '查看全部':'Show all',
     '批量编辑标签':'Batch edit tags',
     '不改变文稿更新时间排序':'Preserves document sort order',
+    '输入标签，逗号或顿号分隔，回车添加':'Add tags (comma-separated, press Enter)',
     '输入标签，逗号或顿号分隔，回车添加到全部所选':'Add tags (comma-separated, press Enter)',
     '批量添加':'Add to all',
     '统一替换':'Replace all',
@@ -840,16 +1008,55 @@ window.I18n = (() => {
     '已清除文末存疑清单':'Doubt checklist removed',
     '当前文稿不含存疑清单':'No doubt checklist found',
     '所有核验存疑项均已确认处理完毕。':'All flagged items have been reviewed and resolved.',
-    '尚未点开 · 点击打开操作菜单':'Not opened yet · Click for actions',
+    '已打开扩展页，但路径未能自动复制，请点击「复制路径」':'Opened extensions page, but the path could not be copied automatically. Click "Copy path".',
+    '已打开扩展页':'Opened extensions page',
+    '启用软字幕锚点':'Enable soft subtitle anchor',
+    '启用离线说话人区分':'Enable offline speaker diarization',
+    '启用个人词库自学习':'Enable auto-learning glossary',
+    '个人易错词库':'Personal correction glossary',
+    '添加词条':'Add term',
+    '并发与吞吐':'Concurrency & throughput',
+    '转写总并发槽位':'Worker concurrency slots',
+    'ASR 并发上限':'ASR concurrency limit',
+    '并行下载路数':'Concurrent downloads',
+    '长文分段字数':'Long-form chunk size',
+    '语料归档目录':'Corpus archive folder',
+    '停止任务':'Stop tasks', '文件与管理':'Files and actions','处理文稿':'Process text','文件与导出':'Files and export',
+    '删除选项':'Delete options','AI 提炼':'Distill','归档语料':'Archive to corpus',
+    '保真降级':'Fidelity fallback',
+    'AI 重整存疑文稿':'Review flagged documents for AI refinement',
+    '软字幕锚点':'Subtitle anchor',
+    '视觉校对':'Vision checked',
+    '请先在「设置 → 数据」配置语料归档目录':'Configure a corpus archive folder in Settings -> Data first',
+    '已加入个人词库':'Added to personal glossary',
+    '已删除词条':'Glossary entry deleted',
+    '将当前文稿附带 YAML 头信息一键归档到语料目录':'Archive this document as YAML-frontmatter Markdown to the corpus folder',
+    '并行重新整理所有存在核验存疑、低置信度或保真降级的文稿':'Re-organize all flagged, low-confidence, or fallback documents in parallel',
+    '联合提炼':'Synthesize',
+    '跨篇对比':'Compare',
+    '选题素材卡':'Research brief',
+    '跨篇问答':'Cross-doc Q&A',
+    '开始提炼':'Run synthesis',
+    '复制结果':'Copy result',
+    '补充聚焦方向（可选）':'Optional focus prompt',
+    '请输入跨篇问题（必填）':'Question across selected documents (required)',
+    '请选择 2–10 篇文稿进行跨篇联合提炼':'Select 2–10 documents to synthesize',
+    '词级时间戳精细切分':'Word-level subtitle splitting',
+    '自动监听导入目录':'Auto-watch import folder',
+    '启用目录自动监听转写':'Auto-import from watched folder',
   }))en.set(source,value);
   const skip = 'script,style,[contenteditable],.reader-body > :not(.reader-heading,.reader-retry,.reader-edit-feedback),.doc-title,.job-title,.video-title,.video-card h3,.video-delete-title,.cleaner-row-title,#libTagFilter option:not([value=""]),[data-i18n-skip]';
   const textState = new WeakMap(), attrState = new WeakMap();
   const attributes = ['title','placeholder','aria-label','alt'];
-  let language='zh-CN', observer=null;
+  let language='zh-CN', observer=null, observing=false, hasTranslatedToEn=false;
+  let flushScheduled=false;
+  const pendingRoots=new Set(), pendingTexts=new Set(), pendingAttrs=new Set();
   function t(text) {
     if (language !== 'en' || typeof text !== 'string') return text;
     const trimmed=text.trim();
     if (en.has(trimmed)) return text.replace(trimmed,en.get(trimmed));
+    const completed = trimmed.match(/^已完成 (\d+) 项(下载|转写)任务$/);
+    if (completed) return completed[1] + (completed[2] === '下载' ? ' downloads complete' : ' transcriptions complete');
     const cleanup = trimmed.match(/^(归档|清理)(所选任务|当前列表)中的 (\d+) 条(?:已完成转写|失败或取消记录)？保留文稿和媒体文件。$/);
     const receipt = trimmed.match(/^(?:已归档 (\d+) 条完成记录|已清理 (\d+) 条失败\/取消任务)$/);
     const taskCount = cleanup?.[3] || receipt?.[1] || receipt?.[2];
@@ -864,6 +1071,8 @@ window.I18n = (() => {
     }
     const foundDocs = trimmed.match(/^匹配 (\d+) 篇文稿$/);
     if (foundDocs) return foundDocs[1] + (foundDocs[1] === '1' ? ' document found' : ' documents found');
+    const multiBrowser = trimmed.match(/^当前已同时连接 (\d+) 个浏览器窗口；在视频页提交下载与转写，升级后刷新已打开的视频页。$/);
+    if (multiBrowser) return `${multiBrowser[1]} browser windows currently connected. Submit downloads and transcription from a video page; refresh open video pages after an update.`;
     const scanProgress=trimmed.match(/^正在(扫描|取消扫描)（已读取 (\d+) 个视频）$/);
     if(scanProgress)return scanProgress[1]==='扫描'
       ? `Scanning videos (${scanProgress[2]} visited)`
@@ -874,10 +1083,14 @@ window.I18n = (() => {
       const parts = [queued ? `Added ${queued} transcription ${queued === '1' ? 'task' : 'tasks'}` : 'No new tasks were added'];
       if (skipped) parts.push(`${skipped} already present`);
       if (failed) parts.push(`${failed} failed to import`);
-      return parts.join(' · ');
+      return parts.join(', ');
     }
     const tags=trimmed.match(/^标签（(\d+)）$/);
     if(tags)return 'Tags: '+tags[1];
+    const foldedOrigMulti=trimmed.match(/^原片等 (\d+) 个版本$/);
+    if(foldedOrigMulti)return `Original & ${Math.max(1, Number(foldedOrigMulti[1]) - 1)} older`;
+    const foldedOlderOnly=trimmed.match(/^(\d+) 个旧版本已折叠$/);
+    if(foldedOlderOnly)return `${foldedOlderOnly[1]} older ${foldedOlderOnly[1]==='1'?'version':'versions'} folded`;
     const missingVideos=trimmed.match(/^(\d+) 个位置待恢复$/);
     if(missingVideos)return `${missingVideos[1]} ${missingVideos[1]==='1'?'missing file':'missing files'}`;
     const idleCurbSummary=trimmed.match(/^空闲 (\d+) 分钟后自动收束$/);
@@ -901,59 +1114,204 @@ window.I18n = (() => {
     if(customMinutes)return `${customMinutes[1]} min`;
     const followQuality=trimmed.match(/^跟随默认（当前：(.+)）$/);
     if(followQuality)return `Use default (${t(followQuality[1])})`;
-    const verifyScore=trimmed.match(/^已核验 · 准确（(\d+)）$/);
-    if(verifyScore)return `Verified · Accurate (${verifyScore[1]})`;
-    const verifyWarn=trimmed.match(/^核验存疑 · (\d+) 处$/);
-    if(verifyWarn)return `Needs review · ${verifyWarn[1]}`;
-    const verifyFail=trimmed.match(/^核验异常 · (\d+) 处$/);
-    if(verifyFail)return `Issues found · ${verifyFail[1]}`;
+    const verifyScore=trimmed.match(/^已核验：准确（(\d+)）$/);
+    if(verifyScore)return `Verified: Accurate (${verifyScore[1]})`;
+    const verifyWarn=trimmed.match(/^核验存疑（(\d+) 处）$/);
+    if(verifyWarn)return `Needs review (${verifyWarn[1]})`;
+    const verifyFail=trimmed.match(/^核验异常（(\d+) 处）$/);
+    if(verifyFail)return `Issues found (${verifyFail[1]})`;
+    const autoFixed=trimmed.match(/^自动修正 (\d+) 处$/);
+    if(autoFixed)return `Auto-fixed ${autoFixed[1]}`;
+    const doubtsCal=trimmed.match(/^校准 (\d+) 处$/);
+    if(doubtsCal)return `Calibrated ${doubtsCal[1]}`;
+    const visionNotes=trimmed.match(/^视觉校对 (\d+) 条$/);
+    if(visionNotes)return `Vision verified (${visionNotes[1]})`;
+    const speakers=trimmed.match(/^(\d+) 位说话人$/);
+    if(speakers)return `${speakers[1]} speakers`;
+    const reorgAlerts=trimmed.match(/^重整告警稿 \((\d+)\)$/);
+    if(reorgAlerts)return `Re-organize alerts (${reorgAlerts[1]})`;
+    const reorgCount=trimmed.match(/^重整 (\d+) 篇$/);
+    if(reorgCount)return `Refine ${reorgCount[1]} ${reorgCount[1] === '1' ? 'document' : 'documents'}`;
+    const archivedCorpus=trimmed.match(/^已归档语料：(.+)$/);
+    if(archivedCorpus)return `Archived to corpus: ${archivedCorpus[1]}`;
+    const glossaryCount=trimmed.match(/^个人易错词库（(\d+) 条）$/);
+    if(glossaryCount)return `Personal correction glossary (${glossaryCount[1]})`;
+    const batchArchived=trimmed.match(/^已归档 (\d+) 篇语料$/);
+    if(batchArchived)return `Archived ${batchArchived[1]} documents to corpus`;
+    const synthTitle=trimmed.match(/^跨篇联合提炼（(\d+) 篇）$/);
+    if(synthTitle)return `Synthesize (${synthTitle[1]} docs)`;
+    const synthRunning=trimmed.match(/^正在联合提炼 (\d+) 篇文稿…$/);
+    if(synthRunning)return `Synthesizing ${synthRunning[1]} documents…`;
     const scorePts=trimmed.match(/^(\d+) 分$/);
     if(scorePts)return `${scorePts[1]} pts`;
     const remainVerify=trimmed.match(/^剩余 (\d+) 处待确认问题，建议重点抽查。$/);
     if(remainVerify)return `${remainVerify[1]} item(s) still need review.`;
     const replaceTip=trimmed.match(/^替换为「(.+)」$/);
     if(replaceTip)return `Replace with "${replaceTip[1]}"`;
-    const openedTip=trimmed.match(/^已点开 (\d+) 次 · 点击打开操作菜单$/);
-    if(openedTip)return `Opened ${openedTip[1]} ${openedTip[1]==='1'?'time':'times'} · Click for actions`;
+    const selectedItems=trimmed.match(/^已选 (\d+) 项$/);
+    if(selectedItems)return `${selectedItems[1]} selected`;
+    const opened=trimmed.match(/^已点开 (\d+) 次$/);
+    if(opened)return `Opened ${opened[1]} ${opened[1]==='1'?'time':'times'}`;
+    const batchRetry=trimmed.match(/^已提交 (\d+) 篇重新转写(?:，跳过 (\d+) 篇)?$/);
+    if(batchRetry)return `Retranscription queued for ${batchRetry[1]}` + (batchRetry[2] ? `, skipped ${batchRetry[2]}` : '');
+    const batchTitle=trimmed.match(/^批量重新转写（(\d+) 篇）$/);
+    if(batchTitle)return `Retranscribe selection (${batchTitle[1]})`;
+    const skippedSources=trimmed.match(/^已跳过 (\d+) 篇缺少本机源文件的文稿。$/);
+    if(skippedSources)return `Skipped ${skippedSources[1]} with missing source files.`;
     return text;
+  }
+  function translateTextNode(node) {
+    if (!node || node.nodeType !== Node.TEXT_NODE) return;
+    if (node.parentElement?.closest(skip + ',textarea,input')) return;
+    let state = textState.get(node);
+    if (!state || node.nodeValue !== state.rendered) state = { source: node.nodeValue };
+    state.rendered = t(state.source);
+    if (node.nodeValue !== state.rendered) node.nodeValue = state.rendered;
+    textState.set(node, state);
+  }
+  function translateElementAttrs(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE || el.closest(skip)) return;
+    const states = attrState.get(el) || {};
+    let touched = false;
+    for (const attr of attributes) {
+      if (!el.hasAttribute(attr)) continue;
+      const value = el.getAttribute(attr);
+      let state = states[attr];
+      if (!state || value !== state.rendered) state = { source: value };
+      state.rendered = t(state.source);
+      if (value !== state.rendered) el.setAttribute(attr, state.rendered);
+      states[attr] = state;
+      touched = true;
+    }
+    if (touched) attrState.set(el, states);
+  }
+  function translateSubtree(root) {
+    if (!root) return;
+    if (root.nodeType === Node.TEXT_NODE) {
+      translateTextNode(root);
+      return;
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) translateTextNode(walker.currentNode);
+    if (root.nodeType === Node.ELEMENT_NODE) translateElementAttrs(root);
+    if (typeof root.querySelectorAll === 'function') {
+      for (const el of root.querySelectorAll('[title],[placeholder],[aria-label],[alt]')) {
+        translateElementAttrs(el);
+      }
+    }
+  }
+  function collectRecords(records) {
+    for (const record of records) {
+      if (record.type === 'characterData') {
+        if (record.target) pendingTexts.add(record.target);
+      } else if (record.type === 'attributes') {
+        if (record.target) pendingAttrs.add(record.target);
+      } else if (record.type === 'childList') {
+        for (const node of record.addedNodes) {
+          if (node.nodeType === Node.TEXT_NODE) pendingTexts.add(node);
+          else if (node.nodeType === Node.ELEMENT_NODE) pendingRoots.add(node);
+        }
+      }
+    }
+  }
+  function stopObserving() {
+    if (observer && observing) {
+      observer.takeRecords();
+      observer.disconnect();
+    }
+    observing = false;
+    pendingRoots.clear();
+    pendingTexts.clear();
+    pendingAttrs.clear();
+    flushScheduled = false;
+  }
+  function flushPending() {
+    flushScheduled = false;
+    if (language !== 'en' || !document.body) {
+      pendingRoots.clear();
+      pendingTexts.clear();
+      pendingAttrs.clear();
+      return;
+    }
+    if (observer && observing) {
+      collectRecords(observer.takeRecords());
+      observer.disconnect();
+      observing = false;
+    }
+    const roots = [...pendingRoots];
+    const texts = [...pendingTexts];
+    const attrs = [...pendingAttrs];
+    pendingRoots.clear();
+    pendingTexts.clear();
+    pendingAttrs.clear();
+    if (roots.length || texts.length || attrs.length) {
+      for (const el of roots) { if (el.isConnected) translateSubtree(el); }
+      for (const node of texts) { if (node.isConnected) translateTextNode(node); }
+      for (const el of attrs) { if (el.isConnected) translateElementAttrs(el); }
+    }
+    startObserving();
+  }
+  function handleMutations(records) {
+    if (language !== 'en') return;
+    collectRecords(records);
+    if (!flushScheduled && (pendingRoots.size || pendingTexts.size || pendingAttrs.size)) {
+      flushScheduled = true;
+      queueMicrotask(flushPending);
+    }
+  }
+  function startObserving() {
+    if (language !== 'en' || !document.body || observing) return;
+    if (!observer) observer = new MutationObserver(handleMutations);
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: attributes });
+    observing = true;
   }
   function translate(root=document.body) {
     if (!root) return;
-    observer?.disconnect();
-    const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
-    while(walker.nextNode()) {
-      const node=walker.currentNode;
-      if(node.parentElement?.closest(skip+',textarea,input'))continue;
-      let state=textState.get(node);
-      if(!state || node.nodeValue!==state.rendered)state={source:node.nodeValue};
-      state.rendered=t(state.source);
-      if(node.nodeValue!==state.rendered)node.nodeValue=state.rendered;
-      textState.set(node,state);
+    if (language !== 'en' && !hasTranslatedToEn) return;
+    if (observer && observing) {
+      const queued = observer.takeRecords();
+      if (language === 'en' && root !== document.body && queued.length) collectRecords(queued);
+      observer.disconnect();
+      observing = false;
     }
-    for(const el of [root,...root.querySelectorAll('[title],[placeholder],[aria-label],[alt]')]) {
-      if(el.closest(skip))continue;
-      const states=attrState.get(el)||{};
-      for(const attr of attributes) {
-        if(!el.hasAttribute(attr))continue;
-        const value=el.getAttribute(attr);
-        let state=states[attr];
-        if(!state || value!==state.rendered)state={source:value};
-        state.rendered=t(state.source);
-        if(value!==state.rendered)el.setAttribute(attr,state.rendered);
-        states[attr]=state;
+    if (root === document.body) {
+      pendingRoots.clear();
+      pendingTexts.clear();
+      pendingAttrs.clear();
+    }
+    translateSubtree(root);
+    if (language === 'en') {
+      startObserving();
+      if (!flushScheduled && (pendingRoots.size || pendingTexts.size || pendingAttrs.size)) {
+        flushScheduled = true;
+        queueMicrotask(flushPending);
       }
-      attrState.set(el,states);
     }
-    observer?.observe(document.body,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:attributes});
   }
   function setLanguage(value) {
-    language=value==='en'?'en':'zh-CN';
-    document.documentElement.lang=language;
-    translate();
+    const next = value === 'en' ? 'en' : 'zh-CN';
+    if (next === language && (next !== 'en' || observing)) {
+      document.documentElement.lang = language;
+      return;
+    }
+    language = next;
+    document.documentElement.lang = language;
+    if (next === 'en') {
+      hasTranslatedToEn = true;
+      translate(document.body);
+    } else {
+      stopObserving();
+      if (hasTranslatedToEn && document.body) {
+        translateSubtree(document.body);
+        hasTranslatedToEn = false;
+      }
+    }
   }
   document.addEventListener('DOMContentLoaded',()=>{
-    observer=new MutationObserver(()=>translate());
-    translate();
+    if (language === 'en') {
+      hasTranslatedToEn = true;
+      translate(document.body);
+    }
   });
-  return {t,setLanguage,translate,get language(){return language;}};
+  return {t,setLanguage,translate,get language(){return language;},get observing(){return observing;}};
 })();

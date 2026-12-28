@@ -4,7 +4,7 @@
 module.exports = function installMock(options = {}) {
       const title = '从声音到文字：如何在保留原话、例子和限定条件的前提下，让一篇很长的访谈记录变得清晰易读——完整标题不应被截断';
       const docs = Array.from({length:9}, (_,i) => ({task_id:'job:'+i,title:i ? ['一次关于创作的谈话','把课堂笔记留给未来的自己','声音里的细节与表达'][i%3] : title,status:'done',has_final:true,has_raw:true,source_path:'demo.mp4',updated_at:'2026-09-19 12:00:00',tags:['阅读','创作']}));
-      let settings = {theme:'dark',font_scale:1,accent:'green',agent_enabled:true,agent_editing_level:'balanced',agent_profile:'auto',agent_custom_profiles:[],close_to_tray:true,task_notifications:true,idle_curb_minutes:15,idle_curb_mode:'standard',onboarding_completed_version:'fixture',download_dir:'C:\\fixture\\downloads'};
+      let settings = {theme:'dark',font_scale:1,accent:'green',agent_enabled:true,agent_editing_level:'balanced',agent_profile:'auto',agent_custom_profiles:[],close_to_tray:true,task_notifications:true,idle_curb_minutes:15,idle_curb_mode:'standard',onboarding_completed_version:'fixture',download_dir:'C:\\fixture\\downloads',worker_concurrency:0,asr_concurrency:0,download_concurrency:3,agent_byok_chunk_chars:5500,asr_word_timestamps_enabled:true,asr_glossary_enabled:true,asr_glossary:[],subtitle_anchor_enabled:true,speaker_diarization_enabled:true,knowledge_archive_dir:'',auto_watch_enabled:false,auto_watch_dir:''};
       settings.background_style = 'glow'; settings.setup_completed = false;
       // Existing suites model prior explicit consent; consent tests opt out.
       settings.terms_accepted_version = options.termsAccepted === false ? 0 : options.termsVersion ?? 2;
@@ -136,6 +136,42 @@ module.exports = function installMock(options = {}) {
           return {ok:true,...resourceSnapshot(),message:`已开启限时运行：将在 ${minutes} 分钟后自动收束本地服务与占用`};
         },
         get_settings:()=>({...settings}),
+        get_glossary:()=>({ok:true,enabled:settings.asr_glossary_enabled!==false,entries:(settings.asr_glossary||[]).slice()}),
+        save_glossary_entry:(wrong,right)=>{
+          const w=String(wrong||'').trim(),r=String(right||'').trim();
+          if(w.length<2||r.length<2||w.toLowerCase()===r.toLowerCase())return {ok:false,error:'词条格式无效'};
+          const list=(settings.asr_glossary||[]).filter(e=>String(e.wrong||'').toLowerCase()!==w.toLowerCase());
+          list.unshift({wrong:w,right:r,count:1,source:'manual',updated_at:'2026-09-19T12:00:00'});
+          settings.asr_glossary=list;
+          return {ok:true,entries:list.slice(),changed:1};
+        },
+        delete_glossary_entry:(wrong)=>{
+          const w=String(wrong||'').trim().toLowerCase();
+          const before=(settings.asr_glossary||[]).length;
+          settings.asr_glossary=(settings.asr_glossary||[]).filter(e=>String(e.wrong||'').toLowerCase()!==w);
+          return {ok:true,entries:settings.asr_glossary.slice(),removed:settings.asr_glossary.length!==before};
+        },
+        archive_document_to_corpus:(taskId)=>{
+          if(!settings.knowledge_archive_dir)return {ok:false,code:'archive_dir_unconfigured',error:'请先在「设置 → 数据」配置语料归档目录'};
+          const fname=`2026-09-19-${String(taskId||'doc').replace(/[^a-zA-Z0-9_-]/g,'-')}.md`;
+          return {ok:true,path:settings.knowledge_archive_dir+'\\'+fname,filename:fname};
+        },
+        batch_archive_to_corpus:(ids)=>{
+          if(!settings.knowledge_archive_dir)return {ok:false,code:'archive_dir_unconfigured',error:'请先在「设置 → 数据」配置语料归档目录'};
+          const count=Array.isArray(ids)?ids.length:0;
+          return {ok:true,archived:count,skipped:0,failed:0,errors:[],target_dir:settings.knowledge_archive_dir};
+        },
+        archive_synthesis_to_corpus:(title,markdown)=>{
+          if(!settings.knowledge_archive_dir)return {ok:false,code:'archive_dir_unconfigured',error:'请先在「设置 → 数据」配置语料归档目录'};
+          return {ok:true,path:settings.knowledge_archive_dir+'\\2026-09-19-synth.md',filename:'2026-09-19-synth.md'};
+        },
+        synthesize_documents:(ids,mode='compare',question='')=>{
+          if(!Array.isArray(ids)||ids.length<2||ids.length>10)return {ok:false,error:'请选择 2–10 篇已完成文稿进行联合提炼'};
+          if(mode==='qa'&&!String(question||'').trim())return {ok:false,error:'跨篇问答需要输入具体问题'};
+          window.__synthState={running:false,run_id:'synth-fixture',status:'done',mode,doc_count:ids.length,title:'跨篇联合提炼示例',markdown:'# 跨篇联合提炼示例\n\n## 核心共识\n\n来自所选文稿的综合摘要。\n',source_titles:ids.map(String),model:'fixture-model',error:''};
+          return {ok:true,run_id:'synth-fixture',count:ids.length,mode};
+        },
+        get_synthesis_status:()=>window.__synthState||{running:false,run_id:'',status:'',mode:'',doc_count:0,title:'',markdown:'',source_titles:[],model:'',error:''},
         get_agent_activity:()=>options.agentActivity || {ok:true,enabled:true,last_saved_at:null,last_revision:'fixture',records:[]},
         get_video_scan_status:()=>({ok:true,scan:options.videoScan || {running:false,state:'ready',revision:1}}),
         get_failed_task_retention:()=>({ok:true,enabled:false,retention_days:0,jobs:[],downloads:[],files_deleted:0}),
@@ -160,7 +196,9 @@ module.exports = function installMock(options = {}) {
         },
         get_agent_setup_guide:()=>({ok:true,markdown:'# 当前 FoilPage 实例\n\n版本与当前目录，基础配置与修复指南。',file_name:'ShengJian-Agent-Setup.md'}),
         open_video_location:()=>options.openVideoFail ? {ok:false,error:'视频目录暂时无法打开'} : {ok:true},
-        deinterlace_video:async id=>({ok:true,started:true,media_id:id,output_name:'fixture-去拉丝.mp4',message:'已开始去拉丝修复，完成后将自动加入视频库并通知你'}),
+        deinterlace_video:async(id,mode)=>({ok:true,started:true,media_id:id,mode:mode||'auto',output_name:'fixture-去横纹.mp4',message:'已开始去横纹修复，完成后将自动加入视频库并通知你'}),
+        repair_video:async(id,opts)=>({ok:true,started:true,media_id:id,options:opts||{},output_name:'fixture-已修复.mp4',message:'已开始视频修复，完成后将自动加入视频库并通知你'}),
+        detect_video_combing:async(id,force)=>options.combingReport || {ok:true,media_id:id,detected:false,kind:'none',period_px:0,confidence:0,recommended_mode:'none',detail:'clean',hdr:{detected:false,transfer:''},black_bars:{detected:false,crop:'',bar_ratio:0},audio:{has_audio:true,one_sided:false,active_channel:'',low_volume:false,lufs:-15},issues:[],auto_repair_issues:[]},
         delete_video:async id=>{
           if(options.deleteVideoDelay) await new Promise(resolve=>setTimeout(resolve,options.deleteVideoDelay));
           if(options.deleteVideoFail) return {ok:false,error:'视频删除失败，请重试'};
@@ -196,6 +234,8 @@ module.exports = function installMock(options = {}) {
             ok:true,
             title:videoItems.find(item=>item.id===id)?.title || '视频',
             preview_url:options.previewUrl || 'http://127.0.0.1:18765/v1/media/fixture/video.mp4',
+            decomb_url:options.decombUrl === false ? '' : (options.decombUrl || 'http://127.0.0.1:18765/v1/media/fixture/video.mp4?decomb=1'),
+            repair_url:options.repairUrl === false ? '' : (options.repairUrl || 'http://127.0.0.1:18765/v1/media/fixture/video.mp4?repair=1'),
             mime_type:'video/mp4',
             ...meta,
           };
@@ -245,8 +285,8 @@ module.exports = function installMock(options = {}) {
         get_reader:()=>({ok:true,tab:'final',path:'C:\\fixture\\docs\\final.md',text:'# 从声音到文字\n\n## 先留下原话\n\n每一个例子都值得留下。**不改变原意**，也是整理的起点。\n\n## 给文字呼吸的空间\n\n分段、小标题与适当的重点，让长文更容易阅读。'}),
         play_media:()=>({ok:true}),
         save_settings:changes=>{Object.assign(settings,changes);return {...settings};},
-        browser_status:()=>({ok:true,running:true,configured:true,extension_dir:'C:\\Programs\\ShengJian\\browser-extension'}),
-        begin_browser_pairing:()=>({ok:true,seconds:120}),
+        browser_status:()=>({ok:true,running:true,configured:true,extension_dir:'C:\\Programs\\ShengJian\\browser-extension',pairing_active:false,pairing_remaining_seconds:0,pairing_version:1,connected_clients:1}),
+        begin_browser_pairing:()=>({ok:true,seconds:120,pairing_version:1}),
         pick_and_import:importReply, pick_folder_and_import:importReply,
         import_files:importReply,
         download_from_url:()=>({ok:true}),

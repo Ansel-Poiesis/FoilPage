@@ -202,6 +202,7 @@ test('out of order filter responses never replace the latest filtered list',asyn
         ?new Promise(resolve=>window.__oldFilter=()=>resolve(structuredClone(__docs)))
         :structuredClone(__docs);
     });
+    await p.click('#libFilterToggle');
     await p.locator('#libTagFilter').selectOption('甲');await p.waitForFunction(()=>window.__oldFilter);
     await p.locator('#libTagFilter').selectOption('乙');
     await p.getByText('当前文稿不在筛选结果中',{exact:true}).waitFor();
@@ -209,18 +210,18 @@ test('out of order filter responses never replace the latest filtered list',asyn
     assert.deepEqual(await p.locator('.doc-title').allTextContents(),['文本乙']);assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
-test('idle library hides noisy document count and menu trigger toggles cleanly on reclick',async()=>{
+test('idle library hides noisy document count and restores focus after keyboard context actions',async()=>{
   const p=await open();try{
     assert.equal(await p.locator('#libResultsBar').isHidden(),true);
     assert.equal(await p.locator('#libSearch').isVisible(),true);
     assert.equal(await p.locator('#libSearch').inputValue(),'');
-    await p.locator('#readerMenuBtn').click();
+    await p.locator('#readerBody').press('Shift+F10');
     await p.waitForSelector('.doc-context-menu');
-    assert.equal(await p.locator('#readerMenuBtn').getAttribute('aria-expanded'),'true');
-    await p.locator('#readerMenuBtn').click();
+    assert.equal(await p.locator('#readerBody').getAttribute('aria-expanded'),'true');
+    await p.keyboard.press('Escape');
     assert.equal(await p.locator('.doc-context-menu').count(),0);
-    assert.equal(await p.locator('#readerMenuBtn').getAttribute('aria-expanded'),'false');
-    assert(await p.locator('#readerMenuBtn').evaluate(node=>node===document.activeElement));
+    assert.equal(await p.locator('#readerBody').getAttribute('aria-expanded'),'false');
+    assert(await p.locator('#readerBody').evaluate(node=>node===document.activeElement));
     assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
@@ -312,6 +313,7 @@ test('full text search protects typing, filters, page boundaries and untrusted s
     await field.fill('旧');await p.waitForFunction(()=>window.releaseOld);
     await field.fill('新');await p.locator('.doc-hit').waitFor();
     await p.evaluate(()=>window.releaseOld());
+    await p.click('#libFilterToggle');
     await p.selectOption('#libTagFilter','乙');
     await p.waitForFunction(()=>document.querySelectorAll('.doc').length===1);
     assert.deepEqual(await p.locator('.doc-title').allTextContents(),['文本乙']);
@@ -334,8 +336,12 @@ test('same-title documents show identifying metadata and sorting preserves the o
     const rows=p.locator('.doc');
     assert.deepEqual(await rows.locator('.doc-title').allTextContents(),['同名文稿','同名文稿']);
     assert.equal(await rows.locator('.doc-source').count(),0);
-    assert.deepEqual(await rows.locator('.doc-date').allTextContents(),['2004/11/20 14:30','2004/11/19 13:00']);
-    assert.deepEqual(await rows.first().locator('.doc-tag').allTextContents(),['生活','心理健康','访谈','口述']);
+    assert.deepEqual(await p.locator('#docList .doc-day').allTextContents(),['2004/11/20','2004/11/19']);
+    assert.deepEqual(await p.locator('#libDocInfo button').allTextContents(),['生活','心理健康','访谈','口述']);
+    assert.match(await p.locator('#libDocInfo time').innerText(), /2004\/11\/20 14:30/);
+    await p.click('#libFilterToggle');
+    await p.click('#libCatalogView [data-view=topic]');
+    assert.deepEqual(await rows.first().locator('.doc-tag').allTextContents(),['生活','心理健康']);
     assert.equal(await rows.first().locator('.doc-tag-more').count(),0);
     assert.match(await rows.first().locator('.doc-tags').getAttribute('title'),/生活、心理健康、访谈、口述/);
     assert.deepEqual(await p.locator('.reader-tag-preview .reader-tag-pill').allTextContents(),['生活','心理健康','访谈','口述']);
@@ -343,11 +349,12 @@ test('same-title documents show identifying metadata and sorting preserves the o
     await p.locator('.tag-details summary').click();
     assert.deepEqual(await p.locator('.tag-pills .tag span').allTextContents(),['生活','心理健康','访谈','口述']);
     await p.locator('#libSort').selectOption('oldest');
-    assert.deepEqual(await rows.locator('.doc-date').allTextContents(),['2004/11/19 13:00','2004/11/20 14:30']);
+    assert.deepEqual(await rows.locator('.doc-date').allTextContents(),['2004/11/19','2004/11/20']);
+    assert.equal(await rows.first().locator('.doc-date').getAttribute('title'),'2004-11-19 13:00:00');
     assert.equal(await p.evaluate(()=>Library.currentTaskId()),'a');assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
-test('a native catalog scrollbar fits inside the regular inset without resizing the rows',async()=>{
+test('catalog hides scrollbars in normal mode with stable row widths and reaches the last item by wheel and keyboard',async()=>{
   const runtime=await chromium.launch({headless:true,ignoreDefaultArgs:['--hide-scrollbars']});
   try {
     const p=await open({},runtime);
@@ -356,6 +363,7 @@ test('a native catalog scrollbar fits inside the regular inset without resizing 
       return {
         width:row.width, left:row.left-frame.left, right:frame.right-row.right,
         gutter:list.offsetWidth-list.clientWidth, horizontal:list.scrollWidth>list.clientWidth,
+        scrollbarWidth:getComputedStyle(list).scrollbarWidth,
       };
     });
     const short=await layout();
@@ -365,15 +373,26 @@ test('a native catalog scrollbar fits inside the regular inset without resizing 
     });
     const long=await layout();
     assert.equal(short.gutter,0);
-    assert(long.gutter>0 && long.gutter<=long.right);
+    assert.equal(long.gutter,0);
+    assert.equal(long.scrollbarWidth,'none');
     assert.deepEqual([long.width,long.left,long.right],[short.width,short.left,short.right]);
     assert.equal(long.horizontal,false);
-    const list=await p.locator('#docList').boundingBox(), x=list.x+list.width-long.gutter/2;
-    await p.mouse.move(x,list.y+18);
-    await p.mouse.down();
-    await p.mouse.move(x,list.y+132,{steps:8});
-    await p.mouse.up();
-    assert(await p.locator('#docList').evaluate(list=>list.scrollTop>0));
+    const box=await p.locator('#docList').boundingBox();
+    await p.mouse.move(box.x+box.width/2,box.y+box.height/2);
+    await p.mouse.wheel(0,360);
+    await p.waitForFunction(()=>document.getElementById('docList').scrollTop>0);
+    const afterWheel=await p.locator('#docList').evaluate(list=>list.scrollTop);
+    assert(afterWheel>0,'mouse wheel scrolls catalog smoothly');
+    await p.locator('#docList .doc-open').first().focus();
+    await p.keyboard.press('PageDown');
+    await p.keyboard.press('End');
+    await p.locator('#docList .doc').last().scrollIntoViewIfNeeded();
+    const reached=await p.locator('#docList').evaluate(list=>{
+      const last=list.querySelector('.doc:last-child');
+      const frame=list.getBoundingClientRect(), rect=last.getBoundingClientRect();
+      return list.scrollTop>0 && rect.bottom<=frame.bottom+2 && rect.top>=frame.top-2;
+    });
+    assert(reached,'last catalog item is reachable by wheel and keyboard');
     assert.deepEqual(p.errors,[]);
   }finally{await runtime.close();}
 });
@@ -407,6 +426,7 @@ test('keyboard document menu returns focus and is cleaned when leaving library',
 test('empty document filter preserves the current view and offers to clear filters',async()=>{
   const p=await open();try{
     await p.evaluate(()=>{document.getElementById('libTagFilter').add(new Option('无匹配标签','无匹配标签'));});
+    await p.click('#libFilterToggle');
     await p.locator('#libTagFilter').selectOption('无匹配标签');await p.getByText('没有找到文本',{exact:true}).waitFor();
     assert.equal(await p.evaluate(()=>Library.currentTaskId()),'a');
     assert.equal(await p.locator('.reader-doc-title').textContent(),'文本甲');
@@ -416,6 +436,25 @@ test('empty document filter preserves the current view and offers to clear filte
     assert.equal(await p.locator('#libResultsBar').isHidden(),true);assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
+test('clearing an empty search keeps the tag and the open document', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      __MOCK__.search_documents = () => ({ok:true,total:0,has_more:false,items:[]});
+    });
+    await p.click('#libFilterToggle');
+    await p.selectOption('#libTagFilter', '甲');
+    await p.fill('#libSearch', '没有匹配');
+    await p.click('#clearEmptyQuery');
+    await p.waitForSelector('.doc-title');
+    assert.deepEqual(await p.locator('.doc-title').allTextContents(), ['文本甲']);
+    assert.equal(await p.inputValue('#libTagFilter'), '甲');
+    assert.equal(await p.inputValue('#libSearch'), '');
+    assert.equal(await p.evaluate(() => document.activeElement.id), 'libSearch');
+    assert.equal(await p.evaluate(() => Library.currentTaskId()), 'a');
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
 test('failed document reload keeps the last results and can replay the active filter',async()=>{
   const p=await open();try{
     await p.evaluate(()=>{
@@ -423,6 +462,7 @@ test('failed document reload keeps the last results and can replay the active fi
       window.__failSearch=true;
       __MOCK__.get_documents=query=>{if(__failSearch)throw new Error('mock query failure');return documents(query);};
     });
+    await p.click('#libFilterToggle');
     await p.locator('#libTagFilter').selectOption('乙');await p.getByText('读取失败，显示上次结果',{exact:true}).waitFor();
     assert.deepEqual(await p.locator('.doc-title').allTextContents(),['文本甲','文本乙']);
     await p.evaluate(()=>{__failSearch=false;});await p.locator('#libRetry').click();
@@ -437,6 +477,7 @@ test('document filtering preserves the draft and opening a different result uses
     await p.locator('[data-page=workbench]').click();await p.locator('#discardChanges').waitFor();await p.locator('#dlgCancel').click();
     assert.equal(await p.evaluate(()=>AppState.currentView),'library');assert.equal(await p.locator('.reader-editor').inputValue(),'# 未保存');
     await p.locator('[data-page=library]').click();assert.equal(await p.locator('.reader-editor').inputValue(),'# 未保存');assert.equal(await p.locator('.modal').count(),0);
+    await p.click('#libFilterToggle');
     await p.locator('#libTagFilter').selectOption('乙');await p.getByText('当前文稿不在筛选结果中',{exact:true}).waitFor();
     assert.equal(await p.locator('.modal').count(),0);assert.equal(await p.locator('.reader-editor').inputValue(),'# 未保存');
     await doc(p,'b').click();await p.locator('#dlgCancel').click();
@@ -472,10 +513,10 @@ test('saving errors preserve the draft and editing can retry with focus restored
 });
 test('text-only toolbar and row deletion never call destructive task/file APIs, errors preserve selection',async()=>{
   const p=await open();try{
-    await p.evaluate(()=>__MOCK__.delete_texts=()=>({ok:false,error:'删除被拒绝',removed:[]}));await p.locator('#readerMenuBtn').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();await p.locator('#dlgOk').click();await p.locator('#toast.err').waitFor();
+    await p.evaluate(()=>__MOCK__.delete_texts=()=>({ok:false,error:'删除被拒绝',removed:[]}));await p.locator('#readerBody').press('Shift+F10');await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();await p.locator('#dlgOk').click();await p.locator('#toast.err').waitFor();
     assert.equal(await p.locator('.doc.selected .doc-title').textContent(),'文本甲');assert.equal(await p.locator('#readerBody h1').textContent(),'文本甲');
     await p.evaluate(()=>__MOCK__.delete_texts=ids=>{__deletedTexts=ids;__docs=__docs.filter(d=>!ids.includes(d.task_id));return {ok:true,removed:ids};});
-    await p.locator('.doc.selected .doc-menu-trigger').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();
+    await p.locator('.doc.selected .doc-open').click({button:'right'});await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();
     assert.match(await p.locator('#dlgText').textContent(),/视频和任务记录保留/);await p.locator('#dlgOk').click();await p.waitForFunction(()=>document.querySelectorAll('.doc').length===1);
     assert.deepEqual(await p.evaluate(()=>__deletedTexts),['a']);assert.equal(await p.locator('.doc-title').textContent(),'文本乙');assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
@@ -489,15 +530,21 @@ test('toolbar, row and right-click share file actions and send the chosen deleti
         return {ok:false,removed:[],error:'测试保留资料'};
       };
     });
-    const top=p.locator('#readerMenuBtn'), row=p.locator('.doc.selected .doc-menu-trigger');
+    const top=p.locator('#readerBody'), row=p.locator('.doc.selected .doc-open');
     const labels=()=>p.getByRole('menu',{name:'文本操作'}).getByRole('menuitem').allTextContents();
-    await top.click();const expected=await labels();assert.equal(await top.getAttribute('aria-expanded'),'true');
+    await top.press('Shift+F10');const expected=await labels();assert.equal(await top.getAttribute('aria-expanded'),'true');
     await p.keyboard.press('Escape');assert.equal(await top.getAttribute('aria-expanded'),'false');
-    await row.click();assert.deepEqual(await labels(),expected);await p.keyboard.press('Escape');
-    await doc(p,'a').click({button:'right'});assert.deepEqual(await labels(),expected);
+    assert(!expected.includes('复制纯文本（去格式）'), 'the reader has a dedicated copy menu');
+    await row.press('Shift+F10');const rowActions=await labels();
+    assert(rowActions.includes('复制纯文本（去格式）'));
+    assert(expected.includes('标题换行'));
+    assert.deepEqual(rowActions.filter(label=>label!=='复制纯文本（去格式）'),expected.filter(label=>!['标题换行','复制全部 Markdown'].includes(label)));
+    await p.keyboard.press('Escape');
+    await doc(p,'a').click({button:'right'});assert.deepEqual(await labels(),rowActions);
+    await p.locator('[data-act=files]').click();
     await p.getByRole('menuitem',{name:'定位文稿文件'}).click();assert.equal(await p.evaluate(()=>__located),'fixture.mp4');
     for(const [label,keepRecords] of [['删除文稿和下载视频',true],['删除文件并移除任务',false]]){
-      await row.click();await p.getByRole('menuitem',{name:label,exact:true}).click();
+      await row.press('Shift+F10');await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:label,exact:true}).click();
       const effects=await p.locator('#dlgText').textContent();
       assert.match(effects,/手动导入的源文件保留/);
       assert.equal(effects.includes('任务记录和'),keepRecords);
@@ -510,10 +557,18 @@ test('toolbar, row and right-click share file actions and send the chosen deleti
 test('externally removed media no longer offers playback, file location or retranscription',async()=>{
   const p=await open();try{
     await p.evaluate(async()=>{__docs[0].source_available=false;await Library.refreshLight();});
-    await p.locator('#readerMenuBtn').click();
-    assert.equal(await p.locator('.ctx-menu [data-act="open-video"], .ctx-menu [data-act="locate-source"], .ctx-menu [data-act="retranscribe"]').count(),0);
-    assert.equal(await p.locator('.ctx-menu [data-act="locate-md"]').count(),1);
-    assert.equal(await p.locator('.ctx-menu [data-act="view-video"]').count(),1);
+    await p.locator('#readerBody').press('Shift+F10');
+    const related = p.locator('[data-act=related]');
+    if (await related.count()) await related.click();
+    assert.equal(await p.locator('[data-act="open-video"]').count(),0);
+    assert.equal(await p.locator('[data-act="view-video"]').count(),1);
+    if (await p.locator('[data-act=back]').count()) await p.keyboard.press('Escape');
+    await p.locator('[data-act=process]').click();
+    assert.equal(await p.locator('[data-act=retranscribe]').count(),0);
+    await p.keyboard.press('ArrowLeft');
+    await p.locator('[data-act=files]').click();
+    assert.equal(await p.locator('[data-act="locate-source"]').count(),0);
+    assert.equal(await p.locator('[data-act="locate-md"]').count(),1);
     assert.equal(await p.locator('.reader-source').count(),0);
     assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
@@ -525,7 +580,7 @@ test('a deletion reporting partial failure refreshes disk state and displays the
       return {ok:false,removed:ids,error:'文稿已移除，部分关联文件正在使用'};
     });
     await doc(p,'a').click({button:'right'});
-    await p.locator('.ctx-menu [data-act="delete-text"]').click();
+    await p.locator('[data-act=remove]').click();await p.locator('.ctx-menu [data-act="delete-text"]').click();
     await p.locator('#dlgOk').click();
     await p.getByText('文稿已移除，部分关联文件正在使用',{exact:true}).waitFor();
     assert.equal(await doc(p,'a').count(),0);
@@ -542,7 +597,7 @@ test('deleting another document leaves the active comparison request intact',asy
     await p.locator('#compareReaderBtn').click();
     await p.getByText('正在对照原稿与整理稿',{exact:true}).waitFor();
     await doc(p,'b').click({button:'right'});
-    await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();
+    await p.locator('[data-act=remove]').click();await p.getByRole('menuitem',{name:'仅删除文稿',exact:true}).click();
     await p.locator('#dlgOk').click();
     await p.getByText('文稿已删除',{exact:true}).waitFor();
     await p.evaluate(()=>__comparisonReads.forEach(finish=>finish()));
@@ -569,7 +624,7 @@ test('background metadata refresh retains row and tag-editor focus and updates a
 test('subtitle save dialog retains the original document identity after another document is selected',async()=>{
   const p=await open();try{
     await p.evaluate(()=>{__MOCK__.pick_save_file=()=>new Promise(resolve=>window.__pickSubtitle=()=>resolve({ok:true,path:'fixture.srt'}));__MOCK__.export_subtitles=(...args)=>{window.__exportArgs=args;return {ok:true,count:1,path:'fixture.srt'};};});
-    await p.locator('#readerMenuBtn').click();await p.getByRole('menuitem',{name:'导出转写字幕…',exact:true}).click();
+    await p.locator('#readerBody').press('Shift+F10');await p.getByRole('menuitem',{name:'导出转写字幕…',exact:true}).click();
     await p.getByRole('menuitem',{name:'导出 SRT（通用字幕）',exact:true}).click();await p.waitForFunction(()=>window.__pickSubtitle);await doc(p,'b').click();await p.evaluate(()=>__pickSubtitle());await p.waitForFunction(()=>window.__exportArgs);
     assert.deepEqual(await p.evaluate(()=>__exportArgs),['a','srt','fixture.srt']);assert.equal(await p.locator('.modal').count(),0);assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
@@ -581,15 +636,18 @@ test('a legacy document without a subtitle timeline explains the issue before op
       __MOCK__.get_reader=(id,tab)=>({...get(id,tab),has_subtitle_timeline:false});
       __MOCK__.pick_save_file=()=>{window.__attemptedPick=true;};
     });
-    await p.locator('#readerMenuBtn').click();await p.getByRole('menuitem',{name:'导出转写字幕…',exact:true}).click();
+    await p.locator('#readerBody').press('Shift+F10');
+    await p.getByRole('menuitem',{name:'导出转写字幕…',exact:true}).hover();
+    await p.getByRole('menuitem',{name:'导出 VTT（Web 字幕）',exact:true}).click();
     await p.getByText('这篇文稿没有转写时间轴，重新转写后可导出字幕',{exact:true}).waitFor();
-    assert(await p.locator('#readerMenuBtn').evaluate(button=>button===document.activeElement));
+    assert(await p.locator('#readerBody').evaluate(button=>button===document.activeElement));
     assert.equal(await p.evaluate(()=>Boolean(window.__attemptedPick)),false);
     assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
 test('matching document filters never discard a draft and clearing them keeps the current row',async()=>{
   const p=await open();try{
+    await p.click('#libFilterToggle');
     await p.locator('#editReaderBtn').click();await p.locator('.reader-editor').fill('# 临时草稿');await p.locator('#libTagFilter').selectOption('甲');
     await p.waitForFunction(()=>document.querySelectorAll('.doc').length===1);
     assert.equal(await p.locator('.reader-editor').inputValue(),'# 临时草稿');assert.equal(await p.locator('.modal').count(),0);
@@ -601,8 +659,11 @@ test('matching document filters never discard a draft and clearing them keeps th
 test('canceling a keyboard menu deletion restores focus to its originating document',async()=>{
   const p=await open();try{
     await doc(p,'b').focus();await p.keyboard.press('Shift+F10');await p.keyboard.press('End');
-    await p.keyboard.press('ArrowUp');await p.keyboard.press('ArrowUp');
+    await p.keyboard.press('ArrowRight');
     assert.equal(await p.evaluate(()=>document.activeElement.textContent),'仅删除文稿');
+    await p.keyboard.press('Escape');
+    assert.equal(await p.evaluate(()=>document.activeElement.dataset.act),'remove');
+    await p.keyboard.press('Enter');
     await p.keyboard.press('Enter');await p.locator('#dlgOk').waitFor();await p.keyboard.press('Escape');assert(await doc(p,'b').evaluate(n=>n===document.activeElement));assert.deepEqual(p.errors,[]);
   }finally{await p.close();}
 });
@@ -611,18 +672,25 @@ test('context menu copies the markdown address and opens the video when present'
     await p.evaluate(()=>{window.__menuToasts=[];const o=window.toast;window.toast=(m,k)=>{window.__menuToasts.push(m);return o(m,k);};});
     // 文本甲带源视频：两项都出现且可用
     await doc(p,'a').click({button:'right'});
-    assert.equal(await p.locator('.ctx-menu [data-act="copy-md"]').count(),1);
+    await p.locator('[data-act=related]').click();
     assert.equal(await p.locator('.ctx-menu [data-act="open-video"]').count(),1);
+    await p.keyboard.press('Escape');
+    await p.locator('[data-act=files]').click();
+    assert.equal(await p.locator('.ctx-menu [data-act="copy-md"]').count(),1);
     await p.locator('.ctx-menu [data-act="copy-md"]').click();
     await p.waitForFunction(()=>window.__menuToasts.some(m=>/Markdown 地址已复制/.test(m)));
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=related]').click();
     await p.locator('.ctx-menu [data-act="open-video"]').click();
     await p.waitForFunction(()=>window.__fixtureCalls.includes('play_media'));
     assert.ok(await p.evaluate(()=>!window.__menuToasts.some(m=>/无法打开/.test(m))));
     // 文本乙无源视频：打开视频不出现，复制地址仍在；删除组原样保留
     await doc(p,'b').click({button:'right'});
     assert.equal(await p.locator('.ctx-menu [data-act="open-video"]').count(),0);
+    await p.locator('[data-act=files]').click();
     assert.equal(await p.locator('.ctx-menu [data-act="copy-md"]').count(),1);
+    await p.locator('[data-act=back]').click();
+    await p.locator('[data-act=remove]').click();
     assert.equal(await p.locator('.ctx-menu [data-act="delete-text"]').count(),1);
     await p.keyboard.press('Escape');
     assert.deepEqual(p.errors,[]);
@@ -655,8 +723,11 @@ test('reader selection can be copied via right-click without entering edit mode'
 test('doc context menu exposes retranscribe, translate and copy video path', async () => {
   const p = await open();try{
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=files]').click();
+    assert.ok(await p.getByRole('menuitem',{name:'复制视频地址'}).isVisible());
+    await p.keyboard.press('Escape');
+    await p.locator('[data-act=process]').click();
     const labels = await p.locator('.ctx-menu .ctx-item').allTextContents();
-    assert.ok(labels.some(t=>t.includes('复制视频地址')),'复制视频地址 item');
     assert.ok(labels.some(t=>t.includes('重新转写')),'重新转写 item');
     assert.ok(labels.some(t=>t.includes('翻译…')),'翻译 item');
     await p.keyboard.press('Escape');
@@ -666,6 +737,7 @@ test('doc context menu exposes retranscribe, translate and copy video path', asy
 test('reader body right-click copies the video path without a selection', async () => {
   const p = await open();try{
     await p.locator('#readerBody').click({button:'right'});
+    await p.locator('[data-act=files]').click();
     const item = p.locator('.ctx-menu .ctx-item', {hasText:'复制视频地址'});
     await item.waitFor();
     await p.evaluate(()=>{window.__copied=null;navigator.clipboard.writeText=t=>{window.__copied=t;return Promise.resolve();};});
@@ -678,6 +750,7 @@ test('retranscribe dialog submits the chosen mode', async () => {
   const p = await open();try{
     await p.evaluate(()=>{window.__retranscribe=null;__MOCK__.retranscribe_tasks=(ids,mode)=>{window.__retranscribe={ids,mode};return {ok:true,created:['newjob123']};};});
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=process]').click();
     await p.locator('.ctx-menu .ctx-item',{hasText:'重新转写'}).click();
     await p.locator('#retranscribeMode').selectOption('raw');
     await p.locator('#retranscribeStart').click();
@@ -697,17 +770,20 @@ test('remembered retranscribe choices take effect without sharing the bridge set
       };
     });
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=process]').click();
     await p.locator('.ctx-menu .ctx-item',{hasText:'重新转写'}).click();
-    await p.locator('#retranscribeMode').selectOption('raw');
     await p.locator('#retranscribeLevel').selectOption('rewrite');
+    await p.locator('#retranscribeMode').selectOption('raw');
+    assert(await p.locator('#retranscribeLevel').isHidden());
     await p.locator('#retranscribeNoRemind').check();
     await p.locator('#retranscribeStart').click();
     await p.waitForFunction(() => __retranscribes.length === 1);
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=process]').click();
     await p.locator('.ctx-menu .ctx-item',{hasText:'重新转写'}).click();
     await p.waitForFunction(() => __retranscribes.length === 2);
     assert.equal(await p.locator('#retranscribeStart').count(),0);
-    assert.deepEqual(await p.evaluate(() => __retranscribes[1]),{ids:['a'],mode:'raw',level:'rewrite'});
+    assert.deepEqual(await p.evaluate(() => __retranscribes[1]),{ids:['a'],mode:'raw',level:''});
     const translations = await p.evaluate(() => {
       I18n.setLanguage('en');
       return ['精炼改写（自由）','提示音','系统提示音','清脆（短促双音）'].map(x => I18n.t(x));
@@ -732,6 +808,7 @@ test('translation completion preserves another open document and offers the sele
         : {ok:true,tab:tab==='source'?'source':tab,text:__texts[id],title:'原视频',path:'fixture.mp4',revision:'fixture-revision-'+id};
     });
     await doc(p,'a').click({button:'right'});
+    await p.locator('[data-act=process]').click();
     await p.locator('.ctx-menu .ctx-item',{hasText:'翻译'}).click();
     await p.locator('#translateDirection').selectOption('zh-en');
     await p.locator('#translateDisplay').selectOption('segments');
@@ -917,7 +994,7 @@ test('library supports full-document expand, multi-version distill switcher, and
 
     // Verification pill & report panel
     const pill = p.locator('#readerVerifyTrigger');
-    assert.match(await pill.textContent(), /核验存疑 · 1 处/);
+    assert.match(await pill.textContent(), /核验存疑（1 处）/);
     await pill.click();
     await p.locator('#readerVerifyPanel').waitFor({state: 'visible'});
     assert.match(await p.locator('#readerVerifyPanel').textContent(), /同音错词/);
@@ -929,6 +1006,12 @@ test('library supports full-document expand, multi-version distill switcher, and
     assert.match(await p.locator('#readerBody').textContent(), /最新第二版改写/);
     await p.locator('#distillVersionSelect').selectOption('v1');
     await p.getByText('历史第一版精华', {exact: true}).waitFor();
+    await p.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: {writeText: async s => { window.__historicalCopy = s; }},
+    }));
+    await p.locator('#distillCopyPlainBtn').click();
+    assert.match(await p.evaluate(() => __historicalCopy), /历史第一版精华/);
+    assert.doesNotMatch(await p.evaluate(() => __historicalCopy), /#|最新第二版改写/);
     await p.locator('#distillRerunBtn').click();
     await p.locator('.modal.is-distill-dialog').waitFor({state: 'visible'});
     assert.equal(await p.locator('#modalTitle').textContent(), 'AI 提炼与改写');
@@ -1058,7 +1141,7 @@ test('library verification panel supports apply replacement, dismiss, dismiss-al
     // 2) Dismiss remaining via dismiss-all
     await p.locator('#verifyDismissAllBtn').click();
     await p.waitForFunction(() => document.querySelectorAll('.verify-issue-item').length === 0);
-    assert.match(await p.locator('#readerVerifyTrigger').textContent(), /已核验 · 准确（95）/);
+    assert.match(await p.locator('#readerVerifyTrigger').textContent(), /已核验：准确（95）/);
 
     // 3) Strip trailing ## 存疑 section
     await p.locator('#readerStripDoubtBtn').click();
@@ -1075,7 +1158,7 @@ test('library verification panel supports apply replacement, dismiss, dismiss-al
   } finally { await p.close(); }
 });
 
-test('library row menu button renders Zheng tally strokes on the right without overlapping title and records opens', async () => {
+test('topic rows show the passive tally to the right of titles and only open actions on context request', async () => {
   const p = await open();
   try {
     await p.evaluate(() => {
@@ -1093,62 +1176,64 @@ test('library row menu button renders Zheng tally strokes on the right without o
     });
     await p.evaluate(() => Library.render());
 
+    await p.click('#libFilterToggle');
+    await p.click('#libCatalogView [data-view=topic]');
+    await p.click('#libFilterToggle');
     const rowA = p.locator('.doc[data-doc-id="a"]');
     const rowB = p.locator('.doc[data-doc-id="b"]');
-    const triggerA = rowA.locator('.doc-menu-trigger');
-    const triggerB = rowB.locator('.doc-menu-trigger');
+    const tallyA = rowA.locator('.doc-tally');
+    const tallyB = rowB.locator('.doc-tally');
 
-    // Non-overlapping right-side geometry check against the title box
-    const titleBox = await rowA.locator('.doc-title').boundingBox();
-    const triggerBox = await triggerA.boundingBox();
-    assert.ok(titleBox && triggerBox);
-    assert.ok(triggerBox.x >= titleBox.x + titleBox.width - 1, `trigger x=${triggerBox.x} must be right of title right=${titleBox.x + titleBox.width}`);
+    const titleBox = await rowB.locator('.doc-title').boundingBox();
+    const tallyBox = await tallyB.boundingBox();
+    assert.ok(tallyBox.x >= titleBox.x + titleBox.width);
+    assert.ok(Math.abs(tallyBox.y - titleBox.y) < 2);
+    assert.equal(await tallyB.evaluate(node=>node.tagName),'SPAN');
 
     // Initial strokes: A has 0, B has 4
-    assert.equal(await triggerA.getAttribute('data-open-count'), '0');
-    assert.equal(await triggerA.locator('.zheng-stroke').count(), 0);
-    assert.equal(await triggerB.getAttribute('data-open-count'), '4');
-    assert.equal(await triggerB.locator('.zheng-stroke').count(), 4);
+    assert.equal(await tallyA.getAttribute('data-open-count'), '0');
+    assert.equal(await tallyA.locator('.zheng-stroke').count(), 0);
+    assert.equal(await tallyB.getAttribute('data-open-count'), '4');
+    assert.equal(await tallyB.locator('.zheng-stroke').count(), 4);
 
     // Clicking B opens it and completes the 5th stroke of 正 (no numeric badge at 5)
     await rowB.locator('.doc-open').click();
-    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="b"] .doc-menu-trigger')?.dataset.openCount === '5');
-    assert.equal(await triggerB.locator('.zheng-stroke').count(), 5);
-    assert.equal(await triggerB.locator('.doc-tally-count').count(), 0);
+    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="b"] .doc-tally')?.dataset.openCount === '5');
+    assert.equal(await tallyB.locator('.zheng-stroke').count(), 5);
+    assert.equal(await tallyB.locator('.doc-tally-count').count(), 0);
 
     // Clicking A opens it and draws stroke 1
     await rowA.locator('.doc-open').click();
-    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="a"] .doc-menu-trigger')?.dataset.openCount === '1');
-    assert.equal(await triggerA.locator('.zheng-stroke').count(), 1);
+    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="a"] .doc-tally')?.dataset.openCount === '1');
+    assert.equal(await tallyA.locator('.zheng-stroke').count(), 1);
 
-    // Clicking B again brings count to 6: 1 stroke of next 正 + compact count badge "6"
     await rowB.locator('.doc-open').click();
-    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="b"] .doc-menu-trigger')?.dataset.openCount === '6');
-    assert.equal(await triggerB.locator('.zheng-stroke').count(), 1);
-    assert.equal(await triggerB.locator('.doc-tally-count').textContent(), '6');
+    await p.waitForFunction(() => document.querySelector('.doc[data-doc-id="b"] .doc-tally')?.dataset.openCount === '6');
+    assert.equal(await tallyB.locator('.zheng-stroke').count(), 1);
+    assert.match(await tallyB.getAttribute('title'),/6/);
 
-    // Clicking the 正 button opens the context menu to the right (never covering list titles) and does NOT increment A's open count
-    await triggerA.click();
+    await rowA.locator('.doc-open').press('Shift+F10');
     const menu = p.getByRole('menu', {name: '文本操作'});
     await menu.waitFor({state: 'visible'});
     const menuBox = await menu.boundingBox();
-    assert.ok(menuBox && menuBox.x >= triggerBox.x + triggerBox.width - 1, `menu x=${menuBox?.x} must open right of trigger right=${triggerBox.x + triggerBox.width}`);
-    assert.equal(await triggerA.getAttribute('data-open-count'), '1');
+    assert.ok(menuBox && menuBox.x >= titleBox.x + titleBox.width - 1);
+    assert.equal(await tallyA.getAttribute('data-open-count'), '1');
     assert.deepEqual(await p.evaluate(() => window.__openCalls), ['b', 'a', 'b']);
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }
 });
 
-test('library multi-select supports Ctrl/Shift/Ctrl+A/Esc, batch tag editing, export selected ZIP, clear doubts, and partial-failure delete', async () => {
+test('library multi-select keeps reader live, supports drag-select, cross-filter persistence, optimistic tags, batch context menu, Delete/Esc shortcuts, export ZIP, clear doubts, and partial-failure delete', async () => {
   const p = await open();
   try {
     await p.evaluate(() => {
       window.__docs = [
-        {task_id:'job:1', title:'文稿一', status:'done', has_final:true, has_raw:true, source_path:'1.mp4', source_available:true, updated_at:'2026-11-01 10:00:00', tags:['共有', '独甲'], verify_status:'done', verify_verdict:'warning', verify_issue_count:2},
-        {task_id:'job:2', title:'文稿二', status:'done', has_final:true, has_raw:true, source_path:'2.mp4', source_available:true, updated_at:'2026-11-02 10:00:00', tags:['共有']},
-        {task_id:'job:3', title:'文稿三', status:'done', has_final:false, has_raw:true, source_path:'', source_available:false, updated_at:'2026-11-03 10:00:00', tags:['独丙']},
+        {task_id:'job:1', title:'文稿一', status:'done', has_final:true, has_raw:true, source_path:'1.mp4', source_available:true, updated_at:'2026-11-01 10:00:00', open_count:0, tags:['共有', '独甲', 't1', 't2', 't3', 't4', 't5', 't6', 't7', 't8', 't9'], verify_status:'done', verify_verdict:'warning', verify_issue_count:2},
+        {task_id:'job:2', title:'文稿二', status:'done', has_final:true, has_raw:true, source_path:'2.mp4', source_available:true, updated_at:'2026-11-02 10:00:00', open_count:2, tags:['共有']},
+        {task_id:'job:3', title:'文稿三', status:'done', has_final:false, has_raw:true, source_path:'', source_available:false, updated_at:'2026-11-03 10:00:00', open_count:0, tags:['独丙']},
+        {task_id:'job:4', title:'文稿四（无标签）', status:'done', has_final:true, has_raw:true, source_path:'', source_available:false, updated_at:'2026-11-04 10:00:00', open_count:0, tags:[]},
       ];
-      window.__texts = {'job:1':'# 文稿一', 'job:2':'# 文稿二', 'job:3':'# 文稿三'};
+      window.__texts = {'job:1':'# 文稿一\n\n正文一内容', 'job:2':'# 文稿二\n\n正文二内容', 'job:3':'# 文稿三\n\n正文三内容', 'job:4':'# 文稿四\n\n正文四内容'};
       window.__batchTagCalls = [];
       window.__batchExportCalls = [];
       window.__batchClearDoubtsCalls = [];
@@ -1190,26 +1275,107 @@ test('library multi-select supports Ctrl/Shift/Ctrl+A/Esc, batch tag editing, ex
     // Normal mode has no checkboxes
     assert.equal(await p.locator('.doc-check-input').count(), 0);
 
-    // Ctrl+Click enters multi-select and selects clicked doc; Shift+Click selects range
+    // Ctrl+Click enters full-width multi-select manager (horizontal rows default, reader closed until requested)
     await p.locator('.doc[data-doc-id="job:3"]').click({modifiers: ['Control']});
-    await p.waitForSelector('#libBatchPanel:not([hidden])');
+    await p.waitForSelector('#libBatchDock:not([hidden])');
+    assert.equal(await p.locator('#page-library .lib').getAttribute('data-select-layout'), 'rows');
+    assert.equal(await p.locator('#readerBody').isHidden(), true);
     assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
-    await p.locator('.doc[data-doc-id="job:1"] .doc-check-input').click({modifiers: ['Shift']});
-    assert.equal(await p.locator('.doc-check-input:checked').count(), 3);
-    assert.match(await p.locator('.lib-batch-title').textContent(), /已选 3 篇文稿/);
+    assert.equal(await p.locator('#libDockDeleteBtn').isEnabled(), true);
 
-    // Batch add tag via input + Enter
+    // Multi-select collapses multi-line tag walls into one compact count chip
+    assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-tag').count(), 1);
+    assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-tag-summary').textContent(), '11 标签');
+
+    // Switch to Card Grid layout and back to Rows cleanly
+    await p.locator('#libSelectLayoutToggle [data-select-layout="cards"]').click();
+    assert.equal(await p.locator('#page-library .lib').getAttribute('data-select-layout'), 'cards');
+    await p.locator('#libSelectLayoutToggle [data-select-layout="rows"]').click();
+    assert.equal(await p.locator('#page-library .lib').getAttribute('data-select-layout'), 'rows');
+
+    // Clicking row body when preview is closed toggles selection directly; clicking preview button opens right reader WITHOUT changing selection
+    await p.locator('.doc[data-doc-id="job:2"] .doc-preview-btn').click();
+    await p.waitForFunction(() => document.querySelector('#readerBody')?.textContent?.includes('正文二内容'));
+    assert.equal(await p.locator('#readerBody').isVisible(), true);
+    assert.equal(await p.locator('.doc[data-doc-id="job:2"]').evaluate(el => el.classList.contains('is-previewing')), true);
+    assert.equal(await p.locator('.doc[data-doc-id="job:2"] .doc-check-input').isChecked(), false);
+    assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
+
+    // Close preview returns to full-width manager; clicking row body now toggles check directly
+    await p.locator('#libPreviewClose').click();
+    assert.equal(await p.locator('#readerBody').isHidden(), true);
+    await p.locator('.doc[data-doc-id="job:4"] .doc-open').click();
+    assert.equal(await p.locator('.doc[data-doc-id="job:4"] .doc-check-input').isChecked(), true);
+    await p.locator('.doc[data-doc-id="job:4"] .doc-open').click();
+    assert.equal(await p.locator('.doc[data-doc-id="job:4"] .doc-check-input').isChecked(), false);
+
+    // Pointer drag-select across checkboxes checks contiguous range smoothly
+    const box4 = await p.locator('.doc[data-doc-id="job:4"] .doc-check').boundingBox();
+    const box2 = await p.locator('.doc[data-doc-id="job:2"] .doc-check').boundingBox();
+    await p.mouse.move(box4.x + box4.width / 2, box4.y + box4.height / 2);
+    await p.mouse.down();
+    await p.mouse.move(box2.x + box2.width / 2, box2.y + box2.height / 2, {steps: 6});
+    await p.mouse.up();
+    assert.equal(await p.locator('.doc[data-doc-id="job:4"] .doc-check-input').isChecked(), true);
+    assert.equal(await p.locator('.doc[data-doc-id="job:3"] .doc-check-input').isChecked(), true);
+    assert.equal(await p.locator('.doc[data-doc-id="job:2"] .doc-check-input').isChecked(), true);
+
+    // Cross-filter persistence: switching tag filter keeps off-filter selections & shows hidden badge
+    await p.locator('#libTagFilter').selectOption('共有');
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 2);
+    assert.equal(await p.locator('#libSelCount').textContent(), '已选 3 篇');
+    assert.equal(await p.locator('#libSelHiddenPill').isVisible(), true);
+    assert.match(await p.locator('#libSelHiddenPill').textContent(), /含筛选外 2/);
+
+    // Check job:1 under the tag filter too -> total selected becomes 4 across filters
+    await p.locator('.doc[data-doc-id="job:1"] .doc-check-input').click();
+    assert.equal(await p.locator('#libSelCount').textContent(), '已选 4 篇');
+
+    // Quick-filter "已选" shows all 4 selected docs across filters; "存疑" shows only job:1; then back to "全部"
+    await p.locator('#libSelHiddenPill').click();
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 4);
+    await p.locator('#libTagFilter').selectOption('');
+    await p.locator('#libQuickFilters [data-quick-filter="doubt"]').click();
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 1);
+    assert.equal(await p.locator('.doc').first().getAttribute('data-doc-id'), 'job:1');
+    await p.locator('#libQuickFilters [data-quick-filter="all"]').click();
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 4);
+
+    // Open Tags popover from dock -> partial tags capped at 8 + toggle button; optimistic non-blocking edits
+    await p.locator('.doc[data-doc-id="job:4"] .doc-check-input').click(); // leave 3 checked (job:1, job:2, job:3)
+    await p.locator('#libDockTagsBtn').click();
+    await p.waitForSelector('#libBatchPopover[data-popover="tags"]:not([hidden])');
+    assert.equal(await p.locator('.lib-batch-tag-partial').count(), 8);
+    await p.locator('#libBatchTogglePartialTags').click();
+    assert.ok(await p.locator('.lib-batch-tag-partial').count() > 8);
+
+    // Batch add tag via input + Enter, then immediate partial promote (+) without blocking
     await p.locator('#libBatchTagInput').fill('批量新标签, 运营');
     await p.locator('#libBatchTagInput').press('Enter');
-    await p.waitForFunction(() => window.__batchTagCalls.length === 1);
-    assert.deepEqual(await p.evaluate(() => window.__batchTagCalls[0].addTags), ['批量新标签', '运营']);
-
-    // Partial tag promote (+) applies to all selected
     await p.locator('.lib-batch-tag-partial', {hasText: '独甲'}).locator('.lib-batch-tag-promote').click();
     await p.waitForFunction(() => window.__batchTagCalls.length === 2);
+    assert.deepEqual(await p.evaluate(() => window.__batchTagCalls[0].addTags), ['批量新标签', '运营']);
     assert.deepEqual(await p.evaluate(() => window.__batchTagCalls[1].addTags), ['独甲']);
 
-    // Batch export selected ZIP exports ONLY selected IDs
+    // First Escape closes popover without exiting multi-select
+    await p.keyboard.press('Escape');
+    assert.equal(await p.locator('#libBatchPopover').isHidden(), true);
+    assert.equal(await p.locator('#libBatchDock').isVisible(), true);
+
+    // Right-click on checked row opens batch context menu; right-click on unchecked row offers "加入已选"
+    await p.locator('.doc[data-doc-id="job:1"]').click({button: 'right'});
+    const batchMenu = p.getByRole('menu', {name: '批量文本操作'});
+    await batchMenu.waitFor({state: 'visible'});
+    assert.equal(await batchMenu.locator('[data-act="batch-delete"]').isVisible(), true);
+    assert.equal(await batchMenu.locator('[data-act="single-doc-menu"]').isVisible(), true);
+    await p.keyboard.press('Escape');
+    await p.locator('.doc[data-doc-id="job:4"]').click({button: 'right'});
+    const singleMenu = p.getByRole('menu', {name: '文本操作'});
+    await singleMenu.waitFor({state: 'visible'});
+    assert.equal(await singleMenu.locator('[data-act="add-to-selection"]').isVisible(), true);
+    await p.keyboard.press('Escape');
+
+    // Batch export selected ZIP exports ONLY selected IDs (uncheck job:3 -> 2 selected)
     await p.locator('.doc[data-doc-id="job:3"] .doc-check-input').click();
     assert.equal(await p.locator('.doc-check-input:checked').count(), 2);
     await p.locator('#libBatchExportBtn').click();
@@ -1218,27 +1384,201 @@ test('library multi-select supports Ctrl/Shift/Ctrl+A/Esc, batch tag editing, ex
     assert.equal(await p.evaluate(() => window.__batchExportCalls[0].ids.length), 2);
 
     // Batch clear doubts
+    await p.click('#libDockMoreBtn');
     await p.locator('#libBatchClearDoubtsBtn').click();
     await p.waitForFunction(() => window.__batchClearDoubtsCalls.length === 1);
 
-    // Partial deletion failure keeps ONLY the failed doc checked
+    // The single dock delete button opens the delete popover; partial deletion failure keeps ONLY the failed doc checked
     await p.evaluate(() => {
       __MOCK__.delete_texts = (ids) => {
         __docs = __docs.filter(d => d.task_id !== 'job:2');
         return {ok: false, removed: ['job:2'], error: '部分文件被占用'};
       };
     });
+    await p.locator('#libDockDeleteBtn').click();
+    await p.waitForSelector('#libBatchPopover[data-popover="delete"]:not([hidden])');
     await p.locator('#libBatchDeleteBtn').click();
     await p.locator('#dlgOk').click();
-    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 2);
+    await p.waitForFunction(() => document.querySelectorAll('.doc').length === 3);
     assert.equal(await p.locator('.doc[data-doc-id="job:1"] .doc-check-input').isChecked(), true);
     assert.equal(await p.locator('.doc-check-input:checked').count(), 1);
 
     // Escape exits multi-select cleanly and restores reader
     await p.locator('#docList .doc-open').first().focus();
     await p.keyboard.press('Escape');
-    assert.equal(await p.locator('#libBatchPanel').isHidden(), true);
+    assert.equal(await p.locator('#libBatchDock').isHidden(), true);
+    assert.equal(await p.locator('#readerBody').isVisible(), true);
     assert.equal(await p.locator('.doc-check-input').count(), 0);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('flagged documents are reviewed before AI submission and only checked IDs are sent', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      Object.assign(__docs[0], {verify_status:'done', verify_verdict:'warning'});
+      __docs[1].asr_low_confidence = true;
+      __docs.push(
+        {task_id:'c', title:'<img src=x onerror=alert(1)>', status:'done', agent_fidelity_fallback:true},
+        {task_id:'d', title:'无需重整', status:'done'},
+        {task_id:'e', title:'未完成', status:'running', asr_low_confidence:true},
+      );
+      window.__reorgCalls = [];
+      __MOCK__.batch_agent_translate = (ids, level) => {
+        __reorgCalls.push({ids, level});
+        return {ok:true, run_id:'fixture-batch', count:ids.length};
+      };
+      __MOCK__.get_batch_agent_status = () => ({run_id:'fixture-batch', running:true});
+      Library.render();
+    });
+    const opener = p.locator('#libReorgAlertsBtn'), list = p.locator('#libReorgList');
+    await opener.click();
+    await p.click('#libReviewBatch');
+    assert.equal(await list.locator('input:checked').count(), 3);
+    assert.equal(await list.locator('img').count(), 0);
+    assert.match(await list.innerText(), /<img src=x/);
+    await p.keyboard.press('Escape');
+    assert(await opener.evaluate(b => b === document.activeElement));
+    await opener.click();
+    await p.click('#libReviewBatch');
+    await p.click('#dlgCancel');
+    assert.deepEqual(await p.evaluate(() => __reorgCalls), []);
+    await opener.click();
+    await p.click('#libReviewBatch');
+    const submit = p.locator('#libReorgConfirm');
+    await p.click('#libReorgToggle');
+    assert(await submit.isDisabled());
+    await p.click('#libReorgToggle');
+    await list.locator('label').filter({hasText:'文本甲'}).click();
+    await list.locator('label').filter({hasText:'<img'}).click();
+    assert.equal(await submit.innerText(), '重整 1 篇');
+    await submit.click();
+    assert.deepEqual(await p.evaluate(() => __reorgCalls), [{ids:['b'], level:''}]);
+    assert(await list.isHidden());
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('library command groups follow the active document, mode and page', async () => {
+  const p = await open({nativeChrome:true});
+  try {
+    const visible = selector => p.locator(selector).isVisible();
+    assert(await visible('#libraryCommands #libSearch'));
+    assert(await visible('#libList #toggleLibSelect'));
+    assert(!await visible('#libList #openLibraryCleaner'));
+    assert(await visible('#libList #libFilterToggle'));
+    assert(await visible('#libraryCommands #copyReaderBtn'));
+    await p.click('#readerPlaySource');
+    await p.waitForFunction(() => __fixtureCalls.includes('play_media'));
+    await doc(p,'b').click();
+    await p.waitForSelector('#readerPlaySource', {state:'hidden'});
+    await p.click('#editReaderBtn');
+    assert(await visible('#libraryCommands #saveReaderBtn'));
+    assert(!await visible('#copyReaderBtn'));
+    await p.click('#cancelReaderBtn');
+    await p.click('#toggleLibSelect');
+    assert(!await visible('#editReaderBtn'));
+    assert(await visible('#libraryCommands #libSelPreviewToggle'));
+    assert(await visible('#libList #openLibraryCleaner'));
+    await p.click('#libSelPreviewToggle');
+    assert(await visible('#libraryCommands #copyReaderBtn'));
+    await p.click('#libPreviewClose');
+    await p.click('#toggleLibSelect');
+    await p.setViewportSize({width:560,height:540});
+    await p.click('#readerBack');
+    await doc(p,'a').click();
+    await p.waitForSelector('#readerBack');
+    assert(!await visible('#libSearch'));
+    const commands = await p.locator('#libraryCommands').boundingBox();
+    const chrome = await p.locator('#windowChrome').boundingBox();
+    assert(commands.y >= chrome.y + chrome.height);
+    await p.keyboard.press('Control+k');
+    await p.waitForSelector('#libSearch:focus');
+    await p.click('[data-page=workbench]');
+    assert(!await visible('#libraryCommands'));
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('library search commands and double-click focus leave the reader and window controls usable', async () => {
+  const p = await open({nativeChrome:true});
+  try {
+    const body = p.locator('#readerBody');
+    assert(await p.locator('#libFacets').isHidden());
+    await p.click('#libFilterToggle');
+    assert(await p.locator('#libFacets').isVisible());
+    await p.keyboard.press('Escape');
+    assert(await p.locator('#libFacets').isHidden());
+    await body.dblclick({position:{x:6,y:8}});
+    assert(await p.locator('#libList').isHidden());
+    assert(await p.locator('.sidebar').isHidden());
+    assert(await p.locator('#readerExitFocus').isVisible());
+    assert(await p.locator('#windowChrome').isVisible());
+    await p.keyboard.press('Escape');
+    assert(await p.locator('#libList').isVisible());
+    await p.keyboard.press('Control+p');
+    await p.fill('#commandQuery','专注');
+    await p.keyboard.press('Enter');
+    assert(await p.locator('.sidebar').isHidden());
+    await p.keyboard.press('Control+k');
+    await p.waitForSelector('#libSearch:focus');
+    await p.keyboard.press('Control+p');
+    await p.fill('#commandQuery','批量清理');
+    await p.keyboard.press('Enter');
+    await p.waitForSelector('#libraryCleaner');
+    await p.keyboard.press('Escape');
+    assert(await p.locator('.sidebar').isVisible());
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('changing a search query drops stale hit previews before the new query resolves', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      __MOCK__.search_documents = query => {
+        if (query === 'alpha') {
+          return {
+            ok: true, total: 1, has_more: false,
+            items: [{
+              task_id: 'a', metadata_match: false, has_more_matches: false,
+              matches: [{ tab: 'final', version_id: '', version_label: '', snippet: '命中 alpha 片段', start: 0, end: 5, match_start: 3, match_end: 8 }],
+            }],
+          };
+        }
+        return new Promise(resolve => { window.__failBeta = () => resolve({ ok: false, message: 'search failed' }); });
+      };
+    });
+    await p.fill('#libSearch', 'alpha');
+    await p.waitForSelector('.doc-hit mark');
+    assert.equal(await p.locator('.doc-hit mark').first().textContent(), 'alpha');
+    await p.fill('#libSearch', 'beta');
+    await p.click('#libFilterToggle');
+    await p.selectOption('#libSort', 'oldest');
+    assert.deepEqual(await p.locator('.doc-hit mark').allTextContents(), []);
+    await p.waitForFunction(() => typeof window.__failBeta === 'function');
+    await p.evaluate(() => window.__failBeta());
+    await p.waitForSelector('#libRetry:not([hidden])');
+    assert.deepEqual(await p.locator('.doc-hit mark').allTextContents(), []);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('conflict merge dialog ignores a detached editor safely', async () => {
+  const p = await open();
+  try {
+    await p.evaluate(() => {
+      __MOCK__.update_reader_text = () => ({ ok: false, code: 'revision_conflict', error: '文本已被更新' });
+      __MOCK__.get_reader = (id, tab) => ({ ok: true, tab, text: '# 后台新稿', revision: 'rev-newer' });
+    });
+    await p.click('#editReaderBtn');
+    await p.fill('.reader-editor', '# 本地草稿');
+    await p.click('#saveReaderBtn');
+    await p.getByRole('button', { name: '查看最新稿', exact: true }).click();
+    await p.waitForSelector('#mergeReaderDraft');
+    await p.evaluate(() => document.querySelector('#readerBody .reader-editor')?.remove());
+    await p.click('#mergeReaderDraft');
     assert.deepEqual(p.errors, []);
   } finally { await p.close(); }
 });

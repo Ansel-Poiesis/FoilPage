@@ -46,8 +46,8 @@ async function capture(page,name,{expand=false}={}){
     });
     const scrollRegions=[document.querySelector('#nav'),document.querySelector('.brand'),...root.querySelectorAll('#jobList,.wb-right,.doc-list,.reader,.settings-pane,.tool-page,.setup-stage,.video-grid')].filter(node=>node && visible(node));
     const overflowingRegions=scrollRegions.filter(node=>node.scrollWidth>node.clientWidth+2).map(selector);
-    const scrollbars=[...scrollRegions,...document.querySelectorAll('.ob-body,.plan-comparison-scroll,.modal-body')].filter(visible).map(node=>({selector:selector(node),width:getComputedStyle(node).scrollbarWidth,color:getComputedStyle(node).scrollbarColor,corner:getComputedStyle(node,'::-webkit-scrollbar-corner').backgroundColor}));
-    const inconsistentScrollbars=CSS.supports('selector(::-webkit-scrollbar)') ? scrollbars.filter(item=>item.width!=='auto' || item.color!=='auto' || item.corner!=='rgba(0, 0, 0, 0)') : [];
+    const scrollbars=[...scrollRegions,...document.querySelectorAll('.ob-body,.plan-comparison-scroll,.modal-body')].filter(visible).map(node=>{const cs=getComputedStyle(node);const bx=(parseFloat(cs.borderLeftWidth)||0)+(parseFloat(cs.borderRightWidth)||0);return{selector:selector(node),width:cs.scrollbarWidth,gutter:node.offsetWidth-node.clientWidth-bx};});
+    const inconsistentScrollbars=scrollbars.filter(item=>item.width!=='none' || item.gutter>0);
     return{viewport:{width:innerWidth,height:innerHeight},page:root.id,text,controls,overflowingRegions,scrollbars,inconsistentScrollbars,horizontalOverflow:document.documentElement.scrollWidth>innerWidth};
   });
   record.name=name;record.errors=[...(page.auditErrors || [])];

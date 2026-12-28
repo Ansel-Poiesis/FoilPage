@@ -102,10 +102,29 @@ def test_missing_custom_profile_raises_without_request() -> None:
     request.assert_not_called()
 
 
-def test_disabled_custom_profile_raises() -> None:
-    settings = _settings()
+def test_custom_profile_with_auto_level_keeps_its_prompt_model_and_temperature() -> None:
+    settings = _settings(agent_editing_level="auto")
+    with mock.patch("engine.agent_client._chat", side_effect=[
+        '{"profile":"knowledge","level":"light"}',
+        "# 素材\n\n一段原始转写",
+    ]) as chat:
+        result = rewrite_transcript("一段原始转写", settings, title="素材")
+    assert chat.call_count == result.request_count == 2
+    classifier, writer = chat.call_args_list
+    assert classifier.kwargs["json_mode"] is True
+    assert writer.args[0]["agent_model"] == "deepseek-reasoner"
+    assert writer.args[0]["agent_temperature"] == 0.1
+    system = writer.args[2][0]["content"]
+    assert system.startswith(settings["agent_custom_profiles"][0]["system_prompt"])
+    assert "轻整理" in system and "<!-- FoilPage 标签:" in system
+    assert result.profile == "custom:movie" and result.editing_level == "light"
+
+
+@pytest.mark.parametrize("level", ["balanced", "auto"])
+def test_disabled_custom_profile_raises(level: str) -> None:
+    settings = _settings(agent_editing_level=level)
     settings["agent_custom_profiles"][0]["enabled"] = False
-    with mock.patch("engine.agent_client.urlopen") as request:
+    with mock.patch("engine.agent_client._chat", return_value='{"profile":"knowledge","level":"light"}') as request:
         with pytest.raises(AgentError, match="自定义 Agent 不存在或未启用"):
             rewrite_transcript("内容", settings)
     request.assert_not_called()

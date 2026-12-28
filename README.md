@@ -29,13 +29,13 @@
 
 **FoilPage（声笺）** 是一款本地优先的 Windows 视频转写与文稿工作台：下载视频、本机 Whisper 转写、保留原话与整理稿、按需用 AI 提炼精华或控字改写，并通过浏览器扩展与 Agent CLI / MCP 融入你的个人工作流。
 
-源码版本 **0.1.12**，自有源码采用 **MPL-2.0** 开源许可。
+源码版本 **0.2.0**，自有源码采用 **MPL-2.0** 开源许可。
 
 ## 核心能力
 
 | 本地优先 · 免登录无限 | 三层文稿 · 二次精简 | 生态伴侣 · 随时接管 |
 | --- | --- | --- |
-| 游客模式开箱即用，无需登录即可本地导入音视频、按画质或仅音频下载公开链接、本机 Whisper（CPU / 可选 NVIDIA GPU）无限次转写，媒体与正文不出本机；支持闲置与限时自动收束、存储瘦身、定时清理与回收站保护。 | 同一条视频保留 **原始转写 / 整理稿 / 精简稿（含历史版本）** 三层视图；支持 **AI 提炼精华**、**按目标字数改写（100–10,000 字）**、按需 **转写二次核验**、一键复制纯文本与批量导出 ZIP。 | 配套 Chrome / Edge 本地扩展（抖音、B 站、YouTube、X 一键送入队列）、视频瀑布流空间清理与去拉丝副本修复，以及开放的 **Agent CLI / MCP** 控制接口。 |
+| 游客模式开箱即用，无需登录即可本地导入音视频、按画质或仅音频下载公开链接、本机 Whisper（CPU / 可选 NVIDIA GPU）无限次转写，媒体与正文不出本机；支持闲置与限时自动收束、存储瘦身、定时清理与回收站保护。 | 同一条视频保留 **原始转写 / 整理稿 / 精简稿（含历史版本）** 三层视图；支持 **AI 提炼精华**、**按目标字数改写（100–10,000 字）**、按需 **转写二次核验**、一键复制纯文本与批量导出 ZIP。 | 配套 Chrome / Edge 本地扩展（抖音、B 站、YouTube、X 一键送入队列）、视频瀑布流空间清理与常驻去横纹检测/实时预览/副本修复，以及开放的 **Agent CLI / MCP** 控制接口。 |
 
 ## 界面预览
 
@@ -74,7 +74,7 @@
 开源发行包暂未购买商业代码签名证书，Windows 首次运行时可能提示「Windows 已保护你的电脑」。建议先核对发布页同版本的 `SHA256SUMS.txt`：
 
 ```powershell
-Get-FileHash .\FoilPage-Setup-0.1.12.exe -Algorithm SHA256
+Get-FileHash .\FoilPage-Setup-0.2.0.exe -Algorithm SHA256
 ```
 
 确认哈希与官方发行页一致后，在 SmartScreen 窗口点击 **「更多信息」→「仍要运行」** 即可完成安装。也可以直接在下方按步骤从公开源码自行构建。
@@ -99,7 +99,7 @@ Get-FileHash .\FoilPage-Setup-0.1.12.exe -Algorithm SHA256
 ```powershell
 git clone https://github.com/Ansel-Poiesis/FoilPage.git
 cd FoilPage
-git checkout v0.1.12
+git checkout v0.2.0
 
 py -3.11 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-base.lock.txt

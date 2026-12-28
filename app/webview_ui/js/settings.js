@@ -30,6 +30,8 @@ window.Settings = (() => {
   let section = "ui";
   const modelBusy = new Set();
   let modelTimer = null;
+  let modelVisibilityHandler = null;
+  let startupPollCleanup = null;
   let saveQueue = Promise.resolve(), saveRevision = 0, rebuilding = false;
   const fieldRevisions = new Map(), pendingControls = new Set(), editingDrafts = new Map();
   const sectionLayout = new Map();
@@ -63,6 +65,7 @@ window.Settings = (() => {
     if (!result?.then) { if (result === false) node.setAttribute("aria-invalid", "true"); return result; }
     pendingControls.add(pendingKey); node.setAttribute("aria-busy", "true");
     const editable = node.matches('input:not([type="range"]),textarea');
+    const restoreFocus = !editable && !redraw && document.activeElement === node;
     if (!editable) node.disabled = true;
     return result.then(saved => {
       if (!saved) { node.setAttribute("aria-invalid", "true"); if (node.tagName === "SELECT") {node.value = node.dataset.initialValue; editingDrafts.get(owner)?.delete(key);} return; }
@@ -75,6 +78,7 @@ window.Settings = (() => {
       .then(saved => {
         pendingControls.delete(pendingKey); node.removeAttribute("aria-busy"); if (!editable) node.disabled = false;
         if (node.isConnected) node.syncConfirmedDisplay?.();
+        if (restoreFocus && inSection(owner) && node.isConnected && document.activeElement === document.body) node.focus({preventScroll:true});
         if (inSection(owner)) document.getElementById("settingsPane")?.querySelectorAll('[aria-busy="true"],[data-pending-control],[data-model-select]').forEach(control => {
           if (controlKey(control) === key) {
             if (control.hasAttribute("data-pending-control")) {control.disabled = control.dataset.pendingControl === "true"; delete control.dataset.pendingControl;}
@@ -138,9 +142,9 @@ window.Settings = (() => {
         else if (sameAccount && settings.account_access && typeof settings.account_access === "object") window.AccountAccess?.apply(settings.account_access);
         window.AccountAccess?.sync();
         if (confirmed.agent_custom_profiles) customProfileEdits.clear();
-        applyTheme();
-        if (typeof applyFontScale === "function") applyFontScale();
-        if (typeof applyMotion === "function") applyMotion();
+        if (["theme", "accent", "background_style", "ui_language"].some(key => Object.hasOwn(confirmed, key))) applyTheme();
+        if (Object.hasOwn(confirmed, "font_scale")) applyFontScale();
+        if (Object.hasOwn(confirmed, "animations")) applyMotion();
         if (feedback !== false && visible()) {
           if (keyCleared) toast("旧 API Key 已清空，请重新填写", "error");
           else toast("设置已保存");
@@ -204,14 +208,13 @@ window.Settings = (() => {
     ok.textContent = switching ? "确认并切换" : "确认并开启";
     ack.onchange = () => { ok.disabled = !ack.checked; };
     return new Promise(resolve => {
-      let settled = false, watch = 0;
-      const finish = accepted => { if (settled) return; settled = true; clearInterval(watch); resolve(accepted); };
-      const cancel = () => { closeModal(); finish(false); };
+      let settled = false;
+      const finish = accepted => { if (settled) return; settled = true; resolve(accepted); };
+      mask._onClose = () => finish(false);
+      const cancel = () => { mask._onClose = null; finish(false); closeModal(); };
       mask.querySelector("#dlgCancel").onclick = cancel;
       mask.querySelector(".modal-x").onclick = cancel;
-      ok.onclick = () => { if (!ack.checked) return; closeModal(); finish(true); };
-      // 点遮罩或按 Esc 由 openModal 自己收尾，这里只需发现弹窗已经不在。
-      watch = setInterval(() => { if (!mask.isConnected) finish(false); }, 150);
+      ok.onclick = () => { if (!ack.checked) return; mask._onClose = null; finish(true); closeModal(); };
     });
   }
 
@@ -276,7 +279,7 @@ window.Settings = (() => {
       if (el.value === el.dataset.initialValue && !el.hasAttribute("aria-invalid")) return;
       return runControl(el, () => onChange(el.value));
     };
-    el.onkeydown = event => { if (event.key === "Enter" && el.closest("#settingsPane")) {event.preventDefault(); el.onchange();} };
+    el.onkeydown = event => { if (window.isImeEnter?.(event)) return; if (event.key === "Enter" && el.closest("#settingsPane")) {event.preventDefault(); el.onchange();} };
     return el;
   }
 
@@ -510,14 +513,166 @@ window.Settings = (() => {
       if (!Number.isInteger(n) || n < 1 || n > 20) { toast("尝试次数需为 1-20", "error"); return false; }
       return save({ max_attempts: n });
     }, { number: true });
+    attempts.min = 1; attempts.max = 20;
     g.appendChild(row("最大尝试次数", "", attempts));
-    const autoTranscribe = toggleEl(!!s().transcribe_after_download, () => save({ transcribe_after_download: !s().transcribe_after_download }), "transcribe_after_download");
+    const autoTranscribe = toggleEl(!!s().transcribe_after_download, () => save({ transcribe_after_download: !s().transcribe_after_download }), "transcribe_after_download", false);
     g.appendChild(row("下载后自动转写", "默认只下载不转写；纯视觉无文本的视频建议保持关闭，需要时可对单个任务手动转写", autoTranscribe));
-    const delVideo = toggleEl(!!s().delete_video_after_transcribe, () => save({ delete_video_after_transcribe: !s().delete_video_after_transcribe }), "delete_video_after_transcribe");
+    const delVideo = toggleEl(!!s().delete_video_after_transcribe, () => save({ delete_video_after_transcribe: !s().delete_video_after_transcribe }), "delete_video_after_transcribe", false);
     g.appendChild(row("转写完成后删除视频", "转写成功后自动删除 FoilPage 下载的视频文件；手动导入的本地媒体不受影响。删除后无法再对原视频重新转写", delVideo));
-    const delProc = toggleEl(!!s().delete_process_files_after_transcribe, () => save({ delete_process_files_after_transcribe: !s().delete_process_files_after_transcribe }), "delete_process_files_after_transcribe");
+    const delProc = toggleEl(!!s().delete_process_files_after_transcribe, () => save({ delete_process_files_after_transcribe: !s().delete_process_files_after_transcribe }), "delete_process_files_after_transcribe", false);
     g.appendChild(row("转写完成后删除过程文件", "转写成功后删除提取的中间音频与原始转写稿，只保留最终文本与元数据", delProc));
+    const wordTs = toggleEl(s().asr_word_timestamps_enabled !== false, () => save({ asr_word_timestamps_enabled: s().asr_word_timestamps_enabled === false }), "asr_word_timestamps_enabled", false);
+    g.appendChild(row("词级时间戳精细切分", "按词级停顿把长字幕段拆成 2–6 秒短句，提升视觉抽帧、SRT 字幕与说话人切分精度", wordTs));
+    const subAnchor = toggleEl(s().subtitle_anchor_enabled !== false, () => save({ subtitle_anchor_enabled: s().subtitle_anchor_enabled === false }), "subtitle_anchor_enabled", false);
+    g.appendChild(row("启用软字幕锚点", "自动提取同目录或视频内嵌软字幕作为专有名词拼写锚点，无字幕时自动跳过", subAnchor));
+    const diarization = toggleEl(s().speaker_diarization_enabled !== false, () => save({ speaker_diarization_enabled: s().speaker_diarization_enabled === false }), "speaker_diarization_enabled", false);
+    g.appendChild(row("启用离线说话人区分", "纯本地声学聚类标注多人对话轮次（说话人 A/B），单人口播自动跳过", diarization));
+    const glossaryToggle = toggleEl(s().asr_glossary_enabled !== false, () => save({ asr_glossary_enabled: s().asr_glossary_enabled === false }), "asr_glossary_enabled", false);
+    g.appendChild(row("启用个人词库自学习", "从视觉校准、自动复核与手动采纳中沉淀易错词，自动注入转写热词与整理提示", glossaryToggle));
+
+    const glossaryDetails = document.createElement("details");
+    glossaryDetails.className = "set-advanced";
+    glossaryDetails.id = "glossaryDetails";
+    const glossarySummary = document.createElement("summary");
+    glossaryDetails.appendChild(glossarySummary);
+    const glossaryWrap = document.createElement("div");
+    glossaryWrap.className = "glossary-editor";
+    glossaryDetails.appendChild(glossaryWrap);
+
+    const wrongIn = document.createElement("input");
+    const rightIn = document.createElement("input");
+    for (const [field, label] of [[wrongIn, "误听原词"], [rightIn, "正确写法"]]) {
+      field.type = "text";
+      field.className = "ctrl";
+      field.maxLength = 24;
+      field.dataset.initialValue = "";
+      field.placeholder = label;
+      field.setAttribute("aria-label", label);
+    }
+    const addBtn = document.createElement("button");
+    addBtn.type = "button"; addBtn.className = "btn ghost small";
+    addBtn.textContent = "添加词条";
+    const submitPair = () => runControl(addBtn, async () => {
+      const w = wrongIn.value.trim(), r = rightIn.value.trim();
+      if (w.length < 2 || r.length < 2) {
+        toast("原词与正确词须为 2–24 个字符", "error");
+        (w.length < 2 ? wrongIn : rightIn).focus();
+        return false;
+      }
+      const res = await AppApi.saveGlossaryEntry(w, r);
+      if (!res?.ok) { toast(res?.error || "保存词条失败", "error"); return false; }
+      AppState.settings = { ...AppState.settings, asr_glossary: res.entries || [] };
+      const editor = inSection("recognition") && document.getElementById("glossaryDetails");
+      if (editor) editor.refreshEntries({w, r});
+      else {
+        const drafts = editingDrafts.get("recognition");
+        for (const [field, sent] of [[wrongIn, w], [rightIn, r]]) {
+          if (drafts?.get(controlKey(field))?.value.trim() === sent) drafts.delete(controlKey(field));
+        }
+      }
+      toast("已加入个人词库");
+      return AppState.settings;
+    });
+    addBtn.onclick = submitPair;
+    const onKey = (e) => {
+      if (window.isImeEnter?.(e) || e.key !== "Enter") return;
+      e.preventDefault();
+      if (e.target === wrongIn && !rightIn.value.trim()) rightIn.focus();
+      else submitPair();
+    };
+    wrongIn.onkeydown = onKey;
+    rightIn.onkeydown = onKey;
+    const addRow = document.createElement("div");
+    addRow.className = "glossary-add-row";
+    addRow.append(wrongIn, rightIn, addBtn);
+    const entriesBox = document.createElement("div");
+    glossaryWrap.append(addRow, entriesBox);
+
+    function renderGlossaryEditor(submitted) {
+      if (submitted && wrongIn.value.trim() === submitted.w && rightIn.value.trim() === submitted.r) {
+        wrongIn.value = rightIn.value = "";
+        const drafts = editingDrafts.get("recognition");
+        drafts?.delete(controlKey(wrongIn));
+        drafts?.delete(controlKey(rightIn));
+        if (addRow.contains(document.activeElement) || document.activeElement === document.body) wrongIn.focus({preventScroll:true});
+      }
+      const entries = Array.isArray(s().asr_glossary) ? s().asr_glossary : [];
+      glossarySummary.textContent = entries.length ? `个人易错词库（${entries.length} 条）` : "个人易错词库";
+      entriesBox.replaceChildren();
+      if (!entries.length) {
+        const empty = document.createElement("p");
+        empty.className = "glossary-empty";
+        empty.textContent = "尚无词条；手动添加或在阅读器采纳/自动复核修正后会自动沉淀";
+        entriesBox.appendChild(empty);
+        return;
+      }
+      const list = document.createElement("div");
+      list.className = "glossary-list";
+      for (const entry of entries) {
+        const item = document.createElement("div");
+        item.className = "glossary-row";
+        const pair = document.createElement("span");
+        pair.className = "glossary-pair";
+        pair.textContent = `${entry.wrong} → ${entry.right}`;
+        const meta = document.createElement("span");
+        meta.className = "glossary-meta";
+        meta.textContent = `${entry.source === "manual" ? "手动" : "自动"}　${entry.count || 1} 次`;
+        const del = document.createElement("button");
+        del.type = "button"; del.className = "btn ghost tiny";
+        del.textContent = "删除";
+        del.setAttribute("aria-label", I18n.t("删除") + " " + entry.wrong);
+        del.onclick = () => runControl(del, async () => {
+          const res = await AppApi.deleteGlossaryEntry(entry.wrong);
+          if (!res?.ok) { toast(res?.error || "删除词条失败", "error"); return false; }
+          AppState.settings = { ...AppState.settings, asr_glossary: res.entries || [] };
+          if (inSection("recognition")) {
+            const active = document.getElementById("glossaryDetails");
+            active?.refreshEntries();
+            if (active === glossaryDetails && document.activeElement === document.body) wrongIn.focus({preventScroll:true});
+          }
+          toast("已删除词条");
+          return AppState.settings;
+        });
+        item.append(pair, meta, del);
+        list.appendChild(item);
+      }
+      entriesBox.appendChild(list);
+    }
+    glossaryDetails.refreshEntries = renderGlossaryEditor;
+    renderGlossaryEditor();
+    g.appendChild(glossaryDetails);
     pane.appendChild(g);
+
+    const perf = group("并发与吞吐");
+    if (s().agent_billing_mode === "hosted") {
+      const managed = document.createElement("span");
+      managed.className = "set-value";
+      managed.textContent = "FoilPage 托管（积分）";
+      perf.appendChild(row("转写总并发槽位", "托管模式按订阅档位分配，切换至自带密钥后可调。", managed));
+    } else {
+      const workerConc = inputEl(String(s().worker_concurrency ?? 0), (v) => {
+        const n = Number(v);
+        if (!v || !Number.isInteger(n) || n < 0 || n > 16) { toast("转写总并发需为 0–16", "error"); return false; }
+        return save({ worker_concurrency: n });
+      }, { number: true });
+      workerConc.min = 0; workerConc.max = 16;
+      perf.appendChild(row("转写总并发槽位", "0 为自动（默认 8 路），修改后重启转写服务生效。", workerConc));
+    }
+    const asrConc = inputEl(String(s().asr_concurrency ?? 0), (v) => {
+      const n = Number(v);
+      if (!v || !Number.isInteger(n) || n < 0 || n > 4) { toast("ASR 并发上限需为 0–4", "error"); return false; }
+      return save({ asr_concurrency: n });
+    }, { number: true });
+    asrConc.min = 0; asrConc.max = 4;
+    perf.appendChild(row("ASR 并发上限", "0 为自动（最多 2 路），实际不超过转写总并发。修改后重启转写服务生效。", asrConc));
+    const dlConc = inputEl(String(s().download_concurrency ?? 3), (v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1 || n > 8) { toast("并行下载路数需为 1–8", "error"); return false; }
+      return save({ download_concurrency: n });
+    }, { number: true });
+    dlConc.min = 1; dlConc.max = 8;
+    perf.appendChild(row("并行下载路数", "同时执行的视频下载任务数（默认 3）", dlConc));
+    pane.appendChild(perf);
     return pane;
   }
 
@@ -774,6 +929,14 @@ window.Settings = (() => {
       return save({ agent_timeout_seconds: n });
     }, { number: true });
     g.appendChild(row("超时（秒）", "", timeout));
+    const chunkChars = inputEl(String(s().agent_byok_chunk_chars ?? 5500), (v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || (n !== 0 && (n < 2000 || n > 30000))) {
+        toast("长文分段字数需为 0 或 2000–30000", "error"); return false;
+      }
+      return save({ agent_byok_chunk_chars: n });
+    }, { number: true });
+    g.appendChild(row("长文分段字数", "自带密钥长文并行分段的单段阈值（默认 5500；填 0 关闭分段）", chunkChars));
     const visionToggle = toggleEl(!!s().agent_vision_enabled, () => save({ agent_vision_enabled: !s().agent_vision_enabled }), "agent_vision_enabled");
     // 2026-11-19 托管视觉：deepseek-flash 原生多模态可开；默认档（qwen-plus）
     // 仍为纯文本，开关保持可切但运行时不生效（engine 侧按生效模型门控）。
@@ -812,14 +975,14 @@ window.Settings = (() => {
     const advanced = document.createElement('details');
     advanced.className = 'set-advanced';
     advanced.innerHTML = '<summary>模型与连接设置</summary>';
-    const advancedLabels = new Set(['服务商', '接口地址', '模型', 'API Key', '模型温度', '超时（秒）', '视觉模型', '视觉帧数']);
+    const advancedLabels = new Set(['服务商', '接口地址', '模型', 'API Key', '模型温度', '超时（秒）', '长文分段字数', '视觉模型', '视觉帧数']);
     Array.from(g.querySelectorAll('.set-row')).forEach(r => {
       if (advancedLabels.has(r.querySelector('.set-label')?.textContent)) advanced.appendChild(r);
     });
     // Configuration must be immediately discoverable on a fresh installation.
     advanced.open = !hostedMode && !s().agent_api_key;
     if (hostedMode) {
-      [provider, baseUrl, agentModel, apiKey, temp, visionModel, visionFrames].forEach(control => { control.disabled = true; });
+      [provider, baseUrl, agentModel, apiKey, temp, chunkChars, visionModel, visionFrames].forEach(control => { control.disabled = true; });
       advanced.querySelector("summary").textContent = "自带密钥模型与连接设置";
     }
     g.appendChild(advanced);
@@ -967,13 +1130,17 @@ window.Settings = (() => {
       if (!option) return;
       const item = readable ? data.models.find(item => item.name === model.value) : null;
       const state = readable ? modelAvailability(item, data) : {ready:false, reason:message || "正在检查"};
+      const stateText = state.ready ? "已就绪" : state.reason;
       option.disabled = !state.ready;
-      option.textContent = `${model.value}（${(model.label.split("（")[1] || "").split("，")[0]}，${state.ready ? "已就绪" : state.reason}）`;
-      option.title = `${model.label}（${state.ready ? "已就绪" : state.reason}）`;
+      const caption = `${model.value}（${(model.label.split("（")[1] || "").split("，")[0]}，${stateText}）`;
+      if (option.textContent !== caption) option.textContent = caption;
+      option.title = model.label.endsWith("）")
+        ? `${model.label.slice(0, -1)}，${stateText}）`
+        : `${model.label}（${stateText}）`;
       available ||= state.ready;
     });
     select.value = selected;
-    select.title = select.selectedOptions[0]?.title || select.selectedOptions[0]?.textContent || "";
+    select.syncConfirmedDisplay();
     select.dataset.modelAvailable = String(available);
     select.disabled = !available || pendingControls.has("model:" + controlKey(select));
   }
@@ -1018,6 +1185,9 @@ window.Settings = (() => {
       if (model.disabled || !model.selectedOptions[0] || model.selectedOptions[0].disabled) {model.value = s().whisper_model || "tiny"; return false;}
       return save({ whisper_model: v });
     }, "whisper_model");
+    model.syncConfirmedDisplay = () => {
+      model.title = model.selectedOptions[0]?.title || model.selectedOptions[0]?.textContent || "";
+    };
     model.dataset.tour = "default-model";
     model.dataset.modelSelect = "true"; model.dataset.modelAvailable = "false"; model.disabled = true;
     [...model.options].forEach(option => {option.disabled = true; option.textContent = option.value + "（正在检查）";});
@@ -1186,13 +1356,28 @@ window.Settings = (() => {
     if (modelBusy.size || dl.name) startModelProgress(box);
   }
 
-  function confirmBigDownload(m, box) {
-    ConfirmDelete.run({
-      message: m.name + "（" + m.size_label + "）下载耗时取决于网速，可能数分钟到数十分钟。"
-        + "建议先确认「Hugging Face 镜像」已配置（如 hf-mirror.com）并留有足够磁盘空间；"
-        + "中断后重试会从断点继续。确认开始下载？",
-      onConfirm: () => downloadModelByName(m.name, box),
+  function confirmTransfer(title, detail, message, action, replacesData = false) {
+    const mask = openModal(title, '<p class="dlg-text" data-subject data-i18n-skip></p><p class="dlg-text" data-note></p>',
+      '<button class="btn ghost" id="dlgCancel">取消</button><button class="btn" id="dlgTransfer"></button>');
+    mask.querySelector('[data-subject]').textContent = detail;
+    mask.querySelector('[data-note]').textContent = message;
+    const confirm = mask.querySelector('#dlgTransfer');
+    confirm.classList.add(replacesData ? 'danger' : 'primary');
+    confirm.textContent = action;
+    mask.querySelector('#dlgCancel').onclick = closeModal;
+    return new Promise(resolve => {
+      mask._onClose = () => resolve(false);
+      confirm.onclick = () => {
+        mask._onClose = null;
+        closeModal();
+        resolve(true);
+      };
     });
+  }
+
+  async function confirmBigDownload(m, box) {
+    const accepted = await confirmTransfer("下载模型", m.name + "（" + m.size_label + "）", "下载中断后可重试续传。", "开始下载");
+    if (accepted && box.isConnected && inSection("model")) return downloadModelByName(m.name, box);
   }
 
   async function downloadModelByName(name, box) {
@@ -1216,11 +1401,12 @@ window.Settings = (() => {
   }
 
   function startModelProgress(box) {
-    if (modelTimer) return;
+    if (modelTimer || modelVisibilityHandler) return;
     let reading = false;
-    modelTimer = setInterval(async () => {
-      if (!box.isConnected || !inSection("model")) {stopModelProgress(); return;}
-      if (reading) return;
+    const poll = async () => {
+      modelTimer = null;
+      if (!box.isConnected || !inSection("model")) { stopModelProgress(); return; }
+      if (document.hidden || reading) return;
       reading = true;
       const ticket = modelReadTickets.get(box);
       const valid = () => box.isConnected && inSection("model") && modelReadTickets.get(box) === ticket;
@@ -1229,12 +1415,17 @@ window.Settings = (() => {
         data = await AppApi.models();
       } catch (e) {
         if (valid()) syncDefaultModel(box, null, "检查失败");
+        if (valid() && !document.hidden) modelTimer = setTimeout(poll, 1200);
         return;
       } finally {
         reading = false;
       }
       if (!valid()) return;
-      if (data?.ok !== true || !Array.isArray(data.models)) {syncDefaultModel(box, null, "检查失败"); return;}
+      if (data?.ok !== true || !Array.isArray(data.models)) {
+        syncDefaultModel(box, null, "检查失败");
+        if (!document.hidden) modelTimer = setTimeout(poll, 1200);
+        return;
+      }
       syncDefaultModel(box, data);
       if (!data.download?.name && !modelBusy.size) {
         const failure = data && data.download && data.download.error;
@@ -1243,25 +1434,45 @@ window.Settings = (() => {
         renderModelLibrary(box);
         return;
       }
-      if (!data.download?.name) return;
-      const dl = data.download;
-      const item = box.querySelector('.model-item[data-model="' + dl.name + '"]');
-      if (!item) return;
-      const pct = (dl.progress === null || dl.progress === undefined)
-        ? null : Math.round(dl.progress * 100);
-      const label = item.querySelector(".model-act .state-pill .label");
-      if (label) label.textContent = pct === null ? "下载中…" : "下载中 " + pct + "%";
-      const fill = item.querySelector(".model-bar-fill");
-      if (fill) fill.style.width = (pct || 0) + "%";
-      const msg = item.querySelector(".model-msg");
-      if (msg) msg.textContent = dl.message || "";
-    }, 1200);
+      if (data.download?.name) {
+        const dl = data.download;
+        const item = box.querySelector('.model-item[data-model="' + dl.name + '"]');
+        if (item) {
+          const pct = (dl.progress === null || dl.progress === undefined)
+            ? null : Math.round(dl.progress * 100);
+          const label = item.querySelector(".model-act .state-pill .label");
+          if (label) label.textContent = pct === null ? "下载中…" : "下载中 " + pct + "%";
+          const fill = item.querySelector(".model-bar-fill");
+          if (fill) fill.style.width = (pct || 0) + "%";
+          const msg = item.querySelector(".model-msg");
+          if (msg) msg.textContent = dl.message || "";
+        }
+      }
+      if (valid() && !document.hidden) {
+        modelTimer = setTimeout(poll, 1200);
+      }
+    };
+    modelVisibilityHandler = () => {
+      if (!box.isConnected || !inSection("model")) { stopModelProgress(); return; }
+      if (document.hidden) {
+        if (modelTimer) { clearTimeout(modelTimer); modelTimer = null; }
+      } else {
+        if (modelTimer) { clearTimeout(modelTimer); modelTimer = null; }
+        poll();
+      }
+    };
+    document.addEventListener("visibilitychange", modelVisibilityHandler);
+    if (!document.hidden) modelTimer = setTimeout(poll, 1200);
   }
 
   function stopModelProgress() {
     if (modelTimer) {
-      clearInterval(modelTimer);
+      clearTimeout(modelTimer);
       modelTimer = null;
+    }
+    if (modelVisibilityHandler) {
+      document.removeEventListener("visibilitychange", modelVisibilityHandler);
+      modelVisibilityHandler = null;
     }
   }
 
@@ -1335,7 +1546,7 @@ window.Settings = (() => {
     stats.className = "storage-hero-stats";
     const main = document.createElement("div");
     main.className = "storage-hero-main";
-    main.textContent = `数据总占用 ${fmtSize(totalAppData)} · 可安全瘦身 ${fmtSize(reclaimable)}`;
+    main.textContent = `数据总占用 ${fmtSize(totalAppData)}，可安全瘦身 ${fmtSize(reclaimable)}`;
     const sub = document.createElement("div");
     sub.className = "storage-hero-sub";
     const subParts = [
@@ -1344,7 +1555,7 @@ window.Settings = (() => {
     ];
     const lastRan = fmtCleanupStamp(data.last_auto_cleanup?.ran_at);
     if (lastRan) subParts.push(`上次定时清理 ${lastRan}`);
-    sub.textContent = subParts.join(" · ");
+    sub.textContent = subParts.join("，");
     stats.append(main, sub);
 
     const actions = document.createElement("div");
@@ -1372,6 +1583,7 @@ window.Settings = (() => {
     slimAllBtn.onclick = async () => {
       if (slimAllBtn.disabled || slimInFlight) return;
       slimInFlight = true;
+      window.lockButtonWidth?.(slimAllBtn);
       const unlock = lockSlimButtons(slimAllBtn);
       slimAllBtn.textContent = "正在瘦身…";
       try {
@@ -1402,6 +1614,7 @@ window.Settings = (() => {
         unlock();
         if (slimAllBtn.isConnected) {
           slimAllBtn.textContent = "一键瘦身";
+          window.unlockButtonWidth?.(slimAllBtn);
         }
       }
     };
@@ -1463,6 +1676,7 @@ window.Settings = (() => {
       if (btn.disabled || slimInFlight) return;
       slimInFlight = true;
       const prev = btn.textContent;
+      window.lockButtonWidth?.(btn);
       const unlock = lockSlimButtons(btn);
       btn.textContent = "处理中…";
       try {
@@ -1484,13 +1698,14 @@ window.Settings = (() => {
         unlock();
         if (btn.isConnected) {
           btn.textContent = prev;
+          window.unlockButtonWidth?.(btn);
         }
       }
     };
 
     addItemRow(
       "托管下载视频与音频",
-      `${dl.managed_count || 0} 个文件 · ${fmtSize(dl.managed_bytes || 0)}（已转写 ${dl.transcribed_count || 0} 个 / ${fmtSize(dl.transcribed_bytes || 0)}）`,
+      `${dl.managed_count || 0} 个文件，${fmtSize(dl.managed_bytes || 0)}（已转写 ${dl.transcribed_count || 0} 个 / ${fmtSize(dl.transcribed_bytes || 0)}）`,
       "空间清理…",
       true,
       () => {
@@ -1506,7 +1721,7 @@ window.Settings = (() => {
     const mediaCacheBytes = (compat.bytes || 0) + (covers.bytes || 0);
     addItemRow(
       "预览转码与封面缓存",
-      `可随时再生 · 转码 ${fmtSize(compat.bytes || 0)} / 封面 ${fmtSize(covers.bytes || 0)}`,
+      `可随时再生，转码 ${fmtSize(compat.bytes || 0)} / 封面 ${fmtSize(covers.bytes || 0)}`,
       "清理",
       mediaCacheBytes > 0,
       (ev) => runPartialSlim(ev.currentTarget, { clean_video_compat: true, clean_video_covers: true }, "预览与封面缓存已清理"),
@@ -1515,7 +1730,7 @@ window.Settings = (() => {
 
     addItemRow(
       "内置浏览器缓存",
-      `WebView2 网页与渲染缓存（保留登录态与设置）· ${fmtSize(wv.bytes || 0)}`,
+      `WebView2 网页与渲染缓存（保留登录态与设置）：${fmtSize(wv.bytes || 0)}`,
       "清理",
       (wv.bytes || 0) > 0,
       (ev) => runPartialSlim(ev.currentTarget, { clean_webview_cache: true }, "内置浏览器缓存已清理"),
@@ -1533,7 +1748,7 @@ window.Settings = (() => {
 
     addItemRow(
       "失效视频索引",
-      `源文件已不存在的记录 · ${missingCount} 条`,
+      `源文件已不存在的记录：${missingCount} 条`,
       "清理索引",
       missingCount > 0,
       (ev) => runPartialSlim(ev.currentTarget, { clean_missing_videos: true }, "失效视频索引已清理"),
@@ -1543,7 +1758,7 @@ window.Settings = (() => {
     const recordsTotal = failedCount + emptyShellCount;
     addItemRow(
       "失败任务与空壳记录",
-      `失败/取消 ${failedCount} 条 · 无正文空壳 ${emptyShellCount} 条`,
+      `失败/取消 ${failedCount} 条，无正文空壳 ${emptyShellCount} 条`,
       "清理记录",
       recordsTotal > 0,
       (ev) => {
@@ -1708,6 +1923,7 @@ window.Settings = (() => {
         onConfirm: async () => {
           if (checkBtn.disabled || !box.isConnected || !inSection("data")) return;
           checkBtn.disabled = true;
+          window.lockButtonWidth?.(clean);
           all.disabled = none.disabled = clean.disabled = true;
           clean.textContent = "正在清理…";
           checks.forEach(({input}) => { input.disabled = true; });
@@ -1732,6 +1948,7 @@ window.Settings = (() => {
             checkBtn.disabled = false;
             if (clean.isConnected) {
               clean.textContent = "清理所选";
+              window.unlockButtonWidth?.(clean);
               checks.forEach(({input}) => { input.disabled = false; });
               updateSelection();
             }
@@ -1914,6 +2131,30 @@ window.Settings = (() => {
     g.appendChild(row("下载目录", "", dirCtrl(dlDir, "download_dir", dlDir)));
     const browserDl = s().browser_download_dir || "";
     g.appendChild(row("Chrome 下载目录", "", dirCtrl(browserDl, "browser_download_dir", browserDl)));
+    const archiveDir = s().knowledge_archive_dir || "";
+    const archiveCtrl = dirCtrl(archiveDir, "knowledge_archive_dir", archiveDir);
+    if (archiveDir) {
+      const clearArchive = document.createElement("button");
+      clearArchive.type = "button";
+      clearArchive.className = "btn ghost small";
+      clearArchive.textContent = "清空";
+      clearArchive.onclick = () => runControl(clearArchive, () => save({ knowledge_archive_dir: "" }), true);
+      archiveCtrl.appendChild(clearArchive);
+    }
+    g.appendChild(row("语料归档目录", "阅读器点击「归档语料」时导出带 YAML 头信息的 Markdown 到此目录（留空则不启用）", archiveCtrl));
+    const watchDir = s().auto_watch_dir || "";
+    const watchCtrl = dirCtrl(watchDir, "auto_watch_dir", watchDir);
+    if (watchDir) {
+      const clearWatch = document.createElement("button");
+      clearWatch.type = "button";
+      clearWatch.className = "btn ghost small";
+      clearWatch.textContent = "清空";
+      clearWatch.onclick = () => runControl(clearWatch, () => save({ auto_watch_dir: "", auto_watch_enabled: false }), true);
+      watchCtrl.appendChild(clearWatch);
+    }
+    g.appendChild(row("自动监听导入目录", "放入新音视频并写入稳定后自动导入入队（适合录屏与本地播客音频）", watchCtrl));
+    const watchToggle = toggleEl(s().auto_watch_enabled === true, () => save({ auto_watch_enabled: s().auto_watch_enabled !== true }), "auto_watch_enabled");
+    g.appendChild(row("启用目录自动监听转写", "每 15 秒扫描监听目录，文件大小稳定后自动加入转写队列", watchToggle));
     pane.appendChild(g);
 
     g = group("存储与软件瘦身");
@@ -2103,6 +2344,7 @@ window.Settings = (() => {
     previewBtn.textContent = "预览本次将清理";
     previewBtn.onclick = async () => {
       if (previewBtn.disabled) return;
+      window.lockButtonWidth?.(previewBtn);
       previewBtn.disabled = true;
       previewBtn.textContent = "正在计算…";
       try {
@@ -2118,6 +2360,7 @@ window.Settings = (() => {
         if (previewBtn.isConnected) {
           previewBtn.disabled = false;
           previewBtn.textContent = "预览本次将清理";
+          window.unlockButtonWidth?.(previewBtn);
         }
       }
     };
@@ -2132,6 +2375,7 @@ window.Settings = (() => {
         message: "确定立即按当前规则执行一次定时清理？托管视频与文稿将遵循回收站设置，外部导入文件不会被触碰。",
         onConfirm: async () => {
           if (runNowBtn.disabled) return;
+          window.lockButtonWidth?.(runNowBtn);
           runNowBtn.disabled = true;
           runNowBtn.textContent = "正在清理…";
           try {
@@ -2177,6 +2421,7 @@ window.Settings = (() => {
             if (runNowBtn.isConnected) {
               runNowBtn.disabled = false;
               runNowBtn.textContent = "立即执行一次";
+              window.unlockButtonWidth?.(runNowBtn);
             }
           }
         },
@@ -2202,6 +2447,12 @@ window.Settings = (() => {
     g.appendChild(row("默认下载画质", "按平台可用档位向下就近匹配；B 站未登录上限常为 480p/720p，抖音按页面可用流保存；浏览器扩展一键下载同步遵循此项", dlQuality));
     const dlCovers = toggleEl(s().download_covers !== false, () => save({ download_covers: s().download_covers === false }), "download_covers");
     g.appendChild(row("下载封面", "下载视频时同步保存平台封面，任务列表与详情显示缩略图；封面获取失败不影响下载", dlCovers));
+    const combingPolicy = selectEl(s().video_combing_policy || "auto_repair", [
+      { value: "auto_repair", label: "检出硬伤时自动导出修复副本（横纹/HDR/音频）" },
+      { value: "detect_only", label: "仅自动检测并提示（播放器可一键修复）" },
+      { value: "manual", label: "仅手动触发（关闭自动检测）" },
+    ], (value) => save({ video_combing_policy: value }), "video_combing_policy");
+    g.appendChild(row("视频画质体检与修复", "下载或导入视频后自动检测横纹、HDR 泛白、黑边与单声道/音量过小；正常视频跳过无损耗，自动导出仅针对确定性硬伤并始终保留原片", combingPolicy));
     const rate = inputEl(String(s().download_rate_limit_kib ?? 0), (v) => {
       const n = Number(v);
       if (!Number.isInteger(n) || n < 0) { toast("限速需为非负整数", "error"); return false; }
@@ -2285,6 +2536,8 @@ window.Settings = (() => {
       checkBtn.className = "btn small";
       checkBtn.textContent = "运行数据自检";
       checkBtn.onclick = () => {
+        if (checkBtn.disabled) return;
+        window.lockButtonWidth?.(checkBtn);
         checkBtn.disabled = true;
         resultBox.hidden = true;
         checkBtn.textContent = "自检中…";
@@ -2297,7 +2550,13 @@ window.Settings = (() => {
           renderReconcile(resultBox, {ok: false}, checkBtn);
           toast("自检失败：" + (e && e.message || e), "error");
         })
-          .finally(() => { checkBtn.disabled = false; checkBtn.textContent = "运行数据自检"; });
+          .finally(() => {
+            if (checkBtn.isConnected) {
+              checkBtn.disabled = false;
+              checkBtn.textContent = "运行数据自检";
+              window.unlockButtonWidth?.(checkBtn);
+            }
+          });
       };
       const checkWrap = document.createElement("div");
       checkWrap.className = "settings-data-check";
@@ -2305,33 +2564,52 @@ window.Settings = (() => {
       g.append(checkWrap, resultBox);
 
       const backupBtn = document.createElement("button");
+      backupBtn.type = "button";
       backupBtn.className = "btn small";
       backupBtn.textContent = "导出文稿备份";
-      backupBtn.onclick = () => {
-        const stamp = new Date().toISOString().slice(0, 10);
-        AppApi.pickSaveFile("FoilPage-Documents-" + stamp + ".zip").then((r) => {
-          if (!r || !r.ok || r.cancelled) return;
-          return AppApi.exportBackup(r.path);
-        }).then((r) => {
+      backupBtn.onclick = async () => {
+        if (backupBtn.disabled) return;
+        backupBtn.disabled = true;
+        try {
+          const stamp = new Date().toISOString().slice(0, 10);
+          const picked = await AppApi.pickSaveFile("FoilPage-Documents-" + stamp + ".zip");
+          if (!picked || !picked.ok || picked.cancelled) return;
+          const r = await AppApi.exportBackup(picked.path);
           if (!r) return;
           toast(r.ok ? "文稿备份已导出：" + r.path : r.error || "导出失败", r.ok ? "success" : "error");
-        }).catch((e) => toast("导出失败：" + (e && e.message || e), "error"));
+        } catch (e) {
+          toast("导出失败：" + (e && e.message || e), "error");
+        } finally {
+          if (backupBtn.isConnected) backupBtn.disabled = false;
+        }
       };
 
       const importBtn = document.createElement("button");
+      importBtn.type = "button";
       importBtn.className = "btn small";
       importBtn.textContent = "导入文稿备份";
-      importBtn.onclick = () => {
-        AppApi.pickOpenFile().then((r) => {
-          if (!r || !r.ok || r.cancelled) return;
-          ConfirmDelete.run({
-            message: "导入文稿备份会覆盖当前文稿、设置与任务库，导入前会自动备份现状。备份不包含视频文件。确定继续？",
-            onConfirm: () => AppApi.importBackup(r.path).then((res) => {
-              if (res && res.ok) toast(res.message || "导入完成，请重启 FoilPage", "success");
-              else toast(res && res.error || "导入失败", "error");
-            }),
-          });
-        }).catch((e) => toast("导入失败：" + (e && e.message || e), "error"));
+      importBtn.onclick = async () => {
+        if (importBtn.disabled) return;
+        importBtn.disabled = true;
+        try {
+          const r = await AppApi.pickOpenFile();
+          if (!importBtn.isConnected || !inSection("data") || r?.cancelled) return;
+          if (!r?.ok || !r.path) { toast(r?.error || "导入失败", "error"); return; }
+          importBtn.disabled = false;
+          importBtn.focus({preventScroll:true});
+          const accepted = await confirmTransfer("导入文稿备份", r.path,
+            "导入文稿备份会覆盖当前文稿、设置与任务库，导入前会自动备份现状。备份不包含视频文件。确定继续？",
+            "导入备份", true);
+          if (!accepted || !importBtn.isConnected || !inSection("data")) return;
+          importBtn.disabled = true;
+          const res = await AppApi.importBackup(r.path);
+          if (res?.ok) toast(res.message || "导入完成，请重启 FoilPage", "success");
+          else toast(res?.error || "导入失败", "error");
+        } catch (e) {
+          toast("导入失败：" + (e && e.message || e), "error");
+        } finally {
+          if (importBtn.isConnected) importBtn.disabled = false;
+        }
       };
 
       const diagBtn = document.createElement("button");
@@ -2340,6 +2618,7 @@ window.Settings = (() => {
       diagBtn.type="button";
       diagBtn.onclick = async () => {
         if(diagBtn.disabled)return;
+        window.lockButtonWidth?.(diagBtn);
         diagBtn.disabled=true;diagBtn.textContent="正在导出…";
         const owner=section;
         try {
@@ -2349,7 +2628,13 @@ window.Settings = (() => {
           const result=await AppApi.exportDiagnostics(picked.path);
           if(inSection(owner) && diagBtn.isConnected)toast(result?.ok?"诊断包已导出":result?.error||"导出失败",result?.ok?"success":"error");
         }catch(_){if(inSection(owner) && diagBtn.isConnected)toast("诊断包导出失败，请重试","error");}
-        finally {diagBtn.disabled=false;diagBtn.textContent="导出诊断包";}
+        finally {
+          if (diagBtn.isConnected) {
+            diagBtn.disabled=false;
+            diagBtn.textContent="导出诊断包";
+            window.unlockButtonWidth?.(diagBtn);
+          }
+        }
       };
 
       const actions = document.createElement("div");
@@ -2603,11 +2888,13 @@ window.Settings = (() => {
     const older = document.createElement("ol");
     earlier.append(earlierTitle, older);
     history.append(recent, earlier);
-    let requestId = 0, pollTimer, historyPending = false;
+    startupPollCleanup?.();
+    startupPollCleanup = null;
+    let requestId = 0, pollTimer = null, historyPending = false;
     const active = () => inSection("startup") && pane.isConnected;
     const refreshLiveResourceStatus = async (includeHistory = true) => {
       if (typeof AppApi.resourceStatus !== "function" || !active()) return;
-      clearTimeout(pollTimer);
+      clearTimeout(pollTimer); pollTimer = null;
       const ticket = ++requestId, previous = AppState.resources;
       try {
         if (!includeHistory && document.hidden) return;
@@ -2639,10 +2926,28 @@ window.Settings = (() => {
           showLocalApiStatus(apiStatus, "unavailable");
         }
       } finally {
-        if (ticket === requestId && active()) {
+        if (ticket === requestId && active() && !document.hidden) {
           pollTimer = setTimeout(() => refreshLiveResourceStatus(false), 5000);
         }
       }
+    };
+    const onStartupVisibility = () => {
+      if (!active()) {
+        startupPollCleanup?.();
+        return;
+      }
+      if (document.hidden) {
+        clearTimeout(pollTimer); pollTimer = null;
+      } else {
+        refreshLiveResourceStatus(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onStartupVisibility);
+    startupPollCleanup = () => {
+      ++requestId;
+      clearTimeout(pollTimer); pollTimer = null;
+      document.removeEventListener("visibilitychange", onStartupVisibility);
+      startupPollCleanup = null;
     };
     const idleMinutesSelect = selectEl(String(currentIdleMinutes), idleOptions, async (v) => {
       const saved = await save({ idle_curb_minutes: Number(v) });
@@ -2684,10 +2989,7 @@ window.Settings = (() => {
           const res = await AppApi.armServiceWindow(preset.minutes, s().idle_curb_mode || "standard");
           if (!res || res.ok === false) throw new Error(res?.error || "限时设置失败");
           AppState.resources = res;
-          if (inSection("startup") && pane.isConnected) {
-            syncRuntimeState();
-            toast(res.message || `已开启限时运行：将在 ${preset.minutes} 分钟后自动收束本地服务与占用`);
-          }
+          if (inSection("startup") && pane.isConnected) syncRuntimeState();
           return res;
         } catch (error) {
           if (inSection("startup") && pane.isConnected) toast(error?.message || "限时设置失败", "error");
@@ -2707,10 +3009,7 @@ window.Settings = (() => {
         const res = await AppApi.armServiceWindow(0, "");
         if (!res || res.ok === false) throw new Error(res?.error || "取消限时失败");
         AppState.resources = res;
-        if (inSection("startup") && pane.isConnected) {
-          syncRuntimeState();
-          toast(res.message || "已取消限时收束");
-        }
+        if (inSection("startup") && pane.isConnected) syncRuntimeState();
         return res;
       } catch (error) {
         if (inSection("startup") && pane.isConnected) toast(error?.message || "取消限时失败", "error");
@@ -2725,10 +3024,7 @@ window.Settings = (() => {
         const res = await AppApi.curbResources(s().idle_curb_mode || "standard");
         if (!res || res.ok === false) throw new Error(res?.error || "收束操作失败");
         AppState.resources = res;
-        if (inSection("startup") && pane.isConnected) {
-          syncRuntimeState();
-          toast(res.message || "已收束本地服务与占用");
-        }
+        if (inSection("startup") && pane.isConnected) syncRuntimeState();
         return res;
       } catch (error) {
         if (inSection("startup") && pane.isConnected) toast(error?.message || "收束操作失败", "error");
@@ -2740,10 +3036,7 @@ window.Settings = (() => {
         const res = await AppApi.wakeServices();
         if (!res || res.ok === false) throw new Error(res?.error || "恢复服务失败");
         AppState.resources = res;
-        if (inSection("startup") && pane.isConnected) {
-          syncRuntimeState();
-          toast(res.message || "本地服务已恢复正常待命");
-        }
+        if (inSection("startup") && pane.isConnected) syncRuntimeState();
         return res;
       } catch (error) {
         if (inSection("startup") && pane.isConnected) toast(error?.message || "恢复服务失败", "error");
@@ -2933,7 +3226,7 @@ window.Settings = (() => {
   function buildAbout() {
     const pane = document.createElement("div");
       let g = group("FoilPage");
-      const version = valueEl("v" + (window.APP_VERSION || "0.1.12"));
+      const version = valueEl("v" + (window.APP_VERSION || "0.2.0"));
       g.appendChild(row("版本", "", version));
       g.appendChild(row("产品", "", valueEl("FoilPage")));
       const updateBtn = document.createElement("button");
@@ -2944,6 +3237,8 @@ window.Settings = (() => {
       const updateWrap = document.createElement("div");
       updateWrap.className = "settings-update-actions";
       updateBtn.onclick = () => {
+        if (updateBtn.disabled) return;
+        window.lockButtonWidth?.(updateBtn);
         updateBtn.disabled = true;
         updateBtn.textContent = "检查中…";
         AppApi.checkUpdate().then((r) => {
@@ -2955,38 +3250,56 @@ window.Settings = (() => {
           if (r.is_latest) {
             updateStatus.textContent = "已是最新版本（" + r.latest + "）";
           } else {
+            const safeHttps = (u) => {
+              if (typeof window.safeHttpsUrl === "function") return window.safeHttpsUrl(u);
+              if (typeof u !== "string") return "";
+              try { const p = new URL(u.trim()); return p.protocol === "https:" ? p.href : ""; } catch (_) { return ""; }
+            };
+            const safeInstallerUrl = safeHttps(r.installer_url);
+            const safeReleaseUrl = safeHttps(r.url);
             updateStatus.appendChild(document.createTextNode("发现新版本 " + r.latest + " "));
-            if (r.installer_url && typeof AppApi.downloadAndLaunchUpdate === "function") {
+            if (safeInstallerUrl && typeof AppApi.downloadAndLaunchUpdate === "function") {
               const dlBtn = document.createElement("button");
               dlBtn.type = "button";
               dlBtn.className = "btn primary small";
               dlBtn.textContent = "下载并安装";
               dlBtn.onclick = async () => {
+                if (dlBtn.disabled) return;
+                window.lockButtonWidth?.(dlBtn);
                 dlBtn.disabled = true;
                 dlBtn.textContent = "正在下载安装包…";
                 try {
-                  const res = await AppApi.downloadAndLaunchUpdate(r.installer_url, r.installer_sha256 || "");
+                  const res = await AppApi.downloadAndLaunchUpdate(safeInstallerUrl, r.installer_sha256 || "");
                   if (!res?.ok) throw new Error(res?.error || "下载失败，请前往发行页手动下载");
                   toast(res.verified ? "校验通过，正在启动新版本安装程序" : "下载完成，正在启动新版本安装程序");
                   dlBtn.textContent = "已启动安装程序";
                 } catch (err) {
                   dlBtn.disabled = false;
                   dlBtn.textContent = "下载并安装";
+                  window.unlockButtonWidth?.(dlBtn);
                   toast(err.message || "下载失败，请前往发行页手动下载", "error");
                 }
               };
               updateStatus.appendChild(dlBtn);
               updateStatus.appendChild(document.createTextNode(" "));
             }
-            const go = document.createElement("a");
-            go.href = r.url || "#";
-            go.target = "_blank";
-            go.rel = "noopener noreferrer";
-            go.textContent = "前往发行页";
-            updateStatus.appendChild(go);
+            if (safeReleaseUrl) {
+              const go = document.createElement("a");
+              go.href = safeReleaseUrl;
+              go.target = "_blank";
+              go.rel = "noopener noreferrer";
+              go.textContent = "前往发行页";
+              updateStatus.appendChild(go);
+            }
           }
         }).catch((e) => { updateStatus.textContent = "检查失败：" + (e && e.message || e); })
-          .finally(() => { updateBtn.disabled = false; updateBtn.textContent = "检查更新"; });
+          .finally(() => {
+            if (updateBtn.isConnected) {
+              updateBtn.disabled = false;
+              updateBtn.textContent = "检查更新";
+              window.unlockButtonWidth?.(updateBtn);
+            }
+          });
       };
       updateWrap.appendChild(updateBtn);
       updateWrap.appendChild(updateStatus);
@@ -3092,6 +3405,7 @@ window.Settings = (() => {
 
   function render(returnFocus) {
     stopModelProgress();
+    startupPollCleanup?.();
     const previousPane = document.getElementById("settingsPane"), previousSection = previousPane?.dataset.section;
     const focused = document.activeElement;
     const focusKey = returnFocus?.section === section ? returnFocus.key : previousSection === section && focused?.closest?.("#settingsPane") ? controlKey(focused) : null;
@@ -3099,7 +3413,9 @@ window.Settings = (() => {
     if (previousPane && previousSection) {
       const drafts = editingDrafts.get(previousSection) || new Map();
       previousPane.querySelectorAll('input,textarea,select').forEach(control => {
-        if (control.dataset.initialValue !== undefined && control.value !== control.dataset.initialValue) drafts.set(controlKey(control), {value:control.value,invalid:control.getAttribute("aria-invalid")});
+        if (control.dataset.initialValue === undefined) return;
+        if (control.value !== control.dataset.initialValue) drafts.set(controlKey(control), {value:control.value,invalid:control.getAttribute("aria-invalid")});
+        else drafts.delete(controlKey(control));
       });
       editingDrafts.set(previousSection, drafts);
       sectionLayout.set(previousSection, {scroll:previousPane.scrollTop, details:[...previousPane.querySelectorAll("details")].map(node => node.open)});
@@ -3136,6 +3452,11 @@ window.Settings = (() => {
     rebuilding = false;
   }
 
+  function leave() {
+    stopModelProgress();
+    startupPollCleanup?.();
+  }
+
   /* 供新手引导等外部入口直达指定分区（无效分区保持当前选择） */
   function show(sectionKey) {
     if (sectionKey === "subscription") { switchView("subscription"); return; }
@@ -3143,5 +3464,5 @@ window.Settings = (() => {
     render();
   }
 
-  return { render, show, save, observeRevision, syncRuntimeState, controls: { inputEl, row, valueEl, group } };
+  return { render, leave, show, save, observeRevision, syncRuntimeState, controls: { inputEl, row, valueEl, group } };
 })();

@@ -12,14 +12,21 @@
   display: inline-block;
   margin-inline: .35em .55em;
   color: var(--primary);
-  font: 500 .72em/1.6 var(--font-mono);
+  font-family: var(--font-mono);
+  font-weight: var(--weight-control);
+  font-size: max(12px, 0.72em);
+  line-height: 1.6;
   font-variant-numeric: tabular-nums;
   vertical-align: .08em;
   user-select: none;
 }
-.reader-body .replay-cue:hover,
 .reader-body .replay-cue:focus-visible {
   background: color-mix(in srgb, var(--primary) 10%, transparent);
+}
+@media (hover: hover) {
+  .reader-body .replay-cue:hover {
+    background: color-mix(in srgb, var(--primary) 10%, transparent);
+  }
 }
 .reader-body :is(.replay-cue, .verify-issue-ts).is-replaying {
   background: color-mix(in srgb, var(--primary) 19%, transparent);
@@ -34,7 +41,9 @@
   color: var(--primary);
   cursor: pointer;
 }
-.reader-body button.verify-issue-ts:hover { text-decoration: underline; }
+@media (hover: hover) {
+  .reader-body button.verify-issue-ts:hover { text-decoration: underline; }
+}
 .transcript-replay[hidden],
 .transcript-replay [hidden] { display: none; }
 .transcript-replay, .replay-actions {
@@ -50,7 +59,7 @@
   border-top: 1px solid var(--border);
   background: var(--surface);
   color: var(--text2);
-  font: 500 12px/1.5 var(--font-ui);
+  font: var(--weight-control) 12px/1.5 var(--font-ui);
   overflow-wrap: anywhere;
 }
 .transcript-replay[data-state="playing"] [role="status"],

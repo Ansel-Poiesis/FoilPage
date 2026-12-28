@@ -57,6 +57,7 @@ class SubtitleSegment(TypedDict):
     start: float
     end: float
     text: str
+    speaker: NotRequired[str]
 
 
 class StructuredDoc(TypedDict):
@@ -199,9 +200,15 @@ class Manifest(TypedDict):
     agent_editing_level: NotRequired[str]
     agent_vision_used: NotRequired[bool]
     agent_vision_frames: NotRequired[int]
+    agent_vision_notes_count: NotRequired[int]
+    agent_calibration_used: NotRequired[bool]
+    agent_doubts_resolved: NotRequired[int]
     agent_fidelity_fallback: NotRequired[bool]
     agent_fidelity_fallback_reason: NotRequired[str]
     segments_path: NotRequired[str]
+    speaker_count: NotRequired[int]
+    subtitle_anchor_used: NotRequired[bool]
+    subtitle_anchor_path: NotRequired[str]
     agent_tags: NotRequired[list[str]]
     original_source_title: NotRequired[str]
     title_status: NotRequired[str]
@@ -252,6 +259,9 @@ class Manifest(TypedDict):
     verify_status: NotRequired[str]
     verify_verdict: NotRequired[str]
     verify_score: NotRequired[int]
+    verify_auto_fixed_count: NotRequired[int]
+    verify_vision_used: NotRequired[bool]
+    verify_vision_frames: NotRequired[int]
     verify_summary: NotRequired[str]
     verify_issues: NotRequired[list[dict]]
     verify_model: NotRequired[str]

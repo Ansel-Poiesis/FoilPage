@@ -214,8 +214,13 @@ window.ManualPayments = (() => {
           const deadline=document.createElement('div');deadline.className='manual-payment-quote';deadline.id='manualPaymentDeadline';
           deadline.textContent='付款截止 '+new Date(paymentDeadline).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false});content.appendChild(deadline);
         }
-        if(effectiveStatus==='pending_payment' && typeof config.qr_data_url==='string' && config.qr_data_url.length<=131072 && /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$/.test(config.qr_data_url)) {
-          const qr=document.createElement('img');qr.id='manualPaymentQr';qr.className='manual-payment-qr';qr.alt='支付宝收款二维码';qr.src=config.qr_data_url;content.appendChild(qr);
+        const safeQrUrl = typeof window.safeImageDataUrl === 'function'
+          ? window.safeImageDataUrl(config.qr_data_url, 131072)
+          : (typeof config.qr_data_url === 'string' && config.qr_data_url.length <= 131072
+            && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(config.qr_data_url)
+            ? config.qr_data_url : '');
+        if(effectiveStatus==='pending_payment' && safeQrUrl) {
+          const qr=document.createElement('img');qr.id='manualPaymentQr';qr.className='manual-payment-qr';qr.alt='支付宝收款二维码';qr.src=safeQrUrl;content.appendChild(qr);
         }
         if(effectiveStatus==='pending_payment') {
           if(config.recipient_label){const recipient=document.createElement('div');recipient.className='manual-payment-recipient';recipient.textContent='收款方：'+String(config.recipient_label).slice(0,100);content.appendChild(recipient);}

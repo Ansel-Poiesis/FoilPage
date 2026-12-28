@@ -43,7 +43,7 @@ def test_expiry_notification_uses_verified_status_and_successful_delivery():
     app._plan_expiry_notice_once()
     app.controller.save_settings.assert_not_called()
     assert "24 小时内" in app._notify_bubble.call_args.args[1]
-    assert "本地功能登录即可继续使用" in app._notify_bubble.call_args.args[1]
+    assert "本地转写与下载无需登录即可继续使用" in app._notify_bubble.call_args.args[1]
     app._plan_expiry_notice_attempt = ("", 0.0)
     app._notify_bubble.return_value = True
     app._plan_expiry_notice_once()

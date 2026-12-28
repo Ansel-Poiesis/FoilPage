@@ -36,12 +36,12 @@ test('background discovery keeps current videos usable and fetches new catalog a
     assert.equal(await page.locator('#videosReadState').isVisible(), false);
     assert.equal(await page.locator('.video-card[data-video-id=old] .video-cover').isEnabled(), true);
     assert.match(await page.locator('#videosStatus').textContent(), /已读取 4/);
-    await page.locator('.video-card[data-video-id=old] .video-menu-trigger').focus();
+    await page.locator('.video-card[data-video-id=old] .video-cover').focus();
     await page.waitForSelector('.video-card[data-video-id=new]');
     assert.equal(await page.locator('.video-card').count(), 2);
     assert.equal(await page.evaluate(() => scanCatalogCalls), 2);
     assert.equal(await page.locator('#videoGrid').getAttribute('aria-busy'), 'false');
-    assert(await page.locator('.video-card[data-video-id=old] .video-menu-trigger').evaluate(node => node === document.activeElement));
+    assert(await page.locator('.video-card[data-video-id=old] .video-cover').evaluate(node => node === document.activeElement));
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
 });

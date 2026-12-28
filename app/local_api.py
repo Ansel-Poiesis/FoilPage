@@ -8,10 +8,13 @@ import hashlib
 import http.client
 import json
 import logging
+import math
+import os
 import re
 import select
 import secrets
 import socket
+import stat
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,8 +26,17 @@ from app.controller import AppController
 from app.agent_control import AgentControl, AgentControlError
 from app.client_config import ClientConfigStore
 from app.download_coordinator import DownloadCoordinator, douyin_recovery_video, matching_submission_receipt
+from engine import service_http
 from engine.download_store import DownloadNotFoundError, DownloadStateError, download_variant
 from engine.downloader import DownloadAdapterError
+from engine.library_location import (
+    LibraryLocationError,
+    has_link_or_reparse_ancestor,
+    is_link_or_reparse,
+    is_unc_or_device_path,
+    is_windows_reserved_name,
+    validate_storage_path,
+)
 from engine.media_store import AUDIO_EXTS, VIDEO_EXTS, MediaTypeError
 from engine.account_access import AccountLoginRequired
 from engine.agent_protocol import AGENT_MAX_BODY_BYTES, AGENT_PROTOCOL_VERSION, derive_agent_token
@@ -44,16 +56,48 @@ _RECOVERY_COOLDOWN = 60.0
 # 机会按 videoId 复用/打开标签页取得签名候选。
 _DOUYIN_SHARE_HOSTS = ("v.douyin.com", "www.iesdouyin.com", "iesdouyin.com")
 _DOUYIN_SHARE_TIMEOUT_SECONDS = 8.0
+_MAX_CONCURRENT_CONNECTIONS = 64
+_MAX_EXTENSION_WS_CLIENTS = 16
+
+
+def _allowed_douyin_redirect_url(candidate: str, *, resolve_dns: bool = False) -> bool:
+    """Allow only HTTP(S) redirects targeting official Douyin domains with public IPs."""
+    try:
+        clean, _ = service_http.validate_public_http_url(
+            candidate, allow_http=True, resolve_dns=resolve_dns,
+        )
+        parsed = urlsplit(clean)
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return (
+        host in _DOUYIN_SHARE_HOSTS
+        or host == "douyin.com"
+        or host.endswith(".douyin.com")
+    )
 
 
 def _resolve_share_redirect(url: str) -> str:
-    """Follow the short-link redirect chain; desktop has no CORS constraints."""
+    """Follow bounded short-link redirects with per-hop Douyin host + public IP allowlisting."""
     import urllib.request
+
+    if not _allowed_douyin_redirect_url(url, resolve_dns=False):
+        raise ValueError("share redirect target denied")
     request = urllib.request.Request(url, method="GET", headers={
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
     })
-    with urllib.request.urlopen(request, timeout=_DOUYIN_SHARE_TIMEOUT_SECONDS) as response:
-        return str(response.geturl())
+    with service_http.open_response(
+        request,
+        timeout=_DOUYIN_SHARE_TIMEOUT_SECONDS,
+        require_public_url=True,
+        allow_http=True,
+        max_redirects=5,
+        redirect_validator=lambda target: _allowed_douyin_redirect_url(target, resolve_dns=False),
+    ) as response:
+        final = str(response.geturl())
+        if not _allowed_douyin_redirect_url(final, resolve_dns=False):
+            raise ValueError("share redirect target denied")
+        return final
 
 
 def canonicalize_douyin_share_url(url: str) -> str:
@@ -63,13 +107,27 @@ def canonicalize_douyin_share_url(url: str) -> str:
     readable error: submitting the raw short link is a guaranteed resolver
     failure, so failing fast with guidance beats a wall error later.
     """
-    parsed = urlsplit(str(url or ""))
-    host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        parsed = urlsplit(str(url or ""))
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError:
+        return str(url or "")
     if host not in _DOUYIN_SHARE_HOSTS:
         return str(url or "")
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or parsed.username
+        or parsed.password
+        or port not in (None, 80, 443)
+    ):
+        raise DownloadAdapterError(
+            "douyin_share_unresolvable",
+            "分享短链协议或端口不受支持：请使用官方 HTTPS 分享链接",
+        )
     try:
         final = _resolve_share_redirect(str(url))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, service_http.ServiceHttpError) as exc:
         raise DownloadAdapterError(
             "douyin_share_unresolvable",
             "分享短链无法解析：请打开该视频页面后用页面上的按钮下载",
@@ -107,7 +165,7 @@ def _bundled_extension_latest() -> str:
     return version
 
 
-_EXTENSION_REVISION_CACHE: dict[str, object] = {"revision": "", "signature": None, "at": 0.0}
+_EXTENSION_REVISION_CACHE: dict[str, object] = {"root": None, "revision": "", "signature": None, "at": 0.0}
 
 
 def _extension_dir() -> Path:
@@ -117,27 +175,42 @@ def _extension_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "browser-extension"
 
 
+def _scan_extension_signature(root: Path) -> tuple[tuple[str, int, int], ...] | None:
+    """Walk the extension tree with os.scandir (reusing Win32 FindNextFile stat)."""
+    entries: list[tuple[str, int, int]] = []
+    stack: list[tuple[Path, str]] = [(root, "")]
+    try:
+        while stack:
+            current, prefix = stack.pop()
+            with os.scandir(current) as it:
+                for item in it:
+                    rel = f"{prefix}/{item.name}" if prefix else item.name
+                    if item.is_dir(follow_symlinks=False):
+                        stack.append((Path(item.path), rel))
+                    elif item.is_file(follow_symlinks=False):
+                        st = item.stat(follow_symlinks=False)
+                        entries.append((rel, st.st_mtime_ns, st.st_size))
+    except OSError:
+        return None
+    if not entries:
+        return None
+    entries.sort()
+    return tuple(entries)
+
+
 def _bundled_extension_revision() -> str:
-    """安装目录扩展内容指纹（30s+目录签名缓存）：同版本号热修（先生
-    2026-11-18）不升版本号也能驱动扩展自重载——指纹=相对路径与文件内容
-    的 SHA256 前 16 位；目录不可读时返回空串，扩展按无指纹处理。"""
+    """安装目录扩展内容指纹（os.scandir 零额外 stat 签名缓存）：同版本号热修
+    （先生 2026-11-18）不升版本号也能立即驱动扩展自重载；目录签名未变时永久
+    复用上次内容摘要，零磁盘读取、零双层 SHA-256；目录不可读时返回空串。"""
     now = time.time()
     root = _extension_dir()
-    try:
-        signature = tuple(
-            (item.relative_to(root).as_posix(), item.stat().st_mtime_ns, item.stat().st_size)
-            for item in sorted(root.rglob("*")) if item.is_file()
-        )
-    except OSError:
-        signature = None
-    if signature == ():
-        # 目录缺失或为空（rglob 对不存在目录返回空迭代而非报错）：按无指纹处理。
-        signature = None
+    signature = _scan_extension_signature(root)
     if (
-        signature is not None
+        _EXTENSION_REVISION_CACHE.get("root") == root
+        and signature is not None
         and _EXTENSION_REVISION_CACHE["signature"] == signature
-        and now - float(_EXTENSION_REVISION_CACHE["at"]) < 30
     ):
+        _EXTENSION_REVISION_CACHE["at"] = now
         return str(_EXTENSION_REVISION_CACHE["revision"])
     revision = ""
     if signature is not None:
@@ -149,6 +222,7 @@ def _bundled_extension_revision() -> str:
             except OSError:
                 digest.update(b"unreadable")
         revision = digest.hexdigest()[:16]
+    _EXTENSION_REVISION_CACHE["root"] = root
     _EXTENSION_REVISION_CACHE["signature"] = signature
     _EXTENSION_REVISION_CACHE["revision"] = revision
     _EXTENSION_REVISION_CACHE["at"] = now
@@ -443,39 +517,50 @@ def _websocket_frame(payload: bytes, *, opcode: int = 0x1) -> bytes:
 
 
 def _read_websocket_client_frame(client: socket.socket) -> bytes | None:
-    """Read one bounded, masked browser frame; None means a close/bad frame."""
-    def read_exact(length: int) -> bytes | None:
-        chunks = bytearray()
-        while len(chunks) < length:
-            chunk = client.recv(length - len(chunks))
-            if not chunk:
-                return None
-            chunks.extend(chunk)
-        return bytes(chunks)
+    """Read one bounded, masked browser frame with a read timeout; None means close/bad."""
+    previous_timeout = client.gettimeout()
+    try:
+        client.settimeout(5.0)
 
-    header = read_exact(2)
-    if header is None:
-        return None
-    opcode = header[0] & 0x0F
-    masked = bool(header[1] & 0x80)
-    length = header[1] & 0x7F
-    if length == 126:
-        extended = read_exact(2)
-        if extended is None:
+        def read_exact(length: int) -> bytes | None:
+            chunks = bytearray()
+            while len(chunks) < length:
+                chunk = client.recv(length - len(chunks))
+                if not chunk:
+                    return None
+                chunks.extend(chunk)
+            return bytes(chunks)
+
+        header = read_exact(2)
+        if header is None:
             return None
-        length = int.from_bytes(extended, "big")
-    elif length == 127:
-        extended = read_exact(8)
-        if extended is None:
+        opcode = header[0] & 0x0F
+        masked = bool(header[1] & 0x80)
+        length = header[1] & 0x7F
+        if length == 126:
+            extended = read_exact(2)
+            if extended is None:
+                return None
+            length = int.from_bytes(extended, "big")
+        elif length == 127:
+            extended = read_exact(8)
+            if extended is None:
+                return None
+            length = int.from_bytes(extended, "big")
+        if opcode == 0x8 or not masked or length > 4096:
             return None
-        length = int.from_bytes(extended, "big")
-    if opcode == 0x8 or not masked or length > 4096:
+        mask = read_exact(4)
+        payload = read_exact(length)
+        if mask is None or payload is None:
+            return None
+        return bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+    except (OSError, TimeoutError):
         return None
-    mask = read_exact(4)
-    payload = read_exact(length)
-    if mask is None or payload is None:
-        return None
-    return bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+    finally:
+        try:
+            client.settimeout(previous_timeout)
+        except OSError:
+            pass
 
 
 class OriginPolicy:
@@ -528,9 +613,33 @@ class _LoopbackHttpServer(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         self.retired = threading.Event()
         self.probe_status = "checking"
+        self._connection_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_CONNECTIONS)
         super().__init__(*args, **kwargs)
 
-    def serve_forever(self, poll_interval: float = 0.25) -> None:
+    def process_request(self, request, client_address) -> None:
+        if not self._connection_slots.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
+
+    def serve_forever(self, poll_interval: float = 1.0) -> None:
         # BaseServer.shutdown() waits for the accept loop. An unresponsive
         # loop must never block desktop exit or its own replacement.
         self.timeout = poll_interval
@@ -579,11 +688,12 @@ class LocalApiServer:
         agent_operations=None,
         app_version: str = "",
         watchdog_allowed: Callable[[], bool] | None = None,
+        on_video_imported: Callable[[str], None] | None = None,
     ) -> None:
         if host != "127.0.0.1":
             raise ValueError("本地 API 只能监听 127.0.0.1")
         self.controller = controller
-        self.coordinator = coordinator or DownloadCoordinator(controller)
+        self.coordinator = coordinator or DownloadCoordinator(controller, on_video_imported=on_video_imported)
         self.host = host
         self.port = int(port if port is not None else controller.settings["local_api_port"])
         self.setup_callback = setup_callback or self._default_setup
@@ -614,8 +724,16 @@ class LocalApiServer:
         self._next_recovery = 0.0
         self._pairing_lock = threading.Lock()
         self._pairing_until = 0.0
+        self._pairing_duration = 0
+        self._pairing_version = 0
         self._extension_lock = threading.Lock()
         self._extension_clients: dict[socket.socket, threading.Lock] = {}
+        self._max_extension_clients = _MAX_EXTENSION_WS_CLIENTS
+        self._auth_fail_lock = threading.Lock()
+        self._auth_failures: dict[str, list[float]] = {}
+        self._auth_rate_limit = 30
+        self._extension_auth_rate_limit = 60
+        self._auth_rate_window = 60.0
         self._desktop_request_lock = threading.Lock()
         self._desktop_download_requests: dict[str, dict[str, Any]] = {}
         self.coordinator.dispatch_desktop_link = self._dispatch_desktop_link
@@ -739,11 +857,29 @@ class LocalApiServer:
         finally:
             self._pairing_lock.release()
 
+    @property
+    def pairing_remaining_seconds(self) -> int:
+        remaining = self._pairing_until - time.monotonic()
+        if remaining <= 0:
+            return 0
+        cap = self._pairing_duration or PAIRING_WINDOW_SECONDS
+        return min(cap, max(0, int(math.ceil(remaining))))
+
+    @property
+    def pairing_version(self) -> int:
+        return int(self._pairing_version)
+
+    @property
+    def connected_extension_count(self) -> int:
+        with self._extension_lock:
+            return len(self._extension_clients)
+
     def begin_pairing(self, seconds: int = PAIRING_WINDOW_SECONDS) -> int:
         duration = max(1, min(int(seconds), PAIRING_WINDOW_SECONDS))
         with self._pairing_lock, self._extension_lock:
             if not self._start_requested:
                 return 0
+            self._pairing_duration = duration
             self._pairing_until = time.monotonic() + duration
         return duration
 
@@ -766,6 +902,7 @@ class LocalApiServer:
                     stale_clients = list(self._extension_clients)
                     self._extension_clients.clear()
                 self._pairing_until = 0.0
+                self._pairing_version += 1
             self._close_extension_clients(stale_clients)
         return True
 
@@ -1090,6 +1227,8 @@ class LocalApiServer:
         with self._extension_lock:
             if origin != self.origin_policy.origin:
                 return None
+            if len(self._extension_clients) >= self._max_extension_clients:
+                return None
             self._extension_clients[client] = write_lock
         with self._desktop_request_lock:
             pending = [item.copy() for item in self._desktop_download_requests.values()
@@ -1276,6 +1415,69 @@ class LocalApiServer:
             "worker_auto_start": True,
         }
 
+    def _is_auth_rate_limited(self, bucket: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - self._auth_rate_window
+        limit = (
+            min(self._auth_rate_limit, self._extension_auth_rate_limit)
+            if bucket == "extension" and self._auth_rate_limit < 30
+            else (self._extension_auth_rate_limit if bucket == "extension" else self._auth_rate_limit)
+        )
+        with self._auth_fail_lock:
+            entries = [ts for ts in self._auth_failures.get(bucket, ()) if ts >= cutoff]
+            self._auth_failures[bucket] = entries
+            return len(entries) >= limit
+
+    def _record_auth_failure(self, bucket: str) -> None:
+        now = time.monotonic()
+        cutoff = now - self._auth_rate_window
+        with self._auth_fail_lock:
+            entries = [ts for ts in self._auth_failures.get(bucket, ()) if ts >= cutoff]
+            entries.append(now)
+            self._auth_failures[bucket] = entries
+
+    def _clear_auth_failures(self, bucket: str) -> None:
+        with self._auth_fail_lock:
+            self._auth_failures.pop(bucket, None)
+
+    def _is_safe_custom_browser_file(self, candidate: Path, origin: str) -> bool:
+        """Allow an extension's custom Chrome download root only outside app/system/link paths."""
+        pinned = self.origin_policy.origin
+        if not origin or not pinned or not EXTENSION_ORIGIN.fullmatch(origin) or not secrets.compare_digest(origin, pinned):
+            return False
+        if candidate.parent.name not in {"FoilPage", "声笺"}:
+            return False
+        if candidate.suffix.lower() not in {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".wav", ".ogg"}:
+            return False
+        try:
+            validate_storage_path(candidate)
+        except LibraryLocationError:
+            return False
+        resolved = candidate.resolve()
+        blocked_roots: list[Path] = []
+        base_dir = getattr(self.controller.settings_store, "base_dir", None)
+        if base_dir is not None:
+            try:
+                blocked_roots.append(Path(base_dir).expanduser().resolve())
+            except OSError:
+                pass
+        out_dir = str(self.controller.settings.get("output_dir") or "").strip()
+        if out_dir:
+            try:
+                blocked_roots.append(Path(out_dir).expanduser().resolve())
+            except OSError:
+                pass
+        for env_key in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                try:
+                    blocked_roots.append(Path(val).expanduser().resolve())
+                except OSError:
+                    pass
+        if any(resolved == root or resolved.is_relative_to(root) for root in blocked_roots):
+            return False
+        return True
+
     def _handler_type(self):
         owner = self
 
@@ -1283,19 +1485,49 @@ class LocalApiServer:
             # "VideoToArticle" 是扩展 api.js 校验的握手协议标识（wire identifier），
             # 与磁盘品牌名无关；改名会拒绝所有未重载的旧扩展页面，保持不变。
             server_version = "VideoToArticleLocal/1"
+            timeout = 10.0
+
+            def setup(self) -> None:
+                super().setup()
+                self.connection.settimeout(10.0)
 
             def log_message(self, _format: str, *_args) -> None:
                 return
 
+            def _valid_loopback_host(self) -> bool:
+                hosts = self.headers.get_all("Host") or []
+                if len(hosts) != 1:
+                    return False
+                port = owner.address[1]
+                return hosts[0] in (f"127.0.0.1:{port}", f"localhost:{port}")
+
+            def _single_origin(self) -> tuple[bool, str]:
+                origins = self.headers.get_all("Origin") or []
+                if len(origins) > 1:
+                    return False, ""
+                return True, origins[0] if origins else ""
+
+            def _preflight_guard(self) -> bool:
+                if not self._valid_loopback_host():
+                    self._error(403, "host_denied", "仅接受本机地址访问")
+                    return False
+                ok_origin, _ = self._single_origin()
+                if not ok_origin:
+                    self._error(403, "origin_denied", "检测到多个 Origin 请求头")
+                    return False
+                return True
+
             def _desktop_login_origin(self) -> bool:
                 origins = self.headers.get_all('Origin') or []
-                allowed = ('https://foilpage.keeppoiesis.com', 'https://foilpage.early-snipe-7202.chatgpt.site')
+                allowed = ('https://foilpage.keeppoiesis.com',)
                 return (len(origins) == 1 and origins[0] in allowed
                         and self.headers.get_all('Host') == [f'127.0.0.1:{owner.address[1]}']
                         and not urlsplit(self.path).query)
 
             def do_OPTIONS(self) -> None:
-                origin = self.headers.get("Origin", "")
+                if not self._preflight_guard():
+                    return
+                _, origin = self._single_origin()
                 path = urlsplit(self.path).path
                 if path == '/v1/desktop-login/proof':
                     if not self._desktop_login_origin():
@@ -1347,6 +1579,8 @@ class LocalApiServer:
                         owner._probe_in_progress.release()
 
             def do_GET(self) -> None:
+                if not self._preflight_guard():
+                    return
                 path = urlsplit(self.path)
                 if path.path == "/health":
                     self._health()
@@ -1423,6 +1657,11 @@ class LocalApiServer:
 
             def do_POST(self) -> None:
                 path = urlsplit(self.path).path
+                if path == "/v1/agent/call":
+                    self._agent_call()
+                    return
+                if not self._preflight_guard():
+                    return
                 if path == '/v1/desktop-login/proof':
                     if not self._desktop_login_origin():
                         self._error(403,'origin_denied','来源未授权')
@@ -1439,15 +1678,20 @@ class LocalApiServer:
                     except (ValueError,AgentControlError):
                         self._error(400,'invalid_request','本机登录请求无效')
                     return
-                if path == "/v1/agent/call":
-                    self._agent_call()
-                    return
                 if path == "/v1/show":
                     # 唤起窗口允许未配对调用（先生要求插件能唤起应用直达连接页）：
                     # 本机无 Origin 的调用（manage.ps1 等工具）只弹窗不带页面；
+                    # 拒绝任意非扩展 HTTP/HTTPS 网页及 cross-site 跨站唤起；
                     # 带页面参数必须来自钉扎的浏览器扩展 Origin。
                     page = ""
-                    origin = self.headers.get("Origin", "")
+                    _, origin = self._single_origin()
+                    fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                    if origin and not EXTENSION_ORIGIN.fullmatch(origin):
+                        self._error(403, "origin_denied", "禁止非扩展网页跨站唤起窗口")
+                        return
+                    if fetch_site == "cross-site":
+                        self._error(403, "origin_denied", "禁止跨站唤起窗口")
+                        return
                     try:
                         target = str(self._body().get("page") or "")
                     except Exception:
@@ -1469,26 +1713,38 @@ class LocalApiServer:
                     self._json(200, {"shown": owner.show_callback is not None})
                     return
                 if path == "/v1/pair":
-                    origin = self.headers.get("Origin", "")
+                    if owner._is_auth_rate_limited("pair"):
+                        self._error(429, "rate_limited", "配对尝试过于频繁，请稍后再试")
+                        return
+                    _, origin = self._single_origin()
                     if not owner._claim_pairing(origin):
+                        owner._record_auth_failure("pair")
                         self._error(403, "pairing_closed", "请先在 FoilPage 设置中允许连接")
                         return
+                    owner._clear_auth_failures("pair")
                     self._json(200, {"token": owner.token, "api_version": API_VERSION})
                     return
                 if path == "/v1/setup":
-                    origin = self.headers.get("Origin", "")
+                    if owner._is_auth_rate_limited("pair"):
+                        self._error(429, "rate_limited", "配对尝试过于频繁，请稍后再试")
+                        return
+                    _, origin = self._single_origin()
                     if not EXTENSION_ORIGIN.fullmatch(origin or ""):
+                        owner._record_auth_failure("pair")
                         self._error(403, "origin_denied", "只接受 Chrome 扩展配置请求")
                         return
                     # Setup shares the same atomic one-shot window as pair;
                     # a separate active check and later reset can admit two callers.
                     pinned = owner.origin_policy.origin
                     if pinned and not secrets.compare_digest(origin, pinned):
+                        owner._record_auth_failure("pair")
                         self._error(403, "origin_denied", "已有其他扩展与 FoilPage 连接")
                         return
                     if not owner._claim_pairing(origin):
+                        owner._record_auth_failure("pair")
                         self._error(403, "pairing_closed", "请先在 FoilPage 设置中允许连接")
                         return
+                    owner._clear_auth_failures("pair")
                     setup = owner.setup_callback()
                     self._json(200, {
                         "token": owner.token,
@@ -1631,24 +1887,48 @@ class LocalApiServer:
                                 raise
                             authorized = False
                         raw_path = body.get("path", "")
-                        if not isinstance(raw_path, str) or not raw_path.strip():
+                        if (
+                            not isinstance(raw_path, str)
+                            or not raw_path.strip()
+                            or len(raw_path) > 4096
+                            or "\x00" in raw_path
+                        ):
                             raise ValueError("本地媒体路径不能为空")
-                        candidate = Path(raw_path).expanduser().resolve(strict=True)
+                        stripped_path = raw_path.strip()
+                        if is_unc_or_device_path(stripped_path):
+                            raise ValueError("不支持导入网络共享或设备路径")
+                        raw_candidate = Path(stripped_path).expanduser()
+                        raw_parts = raw_candidate.parts
+                        if (
+                            not raw_candidate.is_absolute()
+                            or ".." in raw_parts
+                            or any(
+                                (":" in part and idx > 0) or is_windows_reserved_name(part)
+                                for idx, part in enumerate(raw_parts)
+                            )
+                        ):
+                            raise ValueError("本地媒体路径格式不安全")
+                        if has_link_or_reparse_ancestor(raw_candidate):
+                            raise ValueError("本地媒体路径不支持符号链接或重解析点")
+                        candidate = raw_candidate.resolve(strict=True)
+                        if is_link_or_reparse(candidate) or not candidate.is_file() or not stat.S_ISREG(candidate.lstat().st_mode):
+                            raise ValueError("本地媒体路径必须是普通文件")
                         roots = [
                             Path(owner.controller.settings["download_dir"]).expanduser().resolve(),
                             Path(owner.controller.settings["browser_download_dir"]).expanduser().resolve(),
                             (Path.home() / "Downloads").resolve(),
                         ]
+                        _, req_origin = self._single_origin()
                         # Chrome can use a user-selected download root. Only our
                         # paired extension's own transfer — live or late-completed
                         # onto a terminally failed task (1.3.10 resurrection) —
-                        # may import outside configured roots.
+                        # may import outside configured roots, and never from
+                        # install/profile/system directories or links.
                         owned_browser_file = (
                             body.get("browser_download") is True and linked is not None
                             and linked["status"] in {"awaiting_browser", "failed"}
                             and linked["options"].get("mode") == "browser"
-                            and candidate.parent.name in {"FoilPage", "声笺"}
-                            and candidate.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".wav", ".ogg"}
+                            and owner._is_safe_custom_browser_file(candidate, req_origin)
                         )
                         if not owned_browser_file and not any(candidate == root or root in candidate.parents for root in roots):
                             raise ValueError("本地媒体路径不在允许的下载目录内")
@@ -1804,6 +2084,9 @@ class LocalApiServer:
                     self._error(500, "internal_error", "Agent 操作未完成，请检查本地服务")
 
             def _agent_authorized(self) -> bool:
+                if owner._is_auth_rate_limited("agent"):
+                    self._error(429, "rate_limited", "Agent 鉴权失败过于频繁，请稍后再试")
+                    return False
                 hosts = self.headers.get_all("Host", [])
                 if hosts != [f"127.0.0.1:{owner.address[1]}"]:
                     self._error(403, "host_denied", "Agent 接口仅接受本机地址")
@@ -1818,8 +2101,10 @@ class LocalApiServer:
                 if len(supplied) != 1 or not secrets.compare_digest(
                     supplied[0].encode("utf-8"), f"Bearer {owner.agent_token}".encode("ascii"),
                 ):
+                    owner._record_auth_failure("agent")
                     self._error(401, "unauthorized", "Agent 连接令牌无效")
                     return False
+                owner._clear_auth_failures("agent")
                 return True
 
             def _agent_body(self) -> dict:
@@ -1865,29 +2150,39 @@ class LocalApiServer:
                     self.connection.settimeout(previous_timeout)
 
             def _authorized(self) -> bool:
+                if owner._is_auth_rate_limited("extension"):
+                    self._error(429, "rate_limited", "扩展鉴权失败过于频繁，请稍后再试")
+                    return False
                 expected = f"Bearer {owner.token}"
                 supplied = self.headers.get("Authorization", "")
                 if not secrets.compare_digest(supplied, expected):
+                    owner._record_auth_failure("extension")
                     self._error(401, "unauthorized", "连接令牌无效")
                     return False
-                origin = self.headers.get("Origin", "")
-                if not owner.origin_policy.authorize(origin):
+                ok_origin, origin = self._single_origin()
+                if not ok_origin or not owner.origin_policy.authorize(origin):
                     self._error(403, "origin_denied", "扩展来源未授权")
                     return False
+                owner._clear_auth_failures("extension")
                 return True
 
             def _extension_events(self) -> None:
                 """Keep the paired MV3 worker awake and push desktop link requests."""
-                origin = self.headers.get("Origin", "")
+                if owner._is_auth_rate_limited("extension"):
+                    self._error(429, "rate_limited", "扩展鉴权失败过于频繁，请稍后再试")
+                    return
+                ok_origin, origin = self._single_origin()
                 pinned = owner.origin_policy.origin
                 protocols = [part.strip() for part in self.headers.get(
                     "Sec-WebSocket-Protocol", "",
                 ).split(",") if part.strip()]
                 supplied_token = protocols[1] if len(protocols) == 2 and protocols[0] == "shengjian-v1" else ""
-                if (not pinned or not secrets.compare_digest(origin, pinned)
+                if (not ok_origin or not pinned or not secrets.compare_digest(origin, pinned)
                         or not secrets.compare_digest(supplied_token, owner.token)):
+                    owner._record_auth_failure("extension")
                     self._error(401, "unauthorized", "浏览器扩展连接未授权")
                     return
+                owner._clear_auth_failures("extension")
                 if self.headers.get("Upgrade", "").lower() != "websocket" \
                         or self.headers.get("Sec-WebSocket-Version") != "13":
                     self._error(400, "invalid_websocket", "浏览器扩展连接格式无效")
@@ -1946,11 +2241,35 @@ class LocalApiServer:
                     owner._remove_extension_client(client)
 
             def _body(self) -> dict[str, Any]:
-                length = int(self.headers.get("Content-Length", "0"))
+                if self.headers.get_all("Transfer-Encoding") is not None:
+                    self.close_connection = True
+                    raise ValueError("不支持分块传输请求体")
+                lengths = self.headers.get_all("Content-Length") or []
+                if len(lengths) > 1:
+                    self.close_connection = True
+                    raise ValueError("请求体长度头无效")
+                raw_length = lengths[0] if lengths else "0"
+                length = int(raw_length)
                 if length < 0 or length > MAX_BODY_BYTES:
                     raise ValueError("请求体过大")
                 self._body_read = True
-                raw = self.rfile.read(length)
+                if length == 0:
+                    return {}
+                previous_timeout = self.connection.gettimeout()
+                try:
+                    self.connection.settimeout(5.0)
+                    raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        self.close_connection = True
+                        raise ValueError("请求体不完整")
+                except (OSError, TimeoutError) as exc:
+                    self.close_connection = True
+                    raise ValueError("读取请求体超时或中断") from exc
+                finally:
+                    try:
+                        self.connection.settimeout(previous_timeout)
+                    except OSError:
+                        pass
                 data = json.loads(raw.decode("utf-8") or "{}")
                 if not isinstance(data, dict):
                     raise ValueError("请求体必须是 JSON object")
@@ -1988,15 +2307,23 @@ class LocalApiServer:
             def _json(self, status: int, payload: dict) -> None:
                 raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
-                origin = self.headers.get("Origin", "")
+                ok_origin, origin = self._single_origin()
                 pairing_origin = (
-                    urlsplit(self.path).path in ("/v1/pair", "/v1/setup")
+                    ok_origin
+                    and urlsplit(self.path).path in ("/v1/pair", "/v1/setup")
                     and EXTENSION_ORIGIN.fullmatch(origin or "")
                 )
-                login_origin = (urlsplit(self.path).path == '/v1/desktop-login/proof'
-                                and self._desktop_login_origin())
-                if login_origin or (urlsplit(self.path).path != "/v1/agent/call" and origin
-                        and (pairing_origin or owner.origin_policy.allows_preflight(origin))):
+                login_origin = (
+                    ok_origin
+                    and urlsplit(self.path).path == '/v1/desktop-login/proof'
+                    and self._desktop_login_origin()
+                )
+                if login_origin or (
+                    ok_origin
+                    and urlsplit(self.path).path != "/v1/agent/call"
+                    and origin
+                    and (pairing_origin or owner.origin_policy.allows_preflight(origin))
+                ):
                     self._cors(origin)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))

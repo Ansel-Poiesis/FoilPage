@@ -33,8 +33,15 @@ _DOMESTIC_PROBE_IP = "223.5.5.5"
 _PROBE_CACHE_SECONDS = 600.0
 _PROBE_TIMEOUT_SECONDS = 6.0
 
+_POWERSHELL_EXE = os.path.join(
+    os.environ.get("SystemRoot", r"C:\Windows"),
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+)
 _find_net_route_command = [
-    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+    _POWERSHELL_EXE, "-NoProfile", "-NonInteractive", "-Command",
     "(Find-NetRoute -RemoteIPAddress " + _DOMESTIC_PROBE_IP
     + " | Select-Object -First 1).InterfaceAlias",
 ]

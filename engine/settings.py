@@ -15,9 +15,15 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from engine.library_location import (
-    INITIALIZED_MARKER, LibraryLocationError, default_library_root, preflight_library, validate_storage_path,
+    INITIALIZED_MARKER,
+    LibraryLocationError,
+    default_library_root,
+    is_unc_or_device_path,
+    preflight_library,
+    validate_storage_path,
 )
 from engine.local_file_lock import metadata_lock
 from engine.resource_settings import RESOURCE_FIELDS, ResourceSettingsHistory
@@ -196,6 +202,14 @@ class SettingsStore:
             "asr_initial_prompt": "",
             "asr_hotwords": "",
             "asr_batched_enabled": True,
+            "asr_word_timestamps_enabled": True,
+            "asr_glossary_enabled": True,
+            "asr_glossary": [],
+            "subtitle_anchor_enabled": True,
+            "speaker_diarization_enabled": True,
+            "knowledge_archive_dir": "",
+            "auto_watch_enabled": False,
+            "auto_watch_dir": "",
             "js_runtime_path": "",
             "allow_any_url": False,
             "poll_seconds": 2.0,
@@ -206,6 +220,10 @@ class SettingsStore:
             # 在段边界协作取消后通常能在窗口内排干；超时才硬杀（丢租约靠
             # lease_timeout 回收）。默认 8，settings.json 可调，无 UI。
             "worker_stop_timeout": 8,
+            # 高并发流水线参数（0=自动：BYOK 默认 8 路总并发 / 2 路 ASR 信号量；hosted 走订阅档位）。
+            "worker_concurrency": 0,
+            "asr_concurrency": 0,
+            "download_concurrency": 3,
             "worker_auto_start": True,
             "worker_auto_restart": True,
             # 2026-11-29：本地服务与资源占用收束——无活跃任务达到设定分钟数后，
@@ -256,6 +274,8 @@ class SettingsStore:
             "reorganize_last_level": "auto",
             "agent_temperature": 0.6,
             "agent_timeout_seconds": 120.0,
+            # BYOK 长文并行分段阈值（字）；0 表示关闭分段走单次整篇。
+            "agent_byok_chunk_chars": 5500,
             "agent_vision_enabled": True,
             "agent_vision_model": "",
             "agent_vision_frame_count": 6,
@@ -293,6 +313,7 @@ class SettingsStore:
             "agent_usage_used": 0,
             "transcribe_after_download": False,
             "download_covers": True,
+            "video_combing_policy": "auto_repair",
             "download_pending_timeout_minutes": 120,
             "delete_video_after_transcribe": False,
             "delete_process_files_after_transcribe": False,
@@ -482,6 +503,52 @@ class SettingsStore:
         for field in ("asr_batched_enabled", "allow_any_url"):
             if not isinstance(settings.get(field), bool):
                 raise SettingsValidationError(f"{field} 必须是 bool")
+        for field in (
+            "asr_word_timestamps_enabled",
+            "asr_glossary_enabled",
+            "subtitle_anchor_enabled",
+            "speaker_diarization_enabled",
+        ):
+            if not isinstance(settings.get(field, True), bool):
+                raise SettingsValidationError(f"{field} 必须是 bool")
+        if not isinstance(settings.get("auto_watch_enabled", False), bool):
+            raise SettingsValidationError("auto_watch_enabled 必须是 bool")
+        glossary = settings.get("asr_glossary", [])
+        if not isinstance(glossary, list) or len(glossary) > 200:
+            raise SettingsValidationError("asr_glossary 必须是最多 200 项的数组")
+        for item in glossary:
+            if not isinstance(item, dict):
+                raise SettingsValidationError("asr_glossary 每一项必须是对象")
+            wrong = item.get("wrong")
+            right = item.get("right")
+            if (
+                not isinstance(wrong, str)
+                or not isinstance(right, str)
+                or not (2 <= len(wrong.strip()) <= 24)
+                or not (2 <= len(right.strip()) <= 24)
+                or wrong.strip().casefold() == right.strip().casefold()
+            ):
+                raise SettingsValidationError("asr_glossary 词条的 wrong/right 须为 2–24 字且互不相同")
+            count = item.get("count", 1)
+            if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+                raise SettingsValidationError("asr_glossary 词条的 count 必须是 >= 1 的整数")
+            source = item.get("source", "manual")
+            if source not in ("auto", "manual"):
+                raise SettingsValidationError("asr_glossary 词条的 source 必须是 auto 或 manual")
+            updated_at = item.get("updated_at", "")
+            if not isinstance(updated_at, str):
+                raise SettingsValidationError("asr_glossary 词条的 updated_at 必须是字符串")
+        for dir_field in ("knowledge_archive_dir", "auto_watch_dir"):
+            dir_val = settings.get(dir_field, "")
+            if not isinstance(dir_val, str):
+                raise SettingsValidationError(f"{dir_field} 必须是字符串")
+            if dir_val.strip():
+                if any(part.casefold() == "poiesis" for part in Path(dir_val).parts):
+                    raise SettingsValidationError(f"{dir_field} 不得位于 Poiesis 目录")
+                try:
+                    validate_storage_path(dir_val)
+                except LibraryLocationError as exc:
+                    raise SettingsValidationError(f"{dir_field}: {exc}") from exc
         self._positive_number(settings, "poll_seconds")
         self._positive_number(settings, "heartbeat_seconds")
         self._positive_number(settings, "lease_timeout_seconds")
@@ -491,6 +558,22 @@ class SettingsStore:
         stop_timeout = settings.get("worker_stop_timeout")
         if not isinstance(stop_timeout, int) or isinstance(stop_timeout, bool) or not 1 <= stop_timeout <= 60:
             raise SettingsValidationError("worker_stop_timeout 必须是 1–60 的整数秒")
+        worker_conc = settings.get("worker_concurrency", 0)
+        if not isinstance(worker_conc, int) or isinstance(worker_conc, bool) or not 0 <= worker_conc <= 16:
+            raise SettingsValidationError("worker_concurrency 必须是 0–16 的整数")
+        asr_conc = settings.get("asr_concurrency", 0)
+        if not isinstance(asr_conc, int) or isinstance(asr_conc, bool) or not 0 <= asr_conc <= 4:
+            raise SettingsValidationError("asr_concurrency 必须是 0–4 的整数")
+        dl_conc = settings.get("download_concurrency", 3)
+        if not isinstance(dl_conc, int) or isinstance(dl_conc, bool) or not 1 <= dl_conc <= 8:
+            raise SettingsValidationError("download_concurrency 必须是 1–8 的整数")
+        byok_chunk = settings.get("agent_byok_chunk_chars", 5500)
+        if (
+            not isinstance(byok_chunk, int)
+            or isinstance(byok_chunk, bool)
+            or (byok_chunk != 0 and not 2000 <= byok_chunk <= 30000)
+        ):
+            raise SettingsValidationError("agent_byok_chunk_chars 必须是 0 或 2000–30000 的整数")
         curb_minutes = settings.get("idle_curb_minutes")
         if not isinstance(curb_minutes, int) or isinstance(curb_minutes, bool) or not 0 <= curb_minutes <= 1440:
             raise SettingsValidationError("idle_curb_minutes 必须是 0–1440 的整数分钟")
@@ -551,8 +634,7 @@ class SettingsStore:
             or not 0.9 <= float(font_scale) <= 1.3
         ):
             raise SettingsValidationError("font_scale 必须在 0.9 到 1.3 之间")
-        if not isinstance(settings.get("hf_endpoint"), str):
-            raise SettingsValidationError("hf_endpoint 必须是字符串")
+        self._validate_http_service_url("hf_endpoint", settings.get("hf_endpoint"))
         rate_limit = settings.get("download_rate_limit_kib")
         if (
             not isinstance(rate_limit, int) or isinstance(rate_limit, bool)
@@ -598,7 +680,8 @@ class SettingsStore:
             raise SettingsValidationError("agent_billing_mode 必须是 byok 或 hosted")
         if settings.get("agent_provider") not in AGENT_PROVIDER_PRESETS:
             raise SettingsValidationError("agent_provider 必须是预设服务商之一（见 AGENT_PROVIDER_PRESETS）")
-        for field in ("agent_base_url", "agent_model", "agent_api_key", "title_model", "title_skill_prompt"):
+        self._validate_http_service_url("agent_base_url", settings.get("agent_base_url"))
+        for field in ("agent_model", "agent_api_key", "title_model", "title_skill_prompt"):
             if not isinstance(settings.get(field), str):
                 raise SettingsValidationError(f"{field} 必须是字符串")
         if len(str(settings.get("title_skill_prompt") or "")) > 4000:
@@ -660,8 +743,7 @@ class SettingsStore:
             raise SettingsValidationError(
                 f"schema_version 必须为 {CURRENT_SETTINGS_VERSION}"
             )
-        if not isinstance(settings.get("subscription_server_url"), str):
-            raise SettingsValidationError("subscription_server_url 必须是字符串")
+        self._validate_http_service_url("subscription_server_url", settings.get("subscription_server_url"))
         if not isinstance(settings.get("license_token"), str):
             raise SettingsValidationError("license_token 必须是字符串")
         if not isinstance(settings.get("onboarding_completed_version"), str):
@@ -673,11 +755,14 @@ class SettingsStore:
         directories = settings.get("video_scan_directories")
         if (not isinstance(directories, list) or len(directories) > 20
                 or any(not isinstance(value, str) or not value.strip() or len(value) > 4096
-                       or value.startswith(("\\\\", "//")) or "://" in value
+                       or "\x00" in value
+                       or is_unc_or_device_path(value) or "://" in value
                        or not Path(value).is_absolute() for value in directories)):
             raise SettingsValidationError("视频目录须为本机绝对路径，最多20项")
         if type(settings.get("video_scan_recursive")) is not bool:
             raise SettingsValidationError("video_scan_recursive 必须是 bool")
+        if settings.get("video_combing_policy", "auto_repair") not in {"auto_repair", "detect_only", "manual"}:
+            raise SettingsValidationError("video_combing_policy 必须是 auto_repair、detect_only 或 manual")
         for field, lower, upper in (("failed_task_retention_days", 0, 3650),
                                     ("failed_task_cleanup_interval_hours", 1, 720),
                                     ("superseded_failure_retention_hours", 0, 8760),
@@ -712,6 +797,23 @@ class SettingsStore:
                     or not 0 <= value["step"] <= bounds[chapter]
                     or not isinstance(value.get("completed"), bool)):
                 raise SettingsValidationError("引导章节进度无效")
+
+    @staticmethod
+    def _validate_http_service_url(field: str, value: Any) -> None:
+        if not isinstance(value, str):
+            raise SettingsValidationError(f"{field} 必须是字符串")
+        stripped = value.strip()
+        if not stripped:
+            return
+        if len(stripped) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+            raise SettingsValidationError(f"{field} URL 格式无效")
+        try:
+            parsed = urlsplit(stripped)
+            _ = parsed.port
+        except ValueError as exc:
+            raise SettingsValidationError(f"{field} URL 格式无效") from exc
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise SettingsValidationError(f"{field} 仅支持包含主机名的 http/https 地址")
 
     def _migrate(self, raw: dict[str, Any]) -> dict[str, Any]:
         raw_version = raw.get("schema_version", 0)

@@ -240,6 +240,9 @@ class VideoCatalog:
                     changed = True
             with self._lock:
                 state = "cancelled" if cancel_event.is_set() else "done"
+                if state == "done" and not self._state["limited"]:
+                    # Prune entries no longer present on disk after a full scan.
+                    self._seen = {key: value for key, value in self._seen.items() if key in visited}
                 self._state.update(state=state, running=False, finished_at=self.wall_clock(), changed=changed)
                 self._state["revision"] += 1
         except Exception:

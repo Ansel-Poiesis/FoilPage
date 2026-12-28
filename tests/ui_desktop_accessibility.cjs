@@ -37,13 +37,13 @@ fs.mkdirSync(output, {recursive:true});
         const list=document.querySelector('#jobList');
         const row=document.querySelector('.job:has(.job-cover)');
         const rect=selector=>row.querySelector(selector).getBoundingClientRect().toJSON();
-        return {scrollWidth:list.scrollWidth,width:list.clientWidth,title:rect('.job-title'),cover:rect('.job-cover'),stages:rect('.job-stages'),remove:rect('.job-delete')};
+        return {scrollWidth:list.scrollWidth,width:list.clientWidth,title:rect('.job-title'),cover:rect('.job-cover'),stages:rect('.job-stages'),remove:rect('.job-quick')};
       });
       await page.screenshot({animations:'disabled',path:path.join(output,`cover-layout-${width}.png`)});
       assert(taskLayout.scrollWidth<=taskLayout.width+1,`task list has no horizontal overflow at ${width}`);
       assert(taskLayout.cover.right<=taskLayout.title.left,`cover stays beside the task title at ${width}`);
       assert(taskLayout.title.right<=taskLayout.stages.left,`task title stays before stages at ${width}`);
-      assert(taskLayout.stages.right<=taskLayout.remove.left,`delete stays after stages at ${width}`);
+      assert(taskLayout.stages.right<=taskLayout.remove.left,`quick action stays after stages at ${width}`);
       const shellLayout=await page.evaluate(()=>{
         const brand=document.querySelector('.brand');
         const nav=document.querySelector('#nav');
@@ -112,12 +112,13 @@ fs.mkdirSync(output, {recursive:true});
     const cdp = await page.context().newCDPSession(page);
     await cdp.send('DOM.enable');
     await cdp.send('CSS.enable');
-    async function wenKaiGlyphs(selector) {
+    async function renderedGlyphs(selector, weight = 400) {
       await page.evaluate(()=>document.fonts.ready);
       const style = await page.locator(selector).first().evaluate(node=>({
-        family:getComputedStyle(node).fontFamily, editor:node instanceof HTMLTextAreaElement,
+        family:getComputedStyle(node).fontFamily, weight:Number(getComputedStyle(node).fontWeight), editor:node instanceof HTMLTextAreaElement,
       }));
       assert.match(style.family,/^"LXGW WenKai Screen"/,selector+' uses WenKai first');
+      assert.equal(style.weight,weight,selector+' keeps the intended weight');
       const {root:doc} = await cdp.send('DOM.getDocument');
       let {nodeId} = await cdp.send('DOM.querySelector',{nodeId:doc.nodeId,selector});
       if (style.editor) {
@@ -137,29 +138,52 @@ fs.mkdirSync(output, {recursive:true});
       await page.evaluate(theme=>{AppState.settings.theme=theme;applyTheme();switchView('workbench');},theme);
       const css = await page.locator('.sidebar').evaluate(e=>({font:getComputedStyle(e).fontFamily,shadow:getComputedStyle(e).boxShadow,bg:getComputedStyle(e).backgroundColor}));
       assert.notEqual(css.shadow,'none',`shell depth resolves for ${theme}`);
-      assert.doesNotMatch(css.font,/^"LXGW WenKai Screen"/,'Operate UI chrome uses clean sans-serif');
-      assert.match(css.font,/Noto Sans SC|Microsoft YaHei UI|Segoe UI|sans-serif/,'Operate UI chrome resolves modern sans-serif stack');
+      assert.notEqual(css.bg, 'rgba(0, 0, 0, 0)',`sidebar retains a background for ${theme}`);
+      assert.match(css.font,/^"LXGW WenKai Screen"/,`WenKai is the default in ${theme}`);
       const navigationFonts = ['dark','paper'].includes(theme) ? await page.locator('.nav-row[data-page="library"]').evaluate(n=>getComputedStyle(n).fontFamily) : undefined;
-      const scrollbarContrast=await page.locator('#nav').evaluate(node=>{
-        const canvas=document.createElement('canvas'); canvas.width=canvas.height=1;
-        const context=canvas.getContext('2d',{willReadFrequently:true});
-        const luminance=color=>{
-          context.fillStyle=color; context.fillRect(0,0,1,1);
-          const channels=[...context.getImageData(0,0,1,1).data].slice(0,3).map(value=>{
-            const channel=value/255;
-            return channel<=.04045 ? channel/12.92 : ((channel+.055)/1.055)**2.4;
-          });
-          return channels[0]*.2126+channels[1]*.7152+channels[2]*.0722;
+      const scrollbarState = await page.evaluate(() => {
+        const nav = document.querySelector('#nav');
+        const list = document.querySelector('#jobList');
+        const inspect = (node) => {
+          if (!node) return null;
+          const cs = getComputedStyle(node);
+          const borderX = (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0);
+          return {
+            gutter: node.offsetWidth - node.clientWidth - borderX,
+            scrollbarWidth: cs.scrollbarWidth,
+          };
         };
-        const thumb=luminance(getComputedStyle(node,'::-webkit-scrollbar-thumb').backgroundColor);
-        const surface=luminance(getComputedStyle(node.closest('.sidebar')).backgroundColor);
-        return (Math.max(thumb,surface)+.05)/(Math.min(thumb,surface)+.05);
+        return { nav: inspect(nav), list: inspect(list) };
       });
-      assert(scrollbarContrast>=3,`scrollbar remains visible in ${theme}, contrast ${scrollbarContrast.toFixed(2)}`);
+      assert.equal(scrollbarState.nav.gutter, 0, `nav hides scrollbar gutter in ${theme}`);
+      assert.equal(scrollbarState.nav.scrollbarWidth, 'none', `nav hides scrollbar in ${theme}`);
+      assert.equal(scrollbarState.list.gutter, 0, `jobList hides scrollbar gutter in ${theme}`);
+      assert.equal(scrollbarState.list.scrollbarWidth, 'none', `jobList hides scrollbar in ${theme}`);
       await page.mouse.move(0,0);
       await page.screenshot({animations:'disabled',path:path.join(output,`theme-${theme}.png`)});
-      themeEvidence.push({theme,...css,scrollbarContrast,navigationFonts});
+      themeEvidence.push({theme,...css,scrollbarState,navigationFonts});
     }
+    await page.evaluate(() => {
+      const list = document.getElementById('jobList');
+      list.scrollTop = 0;
+    });
+    const navLastVisible = await page.locator('#nav .nav-row').last().evaluate(node => {
+      node.scrollIntoView({block: 'nearest'});
+      const nav = node.closest('#nav');
+      const nr = nav.getBoundingClientRect(), r = node.getBoundingClientRect();
+      return r.bottom <= nr.bottom + 2 && r.top >= nr.top - 2;
+    });
+    assert(navLastVisible, 'nav last item remains reachable with hidden scrollbars');
+    const jobBox = await page.locator('#jobList').boundingBox();
+    await page.mouse.move(jobBox.x + jobBox.width / 2, jobBox.y + jobBox.height / 2);
+    await page.mouse.wheel(0, 600);
+    await page.locator('#jobList .job-open').last().focus();
+    const lastJobReachable = await page.locator('#jobList .job').last().evaluate(node => {
+      const list = node.closest('#jobList');
+      const lr = list.getBoundingClientRect(), r = node.getBoundingClientRect();
+      return r.bottom <= lr.bottom + 2 && r.top >= lr.top - 2;
+    });
+    assert(lastJobReachable, 'last task row remains reachable via wheel and keyboard');
     await page.evaluate(()=>{AppState.settings.theme='dark';applyTheme();});
     for(const width of [1280,960,640,560]) {
       await page.setViewportSize({width,height:800});
@@ -173,24 +197,30 @@ fs.mkdirSync(output, {recursive:true});
       await page.keyboard.press('Enter');
       await page.waitForSelector('.reader-body p');
       if (width === 1280) {
-        libraryFonts.directory = await page.locator('.doc-title').first().evaluate(n=>getComputedStyle(n).fontFamily);
-        assert.doesNotMatch(libraryFonts.directory,/^"LXGW WenKai Screen"/,'catalog list uses clean sans-serif');
-        libraryFonts.heading = await wenKaiGlyphs('.reader-doc-title');
-        libraryFonts.body = await wenKaiGlyphs('#readerBody > p');
+        libraryFonts.toolbar = await renderedGlyphs('#editReaderBtn');
+        libraryFonts.selected = await renderedGlyphs('.doc.selected .doc-title');
+        libraryFonts.nav = await renderedGlyphs('.nav-row.active .nav-label');
+        libraryFonts.heading = await renderedGlyphs('.reader-doc-title', 500);
+        libraryFonts.body = await renderedGlyphs('#readerBody > p');
         await page.locator('#editReaderBtn').click();
-        libraryFonts.editor = await wenKaiGlyphs('.reader-editor');
+        libraryFonts.editor = await renderedGlyphs('.reader-editor');
         await page.locator('#cancelReaderBtn').click();
         await page.waitForSelector('#readerBody > p');
       }
-      const documentMenu = page.locator('#readerMenuBtn');
+      const documentMenu = page.locator('#readerBody');
       await documentMenu.focus();
-      await page.keyboard.press('Enter');
+      await page.keyboard.press('Shift+F10');
       const subtitles = page.getByRole('menuitem',{name:'导出转写字幕…',exact:true});
+      if (width === 1280) libraryFonts.menu = await renderedGlyphs('[data-act=subtitle]');
       await subtitles.focus();
       await page.keyboard.press('Enter');
-      await page.waitForFunction(()=>document.activeElement.dataset.fmt==='srt');
+      await page.waitForFunction(()=>document.activeElement.dataset.act==='srt');
+      if (width === 1280) libraryFonts.submenu = await renderedGlyphs('[data-act=srt]');
       await page.keyboard.press('ArrowDown');
-      assert.equal(await page.evaluate(()=>document.activeElement.dataset.fmt),'vtt');
+      assert.equal(await page.evaluate(()=>document.activeElement.dataset.act),'vtt');
+      await page.keyboard.press('Escape');
+      assert(await subtitles.evaluate(e=>e===document.activeElement));
+      assert.equal(await page.locator('.doc-submenu').count(),0);
       await page.keyboard.press('Escape');
       assert.equal(await page.locator('.ctx-menu').count(),0);
       assert(await documentMenu.evaluate(e=>e===document.activeElement));
@@ -212,7 +242,7 @@ fs.mkdirSync(output, {recursive:true});
       await page.locator('.sitem').filter({hasText:'文本整理'}).click();
       if (width === 1280) {
         headingFonts = await page.locator('#page-settings .set-group h3').first().evaluate(n=>getComputedStyle(n).fontFamily);
-        assert.doesNotMatch(headingFonts,/^"LXGW WenKai Screen"/,'settings headings use clean sans-serif');
+        assert.match(headingFonts,/^"LXGW WenKai Screen"/,'settings headings use WenKai');
       }
       const titleDetails=page.locator('details').filter({has:page.locator('summary').filter({hasText:'标题模型与规则'})});
       await titleDetails.locator('summary').click();
@@ -236,8 +266,8 @@ fs.mkdirSync(output, {recursive:true});
     await page.evaluate(()=>{AppState.settings.theme='paper';applyTheme();switchView('library');});
     await page.waitForSelector('.doc-open');
     await page.locator('.doc-open').first().click();
-    libraryFonts.paperHeading = await wenKaiGlyphs('.reader-doc-title');
-    libraryFonts.paperBody = await wenKaiGlyphs('#readerBody > p');
+    libraryFonts.paperHeading = await renderedGlyphs('.reader-doc-title', 500);
+    libraryFonts.paperBody = await renderedGlyphs('#readerBody > p');
     await page.screenshot({animations:'disabled',path:path.join(output,'reader-paper.png')});
     await page.evaluate(()=>{AppState.settings.theme='dark';applyTheme();switchView('links');});
     await page.mouse.move(0,0);
@@ -272,7 +302,7 @@ fs.mkdirSync(output, {recursive:true});
       await page.keyboard.press('Escape');
     }
     assert.deepEqual(errors,[]);
-    fs.writeFileSync(path.join(output,'desktop-evidence.json'),JSON.stringify({widths:[1440,1280,960,640,560],themes:themeEvidence,headingFonts,libraryFonts,checks:['dual-voice typography: sans-serif shell + bundled WenKai reader','keyboard task selection','dialog focus trap + escape + return','native document actions','subtitle menu arrow keys','narrow title rules','narrow subscription inputs','reduced motion','integrated window title controls','all nine pages','video cards','guide and modal layering','1440x900 and 560x500 overflow'],errors},null,2));
+    fs.writeFileSync(path.join(output,'desktop-evidence.json'),JSON.stringify({widths:[1440,1280,960,640,560],themes:themeEvidence,headingFonts,libraryFonts,checks:['bundled WenKai across desktop controls, menus and reading','keyboard task selection','dialog focus trap + escape + return','native document actions','subtitle menu arrow keys','narrow title rules','narrow subscription inputs','reduced motion','integrated window title controls','all nine pages','video cards','guide and modal layering','1440x900 and 560x500 overflow'],errors},null,2));
     console.log('Desktop keyboard, 10 themes and advanced forms passed at 1280 / 960 / 640 / 560.');
   } finally { await browser.close(); }
 })().catch(e=>{console.error(e);process.exitCode=1;});

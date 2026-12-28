@@ -1,0 +1,97 @@
+/* Copyright (c) 2026 Ansel
+ * SPDX-License-Identifier: MPL-2.0 */
+
+/* Keep link options and their submit action together even as the form wraps. */
+#linkForm .link-label, .link-actions, .extension-path-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+#linkForm .link-label { margin-bottom: 12px; justify-content: space-between; }
+#linkForm .link-label label { margin: 0; font-size: 1rem; }
+#linkForm kbd { font: .94rem var(--font-ui); color: var(--muted); }
+#linkForm .tool-options-bar { margin: 0; gap: 12px 16px; }
+#linkForm .tool-quality-field { flex: 1 1 255px; }
+#linkForm .link-actions { margin-inline-start: auto; gap: 16px; flex-wrap: wrap; justify-content: end; }
+#linkForm .link-actions .check-row { margin: 0; }
+#linkForm :is(.tool-details, .tool-footer p, #douyinHint, label, textarea) { font-size: .94rem; }
+#linkForm summary { width: fit-content; max-width: 100%; overflow-wrap: anywhere; color: var(--text2); }
+#linkTitlePreview:not(:empty) {
+  display: inline-block;
+  max-width: min(44ch, 100%);
+  vertical-align: bottom;
+  padding-inline-start: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text);
+}
+#linkForm details[open] #linkTitlePreview { display: none; }
+#linkForm .tool-footer:has(#linkState:not(:empty)) { margin-top: 14px; }
+#linkForm .tool-footer p { color: var(--text2); flex-basis: 14rem; }
+#linkForm .tool-footer p[role=alert] { color: var(--danger); }
+#linkForm #douyinHint { margin-top: 8px; }
+#mediaDropZone :is(p, .import-queue-note) { font-size: .94rem; }
+#mediaDropZone .import-queue-note { margin-top: 18px; }
+#mediaDropZone .import-receipt:has(#importState:empty) { display: none; }
+#mediaDropZone .import-state { max-width: 100%; }
+
+.browser-install-card[aria-busy=true] .browser-checklist { display: none; }
+.browser-install-card.is-paired :is(.browser-head-sub, #browserStep2Title, .browser-step-badge) { display: none; }
+.browser-install-card.is-paired .browser-install-head { align-items: center; border-bottom: 0; padding: 0; }
+.browser-install-card.is-paired .browser-head-copy { flex: 0 1 auto; }
+.browser-install-head .connection-line { flex-wrap: nowrap; max-width: 100%; }
+.browser-install-card.is-paired .browser-step-body { padding-inline-start: 0; }
+.browser-install-card.is-paired #browserChecklist .browser-step-card {
+  display: flex;
+  flex-flow: row wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0;
+  background: none;
+  box-shadow: none;
+  border: 0;
+}
+.browser-install-card.is-paired .browser-step-head { flex: 1 1 240px; min-width: 0; }
+.browser-install-card.is-paired #browserHint { margin: 0; }
+.browser-install-card.is-paired #extensionGuide .browser-step-card { margin-bottom: 14px; }
+.browser-install-card :is(.connection-line, .browser-step-meta p, summary) { font-size: .94rem; }
+#extensionGuide summary { width: fit-content; max-width: 100%; color: var(--text2); padding-block: 4px; }
+.browser-install-card .extension-path-row { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-control); padding-inline-end: 4px; }
+.extension-path-row:has(#extensionPath:empty) { display: none; }
+.browser-step-body .extension-path-row #extensionPath {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: .9rem;
+  border: 0;
+  background: none;
+  user-select: text;
+}
+.extension-path-row .icon-btn { flex: none; }
+.browser-install-card.is-paired .browser-step-head + .browser-step-body { flex: 0 0 auto; }
+#page-browser .browser-install-card.is-paired { min-height: 0; }
+#page-setup .setup-paging:not(:has(button:not([hidden]))) { display: none; }
+#page-setup .setup-footer:not(:has(.setup-paging button:not([hidden]))) .setup-workbench-link { width: auto; min-height: 36px; padding: 0 12px; font-size: .94rem; }
+@media(max-width: 680px) {
+  #linkForm .tool-quality-field select { max-width: none; }
+  #linkForm .link-actions { width: 100%; justify-content: space-between; }
+  #page-browser .browser-step-body .btn, #setupAccountCard .btn {
+    height: auto;
+    max-width: 100%;
+    padding: 8px 12px;
+    white-space: normal;
+    text-wrap: balance;
+  }
+  #page-browser .browser-step-meta code { white-space: normal; overflow-wrap: anywhere; }
+}@media(max-width: 500px) {
+  #page-setup .setup-step-number { display: none; }
+  #page-setup .setup-steps { gap: 2px; max-width: 100%; }
+  #page-setup .setup-step { padding-inline: 6px; font-size: 13px; }
+  #page-setup .setup-footer :is(#setupGuideBtn, #setupWorkbenchBtn) { padding-inline: 6px; }
+  #page-browser .browser-step-card { padding-inline: 10px; }
+  #page-browser .browser-step-body { padding-inline-start: 0; }
+  #page-browser .connection-line { gap: 5px; padding-inline: 8px 3px; }
+}

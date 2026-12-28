@@ -44,6 +44,101 @@ _NOISE_NO_SPEECH = 0.85
 _LOW_CONFIDENCE_LOGPROB = -0.9
 _LOW_CONFIDENCE_NO_SPEECH = 0.6
 
+# Whisper 训练语料常见"幽灵字幕"与局部低置信复读裁剪阈值（仅在整段门放行后运行）。
+_UNCONDITIONAL_GHOST_SUBSTRINGS = (
+    "请不吝点赞订阅转发打赏支持明镜与点点栏目",
+    "amaraorg",
+    "subtitlesbytheamara",
+    "字幕由amara",
+    "由amaraorg社群提供",
+)
+_LOW_CONF_GHOST_LINES = frozenset({
+    "谢谢观看",
+    "感谢观看",
+    "谢谢收看",
+    "感谢收看",
+    "字幕制作",
+    "字幕提供",
+    "字幕校对",
+    "字幕志愿者",
+    "thankyouforwatching",
+    "thanksforwatching",
+    "subtitlesby",
+})
+
+
+def _seg_poor_confidence(seg: object, *, logprob_cut: float, no_speech_cut: float) -> bool:
+    no_speech = getattr(seg, "no_speech_prob", None)
+    avg_logprob = getattr(seg, "avg_logprob", None)
+    return (
+        (no_speech is not None and float(no_speech) >= no_speech_cut)
+        or (avg_logprob is not None and float(avg_logprob) < logprob_cut)
+    )
+
+
+def _prune_hallucination_segments(seg_list: list) -> list:
+    """Remove indisputable Whisper ghost captions and localized low-confidence stutter loops.
+
+    Runs AFTER ``_detect_invalid_transcription`` so whole-file music/noise gates
+    keep their exact error classification. Never empties a non-empty transcript.
+    """
+    if not seg_list:
+        return seg_list
+
+    # Pass 1: Drop unmistakable dataset ghost captions (or low-confidence outro credits).
+    filtered: list = []
+    for seg in seg_list:
+        raw_text = str(getattr(seg, "text", "") or "").strip()
+        norm = _normalize_line(raw_text)
+        if norm and any(marker in norm for marker in _UNCONDITIONAL_GHOST_SUBSTRINGS):
+            continue
+        if (
+            norm in _LOW_CONF_GHOST_LINES
+            and _seg_poor_confidence(seg, logprob_cut=-1.0, no_speech_cut=0.72)
+        ):
+            continue
+        filtered.append(seg)
+
+    # Pass 2: Collapse localized consecutive stutter runs (>=3 identical lines)
+    # when trailing repeats show poor acoustic confidence. Good-confidence real
+    # repetition (chants, drills, emphasis) is preserved intact.
+    collapsed: list = []
+    idx = 0
+    total = len(filtered)
+    while idx < total:
+        seg = filtered[idx]
+        norm = _normalize_line(str(getattr(seg, "text", "") or ""))
+        if _effective_char_count(norm) < 3:
+            collapsed.append(seg)
+            idx += 1
+            continue
+        end = idx + 1
+        while end < total and _normalize_line(str(getattr(filtered[end], "text", "") or "")) == norm:
+            end += 1
+        run = filtered[idx:end]
+        if len(run) >= 3:
+            trailing = run[1:]
+            poor_trailing = sum(
+                1 for item in trailing
+                if _seg_poor_confidence(item, logprob_cut=-0.60, no_speech_cut=0.50)
+            )
+            if poor_trailing * 2 >= len(trailing):
+                all_silent = all(
+                    getattr(item, "no_speech_prob", None) is not None
+                    and float(getattr(item, "no_speech_prob")) >= 0.75
+                    for item in run
+                )
+                if not all_silent:
+                    collapsed.append(run[0])
+                idx = end
+                continue
+        collapsed.extend(run)
+        idx = end
+
+    if not any(str(getattr(s, "text", "") or "").strip() for s in collapsed):
+        return seg_list
+    return collapsed
+
 
 def _effective_char_count(text: str) -> int:
     """字母/数字/汉字计数（剔除标点与空白），用于过短与密度判定。"""
@@ -237,6 +332,173 @@ def _clean_segment_text(value: str) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip()).strip()
 
 
+_PLACEHOLDER_TITLE_RE = re.compile(
+    r"^(?:browser-media|video|audio|media|clip|img|vid|rec|screen|recording)[-_]?\d+"
+    r"|^\d+$|^https?://",
+    re.IGNORECASE,
+)
+_HOTWORD_ASCII_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9._+-]{1,24}|\d+(?:\.\d+)?[A-Za-z]{1,4}\b"
+)
+_HOTWORD_NOISE = frozenset({
+    "mp4", "mkv", "webm", "mov", "avi", "flv", "wav", "mp3", "m4a", "flac", "aac",
+    "http", "https", "www", "com", "net", "org", "cn", "io",
+    "browser", "media", "video", "audio", "clip", "img", "vid", "rec",
+    "screen", "recording", "default", "untitled", "download",
+})
+_HOTWORD_SPLIT_RE = re.compile(r"[\s,，、。！？!?；;：:|/\\\[\]()（）【】「」『』《》“”\"'·—–]+")
+
+
+def merge_title_hotwords(
+    source_title: str,
+    user_hotwords: str = "",
+    *,
+    max_chars: int = 160,
+) -> str:
+    """Merge user hotwords with high-value English/model/Chinese terms from source_title.
+
+    User-supplied hotwords keep highest priority. Synthetic/placeholder titles
+    such as ``browser-media-1797...`` are ignored to avoid polluting Whisper decoding.
+    """
+    limit = max(16, int(max_chars))
+    items: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> bool:
+        token = " ".join(str(raw or "").split()).strip(" .,_+-")
+        if len(token) < 2:
+            return False
+        key = token.casefold()
+        if key in seen:
+            return False
+        candidate = " ".join((*items, token))
+        if len(candidate) > limit or len(items) >= 12:
+            return False
+        seen.add(key)
+        items.append(token)
+        return True
+
+    # 1. User hotwords first (highest priority).
+    for part in _HOTWORD_SPLIT_RE.split(str(user_hotwords or "")):
+        if part.strip():
+            _add(part.strip())
+
+    title = " ".join(str(source_title or "").split()).strip()
+    if not title or _PLACEHOLDER_TITLE_RE.match(title):
+        return " ".join(items)
+
+    # 2. English names, model versions, mixed identifiers from title.
+    ascii_tokens: list[str] = []
+    for match in _HOTWORD_ASCII_RE.finditer(title):
+        tok = match.group(0).strip(" .,_+-")
+        if len(tok) < 2 or tok.casefold() in _HOTWORD_NOISE:
+            continue
+        ascii_tokens.append(tok)
+        _add(tok)
+    ascii_keys = {t.casefold() for t in ascii_tokens}
+
+    # 3. Short Chinese phrase chunks from title.
+    for part in _HOTWORD_SPLIT_RE.split(title):
+        chunk = part.strip()
+        if not (2 <= len(chunk) <= 12):
+            continue
+        if chunk.casefold() in ascii_keys or chunk.isdigit():
+            continue
+        if not re.search(r"[\u4e00-\u9fff]", chunk):
+            continue
+        _add(chunk)
+
+    return " ".join(items)
+
+
+_SPLIT_PUNCT = frozenset("。！？!?；;，,")
+
+
+def _split_segments_by_words(
+    seg_list: list,
+    *,
+    is_cjk: bool,
+    max_seg_seconds: float = 6.0,
+    max_seg_chars: int = 42,
+) -> list[dict[str, object]]:
+    """Split overlong Whisper segments into tight 2–6s clauses using word timestamps."""
+    segments: list[dict[str, object]] = []
+    for seg in seg_list:
+        clean_full = _clean_segment_text(getattr(seg, "text", ""))
+        if not clean_full:
+            continue
+        seg_start = max(0.0, float(getattr(seg, "start", 0.0) or 0.0))
+        seg_end = max(seg_start, float(getattr(seg, "end", seg_start) or seg_start))
+        words = getattr(seg, "words", None)
+        if (
+            not words
+            or not isinstance(words, (list, tuple))
+            or ((seg_end - seg_start) <= max_seg_seconds and len(clean_full) <= max_seg_chars)
+        ):
+            segments.append({"start": seg_start, "end": seg_end, "text": clean_full})
+            continue
+
+        sub_segs: list[dict[str, object]] = []
+        buf: list[str] = []
+        buf_start: float | None = None
+        buf_end: float = seg_start
+        prev_end: float | None = None
+
+        def _flush() -> None:
+            nonlocal buf, buf_start, buf_end
+            if not buf:
+                return
+            joined = "".join(buf) if is_cjk else " ".join(w.strip() for w in buf if w.strip())
+            cleaned = _clean_segment_text(joined)
+            if cleaned:
+                st = max(0.0, seg_start if buf_start is None else buf_start)
+                ed = max(st, buf_end)
+                sub_segs.append({"start": round(st, 3), "end": round(ed, 3), "text": cleaned})
+            buf = []
+            buf_start = None
+
+        for w in words:
+            tok = str(getattr(w, "word", "") or "")
+            if not tok.strip():
+                continue
+            try:
+                w_start = max(0.0, float(getattr(w, "start", buf_end) or 0.0))
+                w_end = max(w_start, float(getattr(w, "end", w_start) or w_start))
+            except (TypeError, ValueError):
+                w_start = buf_end
+                w_end = buf_end
+            if buf and prev_end is not None and (w_start - prev_end) >= 0.35:
+                cur_len = sum(len(x.strip()) for x in buf)
+                if cur_len >= 6 or (buf_end - (buf_start or seg_start)) >= 2.0:
+                    _flush()
+            if buf_start is None:
+                buf_start = w_start
+            buf.append(tok)
+            buf_end = max(buf_end, w_end)
+            prev_end = w_end
+            cur_text = "".join(buf) if is_cjk else " ".join(x.strip() for x in buf)
+            cur_dur = buf_end - buf_start
+            stripped_tok = tok.strip()
+            hit_punct = bool(stripped_tok) and stripped_tok[-1] in _SPLIT_PUNCT
+            if (
+                (hit_punct and (len(cur_text) >= 12 or cur_dur >= 2.5))
+                or len(cur_text) >= max_seg_chars
+                or cur_dur >= max_seg_seconds
+            ):
+                _flush()
+        _flush()
+
+        # Verify word-level splitting never loses or alters words vs original segment.
+        if (
+            len(sub_segs) > 1
+            and "".join(str(s["text"]) for s in sub_segs).split() == clean_full.split()
+        ):
+            segments.extend(sub_segs)
+        else:
+            segments.append({"start": seg_start, "end": seg_end, "text": clean_full})
+    return segments
+
+
 def transcribe_audio(
     audio_path: str,
     model,
@@ -248,6 +510,7 @@ def transcribe_audio(
     hotwords: str = "",
     use_batched: bool = False,
     batch_size: int = 8,
+    word_timestamps: bool = False,
     on_first_segment: Callable[[], None] | None = None,
 ) -> TranscriptionResult:
     """用更快 whisper 转写音频，返回 `TranscriptionResult`。
@@ -262,7 +525,7 @@ def transcribe_audio(
     推理，已产出分段后的失败不重跑，避免进度回退和重复计费时长。
     """
     if initial_prompt is None and language == "zh":
-        initial_prompt = "以下是简体中文的语音内容，包含正确的标点符号。"
+        initial_prompt = "以下是简体中文的语音转写，按说话的停顿自然断句，使用完整的标点符号。"
     language_arg = None if language == "auto" else language
 
     transcribe_kwargs = {
@@ -274,6 +537,8 @@ def transcribe_audio(
     }
     if hotwords.strip():
         transcribe_kwargs["hotwords"] = hotwords.strip()
+    if word_timestamps:
+        transcribe_kwargs["word_timestamps"] = True
 
     runner = model
     if use_batched:
@@ -310,6 +575,13 @@ def transcribe_audio(
         seg_list, info = _consume(runner)
     except EngineError:
         raise
+    except TypeError:
+        if cancel_check is not None and cancel_check():
+            raise EngineError("cancelled", "作业已取消") from None
+        if consumed > 0 or not transcribe_kwargs.pop("word_timestamps", False):
+            raise
+        consumed = 0
+        seg_list, info = _consume(runner)
     except Exception as exc:
         if cancel_check is not None and cancel_check():
             raise EngineError("cancelled", "作业已取消") from exc
@@ -357,16 +629,21 @@ def transcribe_audio(
     )
     if invalid is not None:
         raise EngineError(invalid[0], invalid[1])
-    # 保留带时间轴的分段，供字幕导出（SRT/VTT）与后续资产化使用。
-    segments = [
-        {
-            "start": max(0.0, float(getattr(seg, "start", 0.0) or 0.0)),
-            "end": max(0.0, float(getattr(seg, "end", 0.0) or 0.0)),
-            "text": _clean_segment_text(seg.text),
-        }
-        for seg in seg_list
-        if _clean_segment_text(getattr(seg, "text", ""))
-    ]
+
+    # 在整段质检通过后，裁剪局部静音/BGM 段的幽灵字幕与低置信复读循环。
+    pruned_segs = _prune_hallucination_segments(seg_list)
+    if len(pruned_segs) != len(seg_list):
+        texts = [seg.text.strip() for seg in pruned_segs]
+        if lang in ("zh", "ja", "ko"):
+            joined_text = "".join(texts)
+        else:
+            joined_text = re.sub(r"\s+", " ", " ".join(texts)).strip()
+
+    # 保留带时间轴的分段（词级时间戳开启时自动按停顿/标点切细至 2-6 秒），
+    # 供视觉抽帧定位、字幕导出（SRT/VTT）与说话人区分使用。
+    segments = _split_segments_by_words(
+        pruned_segs, is_cjk=(lang in ("zh", "ja", "ko")),
+    )
 
     return TranscriptionResult(
         text=joined_text,

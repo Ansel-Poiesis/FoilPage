@@ -101,3 +101,61 @@ def test_load_segments_file_skips_blank_and_normalizes_time(tmp_path) -> None:
     rows = load_segments_file(path)
     assert [r["text"] for r in rows] == ["ok", "bad time", "spaced text"]
     assert rows[1]["start"] <= rows[1]["end"]
+    assert all("speaker" not in r for r in rows)
+
+
+def test_load_segments_file_preserves_speaker_label(tmp_path) -> None:
+    path = tmp_path / "spk.json"
+    path.write_text(
+        json.dumps(
+            [
+                {"start": 0.0, "end": 2.0, "text": "欢迎", "speaker": "说话人 A"},
+                {"start": 2.1, "end": 4.0, "text": "谢谢", "speaker": "  "},
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rows = load_segments_file(path)
+    assert rows[0]["speaker"] == "说话人 A"
+    assert "speaker" not in rows[1]
+
+
+def test_merge_segments_respects_speaker_boundaries() -> None:
+    segs = [
+        SubtitleSegment(start=0.0, end=0.4, text="你好", speaker="说话人 A"),
+        SubtitleSegment(start=0.4, end=0.8, text="世界", speaker="说话人 A"),
+        SubtitleSegment(start=0.9, end=1.3, text="收到", speaker="说话人 B"),
+    ]
+    merged = merge_segments(segs)
+    assert len(merged) == 2
+    assert merged[0]["text"] == "你好世界"
+    assert merged[0]["speaker"] == "说话人 A"
+    assert merged[1]["text"] == "收到"
+    assert merged[1]["speaker"] == "说话人 B"
+
+
+def test_subtitles_prefix_speakers_only_when_multi_speaker_enabled() -> None:
+    multi = [
+        SubtitleSegment(start=0.0, end=2.0, text="第一句", speaker="说话人 A"),
+        SubtitleSegment(start=2.5, end=4.5, text="第二句", speaker="说话人 B"),
+    ]
+    srt = segments_to_srt(multi)
+    assert "[说话人 A] 第一句" in srt
+    assert "[说话人 B] 第二句" in srt
+
+    vtt = segments_to_vtt(multi)
+    assert "[说话人 A] 第一句" in vtt
+    assert "[说话人 B] 第二句" in vtt
+
+    srt_no_spk, _ = build_subtitles(multi, "srt", include_speakers=False)
+    assert "[说话人 A]" not in srt_no_spk
+    assert "第一句" in srt_no_spk
+
+    single = [
+        SubtitleSegment(start=0.0, end=2.0, text="单人第一句", speaker="说话人 A"),
+        SubtitleSegment(start=5.0, end=7.0, text="单人第二句", speaker="说话人 A"),
+    ]
+    srt_single = segments_to_srt(single)
+    assert "[说话人 A]" not in srt_single
+    assert "单人第一句" in srt_single

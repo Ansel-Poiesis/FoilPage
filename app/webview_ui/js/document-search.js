@@ -106,7 +106,7 @@ window.DocumentSearch = (() => {
     status.className = 'reader-hit-status';
     status.setAttribute('role', 'status');
     const count = hit.matches.length;
-    const resultLabel = label(match) + ' · ' + (index + 1) + ' / ' + count + (hit.has_more_matches ? '+' : '');
+    const resultLabel = label(match) + '：' + (index + 1) + ' / ' + count + (hit.has_more_matches ? '+' : '');
     status.textContent = range ? resultLabel : I18n.t('正文未定位，请重新搜索');
     bar.append(status);
     if (count > 1) {

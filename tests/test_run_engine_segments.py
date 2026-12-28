@@ -81,3 +81,11 @@ def test_run_engine_omits_segments_when_absent(tmp_path) -> None:
 
     assert "segments_path" not in manifest
     assert not list((out_dir / manifest["job_id"]).glob("*_segments.json"))
+
+
+def test_cli_initial_prompt_uses_engine_default_for_blank_and_preserves_custom_text() -> None:
+    result = {"model": "tiny", "language": "zh", "duration_sec": 1, "raw_path": "demo.txt"}
+    with mock.patch.object(run_engine, "run", return_value=result) as run:
+        for args, expected in [([], None), (["--initial-prompt", " "], None), (["--initial-prompt", "电话访谈"], "电话访谈")]:
+            assert run_engine.main(["--input", "demo.wav", *args]) == 0
+            assert run.call_args.kwargs["initial_prompt"] == expected

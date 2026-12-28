@@ -107,3 +107,32 @@ def test_batch_honors_update_title_switch() -> None:
         batch_apply_agent_translation(["a"], queue, {"update_title_after_transcribe": False})
     assert queue.titles == {}
     assert queue.replaced == ["a"]
+
+
+def test_batch_runs_jobs_concurrently_while_publishing_in_deterministic_order() -> None:
+    import threading
+
+    queue = FakeQueue(
+        jobs={
+            "a": {"status": "done", "source_title": "甲"},
+            "b": {"status": "done", "source_title": "乙"},
+            "c": {"status": "done", "source_title": "丙"},
+        },
+        manifests={
+            "a": _manifest("a", "text"),
+            "b": _manifest("b", "text"),
+            "c": _manifest("c", "text"),
+        },
+    )
+    barrier = threading.Barrier(3)
+
+    def concurrent_apply(manifest, settings, **kwargs):
+        barrier.wait(timeout=3)
+        return {**manifest, "content_mode": "article", "source_title": "完成-" + manifest["job_id"]}
+
+    with mock.patch("app.agent_service.apply_agent_translation", side_effect=concurrent_apply):
+        result = batch_apply_agent_translation(
+            ["a", "b", "c"], queue, {"agent_billing_mode": "byok", "update_title_after_transcribe": False},
+        )
+    assert result["done"] == 3 and result["failed"] == 0
+    assert queue.replaced == ["a", "b", "c"]

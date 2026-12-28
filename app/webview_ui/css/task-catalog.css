@@ -1,0 +1,90 @@
+/* Copyright (c) 2026 Ansel
+ * SPDX-License-Identifier: MPL-2.0 */
+#jobFilters [hidden], #wbBatchDock [hidden], .inspector-selection .actions [hidden] { display: none; }
+#jobFilters:not(:has(.filters-progress)) .clear-completed[hidden] + .clean-failed-tasks { margin-inline-start: auto; }
+#wbBatchDock .lib-dock-count, #wbBatchDock .dock-btn { font-size: 14px; }
+#wbBatchDock .dock-btn { min-height: 32px; }
+#wbBatchDock .wb-batch-dock-bar, #wbBatchDock .lib-dock-actions { flex-wrap: nowrap; }
+#wbBatchDock .lib-dock-count { margin-inline-end: auto; }
+#wbDockDelete:has(+ #wbDockScope:not([hidden])) { padding-inline-end: 4px; }
+#wbDockScope { color: var(--danger); width: 30px; padding: 0; }
+#wbDockScope svg { width: 17px; height: 17px; }
+#inspector .inspector-selection .actions .btn { min-height: 34px; font-size: 14px; }
+@media (max-width: 1000px) {
+  #inspector:has(.inspector-selection) { flex: none; min-height: 0; max-height: 36%; }
+  #inspector .inspector-selection { display: flex; flex-wrap: wrap; padding: 6px 10px; gap: 6px 14px; align-items: center; }
+  .inspector-selection > .t { display: none; }
+  .inspector-selection .selection-stats { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+  .inspector-selection .selection-stats .meta-line { border: none; padding: 0; }
+  #inspector .inspector-selection .actions { margin: 0; }
+  #wbBatchDock { position: static; pointer-events: auto; margin-top: 6px; padding: 0; }
+  #wbBatchDock .wb-batch-dock-bar { width: 100%; padding: 4px 6px 4px 10px; }
+  #jobList { padding-bottom: 8px; scroll-padding-bottom: 10px; }
+}
+@media (max-width: 640px) {
+  #wbBatchDock .dock-btn { padding-inline: 6px; }
+  #wbBatchDock .lib-dock-sep { display: none; }
+}
+#wbDockSelectAll svg { display: none; }
+@media (max-width: 500px) {
+  .main:has(#page-workbench.active) .topbar { flex-wrap: wrap; row-gap: 2px; padding: 4px 12px 8px; }
+  .main:has(#page-workbench.active) .material-back span { display: none; }
+  .main:has(#page-workbench.active) #viewActions { order: 1; flex-basis: 100%; }
+  .quick-add-pair { width: 100%; }
+  .quick-add-pair .top-quick-add { flex: 1; padding: 0 6px; }
+  .quick-add-pair .top-quick-add:not(#quickFolderBtn) .quick-add-label { display: inline; }
+  .quick-add-pair #quickFolderBtn { flex: none; }
+  #jobFilters .filters-progress { display: none; }
+  #jobList .job { grid-template-columns: 24px minmax(0,1fr) 32px; gap: 4px 8px; padding: 9px 7px; }
+  #jobList .job-check, #jobList .job-quick { grid-row: 1/3; }
+  #jobList .job-quick { grid-column: 3; }
+  #jobList .job-stages { grid-column: 2; align-items: start; }
+  #jobList .job-title { -webkit-line-clamp: 2; }
+  #jobList .job-cover { display: none; }
+  #wbBatchDock .wb-batch-dock-bar { gap: 1px; padding-inline: 6px; }
+  #wbBatchDock .dock-btn { padding-inline: 4px; }
+  #wbDockPartial:not([hidden]) ~ #wbDockClear,
+  #wbDockPartial .dock-btn:not(#wbDockBack) svg, #wbDockBack span, #wbDockDelete span { display: none; }
+  #wbDockDelete, #wbDockBack { min-width: 28px; }
+  #wbDockPartial .dock-btn { flex-shrink: 1; white-space: normal; height: auto; line-height: 1.2; }
+  #wbDockPartial .dock-btn span { white-space: normal; }
+  #inspector .inspector-selection { padding: 4px 6px; gap: 4px 8px; }
+  #inspector .inspector-selection .actions { gap: 4px; }
+  #inspector .inspector-selection .actions .btn { min-height: 32px; padding-inline: 4px; }
+  #inspector .inspector-selection .selection-stats { gap: 4px 10px; border: 0; }
+  #jobFilters .filter { padding-inline: 3px; gap: 3px; }
+  #jobFilters { gap: 2px; }
+  #wbDockPartial, #wbDockMain { flex: 0 1 auto; min-width: 0; }
+  :lang(en) #wbDockSelectAll span { display: none; }
+  :lang(en) #wbDockSelectAll svg { display: block; }
+}
+@media (max-width: 410px) {
+  #inspector .inspector-selection { padding-inline: 4px; }
+  #wbBatchDock .lib-dock-count span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #wbBatchDock .lib-dock-count::before { content: "✓ " attr(data-count); color: var(--primary); }
+  #wbDockSelectAll span { display: none; }
+  #wbDockSelectAll svg { display: block; }
+}
+@media (max-width: 420px) {
+  :lang(en) .quick-add-pair .top-quick-add:not(#quickFolderBtn) .quick-add-label { display: none; }
+  .quick-add-pair .top-quick-add:not(#quickFolderBtn) svg { display: none; }
+  :lang(en) .quick-add-pair .top-quick-add:not(#quickFolderBtn) svg { display: block; }
+  :lang(en) .quick-add-pair #quickFolderBtn { flex: 1; }
+}
+
+/* Keep the explanation with the action, and technical diagnostics collapsed. */
+#inspector .pipeline[hidden], #inspector .prog-track[hidden],
+#inspector .inspector-meta:not(:has(.meta-line)) { display: none; }
+#inspector .task-next-action { grid-column: 1 / -1; margin: 0; }
+#inspector .task-next-action, #inspector .task-error-details,
+#inspector .task-action-feedback, #inspector .err, .task-action-list .btn { font-size: 1rem; }
+.task-action-list .btn { min-height: 38px; }
+.modal:has(.task-action-list) .modal-foot:empty { display: none; }
+@media (max-width: 1000px) {
+  #inspector .task-next-action { padding: 0; border: 0; background: none; }
+}
+
+/* Rows have independent heights. Avoid a flex layout over the whole queue
+   when a single progress label changes, and remember measured row heights. */
+#jobList.has-rows { display: block; contain: strict; }
+#jobList .job { content-visibility: auto; contain-intrinsic-block-size: auto 70px; }
