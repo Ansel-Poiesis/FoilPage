@@ -19,6 +19,7 @@ from typing import Callable, Iterable, Protocol
 from urllib.parse import parse_qs, urlparse
 
 from .dns_fallback import install_dns_fallback
+from .library_location import is_windows_reserved_name
 
 
 SUPPORTED_HOSTS = (
@@ -189,12 +190,7 @@ def sanitize_download_filename(value: str, fallback: str = "douyin-video") -> st
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(value or "").strip())
     cleaned = re.sub(r"\s+", " ", cleaned).rstrip(" .")
     cleaned = cleaned[:120].strip(" .") or fallback
-    reserved = {
-        "CON", "PRN", "AUX", "NUL",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-    if cleaned.upper() in reserved:
+    if is_windows_reserved_name(cleaned):
         cleaned = f"_{cleaned}"
     return cleaned
 
@@ -238,6 +234,7 @@ def download_cover_image(
     referer: str = "",
     user_agent: str = "",
     proxy_route: str | None = None,
+    proxy_policy: str = "auto",
 ) -> Path:
     """Fetch one platform cover image to ``destination`` (a *.jpg file path).
 
@@ -256,7 +253,13 @@ def download_cover_image(
     if referer.startswith("https://www.douyin.com/") or referer.startswith("https://douyin.com/"):
         headers["Referer"] = referer[:2048]
     install_dns_fallback()
-    with _open_media(url, headers, proxy_route=proxy_route) as response:
+    with _open_media(
+        url,
+        headers,
+        proxy_route=proxy_route,
+        proxy_policy=proxy_policy,
+        redirect_validator=lambda target: is_douyin_cover_url(target) or is_extractor_thumbnail_url(target),
+    ) as response:
         data = response.read(MAX_COVER_BYTES + 1)
     if not data or len(data) > MAX_COVER_BYTES:
         raise DownloadAdapterError("cover_download_failed", "封面内容为空或超出大小限制")
@@ -340,6 +343,43 @@ def sanitize_douyin_session_cookies(value: object) -> tuple[dict[str, object], .
 
 
 _NO_PROXY_OPENER: urllib.request.OpenerDirector | None = None
+_DEFAULT_URLOPEN = urllib.request.urlopen
+
+
+def _origin_key(url: str) -> tuple[str, str, int]:
+    parsed = urlparse(str(url or ""))
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, port
+
+
+def _strip_sensitive_redirect_headers(req: urllib.request.Request) -> None:
+    for header_map in (req.headers, req.unredirected_hdrs):
+        for key in list(header_map):
+            if key.lower() in ("cookie", "authorization"):
+                header_map.pop(key, None)
+
+
+def _validated_redirect_handler(validator: Callable[[str], bool] | None):
+    class _GuardedRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            target = str(newurl)
+            if validator is not None and not validator(target):
+                raise DownloadAdapterError(
+                    "media_redirect_denied", "媒体地址重定向到未授权域名", retryable=False,
+                )
+            redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if redirected is not None and _origin_key(req.full_url) != _origin_key(target):
+                _strip_sensitive_redirect_headers(redirected)
+            return redirected
+
+    return _GuardedRedirect()
 
 
 def _no_proxy_opener() -> urllib.request.OpenerDirector:
@@ -347,61 +387,65 @@ def _no_proxy_opener() -> urllib.request.OpenerDirector:
     if _NO_PROXY_OPENER is None:
         _NO_PROXY_OPENER = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
+            _validated_redirect_handler(None),
         )
     return _NO_PROXY_OPENER
 
 
-def _open_media(url: str, headers: dict[str, str], *, proxy_route: str | None = None):
+def _open_media(
+    url: str,
+    headers: dict[str, str],
+    *,
+    proxy_route: str | None = None,
+    proxy_policy: str = "auto",
+    redirect_validator: Callable[[str], bool] | None = None,
+):
     """Open a player-CDN request under the configured proxy route.
 
-    urllib honours the system proxy by default. When the proxy process is
-    down but its Windows/registry setting lingers (common while a local proxy
-    tool restarts), every default request is refused on loopback and the
-    browser-visible network looks fine — the user just sees "网络问题".
-    Douyin's media CDNs are domestically reachable, so one proxy-less retry
-    rescues that state without affecting setups that genuinely need a proxy.
-
-    ``proxy_route`` 语义同 ``proxy_route_for_platform``：None=默认（系统代
-    理＋网络类失败直连救援，即上述原有行为）；""=强制直连（国内站默认，
-    直接跳过系统代理首次尝试）；http(s) URL=强制经该代理（失败仍回退直
-    连）。SOCKS 代理 urllib 不支持，遇到时按 None 处理——那类地址只有
-    yt-dlp 路径能用，设置校验仍接受。
-
-    A fresh Request must be built for the retry: the proxied opener rewrites
-    the original Request in place (set_proxy), so reusing it would connect
-    straight to the dead proxy address again.
+    Direct fallback rescue is permitted ONLY under ``proxy_policy == "auto"``;
+    explicit ``custom`` or ``system`` proxy policies never bypass the proxy.
+    Cross-origin redirects always strip Cookie and Authorization headers.
     """
     if proxy_route and not proxy_route.startswith(("http://", "https://")):
+        if proxy_policy == "custom":
+            raise DownloadAdapterError(
+                "proxy_unsupported",
+                "当前媒体下载通道不支持该自定义代理类型（仅支持 http:// 或 https://）",
+                retryable=False,
+            )
         proxy_route = None
+    guard = _validated_redirect_handler(redirect_validator)
+    allow_direct_rescue = proxy_policy == "auto"
+
+    def _make_no_proxy():
+        if redirect_validator is not None:
+            return urllib.request.build_opener(urllib.request.ProxyHandler({}), guard)
+        return _no_proxy_opener()
+
     if proxy_route == "":
         request = urllib.request.Request(url, headers=headers, method="GET")
-        return _no_proxy_opener().open(request, timeout=30)
+        return _make_no_proxy().open(request, timeout=30)
     if proxy_route:
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({"http": proxy_route, "https": proxy_route}),
+            guard,
         )
         request = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            return opener.open(request, timeout=30)
-        except urllib.error.HTTPError:
-            raise
-        except Exception as exc:
-            if not _is_network_like_error(exc, str(exc).casefold()):
-                raise
-            retry = urllib.request.Request(url, headers=headers, method="GET")
-            return _no_proxy_opener().open(retry, timeout=30)
+        return opener.open(request, timeout=30)
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
+        if urllib.request.urlopen is _DEFAULT_URLOPEN:
+            return urllib.request.build_opener(guard).open(request, timeout=30)
         return urllib.request.urlopen(request, timeout=30)
     except urllib.error.HTTPError:
         # The server answered (through whatever proxy was configured); a
         # proxy-less retry would only hit the same origin policy.
         raise
     except Exception as exc:
-        if not _is_network_like_error(exc, str(exc).casefold()):
+        if not allow_direct_rescue or not _is_network_like_error(exc, str(exc).casefold()):
             raise
         retry = urllib.request.Request(url, headers=headers, method="GET")
-        return _no_proxy_opener().open(retry, timeout=30)
+        return _make_no_proxy().open(retry, timeout=30)
 
 
 def prepare_download_output(
@@ -474,6 +518,7 @@ def download_direct_media(
     cancel_check: Callable[[], bool],
     attempts: int = 3,
     proxy_route: str | None = None,
+    proxy_policy: str = "auto",
     quality: str = "best-available",
     ffmpeg_path: str = "",
     allow_single_stream_fallback: bool = False,
@@ -524,7 +569,13 @@ def download_direct_media(
             if cancel_check():
                 raise DownloadCancelled()
             try:
-                with _open_media(url, headers, proxy_route=proxy_route) as response:
+                with _open_media(
+                    url,
+                    headers,
+                    proxy_route=proxy_route,
+                    proxy_policy=proxy_policy,
+                    redirect_validator=lambda target: is_direct_media_url(target) or is_hls_media_url(target),
+                ) as response:
                     final_url = response.geturl()
                     if is_hls_media_url(final_url):
                         raise HlsRedirectError(final_url)
@@ -1113,16 +1164,30 @@ def install_bilibili_cdn_fallback() -> bool:
 def validate_supported_url(value: str, *, allow_any_url: bool = False) -> str:
     if not isinstance(value, str) or len(value) > 4096:
         raise DownloadAdapterError("invalid_url", "链接格式无效")
-    parsed = urlparse(value.strip())
+    cleaned = value.strip()
+    try:
+        parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError as exc:
+        raise DownloadAdapterError("invalid_url", "链接格式无效") from exc
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise DownloadAdapterError("invalid_url", "只接受 http/https 视频链接")
+    if parsed.username or parsed.password:
+        raise DownloadAdapterError("invalid_url", "链接不能包含账号信息")
     host = parsed.hostname.lower().rstrip(".")
     if not allow_any_url:
         allowed = any(host == domain or host.endswith("." + domain) for domain in SUPPORTED_HOSTS)
         if not allowed:
             raise DownloadAdapterError("unsupported_source", "当前链接来源尚未启用")
-    if parsed.username or parsed.password:
-        raise DownloadAdapterError("invalid_url", "链接不能包含账号信息")
+        if port not in (None, 80, 443):
+            raise DownloadAdapterError("invalid_url", "链接端口不受支持")
+    else:
+        from .service_http import validate_public_http_url
+
+        try:
+            validate_public_http_url(cleaned, allow_http=True, resolve_dns=False)
+        except ValueError as exc:
+            raise DownloadAdapterError("invalid_url", f"链接地址不安全：{exc}") from exc
     return normalize_platform_url(parsed.geturl())
 
 
@@ -1543,19 +1608,29 @@ class YtDlpAdapter:
                         and any(tok in str(exc).lower() for tok in ("subtitle", "subtitles", "did not get any data blocks", "429"))
                     )
                     # X requires the user's proxy; stripping it on X triggers direct hangs or
-                    # blocks. Other platforms can still fall back to direct when a proxy fails.
+                    # blocks. Explicit custom proxy must never silently fall back to direct.
+                    # Under auto, non-X network errors may rescue once via direct; Bilibili 412
+                    # also retains the one-shot direct rescue under auto/system (not custom).
                     direct_route_failure = (
                         platform != "x"
                         and (
-                            classified.code == "network_error"
-                            or (platform == "bilibili" and classified.code == "source_rate_limited")
+                            (proxy_policy == "auto" and classified.code == "network_error")
+                            or (
+                                proxy_policy != "custom"
+                                and platform == "bilibili"
+                                and classified.code == "source_rate_limited"
+                            )
                         )
                     )
                     if subtitle_failure:
                         for sub_key in ("writesubtitles", "writeautomaticsub", "subtitleslangs", "subtitlesformat"):
                             options.pop(sub_key, None)
                         used_no_subtitles = True
-                    elif direct_route_failure and not used_direct and urllib.request.getproxies():
+                    elif (
+                        direct_route_failure
+                        and not used_direct
+                        and urllib.request.getproxies()
+                    ):
                         options["proxy"] = ""
                         used_direct = True
                     elif (
@@ -1619,6 +1694,7 @@ class YtDlpAdapter:
                             proxy_route=proxy_route_for_platform(
                                 platform, policy=proxy_policy, custom_url=proxy_url,
                             ),
+                            proxy_policy=proxy_policy,
                         )
                 except Exception:
                     pass

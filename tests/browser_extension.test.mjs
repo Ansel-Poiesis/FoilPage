@@ -531,6 +531,8 @@ test("background collects Douyin cookies only when no media hint is available", 
     },
     tabs: { query(query, callback) { callback?.([]); return Promise.resolve([]); }, sendMessage(id, message, callback) { callback?.(undefined); return Promise.resolve(undefined); } },
     runtime: {
+      id: "fixture-ext-id",
+      getURL: (path = "") => `chrome-extension://fixture-ext-id/${path}`,
       onMessage: { addListener: (fn) => { listeners.message = fn; } },
       lastError: null,
     },
@@ -566,11 +568,12 @@ test("background collects Douyin cookies only when no media hint is available", 
   assert.equal(FakeWebSocket.instances[0].url, "ws://127.0.0.1:18765/v1/extension-events");
   assert.deepEqual(FakeWebSocket.instances[0].protocols, ["shengjian-v1", "s".repeat(40)]);
 
+  const popupSender = { id: "fixture-ext-id", url: "chrome-extension://fixture-ext-id/popup.html" };
   const submit = async (message) => {
     let deadline;
     try {
       return await Promise.race([
-        new Promise((resolve) => listeners.message(message, {}, resolve)),
+        new Promise((resolve) => listeners.message(message, popupSender, resolve)),
         new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error(`提交回调未完成: ${message.title || message.type}`)), 2000); }),
       ]);
     } finally { clearTimeout(deadline); }
@@ -999,6 +1002,7 @@ function buildMainWorldSandbox() {
   const nativeFetch = async () => ({ ok: true, clone() { return this; }, async text() { return "{}"; } });
   const sandbox = {
     URL,
+    process: { versions: { node: process.versions.node } },
     console: createFixtureConsole(),
     setTimeout: (fn, ms) => { timers.push(fn); return timers.length; },
     clearTimeout: () => {},

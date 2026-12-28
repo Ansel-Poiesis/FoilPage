@@ -73,6 +73,8 @@ CREATE INDEX IF NOT EXISTS idx_download_jobs_job_id
     ON download_jobs(job_id);
 CREATE INDEX IF NOT EXISTS idx_download_jobs_url
     ON download_jobs(url);
+CREATE INDEX IF NOT EXISTS idx_download_jobs_url_req
+    ON download_jobs(url, requested_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_download_jobs_status_updated
     ON download_jobs(status, updated_at);
 CREATE TABLE IF NOT EXISTS download_requests (
@@ -162,6 +164,7 @@ _REQUIRED_INDEXES = frozenset({
     "idx_download_jobs_media_id",
     "idx_download_jobs_job_id",
     "idx_download_jobs_url",
+    "idx_download_jobs_url_req",
     "idx_download_jobs_status_updated",
     "idx_download_requests_download",
 })
@@ -206,6 +209,8 @@ class DownloadStore:
                         mode = str(row[0]).lower() if row is not None else ""
                         if mode != "wal":
                             raise DownloadStoreError(f"SQLite WAL 模式未生效: {mode!r}")
+                    self._conn.execute("PRAGMA synchronous=NORMAL")
+                    self._conn.execute("PRAGMA temp_store=MEMORY")
                     return
                 except sqlite3.OperationalError as exc:
                     code = getattr(exc, "sqlite_errorcode", None)

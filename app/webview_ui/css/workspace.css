@@ -147,7 +147,13 @@ body[data-animations="off"] .video-read { transition: none; }
 .lib-manage button:is(:hover,:focus-visible):enabled { background-color: var(--hover); color: var(--text); }
 #libraryCommands .reader-actions button:active:enabled, .lib-manage button:active:enabled,
 .lib-manage #toggleLibSelect.is-active { background-color: var(--primary-dim); box-shadow: var(--neo-inset-soft); }
-#libraryCommands .reader-actions button:disabled { opacity: .52; cursor: default; }
+#libraryCommands .reader-actions button:disabled,
+#libraryCommands .reader-actions #distillReaderBtn:disabled {
+  color: var(--muted);
+  background-color: var(--disabled);
+  opacity: 1;
+  cursor: default;
+}
 .lib-manage { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .lib-manage button { padding: 0 9px; gap: 6px; }
 .lib-manage #toggleLibSelect.is-active { color: var(--primary); }
@@ -221,11 +227,12 @@ body[data-animations="off"] .video-read { transition: none; }
 @media (max-width: 1000px) {
   .main:has(#page-library.active .lib:not(.reading):not(.is-preview-open)) #libraryCommands .reader-actions,
   .main:has(#page-library.active .lib.reading:not(.is-selecting),#page-library.active .lib.is-preview-open) #libraryCommands .lib-query { display: none; }
+  .main:has(#page-library.active) #libraryCommands .lib-query { flex: 1 1 180px; margin: 0; }
   .lib .reader-toolbar { display: flex; flex-wrap: wrap; padding-inline: 9px; }
   .lib .reader-toolbar .reader-views { flex: 1 1 auto; }
   .lib .reader-toolbar .reader-back { padding-inline: 6px; }
 }
-@media (max-width: 950px) {
+@media (max-width: 680px) {
   .main:has(#page-library.active) .topbar { flex-wrap: wrap; row-gap: 4px; }
   .main:has(#page-library.active) #windowChrome { margin-left: auto; }
   .main:has(#page-library.active .lib:is(.reading, .is-preview-open, .is-selecting)) #libraryCommands {

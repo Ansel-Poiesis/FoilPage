@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 import subprocess
+import time
 import wave
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -23,9 +24,57 @@ _MIN_VOICED_SEG_SECONDS = 0.6
 _MAX_CLUSTER_SEGMENTS = 400
 _SPEAKER_LABELS = ("说话人 A", "说话人 B", "说话人 C", "说话人 D")
 
+# Memory & decoding guardrails so 3–6 hour podcasts never OOM the worker.
+_MAX_IN_MEMORY_PCM_BYTES = 32 * 1024 * 1024  # 32 MiB cap for single-shot PCM
+_MAX_SEGMENT_WINDOW_SECONDS = 12.0  # Representative voiced window per segment
+_MAX_SEGMENT_PCM_BYTES = 4 * 1024 * 1024  # 4 MiB cap per segment slice
+_MAX_FULL_DECODE_SECONDS = 1800.0  # <= 30 min compressed audio uses single bounded decode
+_STREAM_CHUNK_SECONDS = 60.0  # 60 s (~1.92 MiB @ 16kHz s16le) per streaming chunk
+_MAX_STREAM_SECONDS = 8.0 * 3600.0  # 8 h hard ceiling on streamed audio
+_STREAM_TIMEOUT_SECONDS = 180.0
 
-def _decode_audio_via_ffmpeg(audio_path: Path) -> tuple[np.ndarray, int] | None:
-    """Decode compressed audio (.m4a/.mp3/.opus/...) to mono 16kHz float32 via FFmpeg."""
+
+def _pcm_bytes_to_mono(
+    raw: bytes,
+    *,
+    channels: int,
+    sample_width: int,
+    sr: int,
+) -> tuple[np.ndarray, int]:
+    """Convert raw PCM WAV bytes into mono <=16kHz samples."""
+    frame_bytes = channels * sample_width
+    usable = (len(raw) // frame_bytes) * frame_bytes
+    if usable <= 0:
+        return np.empty(0, dtype=np.float32), sr
+    buf = raw[:usable]
+    if sample_width == 2 and channels == 1:
+        data: np.ndarray = np.frombuffer(buf, dtype=np.int16)
+    else:
+        if sample_width == 2:
+            data = np.frombuffer(buf, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sample_width == 1:
+            data = (np.frombuffer(buf, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        else:
+            data = np.frombuffer(buf, dtype=np.int32).astype(np.float32) / 2147483648.0
+
+        if channels > 1:
+            usable_samples = (data.size // channels) * channels
+            data = data[:usable_samples].reshape(-1, channels).mean(axis=1)
+
+    # Decimate high sample rates cleanly to <= 16 kHz for fast Mel extraction.
+    if sr > 16000:
+        stride = max(1, int(round(sr / 16000.0)))
+        data = data[::stride]
+        sr = max(1, sr // stride)
+    return data, sr
+
+
+def _decode_audio_via_ffmpeg(
+    audio_path: Path,
+    *,
+    max_seconds: float | None = _MAX_FULL_DECODE_SECONDS,
+) -> tuple[np.ndarray, int] | None:
+    """Decode compressed audio (.m4a/.mp3/.opus/...) to mono 16kHz PCM with bounded size."""
     if not audio_path.is_file():
         return None
     try:
@@ -38,8 +87,10 @@ def _decode_audio_via_ffmpeg(audio_path: Path) -> tuple[np.ndarray, int] | None:
         "-hide_banner", "-loglevel", "error",
         "-i", str(audio_path),
         "-vn", "-ac", "1", "-ar", "16000",
-        "-f", "s16le", "pipe:1",
     ]
+    if max_seconds is not None and max_seconds > 0:
+        cmd.extend(["-t", f"{float(max_seconds):.3f}"])
+    cmd.extend(["-f", "s16le", "pipe:1"])
     try:
         completed = subprocess.run(
             cmd,
@@ -53,7 +104,8 @@ def _decode_audio_via_ffmpeg(audio_path: Path) -> tuple[np.ndarray, int] | None:
         return None
     if completed.returncode != 0 or not completed.stdout:
         return None
-    usable = (len(completed.stdout) // 2) * 2
+    capped_len = min(len(completed.stdout), _MAX_IN_MEMORY_PCM_BYTES)
+    usable = (capped_len // 2) * 2
     if usable <= 0:
         return None
     data = np.frombuffer(completed.stdout[:usable], dtype=np.int16)
@@ -63,7 +115,7 @@ def _decode_audio_via_ffmpeg(audio_path: Path) -> tuple[np.ndarray, int] | None:
 
 
 def _read_mono_wav(wav_path: Path) -> tuple[np.ndarray, int] | None:
-    """Read PCM WAV (or decode compressed podcast audio via FFmpeg) compactly."""
+    """Read PCM WAV (or decode compressed podcast audio via FFmpeg) with memory guardrail."""
     if wav_path.suffix.casefold() != ".wav":
         return _decode_audio_via_ffmpeg(wav_path)
     try:
@@ -76,30 +128,260 @@ def _read_mono_wav(wav_path: Path) -> tuple[np.ndarray, int] | None:
                 return None
             if (nframes / float(sr)) < _MIN_AUDIO_SECONDS:
                 return None
-            raw = wf.readframes(nframes)
+            frame_bytes = channels * sample_width
+            max_frames = max(1, _MAX_IN_MEMORY_PCM_BYTES // frame_bytes)
+            raw = wf.readframes(min(nframes, max_frames))
+    except (OSError, wave.Error, EOFError):
+        return None
+    return _pcm_bytes_to_mono(raw, channels=channels, sample_width=sample_width, sr=sr)
+
+
+def _segment_window(start: float, end: float) -> tuple[float, float]:
+    """Return a bounded representative window inside [start, end]."""
+    dur = end - start
+    if dur <= _MAX_SEGMENT_WINDOW_SECONDS:
+        return start, end
+    mid = start + dur * 0.5
+    half = _MAX_SEGMENT_WINDOW_SECONDS * 0.5
+    return max(start, mid - half), min(end, mid + half)
+
+
+def _extract_wav_embeddings(
+    wav_path: Path,
+    segments: Sequence[Mapping[str, object]],
+) -> tuple[list[int], list[np.ndarray], list[float]] | None:
+    """Extract per-segment embeddings from WAV; seek-streams automatically for long files."""
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            channels = wf.getnchannels()
+            sample_width = wf.getsampwidth()
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            if channels <= 0 or sr <= 0 or nframes <= 0 or sample_width not in (1, 2, 4):
+                return None
+            if (nframes / float(sr)) < _MIN_AUDIO_SECONDS:
+                return None
+            frame_bytes = channels * sample_width
+            total_bytes = nframes * frame_bytes
+            if total_bytes <= _MAX_IN_MEMORY_PCM_BYTES:
+                raw = wf.readframes(nframes)
+                samples, out_sr = _pcm_bytes_to_mono(
+                    raw, channels=channels, sample_width=sample_width, sr=sr,
+                )
+                return _extract_from_samples(samples, out_sr, segments)
+
+            # Long or high-bitrate WAV: seek and read only each segment's bounded window
+            # so multi-hour recordings stay within a few MiB of RAM.
+            out_sr = max(1, sr // max(1, int(round(sr / 16000.0)))) if sr > 16000 else sr
+            fb = _mel_filterbank(512, out_sr, n_mels=16)
+            max_win_frames = min(
+                int(_MAX_SEGMENT_WINDOW_SECONDS * sr),
+                max(1, _MAX_SEGMENT_PCM_BYTES // frame_bytes),
+            )
+            voiced_indices: list[int] = []
+            emb_list: list[np.ndarray] = []
+            dur_list: list[float] = []
+            for idx, seg in enumerate(segments):
+                start = max(0.0, float(seg.get("start", 0.0) or 0.0))
+                end = max(start, float(seg.get("end", start) or start))
+                dur = end - start
+                if dur < _MIN_VOICED_SEG_SECONDS:
+                    continue
+                win_start, win_end = _segment_window(start, end)
+                f0 = max(0, min(nframes, int(win_start * sr)))
+                f1 = max(f0, min(nframes, int(win_end * sr)))
+                if f1 - f0 > max_win_frames:
+                    mid = f0 + (f1 - f0) // 2
+                    f0 = max(0, mid - max_win_frames // 2)
+                    f1 = min(nframes, f0 + max_win_frames)
+                if f1 <= f0:
+                    continue
+                wf.setpos(f0)
+                raw_slice = wf.readframes(f1 - f0)
+                slice_samples, slice_sr = _pcm_bytes_to_mono(
+                    raw_slice, channels=channels, sample_width=sample_width, sr=sr,
+                )
+                emb = _segment_embedding(slice_samples, slice_sr, fb)
+                if emb is not None:
+                    voiced_indices.append(idx)
+                    emb_list.append(emb)
+                    dur_list.append(dur)
+            return voiced_indices, emb_list, dur_list
     except (OSError, wave.Error, EOFError):
         return None
 
-    if sample_width == 2 and channels == 1:
-        data: np.ndarray = np.frombuffer(raw, dtype=np.int16)
-    else:
-        if sample_width == 2:
-            data = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        elif sample_width == 1:
-            data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-        else:
-            data = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
 
-        if channels > 1:
-            usable = (data.size // channels) * channels
-            data = data[:usable].reshape(-1, channels).mean(axis=1)
+def _extract_from_samples(
+    samples: np.ndarray,
+    sr: int,
+    segments: Sequence[Mapping[str, object]],
+) -> tuple[list[int], list[np.ndarray], list[float]]:
+    fb = _mel_filterbank(512, sr, n_mels=16)
+    voiced_indices: list[int] = []
+    emb_list: list[np.ndarray] = []
+    dur_list: list[float] = []
+    for idx, seg in enumerate(segments):
+        start = max(0.0, float(seg.get("start", 0.0) or 0.0))
+        end = max(start, float(seg.get("end", start) or start))
+        dur = end - start
+        if dur < _MIN_VOICED_SEG_SECONDS:
+            continue
+        win_start, win_end = _segment_window(start, end)
+        s0 = max(0, min(samples.size, int(win_start * sr)))
+        s1 = max(s0, min(samples.size, int(win_end * sr)))
+        emb = _segment_embedding(samples[s0:s1], sr, fb)
+        if emb is not None:
+            voiced_indices.append(idx)
+            emb_list.append(emb)
+            dur_list.append(dur)
+    return voiced_indices, emb_list, dur_list
 
-    # Decimate high sample rates cleanly to <= 16 kHz for fast Mel extraction.
-    if sr > 16000:
-        stride = max(1, int(round(sr / 16000.0)))
-        data = data[::stride]
-        sr = max(1, sr // stride)
-    return data, sr
+
+def _extract_ffmpeg_embeddings_streaming(
+    audio_path: Path,
+    segments: Sequence[Mapping[str, object]],
+) -> tuple[list[int], list[np.ndarray], list[float]] | None:
+    """Stream long compressed audio via FFmpeg in bounded PCM chunks without OOM."""
+    if not audio_path.is_file():
+        return None
+    sr = 16000
+    max_stream_samples = int(_MAX_STREAM_SECONDS * sr)
+    pending: list[tuple[int, int, int, float]] = []
+    for idx, seg in enumerate(segments):
+        start = max(0.0, float(seg.get("start", 0.0) or 0.0))
+        end = max(start, float(seg.get("end", start) or start))
+        dur = end - start
+        if dur < _MIN_VOICED_SEG_SECONDS or start >= _MAX_STREAM_SECONDS:
+            continue
+        win_start, win_end = _segment_window(start, min(end, _MAX_STREAM_SECONDS))
+        s0 = max(0, min(max_stream_samples, int(win_start * sr)))
+        s1 = max(s0, min(max_stream_samples, int(win_end * sr)))
+        if s1 - s0 >= 512:
+            pending.append((s0, s1, idx, dur))
+    if len(pending) < _MIN_SEGMENTS_FOR_DIARIZATION:
+        return None
+    pending.sort(key=lambda item: (item[0], item[1], item[2]))
+    max_needed_sec = min(_MAX_STREAM_SECONDS, (max(item[1] for item in pending) / float(sr)) + 1.0)
+    try:
+        from .audio import get_ffmpeg
+        ffmpeg = get_ffmpeg()
+    except Exception:
+        return None
+    cmd = [
+        ffmpeg,
+        "-hide_banner", "-loglevel", "error",
+        "-i", str(audio_path),
+        "-vn", "-ac", "1", "-ar", str(sr),
+        "-t", f"{max_needed_sec:.3f}",
+        "-f", "s16le", "pipe:1",
+    ]
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        return None
+
+    fb = _mel_filterbank(512, sr, n_mels=16)
+    chunk_bytes = max(4096, int(_STREAM_CHUNK_SECONDS * sr) * 2)
+    max_buf_samples = max(int(_MAX_SEGMENT_WINDOW_SECONDS * sr) * 2, _MAX_IN_MEMORY_PCM_BYTES // 2)
+    buf = np.empty(0, dtype=np.int16)
+    buf_start = 0
+    total_samples = 0
+    remainder = b""
+    ptr = 0
+    extracted: list[tuple[int, np.ndarray, float]] = []
+    deadline = time.monotonic() + _STREAM_TIMEOUT_SECONDS
+    try:
+        stdout = proc.stdout
+        if stdout is None:
+            return None
+        while ptr < len(pending) and total_samples < max_stream_samples:
+            if time.monotonic() > deadline:
+                break
+            chunk = stdout.read(chunk_bytes)
+            if not chunk:
+                break
+            raw = remainder + chunk
+            usable = (len(raw) // 2) * 2
+            remainder = raw[usable:]
+            if usable <= 0:
+                continue
+            pcm = np.frombuffer(raw[:usable], dtype=np.int16)
+            remaining_cap = max_stream_samples - total_samples
+            if pcm.size > remaining_cap:
+                pcm = pcm[:remaining_cap]
+            total_samples += pcm.size
+            buf = np.concatenate((buf, pcm)) if buf.size else pcm.copy()
+            buf_end = buf_start + buf.size
+
+            while ptr < len(pending):
+                s0, s1, seg_idx, dur = pending[ptr]
+                if s1 > buf_end:
+                    break
+                ptr += 1
+                rel0 = max(0, s0 - buf_start)
+                rel1 = max(rel0, s1 - buf_start)
+                if rel1 - rel0 >= 512:
+                    emb = _segment_embedding(buf[rel0:rel1], sr, fb)
+                    if emb is not None:
+                        extracted.append((seg_idx, emb, dur))
+
+            if ptr >= len(pending):
+                break
+            next_needed = pending[ptr][0]
+            drop = max(0, min(next_needed - buf_start, buf.size))
+            if buf.size - drop > max_buf_samples:
+                drop = buf.size - max_buf_samples
+            if drop > 0:
+                buf = buf[drop:].copy()
+                buf_start += drop
+
+        # Flush any final segment clipped right at EOF.
+        buf_end = buf_start + buf.size
+        while ptr < len(pending):
+            s0, s1, seg_idx, dur = pending[ptr]
+            ptr += 1
+            if s0 >= buf_end:
+                continue
+            rel0 = max(0, s0 - buf_start)
+            rel1 = max(rel0, min(s1, buf_end) - buf_start)
+            if rel1 - rel0 >= 512:
+                emb = _segment_embedding(buf[rel0:rel1], sr, fb)
+                if emb is not None:
+                    extracted.append((seg_idx, emb, dur))
+    except OSError:
+        return None
+    finally:
+        if proc is not None:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=3.0)
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+    if (total_samples / float(sr)) < _MIN_AUDIO_SECONDS:
+        return None
+    extracted.sort(key=lambda item: item[0])
+    return (
+        [item[0] for item in extracted],
+        [item[1] for item in extracted],
+        [item[2] for item in extracted],
+    )
 
 
 def _mel_filterbank(n_fft: int, sr: int, n_mels: int = 16) -> np.ndarray:
@@ -310,28 +592,26 @@ def diarize_segments(
         return copied, 1
     cap_speakers = max(2, min(int(max_speakers), len(_SPEAKER_LABELS)))
     try:
-        loaded = _read_mono_wav(Path(wav_path).expanduser())
-        if loaded is None:
-            return copied, 1
-        samples, sr = loaded
-        fb = _mel_filterbank(512, sr, n_mels=16)
-
-        voiced_indices: list[int] = []
-        emb_list: list[np.ndarray] = []
-        dur_list: list[float] = []
-        for idx, seg in enumerate(copied):
-            start = max(0.0, float(seg.get("start", 0.0) or 0.0))
-            end = max(start, float(seg.get("end", start) or start))
-            dur = end - start
-            if dur < _MIN_VOICED_SEG_SECONDS:
-                continue
-            s0 = max(0, min(samples.size, int(start * sr)))
-            s1 = max(s0, min(samples.size, int(end * sr)))
-            emb = _segment_embedding(samples[s0:s1], sr, fb)
-            if emb is not None:
-                voiced_indices.append(idx)
-                emb_list.append(emb)
-                dur_list.append(dur)
+        audio_path = Path(wav_path).expanduser()
+        if audio_path.suffix.casefold() == ".wav":
+            extracted = _extract_wav_embeddings(audio_path, copied)
+            if extracted is None:
+                return copied, 1
+            voiced_indices, emb_list, dur_list = extracted
+        else:
+            span_end = max((float(seg.get("end", 0.0) or 0.0) for seg in copied), default=0.0)
+            if span_end > _MAX_FULL_DECODE_SECONDS:
+                extracted = _extract_ffmpeg_embeddings_streaming(audio_path, copied)
+                if extracted is None:
+                    return copied, 1
+                voiced_indices, emb_list, dur_list = extracted
+            else:
+                decode_cap = min(_MAX_FULL_DECODE_SECONDS, max(span_end + 1.0, _MIN_AUDIO_SECONDS + 1.0))
+                loaded = _decode_audio_via_ffmpeg(audio_path, max_seconds=decode_cap)
+                if loaded is None:
+                    return copied, 1
+                samples, sr = loaded
+                voiced_indices, emb_list, dur_list = _extract_from_samples(samples, sr, copied)
 
         if len(emb_list) < _MIN_SEGMENTS_FOR_DIARIZATION:
             return copied, 1

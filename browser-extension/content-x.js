@@ -8,18 +8,19 @@
 
   if (window.top !== window) return;
 
+  const PLATFORM = "x";
   const SCRIPT_EPOCH = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const INITIAL_RUNTIME_ID = String(chrome?.runtime?.id || "");
   let disposed = false;
   const isContextInvalidated = () => Boolean(INITIAL_RUNTIME_ID && !chrome?.runtime?.id);
-  try { globalThis.__shengjianXCleanup?.(); } catch { /* ignore */ }
+  const activeTeardowns = (globalThis.__fpActiveTeardown && typeof globalThis.__fpActiveTeardown === "object")
+    ? globalThis.__fpActiveTeardown
+    : (globalThis.__fpActiveTeardown = Object.create(null));
   try {
-    if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
-      window.dispatchEvent(new CustomEvent("shengjian-content-superseded", {
-        detail: { platform: "x", epoch: SCRIPT_EPOCH },
-      }));
-    }
-  } catch { /* ignore in minimal test sandboxes */ }
+    const prevTeardown = activeTeardowns[PLATFORM];
+    if (typeof prevTeardown === "function") prevTeardown();
+  } catch { /* ignore */ }
+  try { globalThis.__shengjianXCleanup?.(); } catch { /* ignore */ }
   try {
     document.querySelectorAll?.(".shengjian-x-host, .shengjian-x-pill")?.forEach?.((el) => el.remove());
   } catch { /* ignore */ }
@@ -486,8 +487,9 @@
     globalThis.FoilPageActions?.closeConfirmDialogs?.();
     window.removeEventListener?.("popstate", queueCheck);
     window.removeEventListener?.("resize", queueCheck);
-    window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
     chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+    if (activeTeardowns[PLATFORM] === teardown) delete activeTeardowns[PLATFORM];
+    if (globalThis.__shengjianXCleanup === teardown) delete globalThis.__shengjianXCleanup;
   };
   const check = () => {
     checkScheduled = false;
@@ -513,19 +515,23 @@
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(check);
     else setTimeout(check, 16);
   };
-  const onSuperseded = (event) => {
-    if (event?.detail?.platform === "x" && event?.detail?.epoch !== SCRIPT_EPOCH) {
-      teardown();
-    }
-  };
   const sameTweetUrl = (left, right) => {
     if (!left || !right) return false;
     if (left === right) return true;
     const strip = (u) => String(u).replace(/\/video\/\d+$/i, "");
     return strip(left) === strip(right);
   };
-  const onRuntimeMessage = (message, _sender, sendResponse) => {
+  const onRuntimeMessage = (message, sender, sendResponse) => {
     if (disposed || isContextInvalidated()) { teardown(); return undefined; }
+    if (message?.type === "shengjian-content-superseded") {
+      if ((!INITIAL_RUNTIME_ID || sender?.id === INITIAL_RUNTIME_ID)
+          && (!message.platform || message.platform === PLATFORM)
+          && message.epoch !== SCRIPT_EPOCH) {
+        teardown();
+        sendResponse?.({ ok: true });
+      }
+      return undefined;
+    }
     if (message?.type === "shengjian-current-x-video") {
       const info = statusInfoFromLocation();
       sendResponse?.({ url: hasVideoOnStatusPage(info) ? canonicalUrl(info) : "" });
@@ -550,8 +556,8 @@
   });
   window.addEventListener("popstate", queueCheck, { passive: true });
   window.addEventListener("resize", queueCheck, { passive: true });
-  window.addEventListener?.("shengjian-content-superseded", onSuperseded);
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  activeTeardowns[PLATFORM] = teardown;
   globalThis.__shengjianXCleanup = teardown;
 
   globalThis.__shengjianXInternals = {

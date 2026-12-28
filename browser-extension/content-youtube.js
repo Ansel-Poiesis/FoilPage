@@ -10,18 +10,19 @@
   // 只在顶层页面运行（iframe 内不注入，与抖音/B 站脚本一致）。
   if (window.top !== window) return;
 
+  const PLATFORM = "youtube";
   const SCRIPT_EPOCH = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const INITIAL_RUNTIME_ID = String(chrome?.runtime?.id || "");
   let disposed = false;
   const isContextInvalidated = () => Boolean(INITIAL_RUNTIME_ID && !chrome?.runtime?.id);
-  try { globalThis.__shengjianYoutubeCleanup?.(); } catch { /* ignore */ }
+  const activeTeardowns = (globalThis.__fpActiveTeardown && typeof globalThis.__fpActiveTeardown === "object")
+    ? globalThis.__fpActiveTeardown
+    : (globalThis.__fpActiveTeardown = Object.create(null));
   try {
-    if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
-      window.dispatchEvent(new CustomEvent("shengjian-content-superseded", {
-        detail: { platform: "youtube", epoch: SCRIPT_EPOCH },
-      }));
-    }
-  } catch { /* ignore in minimal test sandboxes */ }
+    const prevTeardown = activeTeardowns[PLATFORM];
+    if (typeof prevTeardown === "function") prevTeardown();
+  } catch { /* ignore */ }
+  try { globalThis.__shengjianYoutubeCleanup?.(); } catch { /* ignore */ }
   try {
     document.querySelectorAll?.(".shengjian-yt-host, .shengjian-yt-pill, .shengjian-yt-feedback")?.forEach?.((el) => el.remove());
   } catch { /* ignore */ }
@@ -516,8 +517,9 @@
     window.removeEventListener?.("popstate", queueCheck);
     window.removeEventListener?.("yt-navigate-finish", queueCheck);
     window.removeEventListener?.("resize", queueCheck);
-    window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
     chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+    if (activeTeardowns[PLATFORM] === teardown) delete activeTeardowns[PLATFORM];
+    if (globalThis.__shengjianYoutubeCleanup === teardown) delete globalThis.__shengjianYoutubeCleanup;
   };
   const check = () => {
     checkScheduled = false;
@@ -543,13 +545,17 @@
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(check);
     else setTimeout(check, 16);
   };
-  const onSuperseded = (event) => {
-    if (event?.detail?.platform === "youtube" && event?.detail?.epoch !== SCRIPT_EPOCH) {
-      teardown();
-    }
-  };
-  const onRuntimeMessage = (message, _sender, sendResponse) => {
+  const onRuntimeMessage = (message, sender, sendResponse) => {
     if (disposed || isContextInvalidated()) { teardown(); return undefined; }
+    if (message?.type === "shengjian-content-superseded") {
+      if ((!INITIAL_RUNTIME_ID || sender?.id === INITIAL_RUNTIME_ID)
+          && (!message.platform || message.platform === PLATFORM)
+          && message.epoch !== SCRIPT_EPOCH) {
+        teardown();
+        sendResponse?.({ ok: true });
+      }
+      return undefined;
+    }
     if (message?.type === "shengjian-toast") {
       if (message.taskUrl && message.taskUrl !== canonicalUrl(videoIdFromLocation())) return undefined;
       if (["submitted", "download", "transcribe", "failure"].includes(message.stage)) globalThis.FoilPageActions?.refreshLibrary?.(message.taskUrl);
@@ -569,8 +575,8 @@
   window.addEventListener("popstate", queueCheck, { passive: true });
   window.addEventListener("yt-navigate-finish", queueCheck, { passive: true });
   window.addEventListener("resize", queueCheck, { passive: true });
-  window.addEventListener?.("shengjian-content-superseded", onSuperseded);
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  activeTeardowns[PLATFORM] = teardown;
   globalThis.__shengjianYoutubeCleanup = teardown;
 
   // Test/diagnostics hook（与 content.js / content-bili.js 一致，Node vm 可用）。

@@ -1321,12 +1321,28 @@ window.Videos = (() => {
 
       const positionRepairPopover = () => {
         if (!repairPopover || repairPopover.hidden || !repairBtn?.isConnected) return;
+        const margin = 12;
         const rect = repairBtn.getBoundingClientRect();
-        const popW = repairPopover.offsetWidth || 292;
-        const left = Math.max(12, Math.min(rect.right - popW, window.innerWidth - popW - 12));
-        const top = Math.min(rect.bottom + 8, Math.max(12, window.innerHeight - 160));
+        const popW = repairPopover.offsetWidth || 288;
+        const left = Math.max(margin, Math.min(rect.right - popW, window.innerWidth - popW - margin));
+        repairPopover.style.maxHeight = "";
+        const naturalH = repairPopover.scrollHeight || repairPopover.offsetHeight || 380;
+        const popH = Math.min(naturalH, Math.max(180, window.innerHeight - margin * 2));
+        const belowTop = rect.bottom + 8;
+        const spaceBelow = window.innerHeight - belowTop - margin;
+        const spaceAbove = rect.top - 8 - margin;
+        let top;
+        if (spaceBelow >= popH) {
+          top = belowTop;
+        } else if (spaceAbove >= popH) {
+          top = Math.max(margin, rect.top - popH - 8);
+        } else {
+          top = Math.max(margin, window.innerHeight - popH - margin);
+        }
+        const availH = Math.max(180, window.innerHeight - top - margin);
         repairPopover.style.left = Math.round(left) + "px";
         repairPopover.style.top = Math.round(top) + "px";
+        repairPopover.style.maxHeight = Math.round(availH) + "px";
       };
 
       const openRepairPopover = () => {
@@ -1336,6 +1352,8 @@ window.Videos = (() => {
         repairBtn?.setAttribute("aria-expanded", "true");
         syncDecombControls();
         positionRepairPopover();
+        const firstFocus = repairPopover.querySelector('input:not(:disabled), button:not(:disabled)');
+        firstFocus?.focus({ preventScroll: true });
       };
 
       if (modalHead && decombBaseUrl) {
@@ -1360,7 +1378,7 @@ window.Videos = (() => {
         repairBtn.innerHTML = '<span class="video-head-dot" aria-hidden="true"></span><span>画面修复</span>';
         repairBtn.onclick = (e) => {
           e.stopPropagation();
-          if (repairPopover && !repairPopover.hidden) closeRepairPopover();
+          if (repairPopover && !repairPopover.hidden) closeRepairPopover(true);
           else openRepairPopover();
         };
 
@@ -1425,7 +1443,9 @@ window.Videos = (() => {
             <button id="vrExport" class="video-repair-primary" type="button">导出修复副本</button>
           </div>
         `;
-        mask.append(repairPopover);
+        // Keep repairPopover inside dialog so modal focus trap reaches every control;
+        // position: fixed still renders cleanly above small videos without clipping.
+        dialog.append(repairPopover);
         popControls = {
           decomb: repairPopover.querySelector("#vrDecomb"),
           hdr: repairPopover.querySelector("#vrHdr"),
@@ -1594,6 +1614,7 @@ window.Videos = (() => {
       const fitPlayer = () => {
         const vw = video.videoWidth, vh = video.videoHeight;
         if (!vw || !vh || !video.isConnected) return;
+        dialog.classList.add("has-video-frame");
         let dispW = vw, dispH = vh;
         if (repairState.aspect === "4:3") {
           dispW = Math.round(vh * 4 / 3);
@@ -1899,6 +1920,7 @@ window.Videos = (() => {
       video.addEventListener("ended", syncPlayChrome, { signal });
       video.addEventListener("error", () => {
         if (switchToCompat()) return;
+        if (!video.videoWidth || !video.videoHeight) dialog.classList.remove("has-video-frame");
         const msg = item.source_path
           ? "视频暂时无法在内置播放器解码，可尝试用系统播放器打开"
           : "视频暂时无法播放，请检查文件";
@@ -2127,7 +2149,12 @@ window.Videos = (() => {
         read.onclick = () => MaterialNavigation.go('library', {taskIds: linkedDocs});
         wrap.append(read);
       }
-      wrap.append(info); card.append(wrap);
+      const captionBar = document.createElement("div");
+      captionBar.className = "video-caption-bar";
+      captionBar.setAttribute("aria-hidden", "true");
+      captionBar.setAttribute("data-i18n-skip", "");
+      captionBar.dataset.caption = title.textContent;
+      wrap.append(captionBar, info); card.append(wrap);
 
       if (folded.length > 0) {
         const isExpanded = expandedGroups.has(group.key);

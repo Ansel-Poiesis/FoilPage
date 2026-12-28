@@ -10,6 +10,7 @@ import mimetypes
 import os
 import re
 import secrets
+import socket
 import struct
 import subprocess
 import tempfile
@@ -20,6 +21,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from engine.audio import get_ffmpeg
+from engine.library_location import has_link_or_reparse_ancestor, is_unc_or_device_path
 from engine.video_combing import (
     HEALTH_REPORT_VERSION,
     build_decomb_vf,
@@ -375,6 +377,15 @@ def byte_range(value: str, size: int) -> tuple[int, int]:
     return start, end
 
 
+class _ExclusiveLoopbackHttpServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 class MediaPreviewServer:
     """Do not expose the extension token, filesystem paths, or arbitrary files."""
 
@@ -455,10 +466,13 @@ class MediaPreviewServer:
             item = self.media.get_media(media_id)
         except (KeyError, ValueError, LookupError, MediaStoreError):
             raise FileNotFoundError from None
-        path = Path(item["source_path"])
+        raw_source = str(item.get("source_path") or "").strip()
+        if not raw_source or "\x00" in raw_source or is_unc_or_device_path(raw_source):
+            raise FileNotFoundError
+        path = Path(raw_source)
         if item["media_type"] != "video" and not (allow_audio and item["media_type"] == "audio"):
             raise FileNotFoundError
-        if not path.is_file():
+        if has_link_or_reparse_ancestor(path) or not path.is_file():
             raise FileNotFoundError
         return item, path
 
@@ -482,8 +496,13 @@ class MediaPreviewServer:
                 # Some old jobs outlive their media-library row. Authorize only
                 # the original job path with a complete manifest SHA-256 check.
                 path = registered_source
-                if (not path or not path.is_file() or path.is_symlink()
-                        or not re.fullmatch(r"[a-f0-9]{64}", expected_hash or "")):
+                if (
+                    not path
+                    or is_unc_or_device_path(path)
+                    or has_link_or_reparse_ancestor(path)
+                    or not path.is_file()
+                    or not re.fullmatch(r"[a-f0-9]{64}", expected_hash or "")
+                ):
                     return {"ok": False, "code": "missing_source"}
                 item = {"content_sha256": expected_hash}
             if (not path.is_absolute() or path.suffix.lower() not in MEDIA_EXTS
@@ -550,7 +569,8 @@ class MediaPreviewServer:
                     try:
                         try:
                             if match[1] == "taskcover":
-                                registered = owner._task_covers.get(match[2]) or []
+                                with owner._lock:
+                                    registered = list(owner._task_covers.get(match[2]) or ())
                                 index = parse_qs(parsed.query).get("i", ["0"])[0]
                                 path = registered[int(index)] if index.isdigit() and int(index) < len(registered) else None
                             else:
@@ -589,7 +609,7 @@ class MediaPreviewServer:
                                     path = owner.compat_video(item, source)
                                 else:
                                     path = source
-                            if path is None:
+                            if path is None or is_unc_or_device_path(path) or has_link_or_reparse_ancestor(path):
                                 raise FileNotFoundError
                             # Open before headers. A missing/relocated source must
                             # not leave a seemingly successful empty video response.
@@ -598,7 +618,7 @@ class MediaPreviewServer:
                             self.send_error(404)
                             return
                         with stream:
-                            size = path.stat().st_size
+                            size = os.fstat(stream.fileno()).st_size
                             start, end = 0, size - 1
                             ranged = bool(self.headers.get("Range"))
                             try:
@@ -640,7 +660,7 @@ class MediaPreviewServer:
                                 owner._active_video_streams = max(0, owner._active_video_streams - 1)
                             owner._note_video_activity()
 
-            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server = _ExclusiveLoopbackHttpServer(("127.0.0.1", 0), Handler)
             server.daemon_threads = True
             self._server = server
             threading.Thread(
@@ -744,10 +764,16 @@ class MediaPreviewServer:
             stored = self.combing_cache.put(media_id, source, report)
             return stored if stored is not None else report
 
-    def _register_task_files(self, download_id: str, paths: list[Path]) -> str:
+    def _register_task_files(self, download_id: str, paths: list[Path]) -> tuple[str, int]:
         if not re.fullmatch(r"[a-f0-9]{12,64}", download_id):
             raise FileNotFoundError
-        covers = [Path(path) for path in paths if Path(path).is_file()]
+        covers = [
+            Path(path)
+            for path in paths
+            if not is_unc_or_device_path(path)
+            and not has_link_or_reparse_ancestor(Path(path))
+            and Path(path).is_file()
+        ]
         if not covers:
             raise FileNotFoundError
         with self._lock:
@@ -756,7 +782,7 @@ class MediaPreviewServer:
             while len(self._task_covers) > 600:
                 self._task_covers.pop(next(iter(self._task_covers)))
         self.start()
-        return f"http://127.0.0.1:{self._server.server_address[1]}"
+        return f"http://127.0.0.1:{self._server.server_address[1]}", len(covers)
 
     def task_cover_url(self, download_id: str, path: Path) -> str:
         """Register a task cover file (bridge-verified) and return its URL.
@@ -764,15 +790,15 @@ class MediaPreviewServer:
         路径只能来自下载库的 cover_path（桌面自己落位的文件）；这里只做
         存在性复核与登记，handler 侧无文件名解析。
         """
-        base = self._register_task_files(download_id, [path])
+        base, _ = self._register_task_files(download_id, [path])
         return f"{base}/taskcover/{download_id}?key={self._token}"
 
     def gallery_image_urls(self, download_id: str, paths: list[Path]) -> list[str]:
         """图集网格（TASK-8.18）：登记已落盘图片并返回带序号的 token URL。"""
-        base = self._register_task_files(download_id, paths)
+        base, count = self._register_task_files(download_id, paths)
         return [
             f"{base}/taskcover/{download_id}?key={self._token}&i={index}"
-            for index in range(len(self._task_covers[download_id]))
+            for index in range(count)
         ]
 
     def cover(self, item, source: Path) -> Path | None:

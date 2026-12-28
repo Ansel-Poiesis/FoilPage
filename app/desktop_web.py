@@ -814,7 +814,7 @@ class WebDesktopApp:
             if last_key == notice_key and time.monotonic() - last_attempt < 60:
                 return
             self._plan_expiry_notice_attempt = (notice_key, time.monotonic())
-            local_note = "本地功能登录即可继续使用"
+            local_note = "本地转写与下载无需登录即可继续使用"
             countdown = "24 小时内" if notice["days"] == 0 else f"{notice['days']} 天后"
             message = (f"套餐已到期（{notice['date']}）：云端整理暂停；{local_note}，可在订阅页续费"
                        if notice["expired"] else

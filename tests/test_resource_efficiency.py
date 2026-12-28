@@ -837,7 +837,8 @@ def test_process_manager_stop_kills_windows_process_tree_on_timeout(monkeypatch)
     assert manager.stop(timeout=1.0) is True
     assert len(calls) == 1
     cmd, kwargs = calls[0]
-    assert cmd == ["taskkill", "/PID", "43210", "/T", "/F"]
+    assert Path(cmd[0]).is_absolute() and cmd[0].lower().endswith("taskkill.exe")
+    assert cmd[1:] == ["/PID", "43210", "/T", "/F"]
     assert kwargs.get("creationflags") == getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 

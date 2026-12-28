@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "agent" / "main.py"
 READ_TOOLS = {"shengjian_info", "list_tasks", "get_task", "list_documents",
               "read_document", "get_document_metadata", "list_application_operations",
-              "read_application_state", "call_application_operation"}
+              "read_application_state", "read_application_operation", "call_application_operation"}
 WRITE_TOOLS = {"update_document", "update_document_metadata", "cancel_task", "retry_task"}
 
 

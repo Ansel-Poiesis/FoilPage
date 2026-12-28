@@ -26,7 +26,7 @@ async function harness({online=true,seed={},fresh=null,websocket=false,handler=n
     send(){} close(){this.readyState=3;this.onclose?.();}
   }
   const chrome={
-    runtime:{getManifest:()=>({version:'1.0.0'}),getContexts:async()=>[],lastError:null,onMessage:{addListener(value){listener=value;}}},
+    runtime:{id:'fixture-ext-id',getURL:(p='')=>`chrome-extension://fixture-ext-id/${p}`,getManifest:()=>({version:'1.0.0'}),getContexts:async()=>[],lastError:null,onMessage:{addListener(value){listener=value;}}},
     storage:{local:{async get(key){if(typeof key==='string')return{[key]:structuredClone(saved[key])};return structuredClone(saved);},async set(data){Object.assign(saved,structuredClone(data));}},onChanged:{addListener(){}}},
     tabs:{query(query,cb){const result=[{id:1}];cb?.(result);return Promise.resolve(result);},sendMessage(id,message,cb){if(message.type==='shengjian-fresh-media'){cb?.(fresh);return Promise.resolve(fresh);}sent.push(message);if(deliveryAck){cb?.({ok:true});return Promise.resolve({ok:true});}return Promise.resolve(undefined);}},
     cookies:{async getAll(){cookieReads++;return[{name:'sessionid',value:'fixture',domain:'.douyin.com',path:'/',secure:true}];}},
@@ -61,7 +61,7 @@ async function harness({online=true,seed={},fresh=null,websocket=false,handler=n
   await settle();
   return {saved,sent,calls,transfers,timers,sockets,jobs,refs,chrome,...context.fixture,
      setOnline(value){online=value;},setToken(value){token=value;},setDeliveryAck(value){deliveryAck=value;},setLookupError(value){lookupError=value;},advance(ms){now+=ms;},get cookieReads(){return cookieReads;},
-    message(message){return new Promise(resolve=>listener(message,{},resolve));},async settle(){await settle();}};
+    message(message,sender={id:'fixture-ext-id',url:'chrome-extension://fixture-ext-id/popup.html'}){return new Promise(resolve=>listener(message,sender,resolve));},async settle(){await settle();}};
 }
 
 function recoveryJob(stage = 'capture') {
@@ -403,9 +403,10 @@ test('returning to the original page reads durable progress without replaying su
 
 test('offline WebSocket preflight creates no socket and backoff is bounded',async()=>{
   const f=await harness({online:false,websocket:true});
-  assert.equal(f.sockets.length,0);assert.ok(f.timers.some(t=>t.delay===2000));
-  let timer=f.timers.find(t=>t.delay===2000);timer.fn();await f.settle();
-  assert.equal(f.sockets.length,0);assert.ok(f.timers.some(t=>t.delay===4000));
+  assert.equal(f.sockets.length,0);
+  let timer=f.timers.find(t=>t.delay>=1600&&t.delay<=2400);assert.ok(timer);
+  timer.fn();await f.settle();
+  assert.equal(f.sockets.length,0);assert.ok(f.timers.some(t=>t.delay>=3200&&t.delay<=4800));
   for(let i=0;i<8;i++){f.timers.at(-1).fn();await f.settle();}
   assert.ok(f.timers.every(t=>t.delay<=15000));
   f.setOnline(true);await Promise.all([f.connectDesktopEvents(),f.connectDesktopEvents(),f.connectDesktopEvents()]);

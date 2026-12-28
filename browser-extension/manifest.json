@@ -1,6 +1,9 @@
 {
   "manifest_version": 3,
   "minimum_chrome_version": "111",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+  },
   "name": "FoilPage",
   "version": "0.2.0",
   "description": "经逐次授权在本机下载当前抖音 / B 站 / YouTube / X 视频，完成后交给 FoilPage 桌面端转写。",

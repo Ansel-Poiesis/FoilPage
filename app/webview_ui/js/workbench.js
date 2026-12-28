@@ -1155,9 +1155,9 @@ window.Workbench = (() => {
     const errorCode = String(errorDetails?.code || "unknown").replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 64);
     host.innerHTML = `
       <div class="inspector">
-        ${task.cover_path ? `<div class="inspector-cover" data-cover-task="${task.task_id}" role="img" aria-label="任务封面"></div>` : ""}
+        ${task.cover_path ? '<div class="inspector-cover" role="img" aria-label="任务封面"></div>' : ""}
         ${completed ? `<div class="task-result-heading">
-          <p class="task-result-status${incompleteRefinement ? ' is-partial' : ''}">${incompleteRefinement ? rowStatusText(task) : '转写完成'}</p>
+          <p class="task-result-status${incompleteRefinement ? ' is-partial' : ''}"></p>
           <h2 class="t"></h2>
         </div>` : `<div class="t"></div>
         <div class="pct"></div>
@@ -1183,10 +1183,17 @@ window.Workbench = (() => {
     const extra = host.querySelector('.task-extra');
     extra.dataset.taskId = task.task_id;
     extra.open = !!keepExpanded;
+    if (completed) {
+      const statusNode = host.querySelector('.task-result-status');
+      if (statusNode) statusNode.textContent = incompleteRefinement ? rowStatusText(task) : '转写完成';
+    }
     if (task.cover_path) {
       const bigCover = host.querySelector(".inspector-cover");
-      const coverUrl = coverUrlFor(task);
-      if (coverUrl) bigCover.style.backgroundImage = `url("${coverUrl}")`;
+      if (bigCover) {
+        bigCover.dataset.coverTask = String(task.task_id || "");
+        const coverUrl = coverUrlFor(task);
+        if (coverUrl) bigCover.style.backgroundImage = `url("${coverUrl}")`;
+      }
       ensureCover(task);
     }
     host.querySelector(".t").setAttribute('data-i18n-skip','');
@@ -1209,8 +1216,16 @@ window.Workbench = (() => {
       const pipe = host.querySelector(".pipeline");
       steps.forEach((s) => {
         const row = document.createElement("div");
-        row.className = "pstep " + s.state;
-        row.innerHTML = `<span class="dot"></span><span>${s.label}</span><span style="margin-left:auto">${s.detail}</span>`;
+        const safeState = String(s.state || "").replace(/[^a-zA-Z0-9_-]/g, "");
+        row.className = safeState ? "pstep " + safeState : "pstep";
+        const dot = document.createElement("span");
+        dot.className = "dot";
+        const label = document.createElement("span");
+        label.textContent = String(s.label ?? "");
+        const detail = document.createElement("span");
+        detail.style.marginLeft = "auto";
+        detail.textContent = String(s.detail ?? "");
+        row.append(dot, label, detail);
         pipe.appendChild(row);
       });
     }
@@ -1679,14 +1694,14 @@ window.Workbench = (() => {
     const mask = openModal(
       "添加内容",
       `<div class="quick-add-tabs" role="tablist" aria-label="添加方式">
-         <button class="quick-add-tab" type="button" role="tab" data-tab="links">粘贴链接</button>
-         <button class="quick-add-tab" type="button" role="tab" data-tab="import">导入本地媒体</button>
+         <button class="quick-add-tab" id="quickAddTabLinks" type="button" role="tab" aria-controls="quickAddPanelLinks" data-tab="links">粘贴链接</button>
+         <button class="quick-add-tab" id="quickAddTabImport" type="button" role="tab" aria-controls="quickAddPanelImport" data-tab="import">导入本地媒体</button>
        </div>
-       <div class="quick-add-panel" data-panel="links">
+       <div class="quick-add-panel" id="quickAddPanelLinks" role="tabpanel" aria-labelledby="quickAddTabLinks" data-panel="links">
          <textarea id="quickLinkUrl" placeholder="粘贴 B 站、YouTube、X 或抖音链接（Ctrl+Enter 快速提交）" rows="3"></textarea>
          <label class="quick-add-check"><input id="quickLinkTranscribe" type="checkbox" checked><span>下载后自动转写</span></label>
        </div>
-       <div class="quick-add-panel" data-panel="import" hidden>
+       <div class="quick-add-panel" id="quickAddPanelImport" role="tabpanel" aria-labelledby="quickAddTabImport" data-panel="import" hidden>
          <div class="quick-add-import-box">
            <p>选择本机视频或录音文件加入转写队列；原媒体保留在原位置。</p>
            <div class="quick-add-import-actions">
@@ -1703,6 +1718,7 @@ window.Workbench = (() => {
       `<button class="btn ghost" id="dlgCancel" type="button">关闭</button>
        <button class="btn primary" id="quickAddSubmit" type="button">加入任务</button>`,
     );
+    const tablist = mask.querySelector(".quick-add-tabs");
     const tabs = [...mask.querySelectorAll(".quick-add-tab")];
     const panels = [...mask.querySelectorAll(".quick-add-panel")];
     const urlInput = mask.querySelector("#quickLinkUrl");
@@ -1715,19 +1731,23 @@ window.Workbench = (() => {
       statusEl.textContent = text;
       statusEl.classList.toggle("is-error", isError);
     };
-    const paintTab = () => {
+    const paintTab = (focusInput = true) => {
       tabs.forEach((btn) => {
         const active = btn.dataset.tab === tab;
         btn.classList.toggle("is-active", active);
         btn.setAttribute("aria-selected", String(active));
+        btn.tabIndex = active ? 0 : -1;
       });
       panels.forEach((p) => { p.hidden = p.dataset.panel !== tab; });
       submitBtn.hidden = tab !== "links";
       setStatus("");
-      if (tab === "links") urlInput.focus({ preventScroll: true });
+      if (focusInput && tab === "links") urlInput.focus({ preventScroll: true });
     };
     tabs.forEach((btn) => {
-      btn.onclick = () => { if (!busy) { tab = btn.dataset.tab; paintTab(); } };
+      btn.onclick = () => { if (!busy) { tab = btn.dataset.tab; paintTab(true); } };
+    });
+    window.bindRovingKeys?.(tablist, '[role="tab"]', (btn) => {
+      if (!busy) { tab = btn.dataset.tab; paintTab(false); }
     });
     cancelBtn.onclick = closeModal;
     mask.querySelector("#quickOpenBrowser").onclick = () => { closeModal(); switchView("browser"); };

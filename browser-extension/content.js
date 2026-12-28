@@ -5,18 +5,19 @@
 
   if (window.top !== window) return;
 
+  const PLATFORM = "douyin";
   const SCRIPT_EPOCH = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const INITIAL_RUNTIME_ID = String(chrome?.runtime?.id || "");
   let disposed = false;
   const isContextInvalidated = () => Boolean(INITIAL_RUNTIME_ID && !chrome?.runtime?.id);
-  try { globalThis.__shengjianDouyinCleanup?.(); } catch { /* ignore */ }
+  const activeTeardowns = (globalThis.__fpActiveTeardown && typeof globalThis.__fpActiveTeardown === "object")
+    ? globalThis.__fpActiveTeardown
+    : (globalThis.__fpActiveTeardown = Object.create(null));
   try {
-    if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
-      window.dispatchEvent(new CustomEvent("shengjian-content-superseded", {
-        detail: { platform: "douyin", epoch: SCRIPT_EPOCH },
-      }));
-    }
-  } catch { /* ignore in minimal test sandboxes */ }
+    const prevTeardown = activeTeardowns[PLATFORM];
+    if (typeof prevTeardown === "function") prevTeardown();
+  } catch { /* ignore */ }
+  try { globalThis.__shengjianDouyinCleanup?.(); } catch { /* ignore */ }
   try {
     document.querySelectorAll?.(".shengjian-player-control, .shengjian-feedback-host")?.forEach?.((el) => el.remove());
   } catch { /* ignore */ }
@@ -544,6 +545,11 @@
   // media types, so this API observation is the most reliable progressive-MP4
   // source in that state. Only same-origin messages with our source marker are
   // accepted, and every URL still passes the shared allowlist below.
+  const MAX_CAPTURE_REVISION = 1_000_000;
+  const MAX_CAPTURE_REVISION_JUMP = 64;
+  let highestRevisionNonce = "";
+  let highestObservedRevision = 0;
+
   function acceptMainWorldCapture(event) {
     const data = event?.data;
     if (!data || data.source !== "shengjian-media-capture") return;
@@ -554,14 +560,31 @@
     // 进入档案。同页两个世界同版本注入，nonce 天然一致。
     const expectedNonce = String(document.documentElement?.dataset?.shengjianMainNonce || "");
     if (!expectedNonce || String(data.nonce || "") !== expectedNonce) return;
+    if (expectedNonce !== highestRevisionNonce) {
+      highestRevisionNonce = expectedNonce;
+      highestObservedRevision = 0;
+    }
     const items = Array.isArray(data.items) ? data.items : [];
     for (const item of items.slice(0, 24)) {
       const videoId = String(item?.videoId || "");
       const url = String(item?.url || "");
       if (!/^\d{10,24}$/.test(videoId)) continue;
       const existing = capturedByTarget.get(videoId);
-      const revision = Number.isSafeInteger(item.captureRevision) && item.captureRevision > 0
-        ? item.captureRevision : 0;
+      const hasRevision = item?.captureRevision !== undefined && item?.captureRevision !== null;
+      let revision = 0;
+      if (hasRevision) {
+        if (!Number.isSafeInteger(item.captureRevision)
+            || item.captureRevision < 1
+            || item.captureRevision > MAX_CAPTURE_REVISION) {
+          continue;
+        }
+        revision = item.captureRevision;
+        const baseline = Math.max(
+          highestObservedRevision,
+          existing?.captureNonce === expectedNonce && existing.captureRevision ? existing.captureRevision : 0,
+        );
+        if (revision > baseline + MAX_CAPTURE_REVISION_JUMP) continue;
+      }
       const now = Date.now();
       const observedAt = Number.isSafeInteger(item.capturedAt) ? Math.min(now, item.capturedAt) : now;
       if (now - observedAt >= CAPTURE_TTL_MS) continue;
@@ -585,6 +608,7 @@
         stored.captureNonce = expectedNonce;
         stored.captureRevision = revision;
       }
+      if (revision > highestObservedRevision) highestObservedRevision = revision;
     }
   }
 
@@ -2650,12 +2674,13 @@
     window.removeEventListener?.("popstate", queueSync);
     window.removeEventListener?.("hashchange", queueSync);
     window.removeEventListener?.("message", acceptMainWorldCapture);
-    window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
     document.removeEventListener?.("visibilitychange", onVisibilityChange);
     document.removeEventListener?.("transitionend", onTransitionEnd, true);
     document.removeEventListener?.("loadedmetadata", queueSync, true);
     document.removeEventListener?.("playing", queueSync, true);
     chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+    if (activeTeardowns[PLATFORM] === teardown) delete activeTeardowns[PLATFORM];
+    if (globalThis.__shengjianDouyinCleanup === teardown) delete globalThis.__shengjianDouyinCleanup;
   };
   const LAYOUT_TRANSITION_PROPS = new Set([
     "width", "max-width", "min-width", "flex-basis", "transform", "right", "left", "margin-right", "padding-right",
@@ -2681,11 +2706,6 @@
   const onVisibilityChange = () => {
     if (!document.hidden) queueSync();
   };
-  const onSuperseded = (event) => {
-    if (event?.detail?.platform === "douyin" && event?.detail?.epoch !== SCRIPT_EPOCH) {
-      teardown();
-    }
-  };
 
   function queueSync() {
     if (disposed || isContextInvalidated()) { teardown(); return; }
@@ -2706,15 +2726,23 @@
   window.addEventListener("resize", onResize, { passive: true });
   window.addEventListener?.("popstate", queueSync, { passive: true });
   window.addEventListener?.("hashchange", queueSync, { passive: true });
-  window.addEventListener?.("shengjian-content-superseded", onSuperseded);
   document.addEventListener?.("visibilitychange", onVisibilityChange, { passive: true });
   document.addEventListener?.("transitionend", onTransitionEnd, true);
   document.addEventListener?.("loadedmetadata", queueSync, true);
   document.addEventListener?.("playing", queueSync, true);
   window.addEventListener("message", acceptMainWorldCapture);
   syncTimer = setInterval(queueSync, 1200);
-  const onRuntimeMessage = (message, _sender, sendResponse) => {
+  const onRuntimeMessage = (message, sender, sendResponse) => {
     if (disposed || isContextInvalidated()) { teardown(); return undefined; }
+    if (message?.type === "shengjian-content-superseded") {
+      if ((!INITIAL_RUNTIME_ID || sender?.id === INITIAL_RUNTIME_ID)
+          && (!message.platform || message.platform === PLATFORM)
+          && message.epoch !== SCRIPT_EPOCH) {
+        teardown();
+        sendResponse?.({ ok: true });
+      }
+      return undefined;
+    }
     if (message?.type === "shengjian-current-douyin-video") {
       const video = activeVideo();
       sendResponse?.({videoId: shouldHideControls(video) ? "" : video.videoId || ""});
@@ -2804,6 +2832,7 @@
     return undefined;
   };
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  activeTeardowns[PLATFORM] = teardown;
   globalThis.__shengjianDouyinCleanup = teardown;
 
   // Test/diagnostics hook. MV3 content scripts run in an isolated world, so page

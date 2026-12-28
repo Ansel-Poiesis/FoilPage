@@ -62,6 +62,8 @@ class PostprocessStore:
                         mode = str(row[0]).lower() if row is not None else ""
                         if mode != "wal":
                             raise RuntimeError(f"SQLite WAL 模式未生效: {mode!r}")
+                    self._conn.execute("PRAGMA synchronous=NORMAL")
+                    self._conn.execute("PRAGMA temp_store=MEMORY")
                     return
                 except sqlite3.OperationalError as exc:
                     code = getattr(exc, "sqlite_errorcode", None)

@@ -38,6 +38,13 @@ from app.controller import AppController
 from app.bridge_account import AccountBridgeMixin
 from app.bridge_postprocess import PostprocessBridgeMixin, _prefixed_ids
 from engine.agent_protocol import document_revision
+from engine.library_location import (
+    LibraryLocationError,
+    has_link_or_reparse_ancestor,
+    is_unc_or_device_path,
+    is_windows_reserved_name,
+    validate_storage_path,
+)
 from app.data_health import reconcile
 from app.maintenance import (
     export_backup as _export_backup,
@@ -71,6 +78,108 @@ TERMINAL_STATUSES = {"done", "failed", "cancelled"}
 APP_VERSION = "0.2.0"
 RELEASE_CHANNEL = "formal"
 UPDATE_URL = "https://api.github.com/repos/Ansel-Poiesis/FoilPage/releases/latest"
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_TRUSTED_UPDATE_PREFIXES = (
+    "https://github.com/Ansel-Poiesis/FoilPage/releases/download/",
+    "https://foilpage.keeppoiesis.com/releases/",
+)
+_TRUSTED_UPDATE_CDN_HOSTS = frozenset({
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
+_EXPLORER_EXE = os.path.join(
+    os.environ.get("SystemRoot", r"C:\Windows"),
+    "explorer.exe",
+)
+_PROTECTED_EXPORT_NAMES = frozenset({
+    "settings.json", "library.db", "library.db-wal", "library.db-shm",
+})
+_MAX_GPU_PACK_MEMBERS = 500
+_MAX_GPU_PACK_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+_MAX_GPU_PACK_FILE_BYTES = 2 * 1024 * 1024 * 1024
+_GPU_PACK_RATIO_CHECK_MIN_BYTES = 1 * 1024 * 1024
+_MAX_GPU_PACK_COMPRESSION_RATIO = 200
+_GPU_PACK_ALLOWED_EXTS = frozenset({".dll", ".txt", ".json", ".license", ".md"})
+_AGENT_EDITABLE_SETTINGS_ALLOWLIST = frozenset({
+    # ASR / transcription preferences
+    "whisper_model", "device", "language",
+    "asr_initial_prompt", "asr_hotwords", "asr_batched_enabled",
+    "asr_word_timestamps_enabled", "asr_glossary_enabled", "asr_glossary",
+    "subtitle_anchor_enabled", "speaker_diarization_enabled",
+    # Worker / concurrency / resource curb preferences
+    "poll_seconds", "heartbeat_seconds", "lease_timeout_seconds",
+    "max_attempts", "worker_stop_timeout", "worker_concurrency",
+    "asr_concurrency", "download_concurrency", "worker_auto_start",
+    "worker_auto_restart", "idle_curb_minutes", "idle_curb_mode",
+    # UI / notification / theme preferences
+    "ui_language", "close_to_tray", "tray_hide_notified",
+    "task_notifications", "notify_on_download_complete",
+    "notify_on_transcribe_complete", "notify_on_postprocess_complete",
+    "notification_sound_pack", "theme", "background_style", "accent",
+    "font_scale", "animations", "task_sort_order", "setup_completed",
+    "onboarding_completed_version", "onboarding_chapter_progress",
+    # Download quality / behavior preferences (no proxy, no allow_any_url, no paths)
+    "download_rate_limit_kib", "download_min_free_gib", "download_quality",
+    "transcribe_after_download", "download_covers", "video_combing_policy",
+    "download_pending_timeout_minutes",
+    # Agent / postprocess preferences
+    "agent_enabled", "agent_billing_mode", "agent_hosted_model",
+    "agent_provider", "agent_base_url", "agent_model", "agent_api_key",
+    "agent_profile", "agent_editing_level", "reorganize_no_remind",
+    "reorganize_last_mode", "reorganize_last_level", "agent_temperature",
+    "agent_timeout_seconds", "agent_byok_chunk_chars", "agent_vision_enabled",
+    "agent_vision_model", "agent_vision_frame_count", "agent_verify_enabled",
+    "agent_custom_profiles",
+    # Title / deletion / retention preferences
+    "update_title_after_transcribe", "title_optimization_enabled",
+    "title_model", "title_skill_prompt", "delete_source_after_translation",
+    "confirm_delete", "delete_to_recycle_bin", "residue_cleanup_default",
+    "confirm_residue_cleanup", "delete_video_after_transcribe",
+    "delete_process_files_after_transcribe", "failed_task_retention_days",
+    "failed_task_cleanup_interval_hours", "superseded_failure_retention_hours",
+    "auto_clean_videos_days", "auto_clean_videos_scope",
+    "auto_clean_downloads_max_gib", "auto_clean_cache_days",
+    "auto_clean_orphans_enabled", "auto_clean_documents_days",
+    "auto_cleanup_interval_hours",
+})
+
+
+def _allowed_update_redirect_url(candidate: str, *, resolve_dns: bool = True) -> bool:
+    raw = str(candidate or "").strip()
+    if not raw or "\\" in raw:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        decoded_path = urllib.parse.unquote(parsed.path)
+        service_http.validate_public_http_url(raw, allow_http=False, resolve_dns=resolve_dns)
+    except ValueError:
+        return False
+    if ".." in decoded_path.split("/"):
+        return False
+    if any(raw.startswith(prefix) for prefix in _TRUSTED_UPDATE_PREFIXES):
+        return True
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return host in _TRUSTED_UPDATE_CDN_HOSTS
+
+
+def _update_redirect_handler():
+    class _GuardedUpdateRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            target = str(newurl)
+            if not _allowed_update_redirect_url(target, resolve_dns=True):
+                raise ValueError("更新安装包重定向到未授权地址，已拒绝下载")
+            redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if redirected is not None:
+                orig = urllib.parse.urlsplit(req.full_url)
+                dest = urllib.parse.urlsplit(target)
+                if (orig.scheme, orig.hostname, orig.port) != (dest.scheme, dest.hostname, dest.port):
+                    for header_map in (redirected.headers, redirected.unredirected_hdrs):
+                        for key in list(header_map):
+                            if key.lower() in ("cookie", "authorization"):
+                                header_map.pop(key, None)
+            return redirected
+
+    return _GuardedUpdateRedirect()
 
 _GPU_RUNTIME_DLLS = {
     "cublas": "cublas64_*.dll",
@@ -2693,15 +2802,13 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 aname = str(asset.get("name") or "")
                 aurl = str(asset.get("browser_download_url") or "")
                 if aname.lower().startswith("foilpage-setup-") and aname.lower().endswith(".exe"):
-                    if aurl.startswith((
-                        "https://github.com/Ansel-Poiesis/FoilPage/releases/download/",
-                        "https://github.com/Ansel-Poiesis/FoilPage-source/releases/download/",
-                    )):
+                    if aurl.startswith(_TRUSTED_UPDATE_PREFIXES):
                         installer_url = aurl
                         digest = str(asset.get("digest") or "")
                         if digest.startswith("sha256:") and re.fullmatch(r"[a-f0-9]{64}", digest[7:].lower()):
                             installer_sha256 = digest[7:].lower()
                         break
+            self._cached_update_installer = (installer_url, installer_sha256) if installer_url else None
             return {
                 "ok": True,
                 "current": APP_VERSION,
@@ -2715,36 +2822,52 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             return {"ok": False, "error": "暂时连不上更新服务器，请检查网络或稍后再试", "current": APP_VERSION}
 
     def download_and_launch_update(self, installer_url: str, expected_sha256: str = "") -> dict:
-        """Download a verified official installer into TEMP, check SHA-256 if given, and launch it."""
+        """Download a verified official installer into TEMP, verify SHA-256, and launch it."""
         url = str(installer_url or "").strip()
-        allowed_prefixes = (
-            "https://github.com/Ansel-Poiesis/FoilPage/releases/download/",
-            "https://github.com/Ansel-Poiesis/FoilPage-source/releases/download/",
-            "https://foilpage.keeppoiesis.com/releases/",
-        )
         parsed = urllib.parse.urlsplit(url)
+        decoded_path = urllib.parse.unquote(parsed.path)
         if (parsed.scheme != "https" or parsed.username or parsed.password
-                or not any(url.startswith(prefix) for prefix in allowed_prefixes)
+                or parsed.port not in (None, 443)
+                or "\\" in url or ".." in decoded_path.split("/")
+                or not any(url.startswith(prefix) for prefix in _TRUSTED_UPDATE_PREFIXES)
                 or not parsed.path.lower().endswith(".exe")):
             return {"ok": False, "error": "安装包地址不在官方受信任发行范围内"}
         expected = str(expected_sha256 or "").strip().lower()
-        if expected and not re.fullmatch(r"[a-f0-9]{64}", expected):
-            return {"ok": False, "error": "安装包校验值格式无效"}
+        if not re.fullmatch(r"[a-f0-9]{64}", expected):
+            return {"ok": False, "error": "缺少有效的安装包 SHA-256 校验值，已拒绝自动启动；请前往官方发行页核对 SHA256SUMS.txt 后手动安装"}
+        cached = getattr(self, "_cached_update_installer", None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0]:
+            cached_url, cached_sha = cached
+            if url != cached_url or (cached_sha and expected != cached_sha):
+                return {"ok": False, "error": "安装包地址或校验值与最近一次官方更新检查结果不一致，已拒绝自动启动"}
         filename = Path(parsed.path).name
         if not re.fullmatch(r"FoilPage-Setup-[A-Za-z0-9._-]+\.exe", filename):
             return {"ok": False, "error": "安装包文件名无效"}
         target_dir = Path(tempfile.gettempdir()) / "FoilPage-Update"
+        if has_link_or_reparse_ancestor(target_dir):
+            return {"ok": False, "error": "更新缓存目录异常（符号链接或重解析点），已取消启动"}
         target_dir.mkdir(parents=True, exist_ok=True)
         final_path = target_dir / filename
+        if has_link_or_reparse_ancestor(final_path):
+            return {"ok": False, "error": "目标安装路径异常（符号链接或重解析点），已取消启动"}
         part_path: Path | None = None
         digest = hashlib.sha256()
         total = 0
         max_bytes = 512 * 1024 * 1024
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "FoilPage-Desktop"})
-            with urllib.request.urlopen(req, timeout=45) as response, tempfile.NamedTemporaryFile(
+            if urllib.request.urlopen is _DEFAULT_URLOPEN:
+                response_ctx = urllib.request.build_opener(_update_redirect_handler()).open(req, timeout=45)
+            else:
+                response_ctx = urllib.request.urlopen(req, timeout=45)
+            with response_ctx as response, tempfile.NamedTemporaryFile(
                 mode="wb", dir=target_dir, prefix=f".{filename}-", suffix=".part", delete=False,
             ) as handle:
+                geturl = getattr(response, "geturl", None)
+                if callable(geturl):
+                    final_url = str(geturl() or "")
+                    if final_url and final_url != url and not _allowed_update_redirect_url(final_url, resolve_dns=False):
+                        raise ValueError("更新安装包重定向到未授权地址，已拒绝下载")
                 part_path = Path(handle.name)
                 while True:
                     chunk = response.read(256 * 1024)
@@ -2758,13 +2881,15 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 handle.flush()
                 os.fsync(handle.fileno())
             actual = digest.hexdigest()
-            if expected and actual != expected:
+            if actual != expected:
                 return {"ok": False, "error": "安装包完整性校验失败（SHA-256 不匹配），已取消启动，请前往发行页手动下载"}
+            if has_link_or_reparse_ancestor(final_path):
+                return {"ok": False, "error": "目标安装路径异常（符号链接或重解析点），已取消启动"}
             os.replace(part_path, final_path)
             part_path = None
             if os.name == "nt":
                 os.startfile(str(final_path))
-            return {"ok": True, "path": str(final_path), "sha256": actual, "verified": bool(expected)}
+            return {"ok": True, "path": str(final_path), "sha256": actual, "verified": True}
         except Exception as exc:
             return {"ok": False, "error": f"安装包下载或启动未完成（{str(exc)[:120]}），可点击发行页链接手动下载"}
         finally:
@@ -2804,22 +2929,71 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 result[jid] = job
         return result
 
+    def _validate_export_destination(
+        self,
+        dest_path: str,
+        *,
+        required_suffixes: tuple[str, ...] = (),
+        append_suffix: str = "",
+    ) -> Path:
+        raw_dest = str(dest_path or "").strip()
+        if not raw_dest or "\x00" in raw_dest or is_unc_or_device_path(raw_dest):
+            raise ValueError("请选择有效的导出路径")
+        raw_path = Path(raw_dest).expanduser()
+        parts = raw_path.parts
+        if ".." in parts or any(
+            (":" in part and idx > 0) or is_windows_reserved_name(part)
+            for idx, part in enumerate(parts)
+        ):
+            raise ValueError("导出路径包含不安全字符或系统保留名")
+        if has_link_or_reparse_ancestor(raw_path):
+            raise ValueError("导出路径不支持符号链接或重解析点")
+        reserved_paths: set[Path] = set()
+        settings_file = getattr(self.settings_store, "path", None)
+        if settings_file is not None:
+            reserved_paths.add(Path(settings_file).expanduser().resolve())
+        db_setting = str((getattr(self.controller, "settings", None) or {}).get("database_path") or "").strip()
+        if db_setting:
+            db_real = Path(db_setting).expanduser().resolve()
+            reserved_paths.update({
+                db_real,
+                Path(str(db_real) + "-wal"),
+                Path(str(db_real) + "-shm"),
+            })
+        if raw_path.name.lower() in _PROTECTED_EXPORT_NAMES or (
+            raw_path.is_absolute() and raw_path.resolve() in reserved_paths
+        ):
+            raise ValueError("导出路径不能覆盖设置或数据库文件")
+        if append_suffix and required_suffixes and raw_path.suffix.lower() not in required_suffixes:
+            raw_path = raw_path.with_suffix(append_suffix)
+        if has_link_or_reparse_ancestor(raw_path):
+            raise ValueError("导出路径不支持符号链接或重解析点")
+        try:
+            dest = validate_storage_path(raw_path)
+        except LibraryLocationError as exc:
+            raise ValueError(str(exc)) from exc
+        if has_link_or_reparse_ancestor(dest):
+            raise ValueError("导出路径不支持符号链接或重解析点")
+        if dest.resolve() in reserved_paths or dest.name.lower() in _PROTECTED_EXPORT_NAMES:
+            raise ValueError("导出路径不能覆盖设置或数据库文件")
+        return dest
+
     def export_documents_zip(self, task_ids: list[str], dest_path: str, plain_text: bool = False) -> dict:
         """Export completed library documents into a single UTF-8 ZIP archive (.md or stripped .txt)."""
         import zipfile
 
-        dest = str(dest_path or "").strip()
-        if not dest or "\x00" in dest or dest.startswith(("\\\\", "//")):
-            return {"ok": False, "error": "请选择有效的导出路径"}
-        if not dest.lower().endswith(".zip"):
-            dest += ".zip"
+        try:
+            target = self._validate_export_destination(
+                dest_path, required_suffixes=(".zip",), append_suffix=".zip",
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         ids = _prefixed_ids(task_ids, "job:") if isinstance(task_ids, list) and task_ids else []
         with self._lock:
             if not ids:
                 ids = [str(d["task_id"]).removeprefix("job:") for d in self.get_documents()]
             manifests_map = self._all_manifests_map()
             resolved_manifests: list[tuple[str, dict]] = []
-            missing_title_ids: list[str] = []
             for bare_id in ids:
                 if manifests_map is not None:
                     raw_manifest = manifests_map.get(bare_id)
@@ -2829,25 +3003,39 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 if not manifest:
                     continue
                 resolved_manifests.append((bare_id, manifest))
-                if not manifest.get("source_title"):
-                    missing_title_ids.append(bare_id)
-            jobs_by_id = self._get_jobs_by_ids(missing_title_ids) if missing_title_ids else {}
+            jobs_by_id = self._get_jobs_by_ids([bare_id for bare_id, _ in resolved_manifests]) if resolved_manifests else {}
+            output_root = str(self.controller.settings.get("output_dir") or "")
+            check_output = _has_real_method(self.controller, "is_available_job_output")
             plan: list[tuple[str, Path]] = []
             used_names: set[str] = set()
             ext = ".txt" if plain_text else ".md"
             for bare_id, manifest in resolved_manifests:
-                job = jobs_by_id.get(bare_id)
-                title = str(manifest.get("source_title") or (job or {}).get("source_title") or bare_id).strip()
+                job = jobs_by_id.get(bare_id) or {"id": bare_id}
+                title = str(manifest.get("source_title") or job.get("source_title") or bare_id).strip()
                 safe_base = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", title).strip(" .")[:80].rstrip(" .") or bare_id
-                if Path(safe_base).is_reserved():
+                if Path(safe_base).is_reserved() or is_windows_reserved_name(safe_base):
                     safe_base = f"_{safe_base}"
                 sources: list[tuple[str, Path]] = []
                 primary = manifest.get("final_path") or manifest.get("raw_path") or ""
-                if primary and Path(primary).is_file():
-                    sources.append(("", Path(primary)))
+                if primary:
+                    primary_path = Path(primary).expanduser()
+                    if (
+                        primary_path.suffix.lower() in {".md", ".txt"}
+                        and not has_link_or_reparse_ancestor(primary_path)
+                        and primary_path.is_file()
+                        and (not check_output or self.controller.is_available_job_output(job, primary_path, output_root))
+                    ):
+                        sources.append(("", primary_path))
                 distill_p = manifest.get("distill_path") or ""
-                if distill_p and Path(distill_p).is_file():
-                    sources.append(("_精简稿", Path(distill_p)))
+                if distill_p:
+                    distill_path = Path(distill_p).expanduser()
+                    if (
+                        distill_path.suffix.lower() in {".md", ".txt"}
+                        and not has_link_or_reparse_ancestor(distill_path)
+                        and distill_path.is_file()
+                        and (not check_output or self.controller.is_available_job_output(job, distill_path, output_root))
+                    ):
+                        sources.append(("_精简稿", distill_path))
                 for suffix, path_obj in sources:
                     candidate = f"{safe_base}{suffix}{ext}"
                     counter = 2
@@ -2858,7 +3046,6 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     plan.append((candidate, path_obj))
         if not plan:
             return {"ok": False, "error": "没有找到可导出的文稿文件"}
-        target = Path(dest)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp_path: Path | None = None
         written = 0
@@ -4184,6 +4371,9 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         self, task_id: str, tab: str, text: str, expected_revision: str | None = None, version_id: str = "",
     ) -> dict:
         """Save an edited Markdown asset after resolving the public task id."""
+        if not isinstance(expected_revision, str) or not expected_revision.strip():
+            msg = "缺少文稿版本号，请重新读取文稿后再保存"
+            return {"ok": False, "code": "revision_required", "error": msg, "message": msg}
         with self._lock:
             bare_id = task_id[4:] if isinstance(task_id, str) and task_id.startswith("job:") else task_id
             try:
@@ -4322,9 +4512,12 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         fmt = (fmt or "").lower().lstrip(".")
         if fmt not in ("srt", "vtt"):
             return {"ok": False, "code": "bad_format", "error": "只支持 SRT 或 VTT"}
-        raw_dest = str(dest_path or "").strip()
-        if not raw_dest or "\x00" in raw_dest or raw_dest.startswith(("\\\\", "//")):
-            return {"ok": False, "code": "bad_path", "error": "请选择有效的导出路径"}
+        try:
+            dest = self._validate_export_destination(
+                dest_path, required_suffixes=(".srt", ".vtt"), append_suffix="." + fmt,
+            )
+        except ValueError as exc:
+            return {"ok": False, "code": "bad_path", "error": str(exc)}
         with self._lock:
             is_download = False
             if isinstance(task_id, str) and task_id.startswith("job:"):
@@ -4345,12 +4538,22 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                     "error": "该任务没有转写文本，无法导出字幕",
                 }
             segments_file = self._subtitle_segments_path(task)
-            if segments_file is None:
+            if segments_file is None or has_link_or_reparse_ancestor(segments_file):
                 return {
                     "ok": False,
                     "code": "no_segments",
                     "error": "该文本转写于字幕导出功能之前，没有时间轴；请重新转写后再导出",
                 }
+            if _has_real_method(self.controller, "is_available_job_output"):
+                job_ref = {"id": bare_id, **task}
+                if not self.controller.is_available_job_output(
+                    job_ref, segments_file, self.controller.settings.get("output_dir") or "",
+                ):
+                    return {
+                        "ok": False,
+                        "code": "no_segments",
+                        "error": "字幕时间轴文件不在当前任务输出目录内",
+                    }
             try:
                 segments = load_segments_file(segments_file)
                 content, ext = build_subtitles(segments, fmt)
@@ -4360,7 +4563,6 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                         "code": "empty",
                         "error": "没有可导出的字幕内容",
                     }
-                dest = Path(dest_path).expanduser()
                 if dest.suffix.lower() not in (".srt", ".vtt"):
                     dest = dest.with_suffix("." + ext)
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -4467,14 +4669,7 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
 
     # ------------------------------------------------------------ settings
     def _agent_editable_settings(self) -> set[str]:
-        from engine.settings import SECRET_FIELDS
-        protected = {"schema_version", "library_id", "database_path", "extension_origin", "js_runtime_path", "credit_balance", "license_expires_at",
-                     "subscription_plan", "subscription_active", "subscription_expires_at", "subscription_last_order_id",
-                     "terms_accepted_version", "terms_cross_border_accepted_version", "terms_accepted_service",
-                     "plan_expiry_last_notice_day", "subscription_expiry_notice_history"}
-        return {key for key in self.settings_store.defaults()
-                if key not in protected and key not in SECRET_FIELDS
-                and not key.startswith(("account_", "agent_usage_"))} | {"agent_api_key"}
+        return set(_AGENT_EDITABLE_SETTINGS_ALLOWLIST & set(self.settings_store.defaults())) | {"agent_api_key"}
 
     def _agent_settings_snapshot(self) -> dict:
         settings = self.controller.settings
@@ -4517,7 +4712,40 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         # Match AppController.save_settings: pinning an extension origin takes
         # the media lock before the settings lock, without acquiring the bridge.
         with self._lock, self.controller.media_action_lock, self.controller._settings_lock:
-            if any(type(key) is not str or key not in self._agent_editable_settings() for key in changes):
+            editable = self._agent_editable_settings()
+            disallowed = [key for key in changes if type(key) is not str or key not in editable]
+            if disallowed:
+                # Backward-compatible read-only model readiness precheck when a
+                # caller pairs whisper_model with a safe local model_dir; model_dir
+                # itself is strictly protected and can never be saved by Agent.
+                if (
+                    disallowed == ["model_dir"]
+                    and "whisper_model" in changes
+                    and isinstance(changes.get("model_dir"), str)
+                ):
+                    raw_mdir = changes["model_dir"].strip()
+                    safe_mdir = not raw_mdir
+                    if raw_mdir and not is_unc_or_device_path(raw_mdir) and "\x00" not in raw_mdir:
+                        mdir_path = Path(raw_mdir).expanduser()
+                        try:
+                            if not has_link_or_reparse_ancestor(mdir_path):
+                                validate_storage_path(mdir_path)
+                                safe_mdir = True
+                        except (LibraryLocationError, OSError, ValueError):
+                            safe_mdir = False
+                    if safe_mdir:
+                        from engine.model_manager import MODELS
+
+                        model_name = changes["whisper_model"]
+                        if isinstance(model_name, str) and model_name in {spec.name for spec in MODELS}:
+                            try:
+                                manager = self._model_manager({**self.controller.settings, "model_dir": raw_mdir})
+                                state = manager.state(model_name)
+                                if state.verified is not True:
+                                    reason = getattr(state, "verification_error", "") or "模型缓存不完整，请重新下载"
+                                    return {"ok": False, "code": "model_not_ready", "error": reason}
+                            except Exception:
+                                return {"ok": False, "code": "model_not_ready", "error": "无法确认模型状态，请重新检查"}
                 return {"ok": False, "code": "protected_setting", "error": "该设置由账户、许可证或连接服务管理"}
             if not hmac.compare_digest(expected_revision, self._agent_settings_snapshot()["revision"]):
                 return {"ok": False, "code": "revision_conflict", "error": "设置已修改，请重新读取后保存"}
@@ -4892,38 +5120,100 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         """把 GPU 加速包解压到 worker _internal/nvidia（engine/dll.py 自动发现）。
 
         安装器只含核心刚需程序（CPU 可完整转写）；GPU 用户在此自选安装。
-        校验三个组件 DLL 与 nvidia 子树；换包失败恢复旧库，成功保留旧库供回滚。
-        安装后需重启 FoilPage（worker 重新加载 DLL）。
+        校验三个组件 DLL 与 nvidia 子树，流式受限解压并拒绝炸弹/符号链接/任意可执行文件；
+        换包失败恢复旧库，成功保留旧库供回滚。安装后需重启 FoilPage（worker 重新加载 DLL）。
         """
         import tempfile
         import zipfile
 
-        source = Path(str(zip_path or "")).expanduser()
-        if not source.is_file() or source.suffix.lower() != ".zip":
+        raw_zip = str(zip_path or "").strip()
+        if not raw_zip or "\x00" in raw_zip or is_unc_or_device_path(raw_zip):
+            return {"ok": False, "error": "请选择 GPU 加速包 zip 文件"}
+        source = Path(raw_zip).expanduser()
+        if has_link_or_reparse_ancestor(source) or not source.is_file() or source.suffix.lower() != ".zip":
             return {"ok": False, "error": "请选择 GPU 加速包 zip 文件"}
         with self._lock:
             staging = None
             previous = None
             try:
                 internal = self._worker_internal_dir()
+                if has_link_or_reparse_ancestor(internal):
+                    return {"ok": False, "error": "运行库父目录是链接，无法安全替换，请检查实际安装目录"}
                 target = internal / "nvidia"
-                if os.path.lexists(target):
-                    attributes = getattr(target.lstat(), "st_file_attributes", 0)
-                    if target.is_symlink() or attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
-                        return {"ok": False, "error": "运行库目录是链接，无法安全替换，请检查实际安装目录"}
+                if has_link_or_reparse_ancestor(target):
+                    return {"ok": False, "error": "运行库目录是链接，无法安全替换，请检查实际安装目录"}
                 with zipfile.ZipFile(source) as bundle:
-                    names = bundle.namelist()
-                    for name in names:
+                    infos = bundle.infolist()
+                    if len(infos) > _MAX_GPU_PACK_MEMBERS:
+                        return {"ok": False, "error": f"GPU 加速包文件数量超出上限（>{_MAX_GPU_PACK_MEMBERS}），拒绝安装"}
+                    for member in infos:
+                        name = member.filename
                         parts = Path(name).parts
-                        if (not name or not name.startswith("nvidia/")
-                                or ".." in parts or chr(92) in name or Path(name).is_absolute()):
+                        if (
+                            not name
+                            or not name.startswith("nvidia/")
+                            or ".." in parts
+                            or "\\" in name
+                            or Path(name).is_absolute()
+                        ):
                             return {"ok": False, "error": "包内路径不合法，拒绝安装"}
+                        if any(
+                            ":" in part or Path(part).is_reserved() or is_windows_reserved_name(part)
+                            for part in parts
+                        ):
+                            return {"ok": False, "error": "包内路径包含不安全字符或系统保留名，拒绝安装"}
+                        if stat.S_ISLNK((member.external_attr >> 16) & 0o170000):
+                            return {"ok": False, "error": "GPU 加速包禁止包含符号链接条目，拒绝安装"}
+                        if not member.is_dir():
+                            ext = Path(name).suffix.lower()
+                            if ext not in _GPU_PACK_ALLOWED_EXTS:
+                                return {
+                                    "ok": False,
+                                    "error": f"GPU 加速包包含不允许的文件类型（{ext or '无后缀'}），拒绝安装",
+                                }
+                            declared_size = int(member.file_size or 0)
+                            compress_size = max(int(member.compress_size or 0), 1)
+                            if (
+                                declared_size > _GPU_PACK_RATIO_CHECK_MIN_BYTES
+                                and declared_size > compress_size * _MAX_GPU_PACK_COMPRESSION_RATIO
+                            ):
+                                return {"ok": False, "error": "GPU 加速包单文件压缩比超出安全上限（疑似压缩炸弹），拒绝安装"}
                     internal.mkdir(parents=True, exist_ok=True)
                     staging = Path(tempfile.mkdtemp(prefix=".gpu-pack-staging-", dir=internal))
-                    bundle.extractall(staging)
+                    staging_resolved = staging.resolve()
+                    total_written = 0
+                    for member in infos:
+                        dest = (staging_resolved / member.filename).resolve()
+                        if not dest.is_relative_to(staging_resolved):
+                            return {"ok": False, "error": "包内路径越界，拒绝安装"}
+                        if member.is_dir():
+                            dest.mkdir(parents=True, exist_ok=True)
+                            continue
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        file_written = 0
+                        compress_size = max(int(member.compress_size or 0), 1)
+                        with bundle.open(member, "r") as src_stream, dest.open("wb") as dst_stream:
+                            while True:
+                                chunk = src_stream.read(256 * 1024)
+                                if not chunk:
+                                    break
+                                file_written += len(chunk)
+                                total_written += len(chunk)
+                                if file_written > _MAX_GPU_PACK_FILE_BYTES:
+                                    return {"ok": False, "error": "GPU 加速包单文件体积超出 2 GiB 安全上限，拒绝安装"}
+                                if total_written > _MAX_GPU_PACK_TOTAL_BYTES:
+                                    return {"ok": False, "error": "GPU 加速包解压总体积超出 4 GiB 安全上限，拒绝安装"}
+                                if (
+                                    file_written > _GPU_PACK_RATIO_CHECK_MIN_BYTES
+                                    and file_written > compress_size * _MAX_GPU_PACK_COMPRESSION_RATIO
+                                ):
+                                    return {"ok": False, "error": "GPU 加速包单文件压缩比超出安全上限（疑似压缩炸弹），拒绝安装"}
+                                dst_stream.write(chunk)
                 staged_runtime = staging / "nvidia"
                 if set(_gpu_runtime_components(staged_runtime)) != set(_GPU_RUNTIME_DLLS):
                     return {"ok": False, "error": "GPU 加速包缺少完整的 cuBLAS、cuDNN 或 NVRTC 运行库，请使用与安装器配套的包"}
+                if has_link_or_reparse_ancestor(target):
+                    return {"ok": False, "error": "运行库目录是链接，无法安全替换，请检查实际安装目录"}
                 if target.exists():
                     previous = internal / (".gpu-pack-previous-" + secrets.token_hex(8))
                     target.rename(previous)
@@ -5368,12 +5658,15 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
 
     # --------------------------------------------------------------- files
     def open_path(self, path_value: str) -> dict:
-        path = Path(path_value).expanduser() if path_value else None
-        if not path or not path.is_file():
+        raw = str(path_value or "").strip()
+        if not raw or "\x00" in raw or is_unc_or_device_path(raw):
+            return {"ok": False, "error": "不支持打开网络共享或非法路径"}
+        path = Path(raw).expanduser()
+        if has_link_or_reparse_ancestor(path) or not path.is_file():
             return {"ok": False, "error": "文件不存在"}
         try:
             if os.name == "nt":
-                subprocess.Popen(["explorer.exe", "/select,", str(path)])
+                subprocess.Popen([_EXPLORER_EXE, "/select,", str(path)])
             else:
                 os.startfile(path.parent)
             return {"ok": True}
@@ -5384,10 +5677,17 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         return self.open_path(path_value)
 
     def play_media(self, task: dict) -> dict:
+        from engine.media_store import MEDIA_EXTS
+
         path_value = task.get("downloaded_path") if task.get("kind") == "download" else task.get("source_path")
-        path = Path(path_value).expanduser() if path_value else None
-        if not path or not path.is_file():
+        raw = str(path_value or "").strip()
+        if not raw or "\x00" in raw or is_unc_or_device_path(raw):
             return {"ok": False, "error": "媒体文件尚未生成或已移除"}
+        path = Path(raw).expanduser()
+        if has_link_or_reparse_ancestor(path) or not path.is_file():
+            return {"ok": False, "error": "媒体文件尚未生成或已移除"}
+        if path.suffix.lower() not in MEDIA_EXTS:
+            return {"ok": False, "error": "仅支持播放受支持的音视频媒体文件"}
         try:
             codecs = probe_video_codecs(str(path))
             if "hevc" in codecs:
@@ -5402,8 +5702,11 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             return {"ok": False, "error": f"视频无法打开：{exc}"}
 
     def open_directory(self, path_value: str) -> dict:
-        path = Path(path_value).expanduser() if path_value else None
-        if not path or not path.is_dir():
+        raw = str(path_value or "").strip()
+        if not raw or "\x00" in raw or is_unc_or_device_path(raw):
+            return {"ok": False, "error": "不支持打开网络共享或非法路径"}
+        path = Path(raw).expanduser()
+        if has_link_or_reparse_ancestor(path) or not path.is_dir():
             return {"ok": False, "error": "目录不存在"}
         try:
             os.startfile(str(path))
@@ -5412,8 +5715,11 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             return {"ok": False, "error": str(exc)}
 
     def open_output_dir(self) -> dict:
-        path = Path(self.controller.settings.get("output_dir", "")).expanduser()
-        if path.is_dir():
+        raw = str(self.controller.settings.get("output_dir") or "").strip()
+        if not raw or "\x00" in raw or is_unc_or_device_path(raw):
+            return {"ok": False, "error": "输出目录不存在"}
+        path = Path(raw).expanduser()
+        if not has_link_or_reparse_ancestor(path) and path.is_dir():
             os.startfile(str(path))
             return {"ok": True}
         return {"ok": False, "error": "输出目录不存在"}

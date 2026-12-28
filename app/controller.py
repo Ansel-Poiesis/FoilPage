@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from engine.library_location import is_link_or_reparse
 from engine.media_store import ImportSummary, MediaStore, MediaStoreError, SCHEMA_VERSION as MEDIA_SCHEMA_VERSION
 from engine.download_store import DownloadStore, DownloadStoreError, SCHEMA_VERSION as DOWNLOAD_SCHEMA_VERSION
 from engine.queue_store import (
@@ -804,6 +805,8 @@ class AppController:
         encoded = text.encode("utf-8")
         if len(encoded) > AGENT_MAX_TEXT_BYTES:
             raise DocumentTooLargeError("文本过大，无法在应用内保存")
+        if isinstance(expected_revision, str) and not expected_revision.strip():
+            raise DocumentRevisionConflict("")
         if expected_revision is not None and (
             not isinstance(expected_revision, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_revision)
         ):
@@ -1143,10 +1146,10 @@ class AppController:
     def is_available_job_output(job: dict, path: Path, output_root: str | Path) -> bool:
         """Resolve current and recorded output locations consistently for every reader."""
         try:
-            if not path.is_file():
+            if is_link_or_reparse(path) or not path.is_file():
                 return False
             root = Path(output_root).expanduser() if output_root else None
-            in_current_root = (root is not None and root.is_dir()
+            in_current_root = (root is not None and not is_link_or_reparse(root) and root.is_dir()
                                and path.resolve().is_relative_to(root.resolve()))
             return in_current_root or AppController.is_recorded_job_output(job, path)
         except (OSError, ValueError, RuntimeError):
@@ -1156,7 +1159,7 @@ class AppController:
     def is_recorded_job_output(job: dict, path: Path) -> bool:
         """Allow registered artifacts in an exact job folder after the output setting changes."""
         try:
-            return not path.is_symlink() and path.resolve().parent == AppController._job_output_directory(job)
+            return not is_link_or_reparse(path) and path.resolve().parent == AppController._job_output_directory(job)
         except (OSError, ValueError, RuntimeError):
             return False
 
@@ -1168,7 +1171,7 @@ class AppController:
 
         def owned_file(value: str, extensions: set[str]) -> Path:
             candidate = Path(value).expanduser()
-            if candidate.is_symlink():
+            if is_link_or_reparse(candidate):
                 raise ValueError("文本产物路径不可用")
             path = candidate.resolve()
             if path.parent != job_dir or path.suffix.lower() not in extensions:

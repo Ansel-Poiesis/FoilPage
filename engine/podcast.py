@@ -9,7 +9,6 @@ offline speaker diarization pipeline cleanly.
 from __future__ import annotations
 
 import html
-import ipaddress
 import json
 import os
 import re
@@ -23,6 +22,13 @@ from typing import Callable
 from urllib.parse import urlparse
 
 from . import service_http
+from .library_location import (
+    has_link_or_reparse_ancestor,
+    is_link_or_reparse,
+    is_unc_or_device_path,
+    is_windows_reserved_name,
+)
+from .service_http import validate_public_http_url
 
 _XIAOYUZHOU_EPISODE_RE = re.compile(
     r"^https?://(?:www\.|m\.)?xiaoyuzhoufm\.com/episode/([A-Za-z0-9_-]{8,64})/?(?:[?#].*)?$",
@@ -43,6 +49,8 @@ _NEXT_DATA_RE = re.compile(
 )
 _AUDIO_EXTS = (".m4a", ".mp3", ".aac", ".ogg", ".opus", ".wav", ".flac")
 _MAX_HTML_BYTES = 2_000_000
+_MAX_AUDIO_BYTES = 512 * 1024 * 1024
+_XML_DANGEROUS_DECL_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -85,7 +93,14 @@ def resolve_rss_latest_episode(
         },
         method="GET",
     )
-    with service_http.open_response(request, timeout=float(timeout), proxy_route=proxy_route) as resp:
+    with service_http.open_response(
+        request,
+        timeout=float(timeout),
+        proxy_route=proxy_route,
+        require_public_url=True,
+        allow_http=False,
+        max_redirects=5,
+    ) as resp:
         raw = resp.read(_MAX_HTML_BYTES + 1)
     if len(raw) > _MAX_HTML_BYTES:
         raw = raw[:_MAX_HTML_BYTES]
@@ -95,27 +110,19 @@ def resolve_rss_latest_episode(
     return ep
 
 
-def _is_safe_public_url(url: str, *, require_audio: bool = False) -> bool:
-    raw = str(url or "").strip()
-    if not raw or len(raw) > 4096:
-        return False
+def _is_safe_public_url(
+    url: str,
+    *,
+    require_audio: bool = False,
+    resolve_dns: bool = False,
+) -> bool:
     try:
-        parsed = urlparse(raw)
+        clean, _ = validate_public_http_url(url, allow_http=False, resolve_dns=resolve_dns)
     except ValueError:
         return False
-    if parsed.scheme != "https":
-        return False
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host or host in {"localhost", "ip6-localhost"} or host.endswith((".local", ".internal")):
-        return False
-    try:
-        ip = ipaddress.ip_address(host)
-        if not ip.is_global:
-            return False
-    except ValueError:
-        if "." not in host:
-            return False
     if require_audio:
+        parsed = urlparse(clean)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
         path_low = (parsed.path or "").lower()
         if any(path_low.endswith(bad) for bad in (".html", ".htm", ".js", ".css", ".png", ".jpg", ".jpeg", ".webp")):
             return False
@@ -222,7 +229,7 @@ def resolve_xiaoyuzhou_episode(
 ) -> dict[str, str]:
     """Fetch a public Xiaoyuzhou episode page and resolve its direct audio URL."""
     clean = str(url or "").strip()
-    if not is_xiaoyuzhou_url(clean):
+    if not is_xiaoyuzhou_url(clean) or not _is_safe_public_url(clean):
         raise ValueError("不是有效的小宇宙单集链接")
     request = urllib.request.Request(
         clean,
@@ -233,7 +240,14 @@ def resolve_xiaoyuzhou_episode(
         },
         method="GET",
     )
-    with service_http.open_response(request, timeout=float(timeout), proxy_route=proxy_route) as resp:
+    with service_http.open_response(
+        request,
+        timeout=float(timeout),
+        proxy_route=proxy_route,
+        require_public_url=True,
+        allow_http=False,
+        max_redirects=5,
+    ) as resp:
         raw = resp.read(_MAX_HTML_BYTES + 1)
     if len(raw) > _MAX_HTML_BYTES:
         raw = raw[:_MAX_HTML_BYTES]
@@ -246,6 +260,8 @@ def parse_rss_latest_episode(xml_text: str) -> dict[str, str] | None:
     raw = str(xml_text or "").strip()
     if not raw:
         return None
+    if _XML_DANGEROUS_DECL_RE.search(raw):
+        raise ValueError("RSS 订阅包含不安全的 XML 实体声明")
     try:
         root = ET.fromstring(raw)
     except ET.ParseError:
@@ -281,6 +297,8 @@ def parse_rss_latest_episode(xml_text: str) -> dict[str, str] | None:
 def _safe_podcast_stem(title: str, fallback: str = "podcast-episode") -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", str(title or "")).strip(" .")
     cleaned = " ".join(cleaned.split())[:80].strip(" .")
+    if cleaned and is_windows_reserved_name(cleaned):
+        cleaned = f"_{cleaned}"
     return cleaned or fallback
 
 
@@ -300,7 +318,15 @@ def download_podcast_audio(
     """Stream one public podcast audio file safely to ``destination``."""
     if not _is_safe_public_url(audio_url, require_audio=True):
         raise ValueError("不是受支持的公开播客音频地址")
-    destination = Path(destination).resolve()
+    raw_dest_text = os.fspath(destination) if isinstance(destination, os.PathLike) else str(destination or "")
+    if not raw_dest_text.strip() or "\x00" in raw_dest_text or is_unc_or_device_path(raw_dest_text):
+        raise ValueError("播客下载目录路径无效")
+    raw_destination = Path(raw_dest_text).expanduser()
+    if has_link_or_reparse_ancestor(raw_destination):
+        raise ValueError("播客下载目录不支持符号链接或重解析点")
+    destination = raw_destination.resolve()
+    if has_link_or_reparse_ancestor(destination):
+        raise ValueError("播客下载目录不支持符号链接或重解析点")
     destination.mkdir(parents=True, exist_ok=True)
     suffix = Path(urlparse(audio_url).path).suffix.lower()
     if suffix not in _AUDIO_EXTS:
@@ -315,9 +341,18 @@ def download_podcast_audio(
     try:
         done = 0
         started = time.monotonic()
-        with service_http.open_response(request, timeout=float(timeout), proxy_route=proxy_route) as resp:
+        with service_http.open_response(
+            request,
+            timeout=float(timeout),
+            proxy_route=proxy_route,
+            require_public_url=True,
+            allow_http=False,
+            max_redirects=5,
+        ) as resp:
             raw_len = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
             total = int(raw_len) if raw_len and str(raw_len).isdigit() else None
+            if total is not None and total > _MAX_AUDIO_BYTES:
+                raise ValueError("播客音频体积超出 512 MiB 安全上限")
             with temp_file.open("wb") as out:
                 while True:
                     if cancel_check and cancel_check():
@@ -325,8 +360,10 @@ def download_podcast_audio(
                     chunk = resp.read(65536)
                     if not chunk:
                         break
-                    out.write(chunk)
                     done += len(chunk)
+                    if done > _MAX_AUDIO_BYTES:
+                        raise ValueError("播客音频体积超出 512 MiB 安全上限")
+                    out.write(chunk)
                     if progress:
                         progress(done, total)
                     if rate_limit_bps and rate_limit_bps > 0:
@@ -342,7 +379,7 @@ def download_podcast_audio(
         if done <= 0:
             raise ValueError("播客音频响应为空")
         target = destination / f"{stem}{suffix}"
-        if target.exists():
+        if target.exists() or is_link_or_reparse(target):
             target = destination / f"{stem}-{staging.name[-8:]}{suffix}"
         temp_file.replace(target)
         if progress:

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from engine.downloader import MEDIA_EXTENSIONS
+from engine.library_location import has_link_or_reparse_ancestor, is_unc_or_device_path
 
 log = logging.getLogger("shengjian.desktop")
 
@@ -63,8 +64,10 @@ class FolderWatcher:
             return 0
         self._last_poll_at = clock
 
+        if "\x00" in raw_dir or is_unc_or_device_path(raw_dir):
+            return 0
         watch_path = Path(raw_dir).expanduser()
-        if not watch_path.is_dir() or watch_path.is_symlink():
+        if has_link_or_reparse_ancestor(watch_path) or not watch_path.is_dir():
             return 0
         resolved_dir = str(watch_path.resolve())
         if resolved_dir != self._watched_dir:
@@ -92,7 +95,13 @@ class FolderWatcher:
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or stat.S_ISLNK(info.st_mode)
+                        or (reparse_flag and (getattr(info, "st_file_attributes", 0) & reparse_flag))
+                        or info.st_size <= 0
+                    ):
                         continue
                     full_path = os.path.abspath(entry.path)
                     current_candidates[full_path] = (int(info.st_size), int(info.st_mtime_ns))

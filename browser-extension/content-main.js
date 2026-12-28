@@ -542,12 +542,15 @@
   const detailRequests = new Map();
   function rememberDetailRequest(rawUrl) {
     try {
-      const url = String(rawUrl || "");
-      if (!API_HINT.test(url) || !/aweme\/detail/i.test(url)) return;
-      const videoId = (url.match(/[?&]aweme_id=(\d{10,24})/) || [])[1] || "";
-      if (!videoId) return;
+      const raw = String(rawUrl || "").trim();
+      if (!raw || !API_HINT.test(raw) || !/aweme\/detail/i.test(raw)) return;
+      const baseHref = window.location.href || window.location.origin;
+      const parsed = new URL(raw, baseHref);
+      if (parsed.origin !== window.location.origin) return;
+      const videoId = parsed.searchParams.get("aweme_id") || "";
+      if (!/^\d{10,24}$/.test(videoId)) return;
       detailRequests.delete(videoId);
-      detailRequests.set(videoId, { url, at: Date.now() });
+      detailRequests.set(videoId, { url: parsed.href, at: Date.now() });
       while (detailRequests.size > MAX_DETAIL_REQUESTS) {
         detailRequests.delete(detailRequests.keys().next().value);
       }
@@ -571,6 +574,16 @@
     discardStaleDetailRequests();
     const hit = detailRequests.get(videoId);
     if (!hit) return { ok: false, reason: "no_recent_detail_request" };
+    try {
+      const baseHref = window.location.href || window.location.origin;
+      if (new URL(hit.url, baseHref).origin !== window.location.origin) {
+        detailRequests.delete(videoId);
+        return { ok: false, reason: "cross_origin_rejected" };
+      }
+    } catch {
+      detailRequests.delete(videoId);
+      return { ok: false, reason: "cross_origin_rejected" };
+    }
     let response = null;
     try {
       response = await nativeFetch(hit.url, { credentials: "include" });
@@ -695,18 +708,20 @@
     replayCapture(data);
   });
 
-  // 隔离世界的刷新请求：同源过滤后转交 refreshCapture；回执带同 nonce。
+  // 隔离世界的刷新请求：同源与 nonce 前置过滤，不匹配直接静默丢弃、绝不回发回执。
   window.addEventListener("message", (event) => {
     const data = event?.data;
     if (!data || data.source !== REFRESH_REQUEST_SOURCE) return;
     if (event.origin !== window.location.origin) return;
+    if (String(data.nonce || "") !== CAPTURE_NONCE) return;
     void refreshCapture(data).then((result) => {
+      if (!result || typeof result !== "object") return;
       const reply = {
         source: REFRESH_RESULT_SOURCE,
-        nonce: String(data?.nonce || ""),
+        nonce: CAPTURE_NONCE,
         videoId: String(data?.videoId || ""),
-        ok: Boolean(result?.ok),
-        reason: String(result?.reason || ""),
+        ok: Boolean(result.ok),
+        reason: String(result.reason || ""),
       };
       try {
         window.postMessage(reply, window.location.origin);
@@ -724,24 +739,30 @@
     galleryConfig = normalizeGalleryConfig(data.config);
   });
 
-  globalThis.__shengjianMainInternals = {
-    isMediaUrl,
-    classifyMediaUrl,
-    isCoverUrl,
-    coverUrlFromAweme,
-    collectAwemes,
-    mediaCandidatesFromAweme,
-    galleryFromAweme,
-    normalizeGalleryConfig,
-    galleryConfig: () => galleryConfig,
-    inspectPayloadShape,
-    offer,
-    flush,
-    replayCapture,
-    refreshCapture,
-    rememberDetailRequest,
-    detailRequests,
-    captureArchive,
-    MESSAGE_SOURCE,
-  };
+  // 仅在 Node/非浏览器测试沙盒下暴露内部对象，确保生产抖音页面零全局泄漏。
+  const isNodeTestEnv = typeof process !== "undefined"
+    && typeof process?.versions?.node === "string"
+    && typeof navigator === "undefined";
+  if (isNodeTestEnv) {
+    globalThis.__shengjianMainInternals = {
+      isMediaUrl,
+      classifyMediaUrl,
+      isCoverUrl,
+      coverUrlFromAweme,
+      collectAwemes,
+      mediaCandidatesFromAweme,
+      galleryFromAweme,
+      normalizeGalleryConfig,
+      galleryConfig: () => galleryConfig,
+      inspectPayloadShape,
+      offer,
+      flush,
+      replayCapture,
+      refreshCapture,
+      rememberDetailRequest,
+      detailRequests,
+      captureArchive,
+      MESSAGE_SOURCE,
+    };
+  }
 })();

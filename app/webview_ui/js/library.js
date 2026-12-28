@@ -586,9 +586,22 @@ window.Library = (() => {
     setTitleText(title, text);
   }
 
+  let listRenderSeq = 0;
+  let listRenderFrame = 0;
+
+  function cancelPendingDocListRender() {
+    listRenderSeq += 1;
+    if (listRenderFrame) {
+      cancelAnimationFrame(listRenderFrame);
+      listRenderFrame = 0;
+    }
+  }
+
   function renderDocList() {
     const list = document.getElementById("docList");
     if (!list) return;
+    cancelPendingDocListRender();
+    const renderSeq = listRenderSeq;
     if (activeMenu && list.contains(activeMenu._returnFocus)) closeContextMenu(true);
     const focused = document.activeElement, oldRow = focused?.closest?.('.doc');
     const focusedId = oldRow?.dataset.docId;
@@ -628,51 +641,99 @@ window.Library = (() => {
       if (state.selectMode) renderBatchDock();
       return;
     }
-    const frag = document.createDocumentFragment();
+    const docsSnapshot = state.docs;
+    const searchHits = state.query ? activeSearchHits() : null;
     // A duplicate title on the same day needs its time even when dates are grouped.
     const seen = new Set(), duplicates = new Set();
     const identity = doc => String(doc.updated_at || '').slice(0, 10) + doc.title;
-    for (const doc of state.docs) {
+    for (const doc of docsSnapshot) {
       const key = identity(doc);
       if (seen.has(key)) duplicates.add(key);
       seen.add(key);
     }
     let previousDay;
-    state.docs.forEach((doc) => {
-      const stamp = catalogDate(doc, days);
-      if (list.dataset.view === 'date' && stamp.key !== previousDay) {
-        const day = document.createElement('div');
-        day.className = 'doc-day';
-        day.setAttribute('aria-hidden', 'true');
-        day.textContent = stamp.day;
-        day.title = stamp.key;
-        frag.append(day);
-        previousDay = stamp.key;
+    const appendChunk = (start, end) => {
+      const frag = document.createDocumentFragment();
+      for (let idx = start; idx < end; idx++) {
+        const doc = docsSnapshot[idx];
+        const stamp = catalogDate(doc, days);
+        if (list.dataset.view === 'date' && stamp.key !== previousDay) {
+          const day = document.createElement('div');
+          day.className = 'doc-day';
+          day.setAttribute('aria-hidden', 'true');
+          day.textContent = stamp.day;
+          day.title = stamp.key;
+          frag.append(day);
+          previousDay = stamp.key;
+        }
+        const el = createDocRowNode();
+        if (duplicates.has(identity(doc))) el.classList.add('same-title');
+        const selected = doc.task_id === state.selectedId;
+        const checked = state.selectMode && state.selectedIds.has(doc.task_id);
+        if (selected) currentRow = el;
+        if (selected && !state.selectMode) el.classList.add("selected");
+        if (selected && state.selectMode && state.selectPreviewOpen) el.classList.add("is-previewing");
+        if (checked) el.classList.add("is-checked");
+        el.dataset.docId = doc.task_id;
+        el.querySelector('.doc-open').setAttribute('aria-current', String(selected));
+        setListTitle(el.querySelector('.doc-title'), doc);
+        renderDocMetadata(el, doc, stamp);
+        if (searchHits) search.preview(el, searchHits.get(doc.task_id));
+        docRows.set(doc.task_id, el);
+        bindDocRow(el, doc);
+        frag.appendChild(el);
       }
-      const el = createDocRowNode();
-      if (duplicates.has(identity(doc))) el.classList.add('same-title');
-      const selected = doc.task_id === state.selectedId;
-      const checked = state.selectMode && state.selectedIds.has(doc.task_id);
-      if (selected) currentRow = el;
-      if (selected && !state.selectMode) el.classList.add("selected");
-      if (selected && state.selectMode && state.selectPreviewOpen) el.classList.add("is-previewing");
-      if (checked) el.classList.add("is-checked");
-      el.dataset.docId = doc.task_id;
-      el.querySelector('.doc-open').setAttribute('aria-current', String(selected));
-      setListTitle(el.querySelector('.doc-title'), doc);
-      renderDocMetadata(el, doc, stamp);
-      if (state.query) search.preview(el, activeSearchHits()?.get(doc.task_id));
-      docRows.set(doc.task_id, el);
-      bindDocRow(el, doc);
-      frag.appendChild(el);
-    });
-    list.appendChild(frag);
-    list.scrollTop = scroll;
-    if (focusedId) {
-      const row = docRows.get(focusedId) || list.querySelector('.doc');
-      row?.querySelector(focusControl)?.focus({preventScroll:true});
+      list.appendChild(frag);
+    };
+
+    const CHUNK_THRESHOLD = 120;
+    const CHUNK_SIZE = 80;
+    if (docsSnapshot.length <= CHUNK_THRESHOLD) {
+      appendChunk(0, docsSnapshot.length);
+      list.scrollTop = scroll;
+      if (focusedId) {
+        const row = docRows.get(focusedId) || list.querySelector('.doc');
+        row?.querySelector(focusControl)?.focus({preventScroll:true});
+      }
+      if (state.selectMode) renderBatchDock();
+      return;
     }
+
+    // Large libraries (>120 docs): mount the first viewport chunk synchronously,
+    // then progressively append remaining chunks per animation frame so the UI stays <16ms responsive.
+    const firstEnd = Math.min(docsSnapshot.length, CHUNK_SIZE);
+    appendChunk(0, firstEnd);
+    list.scrollTop = scroll;
+    let focusRestored = false;
+    const tryRestoreFocus = () => {
+      if (!focusedId || focusRestored) return;
+      const row = docRows.get(focusedId);
+      if (row) {
+        row.querySelector(focusControl)?.focus({preventScroll:true});
+        focusRestored = true;
+      }
+    };
+    tryRestoreFocus();
     if (state.selectMode) renderBatchDock();
+    let cursor = firstEnd;
+    const pump = () => {
+      listRenderFrame = 0;
+      if (renderSeq !== listRenderSeq || !list.isConnected) return;
+      const nextEnd = Math.min(docsSnapshot.length, cursor + CHUNK_SIZE);
+      appendChunk(cursor, nextEnd);
+      cursor = nextEnd;
+      tryRestoreFocus();
+      if (cursor < docsSnapshot.length) {
+        listRenderFrame = requestAnimationFrame(pump);
+      } else {
+        if (scroll > 0 && list.scrollTop < scroll) list.scrollTop = scroll;
+        if (focusedId && !focusRestored) {
+          list.querySelector('.doc')?.querySelector(focusControl)?.focus({preventScroll:true});
+          focusRestored = true;
+        }
+      }
+    };
+    listRenderFrame = requestAnimationFrame(pump);
   }
 
   function clearFilters() {
@@ -810,11 +871,15 @@ window.Library = (() => {
       setSelectLayout(btn.dataset.selectLayout);
     };
     document.getElementById('libSelHiddenPill').onclick = () => setSelectQuickFilter('selected');
-    document.getElementById('libQuickFilters').onclick = event => {
+    const quickFiltersHost = document.getElementById('libQuickFilters');
+    quickFiltersHost.onclick = event => {
       const btn = event.target.closest('[data-quick-filter]');
       if (!btn || btn.disabled) return;
       setSelectQuickFilter(btn.dataset.quickFilter || 'all');
     };
+    window.bindRovingKeys?.(quickFiltersHost, '[role="tab"]', btn => {
+      setSelectQuickFilter(btn.dataset.quickFilter || 'all');
+    });
     document.getElementById('page-library').onkeydown = handleLibrarySelectionKeydown;
   }
 
@@ -1077,7 +1142,7 @@ window.Library = (() => {
             </div>
             <div class="lib-selection-bar" id="libSelectionBar" hidden>
               <div class="lib-quick-filters" id="libQuickFilters" role="tablist" aria-label="快捷筛选">
-                ${SELECT_QUICK_FILTERS.map(item => `<button class="lib-qf-pill${item.key === 'all' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${item.key === 'all'}" data-quick-filter="${item.key}">${I18n.t(item.label)}</button>`).join('')}
+                ${SELECT_QUICK_FILTERS.map(item => `<button class="lib-qf-pill${item.key === 'all' ? ' is-active' : ''}" type="button" role="tab" aria-selected="${item.key === 'all'}" aria-controls="docList" tabindex="${item.key === 'all' ? '0' : '-1'}" data-quick-filter="${item.key}">${I18n.t(item.label)}</button>`).join('')}
               </div>
             </div>
           </div>
@@ -2208,6 +2273,7 @@ window.Library = (() => {
         const active = state.selectQuickFilter === key;
         pill.classList.toggle('is-active', active);
         pill.setAttribute('aria-selected', String(active));
+        pill.tabIndex = active ? 0 : -1;
       }
     }
   }
@@ -2270,6 +2336,41 @@ window.Library = (() => {
           setBatchPopover(null, { restoreFocus: true });
         }
       }, { signal });
+      const getTriggerBtn = () => {
+        const triggerId = state.batchPopover === 'delete' ? 'libDockDeleteBtn'
+          : state.batchPopover === 'more' ? 'libDockMoreBtn' : 'libDockTagsBtn';
+        return document.getElementById(triggerId);
+      };
+      const popoverEl = document.getElementById('libBatchPopover');
+      popoverEl?.addEventListener('focusout', ev => {
+        if (!state.batchPopover || document.querySelector('.modal')) return;
+        const nextTarget = ev.relatedTarget;
+        if (nextTarget && popoverEl.contains(nextTarget)) return;
+        const triggerBtn = getTriggerBtn();
+        if (nextTarget && nextTarget === triggerBtn) return;
+        if (nextTarget && nextTarget.closest?.('.modal, .ctx-menu')) return;
+        if (!nextTarget) {
+          requestAnimationFrame(() => {
+            if (!state.batchPopover || document.querySelector('.modal')) return;
+            const active = document.activeElement;
+            if (active && (popoverEl.contains(active) || active === triggerBtn)) return;
+            if (!active || active === document.body) return;
+            setBatchPopover(null);
+          });
+          return;
+        }
+        setBatchPopover(null);
+      }, { signal });
+      document.addEventListener('focusin', ev => {
+        if (!state.batchPopover || document.querySelector('.modal')) return;
+        const focusTarget = ev.target;
+        if (!focusTarget || focusTarget === document || focusTarget === window) return;
+        const activePopover = document.getElementById('libBatchPopover');
+        const triggerBtn = getTriggerBtn();
+        if (activePopover?.contains(focusTarget) || focusTarget === triggerBtn) return;
+        if (focusTarget.closest?.('.modal, .ctx-menu')) return;
+        setBatchPopover(null);
+      }, { capture: true, signal });
     }
     renderBatchDock(true);
     if (target === 'tags' && focusInput) {
@@ -3172,23 +3273,29 @@ window.Library = (() => {
           </div>
         </div>
         <div class="lib-batch-scopes" id="libBatchScopes" role="radiogroup" aria-label="批量清理范围">
-          <button class="seg${state.batchDeleteScope === 'texts' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'texts'}" data-scope="texts">${I18n.t('仅删文稿')}</button>
-          <button class="seg${state.batchDeleteScope === 'videos' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'videos'}" data-scope="videos">${I18n.t('仅删原视频')}</button>
-          <button class="seg${state.batchDeleteScope === 'files' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'files'}" data-scope="files">${I18n.t('删文稿和视频')}</button>
-          <button class="seg${state.batchDeleteScope === 'all' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'all'}" data-scope="all">${I18n.t('彻底删除')}</button>
+          <button class="seg${state.batchDeleteScope === 'texts' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'texts'}" tabindex="${state.batchDeleteScope === 'texts' ? '0' : '-1'}" data-scope="texts">${I18n.t('仅删文稿')}</button>
+          <button class="seg${state.batchDeleteScope === 'videos' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'videos'}" tabindex="${state.batchDeleteScope === 'videos' ? '0' : '-1'}" data-scope="videos">${I18n.t('仅删原视频')}</button>
+          <button class="seg${state.batchDeleteScope === 'files' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'files'}" tabindex="${state.batchDeleteScope === 'files' ? '0' : '-1'}" data-scope="files">${I18n.t('删文稿和视频')}</button>
+          <button class="seg${state.batchDeleteScope === 'all' ? ' active' : ''}" type="button" role="radio" aria-checked="${state.batchDeleteScope === 'all'}" tabindex="${state.batchDeleteScope === 'all' ? '0' : '-1'}" data-scope="all">${I18n.t('彻底删除')}</button>
         </div>
         <div class="lib-batch-danger-foot">
           <p class="lib-batch-scope-note">${I18n.t(scopeNotes[state.batchDeleteScope] || scopeNotes.texts)}</p>
           <button class="btn danger small" id="libBatchDeleteBtn" type="button"${state.batchBusy ? ' disabled' : ''}>${I18n.t(`执行清理（${total} 篇）`)}</button>
         </div>`;
       popover.querySelector('.lib-pop-close').onclick = () => setBatchPopover(null, { restoreFocus: true });
-      popover.querySelectorAll('#libBatchScopes [data-scope]').forEach(btn => {
-        btn.onclick = () => {
-          if (state.batchBusy) return;
-          state.batchDeleteScope = btn.dataset.scope || 'texts';
-          renderBatchDock(true);
-        };
+      const scopesHost = popover.querySelector('#libBatchScopes');
+      const selectDeleteScope = (nextScope, keepFocus = false) => {
+        if (state.batchBusy) return;
+        state.batchDeleteScope = nextScope || 'texts';
+        renderBatchDock(true);
+        if (keepFocus) {
+          document.querySelector(`#libBatchScopes [data-scope="${state.batchDeleteScope}"]`)?.focus({ preventScroll: true });
+        }
+      };
+      scopesHost.querySelectorAll('[data-scope]').forEach(btn => {
+        btn.onclick = () => selectDeleteScope(btn.dataset.scope, false);
       });
+      window.bindRovingKeys?.(scopesHost, '[role="radio"]', btn => selectDeleteScope(btn.dataset.scope, true));
       popover.querySelector('#libBatchDeleteBtn').onclick = () => runBatchDeleteFromLibrary();
     }
   }
@@ -3254,7 +3361,8 @@ window.Library = (() => {
     }
     lastBatchDockKey = key;
     dock.hidden = false;
-    dock.innerHTML = `
+    if (!dock.querySelector('#libDockTagsBtn')) {
+      dock.innerHTML = `
       <div class="lib-dock-actions">
         <button class="dock-btn${state.batchPopover === 'tags' ? ' is-active' : ''}" id="libDockTagsBtn" type="button" aria-expanded="${state.batchPopover === 'tags'}" title="${I18n.t('批量添加、移除或替换标签')}">${ICONS.tag}<span>${I18n.t('标签')}</span></button>
         <button class="dock-btn" id="libBatchAgentBtn" type="button"${state.batchBusy || batchAgentStarting || state.batchAgentReceipt?.running ? ' disabled' : ''} title="${I18n.t('批量 AI 整理所选文稿')}">${ICONS.spark}<span>${I18n.t('AI 整理')}</span></button>
@@ -3266,18 +3374,34 @@ window.Library = (() => {
         <button class="dock-btn is-danger${state.batchPopover === 'delete' ? ' is-active' : ''}" id="libDockDeleteBtn" type="button" aria-expanded="${state.batchPopover === 'delete'}"${state.batchBusy ? ' disabled' : ''} title="${I18n.t('按范围批量清理所选（快捷键 Delete）')}">${AppIcons('trash')}<span>${I18n.t('删除')}</span></button>
       </div>`;
 
-    dock.querySelector('#libDockTagsBtn').onclick = () => setBatchPopover('tags', { focusInput: state.batchPopover !== 'tags' });
-    dock.querySelector('#libBatchAgentBtn').onclick = () => {
-      setBatchPopover(null);
-      const ids = selectedLibraryDocs().map(d => d.task_id);
-      pickBatchEditingLevel(level => startLibraryBatchAgent(ids, level));
-    };
-    dock.querySelector('#libBatchExportBtn').onclick = () => {
-      setBatchPopover(null);
-      showBatchExportDialog(selectedLibraryDocs().map(d => d.task_id));
-    };
-    dock.querySelector('#libDockDeleteBtn').onclick = () => setBatchPopover('delete', { focusDelete: state.batchPopover !== 'delete' });
-    dock.querySelector('#libDockMoreBtn').onclick = () => setBatchPopover('more');
+      dock.querySelector('#libDockTagsBtn').onclick = () => setBatchPopover('tags', { focusInput: state.batchPopover !== 'tags' });
+      dock.querySelector('#libBatchAgentBtn').onclick = () => {
+        setBatchPopover(null);
+        const ids = selectedLibraryDocs().map(d => d.task_id);
+        pickBatchEditingLevel(level => startLibraryBatchAgent(ids, level));
+      };
+      dock.querySelector('#libBatchExportBtn').onclick = () => {
+        setBatchPopover(null);
+        showBatchExportDialog(selectedLibraryDocs().map(d => d.task_id));
+      };
+      dock.querySelector('#libDockDeleteBtn').onclick = () => setBatchPopover('delete', { focusDelete: state.batchPopover !== 'delete' });
+      dock.querySelector('#libDockMoreBtn').onclick = () => setBatchPopover('more');
+    } else {
+      const tagsBtn = dock.querySelector('#libDockTagsBtn');
+      const agentBtn = dock.querySelector('#libBatchAgentBtn');
+      const exportBtn = dock.querySelector('#libBatchExportBtn');
+      const moreBtn = dock.querySelector('#libDockMoreBtn');
+      const deleteBtn = dock.querySelector('#libDockDeleteBtn');
+      tagsBtn.classList.toggle('is-active', state.batchPopover === 'tags');
+      tagsBtn.setAttribute('aria-expanded', String(state.batchPopover === 'tags'));
+      agentBtn.disabled = Boolean(state.batchBusy || batchAgentStarting || state.batchAgentReceipt?.running);
+      exportBtn.disabled = Boolean(state.batchBusy);
+      exportBtn.title = exportTitle;
+      moreBtn.setAttribute('aria-expanded', String(state.batchPopover === 'more'));
+      deleteBtn.classList.toggle('is-active', state.batchPopover === 'delete');
+      deleteBtn.setAttribute('aria-expanded', String(state.batchPopover === 'delete'));
+      deleteBtn.disabled = Boolean(state.batchBusy);
+    }
 
     renderBatchPopover(popover, selected);
   }
@@ -4476,11 +4600,11 @@ window.Library = (() => {
          <div class="modal-field distill-field">
            <label>处理方式</label>
            <div class="distill-mode-grid" role="radiogroup" aria-label="AI 提炼方式">
-             <button type="button" class="distill-mode-card${initialMode === 'essence' ? ' active' : ''}" data-distill-mode="essence" role="radio" aria-checked="${initialMode === 'essence'}">
+             <button type="button" class="distill-mode-card${initialMode === 'essence' ? ' active' : ''}" data-distill-mode="essence" role="radio" aria-checked="${initialMode === 'essence'}" tabindex="${initialMode === 'essence' ? '0' : '-1'}">
                <span class="distill-mode-head">${modeIcons.essence}<strong>提取精华</strong></span>
                <span>结论 + 关键要点 + 行动项</span>
              </button>
-             <button type="button" class="distill-mode-card${initialMode === 'rewrite_length' ? ' active' : ''}" data-distill-mode="rewrite_length" role="radio" aria-checked="${initialMode === 'rewrite_length'}">
+             <button type="button" class="distill-mode-card${initialMode === 'rewrite_length' ? ' active' : ''}" data-distill-mode="rewrite_length" role="radio" aria-checked="${initialMode === 'rewrite_length'}" tabindex="${initialMode === 'rewrite_length' ? '0' : '-1'}">
                <span class="distill-mode-head">${modeIcons.rewrite}<strong>按字数重写</strong></span>
                <span>改写为指定篇幅成篇中文稿</span>
              </button>
@@ -4547,17 +4671,20 @@ window.Library = (() => {
     };
     syncPresets();
     syncChips();
+    const applyDistillMode = (card) => {
+      selectedMode = card.dataset.distillMode;
+      modeCards.forEach(c => {
+        const on = c === card;
+        c.classList.toggle("active", on);
+        c.setAttribute("aria-checked", String(on));
+        c.tabIndex = on ? 0 : -1;
+      });
+      lengthBox.hidden = selectedMode !== "rewrite_length";
+    };
     modeCards.forEach(card => {
-      card.onclick = () => {
-        selectedMode = card.dataset.distillMode;
-        modeCards.forEach(c => {
-          const on = c === card;
-          c.classList.toggle("active", on);
-          c.setAttribute("aria-checked", String(on));
-        });
-        lengthBox.hidden = selectedMode !== "rewrite_length";
-      };
+      card.onclick = () => applyDistillMode(card);
     });
+    window.bindRovingKeys?.(mask.querySelector(".distill-mode-grid"), '[role="radio"]', applyDistillMode);
     presetButtons.forEach(btn => {
       btn.onclick = () => { charsInput.value = btn.dataset.chars; syncPresets(); };
     });
@@ -5518,6 +5645,13 @@ window.Library = (() => {
     const id = state.selectedId, tab = state.tab, text = editor.value, revision = state.readerRevision, key = id + '@' + tab;
     const versionParam = state.readerVersionParam;
     if (pendingSaves.has(key) || editor.dataset.needsLatest === 'true') return;
+    if (!revision) {
+      const msg = '缺少文稿版本校验信息，请重新加载最新稿件后再保存';
+      showEditFeedback(editor, msg, true);
+      toast(msg, 'error');
+      updateReaderActions();
+      return;
+    }
     const current = () => AppState.currentView === 'library' && state.selectedId === id && state.tab === tab
       && state.editing && document.querySelector('#readerBody .reader-editor') === editor;
     pendingSaves.add(key); editor.readOnly = true; updateReaderActions();
@@ -5533,7 +5667,7 @@ window.Library = (() => {
         else result = {ok: false, code: 'revision_unknown', error: '保存结果待确认，请查看当前稿件'};
       }
       if (!result?.ok) {
-        const review = ['revision_conflict', 'revision_unknown'].includes(result?.code);
+        const review = ['revision_conflict', 'revision_unknown', 'revision_required'].includes(result?.code);
         const message = result?.error || '保存失败';
         if (current()) showEditFeedback(editor, message, review);
         toast(message, 'error');
@@ -5888,6 +6022,7 @@ window.Library = (() => {
       const host = document.getElementById('page-library');
       pageObserver = new MutationObserver(() => {
         if (!host.classList.contains('active')) {
+          cancelPendingDocListRender();
           window.TranscriptReplay?.detach();
           LibraryClips.dismiss();
           ++docsRequest; ++readerRequest;

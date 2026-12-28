@@ -138,9 +138,9 @@
 .catalog-stamp svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
 .catalog-stamp .zheng-guide { opacity: .24; stroke-width: 1.5; }
 .catalog-stamp .zheng-stroke { stroke-width: 2; }
-.catalog-info .catalog-tags { display: flex; flex-wrap: wrap; gap: 0 12px; margin-top: 6px; }
-.catalog-tags > * { overflow-wrap: anywhere; white-space: normal; }
-.catalog-tags button { font: inherit; color: var(--text); line-height: 1.8; text-align: start; border-radius: 4px; }
+.catalog-info .catalog-tags { display: flex; flex-wrap: wrap; gap: 2px 12px; margin-top: 6px; min-width: 0; max-width: 100%; }
+.catalog-tags > * { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.catalog-tags button { font: inherit; color: var(--text); line-height: 1.8; text-align: start; border-radius: 4px; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .catalog-tags button:is(:hover,[aria-pressed=true]) { color: var(--primary); text-decoration: underline; text-underline-offset: 3px; }
 .doc-context-menu .catalog-info { padding: 6px 10px; min-width: min(17rem, 75vw); max-width: 19rem; white-space: normal; }
 @media (max-height: 560px) {
@@ -148,7 +148,7 @@
   #libList:has(#libCatalogView:not([hidden])) #libDocInfo { display: none; }
 }
 
-#readerBody { font-size: clamp(15px, 1.1em, 24px); line-height: 1.85; }
+#readerBody { --reader-measure: min(100%, 40rem); font-size: clamp(15px, 1.1em, 24px); line-height: 1.85; }
 #readerBody .reader-heading ~ :is(h1,h2) { font-size: 1.18em; line-height: 1.46; }
 #readerBody .reader-heading ~ :is(h3,h4) { font-size: 1.08em; line-height: 1.46; }
 #readerHeading :is(.reader-doc-meta, .reader-tag-pill, .reader-tag-edit-label) {

@@ -18,6 +18,12 @@ from datetime import datetime
 from pathlib import Path
 
 
+from engine.library_location import (
+    has_link_or_reparse_ancestor,
+    is_unc_or_device_path,
+    is_windows_reserved_name,
+    validate_storage_path,
+)
 from engine.settings import SECRET_FIELDS as _SETTINGS_SECRET_FIELDS, default_logs_dir
 from engine.resource_settings import RESOURCE_FIELDS
 from engine.queue_store import QueueStore, SCHEMA_VERSION
@@ -33,6 +39,10 @@ LOG_TAIL_LINES = 500
 MANIFEST_ARTIFACT_PATHS = ("segments_path", "translation_path", "translation_segments_path", "distill_path")
 BACKUP_FORMAT_VERSION = 2
 _BACKUP_EXCLUDED_PARTS = (".text-delete-", ".deletion-cache-", RECOVERY_DIRECTORY)
+_MAX_BACKUP_MEMBERS = 20_000
+_MAX_BACKUP_TOTAL_BYTES = 512 * 1024 * 1024
+_MAX_BACKUP_MANIFEST_BYTES = 8 * 1024 * 1024
+_PROTECTED_PROFILE_NAMES = frozenset({"settings.json", "library.db", "library.db-wal", "library.db-shm"})
 
 
 class _MissingBackupFiles(ValueError):
@@ -192,12 +202,22 @@ def _backup_text_inventory(controller, connection) -> tuple[dict[str, Path], lis
 
 def _verify_archive(zip_file) -> dict | None:
     """Legacy archives remain readable; new archives verify every member first."""
-    names = [item.filename for item in zip_file.infolist() if not item.is_dir()]
+    infos = zip_file.infolist()
+    if len(infos) > _MAX_BACKUP_MEMBERS:
+        raise ValueError(f"备份文件数量超出上限（>{_MAX_BACKUP_MEMBERS}）")
+    for member in infos:
+        if stat.S_ISLNK((member.external_attr >> 16) & 0o170000):
+            raise ValueError(f"备份禁止包含符号链接条目: {member.filename!r}")
+    names = [item.filename for item in infos if not item.is_dir()]
     if len(names) != len(set(name.casefold() for name in names)):
         raise ValueError("备份包含重复文件名")
     if "backup_manifest.json" not in names:
         return None
-    manifest = json.loads(zip_file.read("backup_manifest.json"))
+    with zip_file.open("backup_manifest.json") as manifest_stream:
+        manifest_raw = manifest_stream.read(_MAX_BACKUP_MANIFEST_BYTES + 1)
+    if len(manifest_raw) > _MAX_BACKUP_MANIFEST_BYTES:
+        raise ValueError("备份清单体积超出 8 MiB 安全上限")
+    manifest = json.loads(manifest_raw)
     if not isinstance(manifest, dict):
         raise ValueError("备份清单必须是 JSON object")
     if "format_version" not in manifest:
@@ -213,15 +233,20 @@ def _verify_archive(zip_file) -> dict | None:
     files = manifest.get("files")
     if not isinstance(files, dict) or set(files) != set(names) - {"backup_manifest.json"}:
         raise ValueError("备份文件清单不完整")
+    verified_total_bytes = 0
     for name, expected in files.items():
         if (not isinstance(expected, dict) or type(expected.get("size_bytes")) is not int
+                or expected["size_bytes"] < 0 or expected["size_bytes"] > _MAX_BACKUP_TOTAL_BYTES
                 or not isinstance(expected.get("sha256"), str)):
             raise ValueError("备份文件摘要无效")
         digest = hashlib.sha256()
         size = 0
         with zip_file.open(name) as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            for chunk in iter(lambda: stream.read(256 * 1024), b""):
                 size += len(chunk)
+                verified_total_bytes += len(chunk)
+                if verified_total_bytes > _MAX_BACKUP_TOTAL_BYTES:
+                    raise ValueError("备份解压体积超出 512 MiB 安全上限")
                 digest.update(chunk)
         if size != expected["size_bytes"] or digest.hexdigest() != expected["sha256"]:
             raise ValueError(f"备份文件缺失或摘要不符: {name}")
@@ -239,7 +264,10 @@ def _verify_archive(zip_file) -> dict | None:
                 or not isinstance(root["destination"], str)):
             raise ValueError("备份输出根无效")
         relative = Path(root["destination"])
-        if relative.anchor or ".." in relative.parts or any(":" in part or Path(part).is_reserved() for part in relative.parts):
+        if relative.anchor or ".." in relative.parts or any(
+            ":" in part or Path(part).is_reserved() or is_windows_reserved_name(part)
+            for part in relative.parts
+        ):
             raise ValueError("备份输出根包含不安全路径")
     root_mappings = {}
     for root in roots:
@@ -305,6 +333,12 @@ _RE_URL_TAIL = re.compile(r"(https?://[^/?\s\"']+)[^\s\"']*")
 _RE_LONG_NUMERIC_ID = re.compile(r"\b\d{15,20}\b")
 _RE_BILI_ID = re.compile(r"\bBV[0-9A-Za-z]{8,12}\b")
 _RE_WIN_USER = re.compile(r"([A-Za-z]:\\Users\\)[^\\\s\"']+")
+_RE_BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,}")
+_RE_AUTH_HEADER = re.compile(r"(?i)\b(Authorization\s*:\s*)(?:[A-Za-z0-9_-]+\s+)?[^\s,;\"']+")
+_RE_COOKIE_HEADER = re.compile(r"(?i)\b((?:Set-)?Cookie\s*:\s*)[^\r\n]+")
+_RE_DPAPI = re.compile(r"dpapi:v1:[A-Za-z0-9+/=]+")
+_RE_API_KEY = re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{8,}\b")
+_RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 
 def _redact_line(line: str) -> str:
@@ -312,6 +346,12 @@ def _redact_line(line: str) -> str:
     line = _RE_BILI_ID.sub("BV…", line)
     line = _RE_LONG_NUMERIC_ID.sub("[id]", line)
     line = _RE_WIN_USER.sub(r"\1*", line)
+    line = _RE_BEARER.sub("Bearer [redacted]", line)
+    line = _RE_AUTH_HEADER.sub(r"\1[redacted]", line)
+    line = _RE_COOKIE_HEADER.sub(r"\1[redacted]", line)
+    line = _RE_DPAPI.sub("dpapi:v1:[redacted]", line)
+    line = _RE_API_KEY.sub("sk-[redacted]", line)
+    line = _RE_EMAIL.sub("[email]", line)
     return line
 
 
@@ -397,16 +437,40 @@ def _library_stats(controller) -> dict:
 
 
 def _safe_extract(zip_file: zipfile.ZipFile, target: Path) -> None:
-    """防 zip 路径穿越的解压。"""
+    """防 zip 路径穿越、符号链接与解压炸弹的流式受限解压。"""
     target = target.resolve()
-    for member in zip_file.infolist():
+    infos = zip_file.infolist()
+    if len(infos) > _MAX_BACKUP_MEMBERS:
+        raise ValueError(f"备份文件数量超出上限（>{_MAX_BACKUP_MEMBERS}）")
+    total_written = 0
+    for member in infos:
         name = member.filename.replace("\\", "/")
-        if name.startswith("/") or ".." in Path(name).parts:
+        parts = Path(name).parts
+        if (
+            not name
+            or name.startswith("/")
+            or ".." in parts
+            or any(":" in part or Path(part).is_reserved() or is_windows_reserved_name(part) for part in parts)
+        ):
             raise ValueError(f"备份内含不安全路径: {name!r}")
+        if stat.S_ISLNK((member.external_attr >> 16) & 0o170000):
+            raise ValueError(f"备份禁止包含符号链接条目: {name!r}")
         dest = (target / name).resolve()
         if not dest.is_relative_to(target):
             raise ValueError(f"备份路径越界: {name!r}")
-    zip_file.extractall(target)
+        if member.is_dir():
+            dest.mkdir(parents=True, exist_ok=True)
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with zip_file.open(member, "r") as src_stream, dest.open("wb") as dst_stream:
+            while True:
+                chunk = src_stream.read(256 * 1024)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > _MAX_BACKUP_TOTAL_BYTES:
+                    raise ValueError("备份解压体积超出 512 MiB 安全上限")
+                dst_stream.write(chunk)
 
 
 def export_backup(controller, settings_store, dest_path: str) -> dict:
@@ -414,9 +478,23 @@ def export_backup(controller, settings_store, dest_path: str) -> dict:
     temporary = None
     db_snapshot: Path | None = None
     try:
-        from engine.library_location import read_library_identity, validate_storage_path
+        from engine.library_location import read_library_identity
 
-        dest = validate_storage_path(dest_path)
+        raw_dest = str(dest_path or "").strip()
+        if not raw_dest or "\x00" in raw_dest or is_unc_or_device_path(raw_dest):
+            raise ValueError("备份导出路径无效")
+        raw_path = Path(raw_dest).expanduser()
+        parts = raw_path.parts
+        if ".." in parts or any(
+            (":" in part and idx > 0) or is_windows_reserved_name(part)
+            for idx, part in enumerate(parts)
+        ):
+            raise ValueError("备份导出路径包含不安全字符或系统保留名")
+        if has_link_or_reparse_ancestor(raw_path):
+            raise ValueError("备份导出路径不支持符号链接或重解析点")
+        dest = validate_storage_path(raw_path)
+        if has_link_or_reparse_ancestor(dest):
+            raise ValueError("备份导出路径不支持符号链接或重解析点")
         dest.parent.mkdir(parents=True, exist_ok=True)
         with _backup_snapshot(controller, settings_store) as snapshot:
             files, roots, references = _backup_text_inventory(controller, snapshot)
@@ -498,10 +576,17 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
     active = {"queued", "running", "retryable", "received", "resolving", "awaiting_browser", "downloading", "imported", "transcribing"}
     if any(task.get("status") in active for task in controller.task_rows()):
         return {"ok": False, "error": "请先完成或取消进行中的任务，再导入备份"}
-    source = Path(zip_path)
+    raw_zip = str(zip_path or "").strip()
+    if not raw_zip or "\x00" in raw_zip or is_unc_or_device_path(raw_zip):
+        return {"ok": False, "error": "备份文件路径无效"}
+    source = Path(raw_zip).expanduser()
+    if has_link_or_reparse_ancestor(source):
+        return {"ok": False, "error": "备份文件路径不支持符号链接或重解析点"}
     if not source.is_file():
         return {"ok": False, "error": "备份文件不存在"}
-    pre_dir = Path(str(settings_store.base_dir)) / "backups"
+    pre_dir = Path(str(settings_store.base_dir)).expanduser() / "backups"
+    if has_link_or_reparse_ancestor(pre_dir):
+        return {"ok": False, "error": "导入前备份目录不支持符号链接或重解析点"}
     pre_dir.mkdir(parents=True, exist_ok=True)
     pre_path = pre_dir / f"pre-import-{datetime.now():%Y%m%d-%H%M%S-%f}.zip"
     pre = export_backup(controller, settings_store, str(pre_path))
@@ -597,8 +682,10 @@ def _import_backup(controller, settings_store, zip_path: str) -> dict:
         # Step 4: Independent integrity + foreign-key verification after full migration.
         _verify_sqlite_integrity(incoming_db, check_foreign_keys=True, label="迁移后备份数据库")
         db_target = Path(str(controller.settings["database_path"])).expanduser()
-        db_target.parent.mkdir(parents=True, exist_ok=True)
         out_root = Path(str(controller.settings["output_dir"])).expanduser()
+        if has_link_or_reparse_ancestor(db_target) or has_link_or_reparse_ancestor(out_root):
+            raise ValueError("数据库或输出目录不支持符号链接或重解析点")
+        db_target.parent.mkdir(parents=True, exist_ok=True)
         out_root.mkdir(parents=True, exist_ok=True)
         apply_backup_import(settings_store, db_target, out_root, incoming_db,
                             temp_dir / "output", settings_raw)
@@ -651,9 +738,37 @@ def _tail_lines(path: Path, limit: int = LOG_TAIL_LINES) -> str:
 
 def export_diagnostics(controller, settings_store, dest_path: str, *, app_version: str = "") -> dict:
     """导出诊断包：版本/平台/脱敏设置/日志尾部/库统计/模型清单（原子落盘）。"""
-    dest = Path(dest_path)
     temporary: Path | None = None
     try:
+        raw_dest = str(dest_path or "").strip()
+        if not raw_dest or "\x00" in raw_dest or is_unc_or_device_path(raw_dest):
+            raise ValueError("诊断包导出路径无效")
+        raw_path = Path(raw_dest).expanduser()
+        parts = raw_path.parts
+        if ".." in parts or any(
+            (":" in part and idx > 0) or is_windows_reserved_name(part)
+            for idx, part in enumerate(parts)
+        ):
+            raise ValueError("诊断包导出路径包含不安全字符或系统保留名")
+        if has_link_or_reparse_ancestor(raw_path):
+            raise ValueError("诊断包导出路径不支持符号链接或重解析点")
+        dest = validate_storage_path(raw_path)
+        if has_link_or_reparse_ancestor(dest):
+            raise ValueError("诊断包导出路径不支持符号链接或重解析点")
+        reserved_paths: set[Path] = set()
+        settings_file = getattr(settings_store, "path", None)
+        if settings_file is not None:
+            reserved_paths.add(Path(settings_file).expanduser().resolve())
+        db_setting = str((getattr(controller, "settings", None) or {}).get("database_path") or "").strip()
+        if db_setting:
+            db_real = Path(db_setting).expanduser().resolve()
+            reserved_paths.update({
+                db_real,
+                Path(str(db_real) + "-wal"),
+                Path(str(db_real) + "-shm"),
+            })
+        if dest.resolve() in reserved_paths or dest.name.lower() in _PROTECTED_PROFILE_NAMES:
+            raise ValueError("诊断包导出路径不能覆盖设置或数据库文件")
         dest.parent.mkdir(parents=True, exist_ok=True)
         base_dir = getattr(settings_store, "base_dir", None)
         log_root = (Path(base_dir) / "logs") if base_dir else default_logs_dir()

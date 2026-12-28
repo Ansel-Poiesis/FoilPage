@@ -3250,8 +3250,15 @@ window.Settings = (() => {
           if (r.is_latest) {
             updateStatus.textContent = "已是最新版本（" + r.latest + "）";
           } else {
+            const safeHttps = (u) => {
+              if (typeof window.safeHttpsUrl === "function") return window.safeHttpsUrl(u);
+              if (typeof u !== "string") return "";
+              try { const p = new URL(u.trim()); return p.protocol === "https:" ? p.href : ""; } catch (_) { return ""; }
+            };
+            const safeInstallerUrl = safeHttps(r.installer_url);
+            const safeReleaseUrl = safeHttps(r.url);
             updateStatus.appendChild(document.createTextNode("发现新版本 " + r.latest + " "));
-            if (r.installer_url && typeof AppApi.downloadAndLaunchUpdate === "function") {
+            if (safeInstallerUrl && typeof AppApi.downloadAndLaunchUpdate === "function") {
               const dlBtn = document.createElement("button");
               dlBtn.type = "button";
               dlBtn.className = "btn primary small";
@@ -3262,7 +3269,7 @@ window.Settings = (() => {
                 dlBtn.disabled = true;
                 dlBtn.textContent = "正在下载安装包…";
                 try {
-                  const res = await AppApi.downloadAndLaunchUpdate(r.installer_url, r.installer_sha256 || "");
+                  const res = await AppApi.downloadAndLaunchUpdate(safeInstallerUrl, r.installer_sha256 || "");
                   if (!res?.ok) throw new Error(res?.error || "下载失败，请前往发行页手动下载");
                   toast(res.verified ? "校验通过，正在启动新版本安装程序" : "下载完成，正在启动新版本安装程序");
                   dlBtn.textContent = "已启动安装程序";
@@ -3276,12 +3283,14 @@ window.Settings = (() => {
               updateStatus.appendChild(dlBtn);
               updateStatus.appendChild(document.createTextNode(" "));
             }
-            const go = document.createElement("a");
-            go.href = r.url || "#";
-            go.target = "_blank";
-            go.rel = "noopener noreferrer";
-            go.textContent = "前往发行页";
-            updateStatus.appendChild(go);
+            if (safeReleaseUrl) {
+              const go = document.createElement("a");
+              go.href = safeReleaseUrl;
+              go.target = "_blank";
+              go.rel = "noopener noreferrer";
+              go.textContent = "前往发行页";
+              updateStatus.appendChild(go);
+            }
           }
         }).catch((e) => { updateStatus.textContent = "检查失败：" + (e && e.message || e); })
           .finally(() => {

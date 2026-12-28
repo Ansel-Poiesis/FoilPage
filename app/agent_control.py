@@ -337,70 +337,91 @@ class AgentControl:
             items = search_documents(self.controller, query, continuation=cursor is not None)
             return self._page(items, scope, cursor, limit)
         items = []
-        with self.controller.media_action_lock:
-            rows = self.controller.task_rows(include_archived=True)
-            fast_docs = method == "documents.list" and isinstance(self.controller, AppController)
-            out_dir = str(self.controller.settings.get("output_dir") or "") if fast_docs else ""
+        fast_docs = method == "documents.list" and isinstance(self.controller, AppController)
+        if method == "tasks.list":
+            with self.controller.media_action_lock:
+                rows = self.controller.task_rows(include_archived=True)
+            for row in rows:
+                public = _public_task(row)
+                if params.get("status") and public["status"] != params["status"]:
+                    continue
+                if query and query not in public["title"].casefold():
+                    continue
+                items.append(public)
+            return self._page(items, scope, cursor, limit)
+        if fast_docs:
+            # Snapshot DB rows and output_dir under the lock only; perform all
+            # filesystem stat/resolve checks outside media_action_lock so large
+            # libraries (900+ docs) never block desktop editing/import/download.
+            with self.controller.media_action_lock:
+                rows = self.controller.task_rows(include_archived=True)
+                out_dir = str(self.controller.settings.get("output_dir") or "")
             out_root = Path(out_dir).expanduser().resolve() if out_dir else None
             out_root_is_dir = bool(out_root is not None and out_root.is_dir())
             dir_cache: dict[str, bool] = {}
             for row in rows:
-                if method == "tasks.list":
-                    public = _public_task(row)
-                    if params.get("status") and public["status"] != params["status"]:
+                if row.get("kind") != "transcription" or row.get("status") != "done":
+                    continue
+                has = {}
+                for tab in ("final", "raw"):
+                    value = row.get("final_path" if tab == "final" else "raw_path")
+                    if not value or not out_dir:
+                        has[tab] = False
                         continue
-                    search = public["title"]
-                else:
-                    if row.get("kind") != "transcription" or row.get("status") != "done":
+                    raw_str = str(value)
+                    expanded = os.path.expanduser(raw_str) if "~" in raw_str else raw_str
+                    if os.path.splitext(expanded)[1].lower() not in {".md", ".txt"}:
+                        has[tab] = False
                         continue
-                    has = {}
-                    if fast_docs:
-                        for tab in ("final", "raw"):
-                            value = row.get("final_path" if tab == "final" else "raw_path")
-                            if not value or not out_dir:
-                                has[tab] = False
-                                continue
-                            raw_str = str(value)
-                            expanded = os.path.expanduser(raw_str) if "~" in raw_str else raw_str
-                            if os.path.splitext(expanded)[1].lower() not in {".md", ".txt"}:
-                                has[tab] = False
-                                continue
-                            parent = os.path.dirname(expanded)
-                            grandparent = os.path.dirname(parent) if parent else ""
-                            if grandparent and grandparent != parent:
-                                gp_ok = dir_cache.get(grandparent)
-                                if gp_ok is None:
-                                    gp_ok = os.path.isdir(grandparent)
-                                    dir_cache[grandparent] = gp_ok
-                                if not gp_ok:
-                                    has[tab] = False
-                                    continue
-                            if not os.path.isfile(expanded):
-                                has[tab] = False
-                                continue
-                            candidate = Path(expanded)
-                            try:
-                                in_current = out_root_is_dir and candidate.resolve().is_relative_to(out_root)
-                            except (OSError, ValueError, RuntimeError):
-                                in_current = False
-                            has[tab] = in_current or AppController.is_recorded_job_output(row, candidate)
-                        if not any(has.values()):
+                    parent = os.path.dirname(expanded)
+                    grandparent = os.path.dirname(parent) if parent else ""
+                    if grandparent and grandparent != parent:
+                        gp_ok = dir_cache.get(grandparent)
+                        if gp_ok is None:
+                            gp_ok = os.path.isdir(grandparent)
+                            dir_cache[grandparent] = gp_ok
+                        if not gp_ok:
+                            has[tab] = False
                             continue
-                        metadata = document_metadata(row)
-                    else:
-                        for tab in ("final", "raw"):
-                            try:
-                                self.controller._document_path(row["task_id"], tab)
-                                has[tab] = True
-                            except (ValueError, OSError, QueueStateError):
-                                has[tab] = False
-                        if not any(has.values()):
-                            continue
-                        metadata = self.controller.read_document_metadata(row["task_id"])
-                    public = {"task_id": "job:" + row["task_id"], **metadata,
-                              "has_final": has["final"], "has_raw": has["raw"],
-                              "updated_at": str(row.get("updated_at") or ""), "archived": bool(row.get("archived"))}
-                    search = public["title"] + " " + public["category"] + " " + " ".join(public["tags"])
+                    if not os.path.isfile(expanded):
+                        has[tab] = False
+                        continue
+                    candidate = Path(expanded)
+                    try:
+                        in_current = out_root_is_dir and candidate.resolve().is_relative_to(out_root)
+                    except (OSError, ValueError, RuntimeError):
+                        in_current = False
+                    has[tab] = in_current or AppController.is_recorded_job_output(row, candidate)
+                if not any(has.values()):
+                    continue
+                metadata = document_metadata(row)
+                public = {"task_id": "job:" + row["task_id"], **metadata,
+                          "has_final": has["final"], "has_raw": has["raw"],
+                          "updated_at": str(row.get("updated_at") or ""), "archived": bool(row.get("archived"))}
+                search = public["title"] + " " + public["category"] + " " + " ".join(public["tags"])
+                if query and query not in search.casefold():
+                    continue
+                items.append(public)
+            return self._page(items, scope, cursor, limit)
+        with self.controller.media_action_lock:
+            rows = self.controller.task_rows(include_archived=True)
+            for row in rows:
+                if row.get("kind") != "transcription" or row.get("status") != "done":
+                    continue
+                has = {}
+                for tab in ("final", "raw"):
+                    try:
+                        self.controller._document_path(row["task_id"], tab)
+                        has[tab] = True
+                    except (ValueError, OSError, QueueStateError):
+                        has[tab] = False
+                if not any(has.values()):
+                    continue
+                metadata = self.controller.read_document_metadata(row["task_id"])
+                public = {"task_id": "job:" + row["task_id"], **metadata,
+                          "has_final": has["final"], "has_raw": has["raw"],
+                          "updated_at": str(row.get("updated_at") or ""), "archived": bool(row.get("archived"))}
+                search = public["title"] + " " + public["category"] + " " + " ".join(public["tags"])
                 if query and query not in search.casefold():
                     continue
                 items.append(public)

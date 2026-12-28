@@ -13,10 +13,15 @@ import json
 import os
 import shutil
 import sqlite3
-import stat
 import tempfile
 from contextlib import closing
 from pathlib import Path
+
+from engine.library_location import (
+    has_link_or_reparse_ancestor,
+    is_link_or_reparse,
+    is_windows_reserved_name,
+)
 
 RECOVERY_DIRECTORY = ".backup-import-recovery"
 
@@ -26,10 +31,7 @@ class BackupRestoreError(RuntimeError):
 
 
 def _is_link(path: Path) -> bool:
-    return path.is_symlink() or bool(
-        path.exists() and getattr(path.stat(), "st_file_attributes", 0)
-        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    )
+    return is_link_or_reparse(path)
 
 
 def _regular_target(path: Path) -> None:
@@ -40,14 +42,13 @@ def _regular_target(path: Path) -> None:
 def _text_target(root: Path, relative: str) -> Path:
     item = Path(relative)
     if (not relative or item.anchor or ".." in item.parts or item == Path(".")
-            or any(":" in part or Path(part).is_reserved() for part in item.parts)):
+            or any(":" in part or Path(part).is_reserved() or is_windows_reserved_name(part) for part in item.parts)):
         raise BackupRestoreError("恢复日志包含不安全的文本路径")
+    if has_link_or_reparse_ancestor(root):
+        raise BackupRestoreError("恢复目标根目录包含链接或重解析目录")
     target = root / item
-    cursor = target
-    while cursor != root:
-        if _is_link(cursor):
-            raise BackupRestoreError("恢复目标包含链接或重解析目录")
-        cursor = cursor.parent
+    if has_link_or_reparse_ancestor(target):
+        raise BackupRestoreError("恢复目标包含链接或重解析目录")
     _regular_target(target)
     return target
 
@@ -110,8 +111,12 @@ def _valid_digest(value) -> bool:
 
 
 def _recovery_directory(settings_store) -> Path:
-    directory = settings_store.base_dir.resolve() / RECOVERY_DIRECTORY
-    if _is_link(directory):
+    raw_base = Path(settings_store.base_dir).expanduser()
+    raw_directory = raw_base / RECOVERY_DIRECTORY
+    if has_link_or_reparse_ancestor(raw_directory):
+        raise BackupRestoreError("备份恢复目录不可为链接")
+    directory = raw_base.resolve() / RECOVERY_DIRECTORY
+    if has_link_or_reparse_ancestor(directory):
         raise BackupRestoreError("备份恢复目录不可为链接")
     return directory
 
@@ -130,7 +135,7 @@ def _load_journal(directory: Path, settings_store) -> dict:
             raise ValueError("invalid journal")
         for key in ("database", "output"):
             root = Path(journal[key])
-            if not root.is_absolute() or root.resolve() != root:
+            if not root.is_absolute() or has_link_or_reparse_ancestor(root) or root.resolve() != root:
                 raise ValueError("invalid root")
         output = Path(journal["output"])
         seen = set()
@@ -235,10 +240,21 @@ def apply_backup_import(settings_store, database: Path, output: Path,
     directory = _recovery_directory(settings_store)
     if directory.exists():
         raise BackupRestoreError("本机仍有待恢复的备份导入，请先重启完成恢复")
-    database, output = database.resolve(), output.resolve()
-    settings_path = settings_store.path.resolve()
+    raw_database = Path(database).expanduser()
+    raw_output = Path(output).expanduser()
+    raw_settings = Path(settings_store.path).expanduser()
+    if (
+        has_link_or_reparse_ancestor(raw_database)
+        or has_link_or_reparse_ancestor(raw_output)
+        or has_link_or_reparse_ancestor(raw_settings)
+    ):
+        raise BackupRestoreError("备份恢复目标或祖先目录包含链接或重解析目录")
+    database, output = raw_database.resolve(), raw_output.resolve()
+    settings_path = raw_settings.resolve()
     files = []
     for source in sorted(incoming_output.rglob("*")) if incoming_output.is_dir() else []:
+        if _is_link(source):
+            raise BackupRestoreError("导入备份包含符号链接文件")
         if source.is_file():
             relative = source.relative_to(incoming_output).as_posix()
             target = _text_target(output, relative)

@@ -589,8 +589,14 @@ window.Subscription = (() => {
               const consentAccount=accountKey();
               if(!await PublicTerms.ensureAccepted() || consentAccount!==accountKey() || !currentView())return;
               const res = await AppApi.beginSubscription(p.id, selectedPeriod);
-              if (res?.checkout_url) window.open(res.checkout_url, '_blank', 'noopener');
-              else toast(res?.error || res?.message || '订阅暂不可用', 'error');
+              const safeCheckoutUrl = typeof window.safeHttpsUrl === 'function'
+                ? window.safeHttpsUrl(res?.checkout_url)
+                : (() => {
+                    if (typeof res?.checkout_url !== 'string') return '';
+                    try { const u = new URL(res.checkout_url.trim()); return u.protocol === 'https:' ? u.href : ''; } catch (_) { return ''; }
+                  })();
+              if (safeCheckoutUrl) window.open(safeCheckoutUrl, '_blank', 'noopener');
+              else toast(res?.checkout_url ? '订阅链接无效，请检查服务配置' : (res?.error || res?.message || '订阅暂不可用'), 'error');
             } catch (_) { toast('订阅暂不可用', 'error'); }
             finally { actionBusy.delete('checkout'); refreshActions(); }
           },

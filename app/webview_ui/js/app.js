@@ -6,6 +6,64 @@
 window.APP_VERSION = "0.2.0";
 window.BASE_FONT_SIZE = 15;
 window.isImeEnter = (e) => Boolean(e && (e.isComposing || e.keyCode === 229));
+window.safeHttpsUrl = (value) => {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return "";
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" ? parsed.href : "";
+  } catch (_) {
+    return "";
+  }
+};
+window.safeImageDataUrl = (value, maxLen = 131072) => {
+  if (typeof value !== "string" || value.length > maxLen) return "";
+  return /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : "";
+};
+window.bindRovingKeys = (container, selector, onSelect, { wrap = true, vertical = false } = {}) => {
+  if (!container) return;
+  const itemsOf = () => [...container.querySelectorAll(selector)].filter(
+    (el) => !el.hidden && !el.disabled && el.getClientRects().length,
+  );
+  const syncTabIndex = (activeEl = null) => {
+    const items = [...container.querySelectorAll(selector)];
+    if (!items.length) return;
+    const current = activeEl || items.find(
+      (el) => el.getAttribute("aria-selected") === "true"
+        || el.getAttribute("aria-checked") === "true"
+        || el.classList.contains("is-active")
+        || el.classList.contains("active"),
+    ) || items[0];
+    items.forEach((el) => { el.tabIndex = el === current ? 0 : -1; });
+  };
+  syncTabIndex();
+  container.addEventListener("keydown", (event) => {
+    const prevKey = vertical ? "ArrowUp" : "ArrowLeft";
+    const nextKey = vertical ? "ArrowDown" : "ArrowRight";
+    const altPrev = vertical ? "ArrowLeft" : "ArrowUp";
+    const altNext = vertical ? "ArrowRight" : "ArrowDown";
+    if (![prevKey, nextKey, altPrev, altNext, "Home", "End"].includes(event.key)) return;
+    const current = event.target?.closest?.(selector);
+    if (!current || !container.contains(current)) return;
+    const items = itemsOf();
+    if (items.length < 2) return;
+    const index = items.indexOf(current);
+    if (index < 0) return;
+    let nextIdx = index;
+    if (event.key === "Home") nextIdx = 0;
+    else if (event.key === "End") nextIdx = items.length - 1;
+    else if (event.key === nextKey || event.key === altNext) nextIdx = wrap ? (index + 1) % items.length : Math.min(items.length - 1, index + 1);
+    else if (event.key === prevKey || event.key === altPrev) nextIdx = wrap ? (index - 1 + items.length) % items.length : Math.max(0, index - 1);
+    if (nextIdx === index) return;
+    event.preventDefault();
+    const target = items[nextIdx];
+    syncTabIndex(target);
+    target.focus({ preventScroll: true });
+    if (typeof onSelect === "function") onSelect(target);
+  });
+  return syncTabIndex;
+};
 window.lockButtonWidth = (btn) => {
   if (!btn || !btn.getBoundingClientRect) return;
   const w = Math.ceil(btn.getBoundingClientRect().width);
@@ -457,17 +515,18 @@ function openModal(title, bodyHtml, footHtml) {
   mask.addEventListener("mousedown", (e) => { if (e.target === mask) closeModal(); });
   const app = document.querySelector(".app");
   if (app) app.inert = true;
-  dialog.addEventListener("keydown", (e) => {
+  const trapKeydown = (e) => {
     if (e.key === "Escape") { e.preventDefault(); closeModal(); return; }
     if (e.key !== "Tab") return;
-    const focusable = [...dialog.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], summary, [tabindex]:not([tabindex="-1"])')]
-      .filter(el => !el.hidden && el.getClientRects().length);
+    const focusable = [...mask.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], summary, [tabindex]:not([tabindex="-1"])')]
+      .filter(el => !el.hidden && !el.closest("[hidden]") && el.getClientRects().length);
     const first = focusable[0], last = focusable[focusable.length - 1];
     if (!first) { e.preventDefault(); dialog.focus(); }
-    else if (document.activeElement === dialog) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+    else if (document.activeElement === dialog || !mask.contains(document.activeElement)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
     else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-  });
+  };
+  mask.addEventListener("keydown", trapKeydown);
   const initial = dialog.querySelector("#dlgCancel, [autofocus], .modal-foot button:not(:disabled)") || dialog;
   initial.focus({ preventScroll:true });
   toastManager.layout();
@@ -968,10 +1027,32 @@ function initialView() {
 function openCommandSearch() {
   if (document.querySelector('.modal')) return;
   const actions = AppState.currentView === 'library' ? Library.commands() : [];
+  const seen = new Set(actions.map(([name]) => name));
+  const addAction = (name, run) => {
+    if (seen.has(name)) return;
+    seen.add(name);
+    actions.push([name, run]);
+  };
+  const isLightTheme = () => ['paper', 'latte', 'nord-light'].includes(AppState.settings?.theme || document.body.dataset.theme);
+  addAction('切换深色或白岩主题', () => {
+    const next = isLightTheme() ? 'dark' : 'paper';
+    if (window.Settings?.save) Settings.save({ theme: next }, false);
+    else {
+      if (AppState.settings) AppState.settings.theme = next;
+      applyTheme();
+      AppApi.saveSettings?.({ theme: next }).catch(() => {});
+    }
+  });
+  addAction('前往链接下载', () => {
+    switchView('links');
+    requestAnimationFrame(() => document.getElementById('linkUrl')?.focus());
+  });
+  addAction('导入本地媒体', () => switchView('import'));
+  addAction('打开设置', () => switchView('settings'));
   for (const page of [...PAGES, ...BOTTOM_PAGES]) {
-    if (page.key !== AppState.currentView) actions.push([page.label, () => switchView(page.key)]);
+    if (page.key !== AppState.currentView) addAction(page.label, () => switchView(page.key));
   }
-  actions.push(['键盘快捷键', window.showShortcutsModal]);
+  addAction('键盘快捷键', window.showShortcutsModal);
   const mask = openModal(I18n.t('查找操作'),
     '<input id="commandQuery" type="search" class="ctrl" role="combobox" aria-autocomplete="list" aria-controls="commandResults" aria-expanded="true" autocomplete="off" autofocus>' +
     '<div id="commandResults" role="listbox"></div><div id="commandEmpty" hidden></div>');

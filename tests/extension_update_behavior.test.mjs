@@ -46,6 +46,8 @@ async function harness(options = {}) {
     close() { this.readyState = 3; this.onclose?.(); }
   }
   const runtime = {
+    id: 'fixture-ext-id',
+    getURL: (p = '') => `chrome-extension://fixture-ext-id/${p}`,
     getManifest: () => ({ version: options.mine || RUNNING_VERSION }),
     reload() { options.beforeReload?.(); reloads.push(now); },
     async sendMessage(message) { sent.push(message); },
@@ -174,13 +176,13 @@ async function harness(options = {}) {
       sockets[0].onmessage({ data: JSON.stringify({ type: 'heartbeat' }) });
       await settle();
     },
-    async message(type = 'shengjian-update-check') {
-      runtime.onMessage.emit({ type }, {}, () => {});
+    async message(type = 'shengjian-update-check', sender = { id: 'fixture-ext-id', url: 'chrome-extension://fixture-ext-id/popup.html' }) {
+      runtime.onMessage.emit({ type }, sender, () => {});
       await settle();
     },
-    async sendMessage(payload) {
+    async sendMessage(payload, sender = { id: 'fixture-ext-id', url: 'chrome-extension://fixture-ext-id/popup.html' }) {
       let reply;
-      runtime.onMessage.emit(payload, {}, (response) => { reply = response; });
+      runtime.onMessage.emit(payload, sender, (response) => { reply = response; });
       await settle();
       return reply;
     },

@@ -10,7 +10,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Mapping
 
-from engine.library_location import validate_storage_path
+from engine.library_location import (
+    has_link_or_reparse_ancestor,
+    is_link_or_reparse,
+    is_unc_or_device_path,
+    is_windows_reserved_name,
+    validate_storage_path,
+)
 
 _UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 _JOB_ID_FRONTMATTER_RE = re.compile(r"(?m)^foilpage_job_id:\s*[\"']?([^\"'\r\n]+)[\"']?\s*$")
@@ -27,7 +33,7 @@ def _safe_stem(title: str, fallback: str = "FoilPage-文档") -> str:
     cleaned = " ".join(cleaned.split())
     if len(cleaned) > 64:
         cleaned = cleaned[:64].rstrip(" .-_")
-    if cleaned and Path(cleaned).is_reserved():
+    if cleaned and (Path(cleaned).is_reserved() or is_windows_reserved_name(cleaned)):
         cleaned = f"_{cleaned}"
     return cleaned or fallback
 
@@ -47,7 +53,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
 
 
 def _same_job_id(path: Path, job_id: str) -> bool:
-    if not job_id or not path.is_file() or path.is_symlink():
+    if not job_id or is_link_or_reparse(path) or not path.is_file():
         return False
     try:
         head = path.read_text(encoding="utf-8", errors="ignore")[:1200]
@@ -68,9 +74,14 @@ def export_document_to_corpus(
     raw_dir = str(target_dir or "").strip()
     if not raw_dir:
         raise ValueError("尚未配置语料归档目录")
-    validated = validate_storage_path(raw_dir)
-    if validated.is_symlink():
-        raise ValueError("语料归档目录不支持符号链接")
+    if is_unc_or_device_path(raw_dir) or "\x00" in raw_dir:
+        raise ValueError("语料归档目录不支持网络共享或非法路径")
+    raw_path = Path(raw_dir).expanduser()
+    if has_link_or_reparse_ancestor(raw_path):
+        raise ValueError("语料归档目录不支持符号链接或重解析点")
+    validated = validate_storage_path(raw_path)
+    if has_link_or_reparse_ancestor(validated):
+        raise ValueError("语料归档目录不支持符号链接或重解析点")
     validated.mkdir(parents=True, exist_ok=True)
 
     meta = dict(metadata or {})
@@ -134,5 +145,7 @@ def export_document_to_corpus(
 
     body = str(markdown or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     content = "\n".join(fm_lines) + "\n\n" + body + "\n"
+    if is_link_or_reparse(candidate):
+        raise ValueError("语料归档目标文件不支持符号链接或重解析点")
     _atomic_write_text(candidate, content)
     return candidate

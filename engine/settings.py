@@ -15,9 +15,15 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 from engine.library_location import (
-    INITIALIZED_MARKER, LibraryLocationError, default_library_root, preflight_library, validate_storage_path,
+    INITIALIZED_MARKER,
+    LibraryLocationError,
+    default_library_root,
+    is_unc_or_device_path,
+    preflight_library,
+    validate_storage_path,
 )
 from engine.local_file_lock import metadata_lock
 from engine.resource_settings import RESOURCE_FIELDS, ResourceSettingsHistory
@@ -628,8 +634,7 @@ class SettingsStore:
             or not 0.9 <= float(font_scale) <= 1.3
         ):
             raise SettingsValidationError("font_scale 必须在 0.9 到 1.3 之间")
-        if not isinstance(settings.get("hf_endpoint"), str):
-            raise SettingsValidationError("hf_endpoint 必须是字符串")
+        self._validate_http_service_url("hf_endpoint", settings.get("hf_endpoint"))
         rate_limit = settings.get("download_rate_limit_kib")
         if (
             not isinstance(rate_limit, int) or isinstance(rate_limit, bool)
@@ -675,7 +680,8 @@ class SettingsStore:
             raise SettingsValidationError("agent_billing_mode 必须是 byok 或 hosted")
         if settings.get("agent_provider") not in AGENT_PROVIDER_PRESETS:
             raise SettingsValidationError("agent_provider 必须是预设服务商之一（见 AGENT_PROVIDER_PRESETS）")
-        for field in ("agent_base_url", "agent_model", "agent_api_key", "title_model", "title_skill_prompt"):
+        self._validate_http_service_url("agent_base_url", settings.get("agent_base_url"))
+        for field in ("agent_model", "agent_api_key", "title_model", "title_skill_prompt"):
             if not isinstance(settings.get(field), str):
                 raise SettingsValidationError(f"{field} 必须是字符串")
         if len(str(settings.get("title_skill_prompt") or "")) > 4000:
@@ -737,8 +743,7 @@ class SettingsStore:
             raise SettingsValidationError(
                 f"schema_version 必须为 {CURRENT_SETTINGS_VERSION}"
             )
-        if not isinstance(settings.get("subscription_server_url"), str):
-            raise SettingsValidationError("subscription_server_url 必须是字符串")
+        self._validate_http_service_url("subscription_server_url", settings.get("subscription_server_url"))
         if not isinstance(settings.get("license_token"), str):
             raise SettingsValidationError("license_token 必须是字符串")
         if not isinstance(settings.get("onboarding_completed_version"), str):
@@ -750,7 +755,8 @@ class SettingsStore:
         directories = settings.get("video_scan_directories")
         if (not isinstance(directories, list) or len(directories) > 20
                 or any(not isinstance(value, str) or not value.strip() or len(value) > 4096
-                       or value.startswith(("\\\\", "//")) or "://" in value
+                       or "\x00" in value
+                       or is_unc_or_device_path(value) or "://" in value
                        or not Path(value).is_absolute() for value in directories)):
             raise SettingsValidationError("视频目录须为本机绝对路径，最多20项")
         if type(settings.get("video_scan_recursive")) is not bool:
@@ -791,6 +797,23 @@ class SettingsStore:
                     or not 0 <= value["step"] <= bounds[chapter]
                     or not isinstance(value.get("completed"), bool)):
                 raise SettingsValidationError("引导章节进度无效")
+
+    @staticmethod
+    def _validate_http_service_url(field: str, value: Any) -> None:
+        if not isinstance(value, str):
+            raise SettingsValidationError(f"{field} 必须是字符串")
+        stripped = value.strip()
+        if not stripped:
+            return
+        if len(stripped) > 2048 or any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+            raise SettingsValidationError(f"{field} URL 格式无效")
+        try:
+            parsed = urlsplit(stripped)
+            _ = parsed.port
+        except ValueError as exc:
+            raise SettingsValidationError(f"{field} URL 格式无效") from exc
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise SettingsValidationError(f"{field} 仅支持包含主机名的 http/https 地址")
 
     def _migrate(self, raw: dict[str, Any]) -> dict[str, Any]:
         raw_version = raw.get("schema_version", 0)

@@ -383,12 +383,38 @@ function createJobRow(id) {
   row.className = "job-row";
   row.dataset.jobId = id;
   row.tabIndex = -1;
-  row.innerHTML = `<div class="job-info">
-    <h3 class="job-title"></h3>
-    <p class="job-status"></p>
-    <div class="job-track" aria-hidden="true" hidden><div class="job-fill"></div></div>
-  </div><button class="job-cancel" type="button">取消</button><p class="job-error" role="status"></p>`;
-  row.querySelector(".job-cancel").onclick = () => cancelJob(id);
+
+  const info = document.createElement("div");
+  info.className = "job-info";
+
+  const title = document.createElement("h3");
+  title.className = "job-title";
+
+  const status = document.createElement("p");
+  status.className = "job-status";
+
+  const track = document.createElement("div");
+  track.className = "job-track";
+  track.setAttribute("aria-hidden", "true");
+  track.hidden = true;
+
+  const fill = document.createElement("div");
+  fill.className = "job-fill";
+  track.append(fill);
+
+  info.append(title, status, track);
+
+  const cancel = document.createElement("button");
+  cancel.className = "job-cancel";
+  cancel.type = "button";
+  cancel.textContent = "取消";
+  cancel.onclick = () => cancelJob(id);
+
+  const error = document.createElement("p");
+  error.className = "job-error";
+  error.setAttribute("role", "status");
+
+  row.append(info, cancel, error);
   return row;
 }
 

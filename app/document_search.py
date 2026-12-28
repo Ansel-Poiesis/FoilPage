@@ -194,6 +194,8 @@ def _assets(row, manifest):
 class DocumentIndex:
     def __init__(self, *, max_bytes: int | None = None):
         self.lock = threading.Lock()
+        self._gen_lock = threading.Lock()
+        self._search_generation = 0
         self.files: OrderedDict[tuple, _Text] = OrderedDict()
         self.max_bytes = max_bytes
         self.cost = 0
@@ -201,6 +203,26 @@ class DocumentIndex:
         self.stamps = {}
         self.results = []
         self.expires = 0
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.cancelled_searches = 0
+
+    def _bump_generation(self) -> int:
+        with self._gen_lock:
+            self._search_generation += 1
+            return self._search_generation
+
+    def stats(self) -> dict[str, int]:
+        """Return lightweight in-memory cache and cancellation counters."""
+        with self.lock:
+            return {
+                "cache_hits": self.cache_hits,
+                "cache_misses": self.cache_misses,
+                "cancelled_searches": self.cancelled_searches,
+                "cached_files": len(self.files),
+                "cached_bytes": self.cost,
+                "generation": self._search_generation,
+            }
 
     def clear(self) -> None:
         """Drop cached document entries and search snapshots to reclaim memory."""
@@ -215,14 +237,15 @@ class DocumentIndex:
     def _budget(self) -> int:
         return INDEX_BYTES if self.max_bytes is None else self.max_bytes
 
-    def _read(self, row, path_value, root, live, *, timeline=None):
+    def _read(self, row, path_value, root, live, *, timeline=None, stamps=None):
         if not path_value or not root:
             return None
+        target_stamps = self.stamps if stamps is None else stamps
         try:
             path = Path(path_value).expanduser()
             if (timeline is None and path.suffix.lower() not in {".txt", ".md"}) or not path.is_absolute():
                 return None
-            stamp = self.stamps[path] = _file_stamp(path)
+            stamp = target_stamps[path] = _file_stamp(path)
             if stamp is None:
                 return None
             key = (row["task_id"], path, root, row.get("output_dir"),
@@ -231,7 +254,9 @@ class DocumentIndex:
             if cached and cached.stamp == stamp:
                 self.files.move_to_end(key)
                 live.add(key)
+                self.cache_hits += 1
                 return cached
+            self.cache_misses += 1
             if timeline is not None:
                 from app.transcript_replay import load_transcript_timeline
                 body, _ = load_transcript_timeline(path, timeline.get("duration_sec"))
@@ -278,7 +303,11 @@ class DocumentIndex:
                         and time.monotonic() < self.expires
                         and all(_file_stamp(path) == saved for path, saved in self.stamps.items())
                     ):
+                        self.cache_hits += 1
                         return self.results
+        # Advance monotonic generation BEFORE waiting on controller/index locks
+        # so an obsolete cold disk scan yields immediately to the newest query.
+        generation = self._bump_generation()
         # pywebview runs RPCs on worker threads. Snapshot the database under
         # controller.media_action_lock BEFORE acquiring self.lock so self.lock
         # never nests controller.media_action_lock.
@@ -287,6 +316,9 @@ class DocumentIndex:
             rows = controller.task_rows(include_archived=True)
             manifests = controller.queue.list_manifests()
         with self.lock:
+            if self._search_generation != generation:
+                self.cancelled_searches += 1
+                return []
             # File-only edits need not advance the SQLite generation. Recheck
             # file identities on pagination without re-reading a single body.
             if (
@@ -296,14 +328,17 @@ class DocumentIndex:
                 and time.monotonic() < self.expires
                 and all(_file_stamp(path) == saved for path, saved in self.stamps.items())
             ):
+                self.cache_hits += 1
                 return self.results
-            self.page_key = None
-            self.stamps.clear()
+            scan_stamps: dict[Path, tuple | None] = {}
             items, live = [], set()
             if self.files:
                 cached_ids = {key[0] for key in self.files}
                 rows = sorted(rows, key=lambda r: r.get("task_id") not in cached_ids)
             for row in rows:
+                if self._search_generation != generation:
+                    self.cancelled_searches += 1
+                    return []
                 if row.get("kind") != "transcription" or row.get("status") != "done":
                     continue
                 identifier = row["task_id"]
@@ -313,12 +348,19 @@ class DocumentIndex:
                 groups, available = [], set()
                 manifest = manifests.get(identifier) or {}
                 for tab, run, label, value in _assets(row, manifest):
+                    if self._search_generation != generation:
+                        self.cancelled_searches += 1
+                        return []
                     if tab == "timeline":
                         if "raw" in available or "final" not in available:
                             continue
                         from app.transcript_replay import timeline_path
                         value = timeline_path(row, manifest, token[1])
-                    text = self._read(row, value, token[1], live, timeline=manifest if tab == "timeline" else None)
+                    text = self._read(
+                        row, value, token[1], live,
+                        timeline=manifest if tab == "timeline" else None,
+                        stamps=scan_stamps,
+                    )
                     if text is None:
                         continue
                     available.add(tab)
@@ -335,10 +377,14 @@ class DocumentIndex:
                               "updated_at": str(row.get("updated_at") or ""), "archived": bool(row.get("archived")),
                               "metadata_match": meta_hit, "matches": hits[:MAX_MATCHES],
                               "has_more_matches": len(hits) > MAX_MATCHES})
+            if self._search_generation != generation:
+                self.cancelled_searches += 1
+                return []
             for orphan in tuple(self.files.keys() - live):
                 self.cost -= self.files.pop(orphan).cost
             self.cost = max(0, self.cost)
             items.sort(key=lambda item: (item["updated_at"], item["task_id"]), reverse=True)
+            self.stamps = scan_stamps
             self.page_key, self.results = (token, needle), items
             self.expires = time.monotonic() + 10
             return items

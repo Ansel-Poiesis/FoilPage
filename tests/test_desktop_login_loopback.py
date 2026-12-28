@@ -35,15 +35,15 @@ def test_loopback_login_proof_has_narrow_origin_body_and_route_boundaries():
         assert status == 200 and json.loads(raw)['approval_token'] == 'b' * 64
         assert headers['Access-Control-Allow-Origin'] == ORIGIN
         assert headers['Cache-Control'] == 'no-store'
-        # Transition support: legacy origin remains allowed until server cutover completes.
+        # Deprecated preview origin must no longer be trusted for loopback login proof.
         legacy_status,legacy_headers,_ = request(origin=LEGACY_ORIGIN)
-        assert legacy_status == 200 and legacy_headers['Access-Control-Allow-Origin'] == LEGACY_ORIGIN
+        assert legacy_status == 403 and 'Access-Control-Allow-Origin' not in legacy_headers
         for origin in [None,'null','https://evil.invalid',ORIGIN+'.evil.invalid',LEGACY_ORIGIN+'.evil.invalid']:
             status,headers,_ = request(origin=origin)
             assert status == 403 and 'Access-Control-Allow-Origin' not in headers
         for body in ['{}','[]','{"request_id":"wrong"}',json.dumps({'request_id':REQUEST,'callback':'evil'}),'{"request_id":"x","request_id":"y"}','x'*1025]:
             assert request(body=body)[0] == 400
-        assert callback.call_count == 2
+        assert callback.call_count == 1
         status,headers,_ = request(method='OPTIONS')
         assert status == 204 and headers['Access-Control-Allow-Private-Network'] == 'true'
         assert request(path='/v1/agent/call',body='{}')[0] == 403
