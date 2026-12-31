@@ -169,3 +169,61 @@ def test_run_engine_persists_asr_metrics_into_manifest(tmp_path) -> None:
         )
     assert manifest["asr_avg_logprob"] == pytest.approx(-0.3)
     assert manifest["asr_low_confidence"] is False
+
+
+def test_prune_trailing_ghost_captions_from_real_speech() -> None:
+    """真实语音尾部夹带的 Amara/明镜与点点 或低置信片尾谢谢观看应被裁剪。"""
+    segments = [
+        _segment(f"这是第{i}段正常技术讲解内容。", end=4.0 * (i + 1), start=4.0 * i)
+        for i in range(6)
+    ] + [
+        _segment("请不吝点赞 订阅 转发 打赏支持明镜与点点栏目", end=28.0, start=24.0, avg_logprob=-0.4, no_speech_prob=0.1),
+        _segment("谢谢观看。", end=32.0, start=28.0, avg_logprob=-1.1, no_speech_prob=0.82),
+    ]
+    model = _model(segments, _info(duration=32.0))
+    result = transcribe_audio("sample.wav", model, model_name="tiny", language="zh")
+    assert "明镜与点点" not in result["text"]
+    assert "谢谢观看" not in result["text"]
+    assert len(result["segments"]) == 6
+
+
+def test_prune_localized_low_confidence_stutter_loop_keeps_clean_speech() -> None:
+    """局部低置信片尾复读循环应收敛（纯静音复读清空，一般低置信只留 1 遍）。"""
+    clean = [
+        _segment(f"主讲内容段落{i}介绍关键概念。", end=4.0 * (i + 1), start=4.0 * i)
+        for i in range(8)
+    ]
+    stutter = [
+        _segment("好那么下面我们继续", end=35.0 + i * 3.0, start=32.0 + i * 3.0, avg_logprob=-0.85, no_speech_prob=0.65)
+        for i in range(4)
+    ]
+    model = _model(clean + stutter, _info(duration=50.0))
+    result = transcribe_audio("sample.wav", model, model_name="tiny", language="zh")
+    assert result["text"].count("好那么下面我们继续") == 1
+    assert len(result["segments"]) == 9
+
+    # 全静音复读（每段 no_speech_prob >= 0.75）整段剔除。
+    silent_stutter = [
+        _segment("片尾音乐字幕重复", end=35.0 + i * 3.0, start=32.0 + i * 3.0, avg_logprob=-0.85, no_speech_prob=0.82)
+        for i in range(4)
+    ]
+    model2 = _model(clean + silent_stutter, _info(duration=50.0))
+    result2 = transcribe_audio("sample.wav", model2, model_name="tiny", language="zh")
+    assert "片尾音乐字幕重复" not in result2["text"]
+    assert len(result2["segments"]) == 8
+
+
+def test_prune_preserves_good_confidence_repetition_and_never_empties() -> None:
+    """高置信真实重复语句不被误删；全部命中幽灵文本时触发保护不清空。"""
+    from engine.asr import _prune_hallucination_segments
+
+    good_repeat = [
+        _segment("这件事非常重要。", end=4.0 * (i + 1), start=4.0 * i, avg_logprob=-0.15, no_speech_prob=0.02)
+        for i in range(4)
+    ]
+    model = _model(good_repeat, _info(duration=16.0))
+    result = transcribe_audio("sample.wav", model, model_name="tiny", language="zh")
+    assert result["text"].count("这件事非常重要") == 4
+
+    only_ghost = [_segment("字幕由 Amara.org 社群提供", end=5.0, start=0.0)]
+    assert len(_prune_hallucination_segments(only_ghost)) == 1

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from engine.usage import estimate_agent_units
 from engine.subscription import (
     FREE_ENTITLEMENTS,
     PLAN_MAP,
@@ -28,6 +29,14 @@ def _active_settings(plan_id: str = "standard", *, used: int = 0, period: str = 
         "agent_usage_used": used,
         "credit_balance": balance,
     }
+
+
+def test_plan_examples_match_standard_body_estimates():
+    for plan in plans():
+        examples = plan["quota_examples"]
+        for (_, length, cost), count in zip(examples, (400, 3500, 14000), strict=True):
+            assert f"{count:,} 字" in length
+            assert cost == f"{estimate_agent_units('文' * count)} 积分"
 
 
 def test_plans_match_product_contract() -> None:

@@ -27,15 +27,21 @@
 
 ---
 
-**FoilPage** is a local-first Windows desktop workbench that turns videos and recordings into searchable, editable documents: download videos, run local Whisper transcription without an account, keep raw transcripts alongside polished drafts and AI-distilled summaries, and integrate with your Chrome/Edge browser or AI coding agents via CLI & MCP.
+**FoilPage** turns videos and recordings into documents you can read, search and cite. Transcribe locally with Whisper on Windows without an account. Select a passage in an edited draft or summary to find the original audio, check a video frame or save a clip with your own notes.
 
-Source version **0.1.12** · Licensed under **MPL-2.0**.
+Choose **Check facts** to review amounts, dates, numbers and names against the recording. Local rules highlight possible items. If a sentence has changed or occurs more than once, you can compare the suggested passages and decide which to play.
+
+Use **Explore** to search for a phrase across documents and clips. Choose **Compare** to read passages side by side, step through matches, open a source, find the recording or copy passages with their sources. Comparison runs locally. When you select only documents, you can also ask AI to synthesize them.
+
+FoilPage also integrates with Chrome and Edge, and with agents via CLI and MCP.
+
+Source version **0.4.1** · Licensed under **MPL-2.0**.
 
 ## Highlights
 
 | Local-First · No Account Needed | Three-Layer Library · AI Distill | Browser Companion & Agent MCP |
 | --- | --- | --- |
-| Start immediately in **Guest Mode** — import local audio/video, download public links by quality tier or audio-only, and run unlimited local Whisper transcription (CPU included, NVIDIA GPU optional) without uploading media, with idle/timed resource curbing, storage slimmer, scheduled cleanup, and Recycle Bin protection. | Keep **Raw Transcript**, **Polished Draft**, and **Distilled (with version history)** views side by side. Distill key takeaways or rewrite to an exact target length (100–10,000 chars), optionally verify transcripts with AI, copy plain text, or batch-export ZIP archives. | Local unpacked Chrome/Edge companion extension for Douyin, Bilibili, YouTube, and X; waterfall video library with space cleaner, deinterlace export, and file relinking; revision-safe **Agent CLI & MCP** server. |
+| Start immediately in **Guest Mode** — import local audio/video, download public links by quality tier or audio-only, and run unlimited local Whisper transcription (CPU included, NVIDIA GPU optional) without uploading media, with idle/timed resource curbing, storage slimmer, scheduled cleanup, and Recycle Bin protection. | Keep **Raw Transcript**, **Polished Draft**, and **Distilled (with version history)** views side by side. Distill key takeaways or rewrite to an exact target length (100–10,000 chars), optionally verify transcripts with AI, copy plain text, or batch-export ZIP archives. | Local unpacked Chrome/Edge companion extension for Douyin, Bilibili, YouTube, and X; waterfall video library with space cleaner, automatic combing detection, live de-comb playback, repair export, and file relinking; revision-safe **Agent CLI & MCP** server. |
 
 ## Preview
 
@@ -65,7 +71,7 @@ Source version **0.1.12** · Licensed under **MPL-2.0**.
 ## Quick Start (Windows)
 
 1. **Install**: Grab `FoilPage-Setup-*.exe` from [GitHub Releases](https://github.com/Ansel-Poiesis/FoilPage/releases/latest) (CPU runtime bundled; no Python or Node.js needed. Optional matching NVIDIA GPU pack available on the same release tag).
-2. **Choose Guest Mode or Sign In**: Click **Continue as guest (local only)** in Setup, download a local Whisper model, and start transcribing immediately. Sign in only when you want optional hosted cloud cleanup or card-key credits.
+2. **Try a recording**. Play the five-second example, save a clip and follow it back to its source. You can also import your own media right away. Jobs wait until you install a Whisper model in Setup. Sign in for hosted processing, redemption or subscriptions.
 3. **Collect & Distill**: Drag in local files, paste links, or load the bundled `browser-extension` locally in Chrome/Edge via the two-step Browser checklist.
 
 <details>
@@ -74,7 +80,7 @@ Source version **0.1.12** · Licensed under **MPL-2.0**.
 Community open-source installers without a commercial Authenticode certificate may trigger Windows SmartScreen on first launch. Verify the installer hash against `SHA256SUMS.txt` on the matching GitHub Release:
 
 ```powershell
-Get-FileHash .\FoilPage-Setup-0.1.12.exe -Algorithm SHA256
+Get-FileHash .\FoilPage-Setup-0.4.1.exe -Algorithm SHA256
 ```
 
 Once verified, choose **More info → Run anyway**. You can also build directly from source below.
@@ -99,7 +105,7 @@ Requires Windows 10/11 (64-bit), Python 3.11, Microsoft Edge WebView2 Runtime, a
 ```powershell
 git clone https://github.com/Ansel-Poiesis/FoilPage.git
 cd FoilPage
-git checkout v0.1.12
+git checkout v0.4.1
 
 py -3.11 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-base.lock.txt

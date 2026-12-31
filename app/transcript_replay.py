@@ -3,6 +3,7 @@
 """Map an unedited transcript to its actual ASR cues without interpolating words."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -77,6 +78,16 @@ def load_transcript_timeline(path: Path, duration=None) -> tuple[str, list]:
     return text, cues
 
 
+def frame_revision(task: dict, manifest: dict, text: str, cues: list) -> dict:
+    """Bind excerpt selection to the original video and exact ASR timeline."""
+    from engine.media_store import is_video_file
+
+    if not is_video_file(Path(task["source_path"])):
+        return {}
+    snapshot = (task.get("id"), manifest.get("source_sha256"), text, cues)
+    return {"frame_revision": hashlib.sha256(json.dumps(snapshot, ensure_ascii=False).encode()).hexdigest()}
+
+
 def replay_info(task: dict, manifest: dict, text: str | None, timeline: Path | None) -> dict:
     """Return only validated time bounds and compact UTF-16 lengths to the reader."""
     duration = manifest.get("duration_sec")
@@ -91,6 +102,7 @@ def replay_info(task: dict, manifest: dict, text: str | None, timeline: Path | N
         if not timeline or not text or len(text) > 2_000_000:
             return {**base, "code": "no_timeline"}
         source, cues = load_transcript_timeline(timeline, duration)
+        revision = frame_revision(task, manifest, source, cues)
 
         # ASR writes original segments but the desktop may simplify the raw
         # article. Convert only when needed and keep boundaries unambiguous.
@@ -102,6 +114,6 @@ def replay_info(task: dict, manifest: dict, text: str | None, timeline: Path | N
                 return {**base, "code": "unaligned"}
             for cue, part in zip(cues, parts):
                 cue[2] = len(part.encode("utf-16-le")) // 2
-        return {**base, "code": "ready", "cues": cues}
+        return {**base, "code": "ready", "cues": cues, **revision}
     except (OSError, ValueError, TypeError, RecursionError, RuntimeError):
         return {**base, "code": "no_timeline"}

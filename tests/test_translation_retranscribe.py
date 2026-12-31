@@ -262,7 +262,7 @@ def test_translation_worker_persists_manifest_and_state(tmp_path: Path, monkeypa
 
     monkeypatch.setattr("app.translation_service.translate_article", fake_translate)
     bridge._translation_worker("job12345678", "auto")
-    controller.queue.replace_manifest.assert_called_once_with(updated)
+    controller.queue.replace_manifest.assert_called_once_with(updated, postprocess_prefix="translation_")
     assert bridge.get_translation_status("job:job12345678")["status"] == "done"
     assert bridge._translation["running"] is False
 

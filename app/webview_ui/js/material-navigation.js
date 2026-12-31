@@ -34,8 +34,12 @@ window.MaterialNavigation = (() => {
     return switchView(view, {target});
   }
 
-  function isVideo(path) {
-    return /\.(mp4|mkv|mov|avi|wmv|flv|m4v|mpeg|mpg|ts|mts|m2ts|3gp|webm)$/i.test(path || '');
+  function isVideo(path, mediaType) {
+    if (/\.webm$/i.test(path || '')) {
+      const type = mediaType || AppState.tasks.find(task => (task.downloaded_path || task.source_path) === path)?.media_type;
+      return type === 'video';
+    }
+    return /\.(mp4|mkv|mov|avi|wmv|flv|m4v|mpeg|mpg|ts|mts|m2ts|3gp)$/i.test(path || '');
   }
 
   async function openVideo(taskId, button, selectedId = taskId) {

@@ -55,7 +55,7 @@ window.Subscription = (() => {
     input.id = field;
     input.setAttribute('aria-label', label);
     input.oninput = () => connectionDrafts.set(field, input.value);
-    input.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); input.onchange(); } };
+    input.onkeydown = event => { if (window.isImeEnter?.(event)) return; if (event.key === 'Enter') { event.preventDefault(); input.onchange(); } };
     return input;
   }
   function leave() {
@@ -589,8 +589,14 @@ window.Subscription = (() => {
               const consentAccount=accountKey();
               if(!await PublicTerms.ensureAccepted() || consentAccount!==accountKey() || !currentView())return;
               const res = await AppApi.beginSubscription(p.id, selectedPeriod);
-              if (res?.checkout_url) window.open(res.checkout_url, '_blank', 'noopener');
-              else toast(res?.error || res?.message || '订阅暂不可用', 'error');
+              const safeCheckoutUrl = typeof window.safeHttpsUrl === 'function'
+                ? window.safeHttpsUrl(res?.checkout_url)
+                : (() => {
+                    if (typeof res?.checkout_url !== 'string') return '';
+                    try { const u = new URL(res.checkout_url.trim()); return u.protocol === 'https:' ? u.href : ''; } catch (_) { return ''; }
+                  })();
+              if (safeCheckoutUrl) window.open(safeCheckoutUrl, '_blank', 'noopener');
+              else toast(res?.checkout_url ? '订阅链接无效，请检查服务配置' : (res?.error || res?.message || '订阅暂不可用'), 'error');
             } catch (_) { toast('订阅暂不可用', 'error'); }
             finally { actionBusy.delete('checkout'); refreshActions(); }
           },
@@ -598,7 +604,7 @@ window.Subscription = (() => {
       });
       thead.appendChild(header); table.appendChild(thead);
       const body = document.createElement('tbody');
-      const columns = [{id:'free', entitlements:['transcribe', 'byok_agent', 'local_batch'], max_concurrency:1}, ...lastPlans];
+      const columns = [{id:'free', entitlements:['transcribe', 'byok_agent', 'local_batch']}, ...lastPlans];
       const creditsFor = (p, months) => {
         if (p.id === 'free') return '—';
         const offer = displayOffer(p.id, months);
@@ -610,7 +616,10 @@ window.Subscription = (() => {
       const has = (p, entitlement) => Array.isArray(p.entitlements) && p.entitlements.includes(entitlement);
       const coreRows = [
         ['月付积分', p => creditsFor(p, 1)],
-        ['转写并发', p => Number.isSafeInteger(p.max_concurrency) && p.max_concurrency > 0 ? p.max_concurrency + ' 路并发转写' : '—'],
+        ['转写并发', p => {
+          if (p.id === 'free') return '本地可调';
+          return Number.isSafeInteger(p.max_concurrency) && p.max_concurrency > 0 ? '托管 ' + p.max_concurrency + ' 路' : '—';
+        }],
         ['本地转写与自带密钥整理', p => has(p, 'transcribe') && has(p, 'byok_agent')],
         ['FoilPage 托管正文与标题', p => has(p, 'hosted_agent')],
         ['视觉校对与批量整理（自带密钥）', p => has(p, 'byok_agent')],
@@ -1201,7 +1210,7 @@ window.Subscription = (() => {
           actionBusy.delete('redeem'); refreshActions();
         }
       };
-      input.onkeydown = (e) => { if (e.key === 'Enter') btn.click(); };
+      input.onkeydown = (e) => { if (window.isImeEnter?.(e)) return; if (e.key === 'Enter') btn.click(); };
     }
     refreshActions = () => {
       refreshBetaCard();

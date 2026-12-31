@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
@@ -23,8 +24,11 @@ sys.path.insert(0, str(ROOT / "app"))
 from app import worker  # noqa: E402
 from engine import queue_store  # noqa: E402
 from engine.contracts import EngineError  # noqa: E402
+from engine.model_manager import ModelManager  # noqa: E402
+from engine.settings import SettingsError, SettingsStore  # noqa: E402
 import run_engine  # noqa: E402
 from account_auth_fixtures import grant_account  # noqa: E402
+from model_cache_fixture import create_model_cache  # noqa: E402
 
 
 def _ts() -> str:
@@ -102,6 +106,119 @@ def _fake_result(text: str = "hello") -> dict:
         "backend": "local",
         "model": "tiny",
     }
+
+
+def _local_settings(tmp_path: Path) -> SettingsStore:
+    settings = SettingsStore(base_dir=tmp_path / "profile")
+    settings.update(agent_enabled=False, title_optimization_enabled=False, agent_billing_mode="byok",
+                    model_dir=str(tmp_path / "old"), whisper_model="small")
+    return settings
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_settings_failure_after_claim_releases_lease_and_heartbeat(tmp_path, cancel):
+    settings = _local_settings(tmp_path)
+    with closing(queue_store.QueueStore(str(tmp_path / "jobs.db"))) as store:
+        job_id = _enqueue(store, str(tmp_path / "speech.wav"), str(tmp_path), max_attempts=1)
+        runner = worker.Worker(store, settings_store=settings, heartbeat_interval=0.01)
+        assert runner._account_ready()
+        job = store.claim_next("slot")
+
+        def unavailable():
+            if cancel:
+                store.request_cancel(job_id)
+            raise SettingsError("settings changed during claim")
+
+        with mock.patch.object(settings, "load", side_effect=unavailable):
+            runner._run_job(job, worker_id="slot")
+        row = store.get_job(job_id)
+        assert not any(t.name == f"heartbeat-{job_id}" for t in threading.enumerate())
+        assert row["worker_id"] is row["heartbeat_at"] is None
+        assert row["status"] == ("cancelled" if cancel else "queued")
+        assert row["attempts"] == 0
+        if not cancel:
+            assert row["error"]["code"] == "settings_unavailable"
+            assert store.claim_next("other")["attempts"] == 1
+
+
+def test_worker_reads_changed_and_cleared_model_dir_unless_overridden(tmp_path):
+    settings = _local_settings(tmp_path)
+    with closing(queue_store.QueueStore(str(tmp_path / "jobs.db"))) as store:
+        runner = worker.Worker(store, settings_store=settings)
+        fixed = worker.Worker(store, settings_store=settings, model_dir="explicit")
+        for instance, configured, expected in (
+            (runner, str(tmp_path / "new"), str(tmp_path / "new")),
+            (runner, "", ""),
+            (fixed, str(tmp_path / "new"), "explicit"),
+        ):
+            settings.update(model_dir=configured)
+            source = str(tmp_path / "audio.wav")
+            job_id = _enqueue(store, source, str(tmp_path))
+            with mock.patch.object(run_engine, "run", return_value=_manifest(job_id, source, str(tmp_path))) as run:
+                assert instance.step()
+            assert run.call_args.args[5] == expected
+            assert store.get_job(job_id)["status"] == "done"
+
+
+@pytest.mark.parametrize("ready_model", ["small", "base"])
+def test_missing_model_wait_survives_restart_lets_ready_work_pass_and_resumes(tmp_path, ready_model):
+    settings = _local_settings(tmp_path)
+    db = str(tmp_path / "jobs.db")
+    source = str(tmp_path / "speech.wav")
+    with closing(queue_store.QueueStore(db)) as store:
+        job_id = _enqueue(store, source, str(tmp_path), max_attempts=1)
+        runner = worker.Worker(store, settings_store=settings)
+        with mock.patch.object(run_engine, "run", side_effect=EngineError("model_missing", "missing")):
+            assert runner.step()
+        row = store.get_job(job_id)
+        assert row["status"] == "queued" and row["attempts"] == row["progress"] == 0
+        assert row["worker_id"] is row["heartbeat_at"] is None
+        assert row["error"]["code"] == "model_missing" and row["error"]["model"] == "small"
+
+    with closing(queue_store.QueueStore(db)) as store:
+        assert store.waiting_models() == [("small", "small")]
+        assert store.claim_next("other") is None
+        runner = worker.Worker(store, settings_store=settings)
+        next_source = str(tmp_path / "other.wav")
+        other = _enqueue(store, next_source, str(tmp_path), model="tiny")
+        with mock.patch.object(run_engine, "run", return_value=_manifest(other, next_source, str(tmp_path))) as run:
+            assert runner.step()
+            assert run.call_args.args[2] == "tiny"
+            assert store.get_job(other)["status"] == "done"
+            assert not runner.step()  # empty isolated model cache
+            assert run.call_count == 1
+
+        new_dir = tmp_path / "cached"
+        settings.update(whisper_model=ready_model, model_dir=str(new_dir))
+        # Use real local ModelManager verification with a tiny structural fixture.
+        create_model_cache(new_dir, ready_model)
+        manifest = {**_manifest(job_id, source, str(tmp_path)), "model": ready_model}
+        with mock.patch.object(run_engine, "run", return_value=manifest) as run:
+            assert runner.step()
+            assert run.call_args.args[2] == ready_model and run.call_args.args[5] == str(new_dir)
+        done = store.get_job(job_id)
+        assert done["whisper_model"] == ready_model and done["status"] == "done"
+        assert done["attempts"] == 1 and not done["error"]
+        assert not store.waiting_models()
+
+
+def test_cancel_during_model_probe_is_not_undone(tmp_path):
+    db = str(tmp_path / "jobs.db")
+    with closing(queue_store.QueueStore(db)) as store, closing(queue_store.QueueStore(db)) as other:
+        job_id = _enqueue(store, str(tmp_path / "speech.wav"), str(tmp_path))
+        runner = worker.Worker(store, settings_store=_local_settings(tmp_path))
+        with mock.patch.object(run_engine, "run", side_effect=EngineError("model_missing", "missing")) as run:
+            assert runner.step()
+
+            def cancel(*_):
+                assert not store._conn.in_transaction
+                other.request_cancel(job_id)
+                return mock.Mock(verified=True)
+
+            with mock.patch.object(ModelManager, "state", cancel):
+                assert not runner.step()
+            assert run.call_count == 1
+        assert store.get_job(job_id)["status"] == "cancelled"
 
 
 def test_source_cleanup_without_database_preserves_all_files() -> None:

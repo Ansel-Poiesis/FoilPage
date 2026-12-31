@@ -12,6 +12,9 @@ import urllib.request
 from engine import service_http
 from engine.service_http import payment_service_headers
 
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_ACCOUNT_MAX_RESPONSE_BYTES = 1024 * 1024
+
 
 def _subscription_session_rejected(value: object) -> bool:
     """Only an explicit account-service rejection invalidates offline login.
@@ -34,9 +37,56 @@ def _subscription_session_rejected(value: object) -> bool:
 
 
 class AccountBridgeMixin:
+    def _account_proxy_route(self) -> str | None:
+        settings = getattr(getattr(self, "controller", None), "settings", None) or {}
+        policy = service_http.network_policy_for(
+            settings.get("download_proxy_policy"),
+            settings.get("download_proxy_url"),
+        )
+        route = policy.proxy_route
+        if policy.mode == "custom":
+            raw_custom = str(settings.get("download_proxy_url") or "").strip()
+            if route is not None and route.startswith(("http://", "https://")):
+                return route
+            if raw_custom:
+                raise service_http.ServiceHttpError(
+                    "proxy_unsupported",
+                    "当前账户服务通道不支持该自定义代理类型（仅支持 http:// 或 https://）",
+                )
+        if route and not route.startswith(("http://", "https://")):
+            raise service_http.ServiceHttpError(
+                "proxy_unsupported",
+                "当前账户服务通道不支持该代理类型",
+            )
+        return route
+
+    def _post_account_json(
+        self,
+        base: str,
+        path: str,
+        payload: dict,
+        *,
+        timeout: float = 15.0,
+    ):
+        request = urllib.request.Request(
+            base + path,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=payment_service_headers(),
+            method="POST",
+        )
+        opener = urllib.request.urlopen if urllib.request.urlopen is not _DEFAULT_URLOPEN else None
+        return service_http.request_json(
+            request,
+            timeout=timeout,
+            service="account",
+            operation=path,
+            proxy_route=self._account_proxy_route(),
+            opener=opener,
+            max_response_bytes=_ACCOUNT_MAX_RESPONSE_BYTES,
+        )
+
     def wechat_login_start(self) -> dict:
         """发起微信扫码登录：服务端生成会话并在系统浏览器打开二维码页。"""
-        import urllib.request
         import webbrowser
 
         from engine.device import device_id
@@ -49,14 +99,8 @@ class AccountBridgeMixin:
         existing_pending = str(settings.get("account_pending_login_token") or "")
         revision = self._account_revision
         device = device_id(str(getattr(self.settings_store, "base_dir", "") or "."))
-        body = json.dumps({"device_id": device}, ensure_ascii=False).encode("utf-8")
         try:
-            request = urllib.request.Request(
-                base + "/v1/auth/wechat/start", data=body,
-                headers=payment_service_headers(), method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=15) as response:
-                result = json.loads(response.read().decode("utf-8"))
+            result = self._post_account_json(base, "/v1/auth/wechat/start", {"device_id": device}, timeout=15)
         except Exception as exc:
             return {"ok": False, "error": f"登录服务不可达: {exc}"}
         if not isinstance(result, dict) or not result.get("ok"):
@@ -75,8 +119,6 @@ class AccountBridgeMixin:
 
     def wechat_login_poll(self) -> dict:
         """轮询登录结果；成功即验证服务端许可证并写入本地订阅状态。"""
-        import urllib.request
-
         from engine.device import device_id
 
         settings = self.controller.settings
@@ -88,23 +130,20 @@ class AccountBridgeMixin:
         token = pending or str(settings.get("account_login_token") or "").strip()
         if not base or not token:
             return {"ok": False, "status": "invalid"}
-        body = json.dumps({"login_token": token, "session_id": pending or token,
-            "device_id": device_id(str(getattr(self.settings_store, "base_dir", "") or "."))}, ensure_ascii=False).encode("utf-8")
+        payload = {
+            "login_token": token,
+            "session_id": pending or token,
+            "device_id": device_id(str(getattr(self.settings_store, "base_dir", "") or ".")),
+        }
         try:
-            request = urllib.request.Request(
-                base + "/v1/auth/poll", data=body,
-                headers=payment_service_headers(), method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=15) as response:
-                result = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            try:
-                failure = json.loads(exc.read(65536).decode("utf-8"))
+            result = self._post_account_json(base, "/v1/auth/poll", payload, timeout=15)
+        except service_http.ServiceHttpError as exc:
+            if exc.status is not None:
+                failure = exc.payload
                 if isinstance(failure, dict) and failure.get("status") in ("cancelled", "denied", "error", "account_link_required", "invalid"):
                     return failure
-            except Exception:
-                pass
-            return {"ok": False, "status": "error", "error": "授权未完成，请重新登录"}
+                return {"ok": False, "status": "error", "error": "授权未完成，请重新登录"}
+            return {"ok": False, "status": "unreachable", "error": f"登录服务不可达: {exc}"}
         except Exception as exc:
             return {"ok": False, "status": "unreachable", "error": f"登录服务不可达: {exc}"}
         if not isinstance(result, dict) or result.get("status") != "ok":
@@ -123,38 +162,30 @@ class AccountBridgeMixin:
 
     def email_login_start(self, email: str) -> dict:
         """请求邮箱登录验证码（联调 DEV 模式下返回 dev_code）。"""
-        import urllib.request
-
         from engine.device import device_id
 
         settings = self.controller.settings
         base = str(settings.get("subscription_server_url") or "").strip().rstrip("/")
         if not base:
             return {"ok": False, "error": "尚未配置付费服务地址（subscription_server_url）"}
-        body = json.dumps({
+        payload = {
             "email": str(email or "").strip(),
             "device_id": device_id(str(getattr(self.settings_store, "base_dir", "") or ".")),
-        }, ensure_ascii=False).encode("utf-8")
+        }
         try:
-            request = urllib.request.Request(
-                base + "/v1/auth/email/start", data=body,
-                headers=payment_service_headers(), method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=15) as response:
-                result = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            try:
-                return json.loads(exc.read().decode("utf-8"))
-            except Exception:
-                return {"ok": False, "error": f"验证码发送失败（HTTP {exc.code}）"}
+            result = self._post_account_json(base, "/v1/auth/email/start", payload, timeout=15)
+        except service_http.ServiceHttpError as exc:
+            if exc.status is not None:
+                if isinstance(exc.payload, dict):
+                    return exc.payload
+                return {"ok": False, "error": f"验证码发送失败（HTTP {exc.status}）"}
+            return {"ok": False, "error": f"登录服务不可达: {exc}"}
         except Exception as exc:
             return {"ok": False, "error": f"登录服务不可达: {exc}"}
         return result if isinstance(result, dict) else {"ok": False, "error": "服务端响应异常"}
 
     def email_login_verify(self, email: str, code: str, intent: str = "login") -> dict:
         """校验验证码：验证服务端许可证后写入本地订阅状态。"""
-        import urllib.request
-
         from engine.device import device_id
 
         settings = self.controller.settings
@@ -168,25 +199,21 @@ class AccountBridgeMixin:
         pending_session = str(settings.get("account_pending_login_token") or "")
         revision = self._account_revision
         profile_revision = self._profile_revision
-        body = json.dumps({
+        payload = {
             "email": str(email or "").strip(),
             "code": str(code or "").strip(),
             "device_id": device,
             "login_token": str(settings.get("account_login_token") or ""),
             "intent": intent,
-        }, ensure_ascii=False).encode("utf-8")
+        }
         try:
-            request = urllib.request.Request(
-                base + "/v1/auth/email/verify", data=body,
-                headers=payment_service_headers(), method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=15) as response:
-                result = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            try:
-                return json.loads(exc.read().decode("utf-8"))
-            except Exception:
-                return {"ok": False, "error": f"验证失败（HTTP {exc.code}）"}
+            result = self._post_account_json(base, "/v1/auth/email/verify", payload, timeout=15)
+        except service_http.ServiceHttpError as exc:
+            if exc.status is not None:
+                if isinstance(exc.payload, dict):
+                    return exc.payload
+                return {"ok": False, "error": f"验证失败（HTTP {exc.status}）"}
+            return {"ok": False, "error": f"登录服务不可达: {exc}"}
         except Exception as exc:
             return {"ok": False, "error": f"登录服务不可达: {exc}"}
         if not isinstance(result, dict) or not result.get("ok"):
@@ -232,12 +259,8 @@ class AccountBridgeMixin:
             return {'ok':False,'error':result.get('error') or '网页授权暂不可用'}
         poll = result.get('session_id')
         request_id = result.get('request_id')
-        allowed_urls = tuple(
-            f'{origin}/app.html#desktop-login={request_id}'
-            for origin in (
-                'https://foilpage.keeppoiesis.com',
-                'https://foilpage.early-snipe-7202.chatgpt.site',
-            )
+        allowed_urls = (
+            f'https://foilpage.keeppoiesis.com/app.html#desktop-login={request_id}',
         )
         authorize_url = result.get('authorize_url')
         if (not isinstance(poll,str) or not re.fullmatch(r'poll-[a-f0-9]{64}',poll)
@@ -351,7 +374,6 @@ class AccountBridgeMixin:
 
     def google_login_start(self, intent: str = "login") -> dict:
         """发起 Google 快捷登录：系统浏览器打开授权页，应用内轮询 wechat_login_poll。"""
-        import urllib.request
         import webbrowser
 
         from engine.device import device_id
@@ -367,18 +389,13 @@ class AccountBridgeMixin:
             return {"ok": False, "error": "请先登录，再关联 Google"}
         existing_pending = str(settings.get("account_pending_login_token") or "")
         revision = self._account_revision
-        body = json.dumps({
+        payload = {
             "device_id": device_id(str(getattr(self.settings_store, "base_dir", "") or ".")),
             "intent": intent,
             "login_token": existing_session if intent == "bind" else "",
-        }, ensure_ascii=False).encode("utf-8")
+        }
         try:
-            request = urllib.request.Request(
-                base + "/v1/auth/google/start", data=body,
-                headers=payment_service_headers(), method="POST",
-            )
-            with urllib.request.urlopen(request, timeout=15) as response:
-                result = json.loads(response.read().decode("utf-8"))
+            result = self._post_account_json(base, "/v1/auth/google/start", payload, timeout=15)
         except Exception as exc:
             return {"ok": False, "error": f"登录服务不可达: {exc}"}
         if not isinstance(result, dict) or not result.get("ok"):
@@ -465,8 +482,6 @@ class AccountBridgeMixin:
 
     def account_logout(self) -> dict:
         """退出账户（清除本地登录会话；服务端令牌一并注销）。"""
-        import urllib.request
-
         with self._lock:
             settings = self.controller.settings
             base = str(settings.get("subscription_server_url") or "").strip().rstrip("/")
@@ -485,13 +500,8 @@ class AccountBridgeMixin:
         self._cancel_google_login(google_attempt)
         self._cancel_web_login(web_attempt)
         for token in tokens - {""} if base else ():
-            body = json.dumps({"login_token": token}, ensure_ascii=False).encode("utf-8")
             try:
-                request = urllib.request.Request(
-                    base + "/v1/auth/logout", data=body,
-                    headers=payment_service_headers(), method="POST",
-                )
-                urllib.request.urlopen(request, timeout=10).read()
+                self._post_account_json(base, "/v1/auth/logout", {"login_token": token}, timeout=10)
             except Exception:
                 pass
         return {"ok": True}
@@ -545,19 +555,9 @@ class AccountBridgeMixin:
                 self._account_management = management = None
             return base, str(management["token"] if management else session), management
 
-    @staticmethod
-    def _account_request(base: str, path: str, payload: dict) -> dict:
+    def _account_request(self, base: str, path: str, payload: dict) -> dict:
         try:
-            request = urllib.request.Request(base + path,
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers=payment_service_headers(), method="POST")
-            result = service_http.request_json(
-                request,
-                timeout=12,
-                service="account",
-                operation=path,
-                opener=urllib.request.urlopen,
-            )
+            result = self._post_account_json(base, path, payload, timeout=12)
             return result if isinstance(result, dict) else {"ok": False, "error": "服务端响应无效"}
         except service_http.ServiceHttpError as exc:
             result = dict(exc.payload or {})

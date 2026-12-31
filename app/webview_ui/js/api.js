@@ -85,6 +85,16 @@ window.AppApi = (() => {
     windowStartResize: (edge) => call("start_window_resize", edge),
     summary: () => call("get_summary"),
     settings: () => call("get_settings"),
+    glossary: () => call("get_glossary"),
+    saveGlossaryEntry: (wrong, right) => call("save_glossary_entry", wrong, right),
+    deleteGlossaryEntry: (wrong) => call("delete_glossary_entry", wrong),
+    archiveDocumentToCorpus: (taskId) => call("archive_document_to_corpus", taskId),
+    batchArchiveToCorpus: (ids) => call("batch_archive_to_corpus", ids),
+    archiveSynthesisToCorpus: (title, markdown, sourceTitles = []) =>
+      call("archive_synthesis_to_corpus", title, markdown, sourceTitles || []),
+    synthesizeDocuments: (ids, mode = "compare", question = "") =>
+      call("synthesize_documents", ids, mode, question),
+    synthesisStatus: () => call("get_synthesis_status"),
     agentSetupGuide: () => call("get_agent_setup_guide"),
     agentControlConfig: (allowWrite = false) => call("get_agent_control_config", allowWrite),
     worker: () => call("get_worker"),
@@ -131,8 +141,14 @@ window.AppApi = (() => {
     openAlipayCashier: (orderId) => call("open_alipay_cashier", orderId),
     runSubscriptionAcceptance: () => call("run_subscription_acceptance"),
     documents: (query, filter) => call("get_documents", query, filter),
+    libraryClips: () => call("list_library_clips"),
+    addLibraryClip: source => call("add_library_clip", source),
+    updateLibraryClip: (clipId, revision, topic, note) => call("update_library_clip", clipId, revision, topic, note),
+    removeLibraryClip: (clipId, revision) => call("remove_library_clip", clipId, revision),
     searchDocuments: (query, offset, limit) => call("search_documents", query, offset, limit),
     transcriptTimeline: (taskId) => call("get_transcript_timeline", taskId),
+    transcriptExcerpt: (taskId, revision, indices, save = false) =>
+      call("transcript_excerpt", taskId, revision, indices, save),
     reader: (taskId, tab, full = false, versionId = "") =>
       (full || versionId)
         ? call("get_reader", taskId, tab, Boolean(full), versionId || "")
@@ -162,8 +178,9 @@ window.AppApi = (() => {
     batchAgentTranslate: (ids, editingLevel = "", profile = "") => call("batch_agent_translate", ids, editingLevel, profile),
     translateText: (id, direction = "auto") => call("translate_text", id, direction),
     translationStatus: (id) => call("get_translation_status", id),
-    distillText: (id, mode = "essence", targetChars = 0, profile = "", instruction = "") =>
-      call("distill_text", id, mode, targetChars, profile, instruction),
+    distillText: (id, mode = "essence", targetChars = 0, profile = "", instruction = "", selection) =>
+      selection === undefined ? call("distill_text", id, mode, targetChars, profile, instruction)
+        : call("distill_text", id, mode, targetChars, profile, instruction, selection),
     distillStatus: (id) => call("get_distill_status", id),
     verifyText: (id) => call("verify_transcript_text", id),
     verifyStatus: (id) => call("get_verify_status", id),
@@ -217,7 +234,11 @@ window.AppApi = (() => {
     downloadFromUrl: (url, title, transcribe, quality = "") => (quality
       ? call("download_from_url", url, title || "", Boolean(transcribe), quality)
       : call("download_from_url", url, title || "", Boolean(transcribe))),
-    deinterlaceVideo: (mediaId) => call("deinterlace_video", mediaId),
+    deinterlaceVideo: (mediaId, mode = "") => (mode
+      ? call("deinterlace_video", mediaId, mode)
+      : call("deinterlace_video", mediaId)),
+    repairVideo: (mediaId, options = {}) => call("repair_video", mediaId, options || {}),
+    detectVideoCombing: (mediaId, force = false) => call("detect_video_combing", mediaId, Boolean(force)),
     checkUpdate: () => call("check_update"),
     downloadAndLaunchUpdate: (url, sha256) => call("download_and_launch_update", url, sha256 || ""),
     batchTranscribeVideos: (ids) => call("batch_transcribe_videos", ids),

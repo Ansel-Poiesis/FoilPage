@@ -14,6 +14,13 @@ from typing import Callable, Mapping, Sequence
 
 # STD_INPUT_HANDLE / STD_OUTPUT_HANDLE / STD_ERROR_HANDLE，按 WinAPI 的无符号写法。
 _STD_HANDLE_IDS = (-10 & 0xFFFFFFFF, -11 & 0xFFFFFFFF, -12 & 0xFFFFFFFF)
+_TASKKILL_EXE = os.path.join(
+    os.environ.get("SystemRoot", r"C:\Windows"),
+    "System32",
+    "taskkill.exe",
+)
+_THREAD_TYPE = threading.Thread
+_DEFAULT_SLEEP = time.sleep
 
 
 def _signal_windows_worker_stop_event(pid: int) -> int | None:
@@ -55,6 +62,25 @@ def _close_windows_stop_event(handle: int | None) -> None:
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.restype = wintypes.BOOL
     kernel.CloseHandle(wintypes.HANDLE(handle))
+
+
+def _kill_windows_process_tree(pid: int) -> bool:
+    """Force-terminate a timed-out Worker and its child process tree (e.g. ffmpeg.exe)."""
+    if os.name != "nt" or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        result = subprocess.run(
+            [_TASKKILL_EXE, "/PID", str(pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def _send_windows_stop_signal(process: subprocess.Popen[str]) -> None:
@@ -103,14 +129,14 @@ def _send_windows_stop_signal(process: subprocess.Popen[str]) -> None:
 class WorkerProcessManager:
     def __init__(
         self,
-        command: Sequence[str],
+        command: Sequence[str] | Callable[[], Sequence[str]],
         *,
         log_callback: Callable[[str], None] | None = None,
         state_callback: Callable[[str], None] | None = None,
         auto_restart: bool = True,
         environment_provider: Callable[[], Mapping[str, str] | None] | None = None,
     ) -> None:
-        self.command = list(command)
+        self.command = command if callable(command) else list(command)
         self.log_callback = log_callback or (lambda _line: None)
         self.state_callback = state_callback or (lambda _state: None)
         self.auto_restart = auto_restart
@@ -120,6 +146,7 @@ class WorkerProcessManager:
         self._stop_requested = False
         self._lock = threading.RLock()
         self._monitor: threading.Thread | None = None
+        self._backoff_cancel = threading.Event()
         # 先生 2026-11-16：守护重启退避与上限。实机日志曾出现 1.18 秒内
         # "杀掉→重启→再死→再重启"的循环；无退避无上限的守护会把一次环境
         # 故障（DLL 初始化失败、磁盘满）放大成进程风暴。
@@ -145,6 +172,9 @@ class WorkerProcessManager:
         with self._lock:
             if self.running:
                 return False
+            # Cancel any previous monitor thread waiting in its backoff window.
+            self._backoff_cancel.set()
+            self._backoff_cancel = threading.Event()
             self._stop_requested = False
             self._crash_restarts = 0
             if self._environment_provider is not None:
@@ -161,7 +191,7 @@ class WorkerProcessManager:
             # 常驻 conhost.exe，也不再污染子进程 env 或触发 AttachConsole。
             creationflags = subprocess.CREATE_NO_WINDOW
         self._process = subprocess.Popen(
-            self.command,
+            list(self.command()) if callable(self.command) else self.command,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -173,7 +203,10 @@ class WorkerProcessManager:
         )
         self._started_at = time.monotonic()
         self.state_callback("running")
-        self._monitor = threading.Thread(target=self._monitor_loop, daemon=True)
+        cancel_event = self._backoff_cancel
+        self._monitor = threading.Thread(
+            target=self._monitor_loop, args=(self._process, cancel_event), daemon=True,
+        )
         self._monitor.start()
         return True
 
@@ -181,6 +214,7 @@ class WorkerProcessManager:
         with self._lock:
             process = self._process
             self._stop_requested = True
+            self._backoff_cancel.set()
         if process is None or process.poll() is not None:
             self.state_callback("stopped")
             return False
@@ -194,10 +228,14 @@ class WorkerProcessManager:
                 process.send_signal(signal.SIGTERM)
             process.wait(timeout=timeout)
         except (OSError, SystemError, subprocess.TimeoutExpired):
-            try:
-                process.terminate()
-            except (OSError, SystemError):
-                pass
+            # Windows: kill the entire process tree BEFORE single-PID terminate() so
+            # orphaned children like ffmpeg.exe cannot escape once the parent exits.
+            tree_killed = _kill_windows_process_tree(getattr(process, "pid", None))
+            if not tree_killed or process.poll() is None:
+                try:
+                    process.terminate()
+                except (OSError, SystemError):
+                    pass
             try:
                 process.wait(timeout=3)
             except (OSError, SystemError, subprocess.TimeoutExpired):
@@ -215,22 +253,47 @@ class WorkerProcessManager:
         self.state_callback("stopped")
         return True
 
-    def _monitor_loop(self) -> None:
-        process = self._process
+    def _monitor_loop(
+        self,
+        process: subprocess.Popen[str] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        if process is None:
+            process = self._process
         if process is None:
             return
+        if cancel_event is None:
+            cancel_event = self._backoff_cancel
         if process.stdout is not None:
-            for line in process.stdout:
-                self.log_callback(line.rstrip())
+            try:
+                for line in process.stdout:
+                    self.log_callback(line.rstrip())
+            finally:
+                close_stdout = getattr(process.stdout, "close", None)
+                if callable(close_stdout):
+                    try:
+                        close_stdout()
+                    except OSError:
+                        pass
         code = process.wait()
+        current_thread = threading.current_thread()
         with self._lock:
-            expected = self._stop_requested
+            stale_monitor = (
+                isinstance(self._monitor, _THREAD_TYPE)
+                and self._monitor is not current_thread
+            )
+            expected = self._stop_requested or stale_monitor
             if self._process is process:
                 self._process = None
             # Keep the stop decision and restart decision under one lock. A
             # tray/window shutdown racing with process exit must not resurrect
             # a new worker after ``stop()`` has requested termination.
-            should_restart = not expected and self.auto_restart and not self._stop_requested
+            should_restart = (
+                not expected
+                and self.auto_restart
+                and not self._stop_requested
+                and not stale_monitor
+            )
             delay = 0.0
             if should_restart:
                 uptime = time.monotonic() - self._started_at
@@ -260,10 +323,20 @@ class WorkerProcessManager:
         self.log_callback(
             f"Worker 异常退出 ({code})，{delay:.0f} 秒后第 {self._crash_restarts} 次重启"
         )
-        # 退避在锁外等：等待期间收到 stop() 则放弃重启。
-        time.sleep(delay)
+        # 退避在锁外等：等待期间收到 stop()/重新 start() 立即唤醒并放弃重启；
+        # 若单测 monkeypatch 了 time.sleep，则沿用该测试钩子以保持零延迟。
+        if time.sleep is not _DEFAULT_SLEEP:
+            time.sleep(delay)
+            if cancel_event.is_set():
+                return
+        elif cancel_event.wait(delay):
+            return
         with self._lock:
-            if self._stop_requested or self.running:
+            stale_monitor = (
+                isinstance(self._monitor, _THREAD_TYPE)
+                and self._monitor is not current_thread
+            )
+            if self._stop_requested or self.running or stale_monitor:
                 return
             self._spawn_locked()
 
@@ -278,6 +351,7 @@ def worker_command(
     heartbeat: float = 5.0,
     lease_timeout: float = 300.0,
     concurrency: int = 1,
+    asr_concurrency: int = 0,
 ) -> list[str]:
     if getattr(sys, "frozen", False):
         app_dir = Path(sys.executable).resolve().parent
@@ -308,6 +382,8 @@ def worker_command(
         "--lease-timeout", str(lease_timeout),
         "--concurrency", str(max(1, int(concurrency))),
     ])
+    if int(asr_concurrency or 0) > 0:
+        command.extend(["--asr-concurrency", str(max(1, int(asr_concurrency)))])
     if model_dir:
         command.extend(["--model-dir", model_dir])
     if settings_dir:

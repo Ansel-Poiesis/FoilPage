@@ -92,6 +92,7 @@ test('settings startup resource curb controls save preferences, curb, arm window
     await page.locator('#resourceWindow30Btn').click();
     await page.waitForFunction(() => document.querySelector('#resourceCurbLabel')?.textContent === '限时运行中');
     assert.equal(await page.locator('#resourceWindow30Btn').getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('.toast-item:visible').count(), 0, 'the live status is sufficient and the cancel action stays clear');
     assert.equal(await page.locator('#resourceWindowCancelBtn').isVisible(), true);
 
     // Capture desktop dark screenshot in timed-window state.

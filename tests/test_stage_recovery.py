@@ -16,6 +16,7 @@ from app.bridge import Bridge
 from app.controller import AppController
 from app.download_coordinator import DownloadCoordinator
 from app.worker import Worker
+from engine.contracts import EngineError
 from engine.download_store import DownloadStateError
 from engine.settings import SettingsStore
 from test_text_output_deletion import _complete
@@ -31,6 +32,57 @@ def fixture(tmp_path):
             yield controller, coordinator, bridge
         finally:
             coordinator.stop()
+
+
+def test_requeue_and_retranscribe_preserve_skip_ids_across_controllers(fixture, tmp_path):
+    first, _, _ = fixture
+    source = tmp_path / "speech.wav"
+    source.write_bytes(b"synthetic")
+    media_id = first.import_files([str(source)])[0].item["id"]
+    previous = first.enqueue_media([media_id]).created[0]
+    first.cancel_jobs([previous])
+    with closing(AppController(first.settings_store)) as second:
+        fresh = second.retranscribe_jobs([previous, previous], mode="raw")
+        assert len(fresh.created) == 1 and fresh.skipped == [previous]
+        assert first.requeue_jobs([previous]) == []
+        assert first.enqueue_media([media_id]).skipped == [media_id]
+        assert first.retranscribe_jobs([previous]).skipped == [previous]
+        assert [row["id"] for row in first.queue.list_jobs("queued")] == fresh.created
+        second.cancel_jobs(fresh.created)
+        assert first.requeue_jobs([previous]) == [previous]
+
+
+def test_model_wait_groups_new_siblings_and_preserves_their_explicit_choice(fixture, tmp_path):
+    from model_cache_fixture import create_model_cache
+
+    controller, _, bridge = fixture
+    root = tmp_path / "cache"
+    controller.save_settings({"model_dir": str(root), "whisper_model": "small"})
+    media = []
+    for index in range(2):
+        source = tmp_path / f"speech-{index}.wav"
+        source.write_bytes(f"synthetic-{index}".encode())
+        media.append(controller.import_files([str(source)])[0].item["id"])
+    ids = controller.enqueue_media(media).created
+    assert len(ids) == 2
+    # A different model was already selected before these older jobs ran.
+    create_model_cache(root, "tiny")
+    controller.save_settings({"whisper_model": "tiny"})
+    runner = Worker(controller.queue, settings_store=controller.settings_store)
+    with patch("run_engine.run", side_effect=EngineError("model_missing", "missing")) as run:
+        assert runner.step()
+        assert not runner.step()
+        assert run.call_count == 1
+    rows = bridge.get_tasks()
+    assert {row["task_id"] for row in rows} == {"job:" + job for job in ids}
+    assert all(row["status"] == "queued" and row["error_details"]["code"] == "model_missing"
+               and row["error_details"]["model"] == "small" for row in rows)
+    assert all(controller.queue.get_job(job)["attempts"] == 0 for job in ids)
+    assert controller.queue.waiting_models() == [("small", "tiny")]
+    create_model_cache(root, "small")
+    assert runner._claim_next("resumed")["whisper_model"] == "small"
+    assert controller.queue.claim_next("peer")["whisper_model"] == "small"
+    assert not controller.queue.waiting_models()
 
 
 def failed_download(fixture, code="no_speech", *, legacy=False, content=b"local video"):
@@ -196,11 +248,11 @@ def test_only_unprocessed_asr_copy_can_stand_in_for_missing_raw(tmp_path):
 
 def test_cleanup_preserves_other_work_and_original_audio(tmp_path):
     raw, final = tmp_path / "sample_raw.md", tmp_path / "sample.md"
-    original, note = tmp_path / "original.wav", tmp_path / "notes.md"
-    for file in (raw, final, original, note):
+    original, note, other = tmp_path / "sample.wav", tmp_path / "notes.md", tmp_path / "other.wav"
+    for file in (raw, final, original, note, other):
         file.write_text("fixture", encoding="utf-8")
     Worker._delete_process_files({"raw_path": str(raw), "final_path": str(final), "source_path": str(original)})
-    assert final.exists() and note.exists() and original.exists() and not raw.exists()
+    assert all(file.exists() for file in (raw, final, original, note, other))
 
 
 def test_title_success_after_body_failure_keeps_source(fixture):

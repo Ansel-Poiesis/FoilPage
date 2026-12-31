@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
@@ -97,22 +98,19 @@ def sign_license(
     return f"{head}.{body}.{_b64encode(signature)}"
 
 
-def verify_license(
+@lru_cache(maxsize=64)
+def _verify_and_decode_token(
     token: str,
-    *,
     signing_key: str,
-    now: float | None = None,
-    device_id: str | None = None,
-    expected_alg: str | None = None,
+    expected_alg: str | None,
 ) -> dict[str, Any]:
-    """验证签名与过期时间，返回 payload；任何失败抛出 LicenseError。
+    """Verify deterministic token syntax/algorithm/signature and cache parsed claims.
 
-    HS256：signing_key 为对称密钥（联调）。
-    EdDSA：signing_key 为 base64 公钥（32 字节，客户端内嵌）。
-    服务端在 payload 写入 device_id 时按需传入当前设备标识核对，
-    防止一张许可证复制到多台机器使用；未携带或未传入时保持兼容。
+    Only cryptographically valid tokens enter this bounded cache; failures raise
+    and are never cached. Callers MUST still enforce live ``exp``, ``nbf``,
+    ``sub``, and ``device_id`` checks and deepcopy the returned mapping.
     """
-    parts = str(token or "").split(".")
+    parts = token.split(".")
     if len(parts) != 3 or not all(parts):
         raise LicenseError("许可证格式无效")
     head_raw, body_raw, sig_raw = parts
@@ -135,7 +133,7 @@ def verify_license(
     signing_input = f"{head_raw}.{body_raw}".encode("ascii")
     if alg == LOCAL_ALG:
         expected = hmac.new(
-            str(signing_key).encode("utf-8"),
+            signing_key.encode("utf-8"),
             signing_input,
             hashlib.sha256,
         ).digest()
@@ -143,10 +141,30 @@ def verify_license(
             raise LicenseError("许可证签名无效")
     else:
         try:
-            public = _b64decode(str(signing_key))
+            public = _b64decode(signing_key)
         except (ValueError, TypeError) as exc:
             raise LicenseError("EdDSA 公钥不是合法 base64") from exc
         _verify_eddsa_signature(public, signing_input, actual)
+    return payload
+
+
+def verify_license(
+    token: str,
+    *,
+    signing_key: str,
+    now: float | None = None,
+    device_id: str | None = None,
+    expected_alg: str | None = None,
+) -> dict[str, Any]:
+    """验证签名与过期时间，返回 payload；任何失败抛出 LicenseError。
+
+    HS256：signing_key 为对称密钥（联调）。
+    EdDSA：signing_key 为 base64 公钥（32 字节，客户端内嵌）。
+    服务端在 payload 写入 device_id 时按需传入当前设备标识核对，
+    防止一张许可证复制到多台机器使用；未携带或未传入时保持兼容。
+    """
+    payload = _verify_and_decode_token(str(token or ""), str(signing_key), expected_alg)
+    current_time = float(now if now is not None else time.time())
     exp = payload.get("exp")
     if expected_alg == PRODUCTION_ALG and exp is None:
         raise LicenseError("生产许可证缺少过期时间")
@@ -154,10 +172,19 @@ def verify_license(
         try:
             if isinstance(exp, bool) or not math.isfinite(float(exp)):
                 raise LicenseError("许可证过期时间无效")
-            if float(exp) <= float(now if now is not None else time.time()):
+            if float(exp) <= current_time:
                 raise LicenseError("许可证已过期")
         except (TypeError, ValueError) as exc:
             raise LicenseError("许可证过期时间无效") from exc
+    nbf = payload.get("nbf")
+    if nbf is not None:
+        try:
+            if isinstance(nbf, bool) or not math.isfinite(float(nbf)):
+                raise LicenseError("许可证生效时间无效")
+            if float(nbf) > current_time:
+                raise LicenseError("许可证尚未生效")
+        except (TypeError, ValueError) as exc:
+            raise LicenseError("许可证生效时间无效") from exc
     if not isinstance(payload.get("sub"), str) or not payload["sub"]:
         raise LicenseError("许可证缺少账户标识")
     claimed_device = payload.get("device_id")
@@ -165,7 +192,7 @@ def verify_license(
         raise LicenseError("生产许可证缺少设备绑定")
     if claimed_device and device_id is not None and str(claimed_device) != str(device_id):
         raise LicenseError("许可证与当前设备不匹配")
-    return payload
+    return copy.deepcopy(payload)
 
 
 def signed_max_concurrency(payload: Mapping[str, Any]) -> int:

@@ -18,9 +18,22 @@ window.PublicTerms = (() => {
   function open(id='user-agreement') {
     if(!metadata.documents.some(d=>d.id===id)) return;
     const previous=document.activeElement;
+    const isLight=getComputedStyle(document.body).colorScheme==='light'
+      || ['paper','latte','nord-light'].includes(document.body.dataset.theme);
     const dialog=document.createElement('dialog');dialog.className='public-terms-dialog';dialog.setAttribute('aria-label','条款与用户须知全文');
-    const frame=document.createElement('iframe');frame.title='用户条款与须知全文';frame.src='terms.html#'+id;
-    frame.setAttribute('sandbox','');frame.referrerPolicy='no-referrer';
+    const frame=document.createElement('iframe');frame.title='用户条款与须知全文';
+    frame.src='terms.html?theme='+(isLight?'light':'dark')+'#'+id;
+    frame.setAttribute('sandbox','allow-same-origin');frame.referrerPolicy='no-referrer';
+    frame.addEventListener('load',()=>{
+      try {
+        const docEl=frame.contentDocument?.documentElement;
+        if(docEl){
+          docEl.classList.toggle('paper',isLight);
+          docEl.classList.toggle('theme-light',isLight);
+          docEl.classList.toggle('theme-dark',!isLight);
+        }
+      } catch(_){ /* Opaque file:// origin relies on prefers-color-scheme. */ }
+    });
     const close=document.createElement('button');close.type='button';close.className='btn small';close.textContent='返回';
     const finish=()=>{dialog.close();dialog.remove();if(previous?.isConnected)previous.focus({preventScroll:true});};
     close.onclick=finish;dialog.addEventListener('cancel',e=>{e.preventDefault();finish();});

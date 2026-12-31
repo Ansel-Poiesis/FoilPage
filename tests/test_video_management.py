@@ -254,7 +254,7 @@ def test_export_documents_zip_markdown_and_plain_text(app, tmp_path):
     enq = controller.enqueue_media([item["id"]])
     job = controller.queue.claim_next("export-fixture")
     assert job is not None and job["id"] == enq.created[0]
-    out_dir = tmp_path / "out"
+    out_dir = Path(controller.settings["output_dir"]) / job["id"]
     out_dir.mkdir(parents=True, exist_ok=True)
     final_file = out_dir / "doc_final.md"
     distill_file = out_dir / "doc_distill.md"

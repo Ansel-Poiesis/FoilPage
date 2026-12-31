@@ -27,8 +27,8 @@ async function verifyDouyinFeedbackStartup(browser) {
         window.fixtureHistoryReplies=[];
         globalThis.chrome={runtime:{getManifest:()=>({version:'fixture'}),onMessage:{addListener(listener){window.fixtureMessage=listener;}},sendMessage(message,callback){
           if(message.type==='shengjian-task-state')window.fixtureHistoryReplies.push(callback);
-          else if(message.type==='shengjian-library-status')return Promise.resolve({ok:true,saved:true,document:true});
-          else if(message.type==='shengjian-open-existing'){window.openedExisting=message;return Promise.resolve({ok:true});}
+          else if(message.type==='shengjian-library-status')return Promise.resolve({ok:true,saved:true,document:!window.missing});
+          else if(message.type==='shengjian-open-existing'){window.openedExisting=message;return Promise.resolve({ok:!window.missing,missing:window.missing});}
           else callback?.({ok:true});
         }}};
       });
@@ -58,8 +58,13 @@ async function verifyDouyinFeedbackStartup(browser) {
       await page.evaluate(()=>fixtureMessage({type:'shengjian-toast',taskUrl:'https://www.douyin.com/video/9999999999999999',stage:'failure',message:'下载失败，请在 FoilPage 查看',error:true},{},()=>{}));
       assert.equal(await text(),'下载成功','another video cannot overwrite the current result');
       assert.equal(await page.locator('.shengjian-feedback-host').count(),1,'status updates reuse one card');
-      await page.locator('.foilpage-library').getByRole('button',{name:/打开文稿/}).click();
+      const reader = page.getByRole('button',{name:/打开文稿/});
+      await reader.click();
+      assert.equal(await reader.innerText(),'阅读');
       assert.deepEqual(await page.evaluate(()=>openedExisting),{type:'shengjian-open-existing',url,destination:'document'});
+      await page.evaluate(()=>{ window.missing=true; });
+      await reader.click();
+      await page.waitForFunction(()=>document.querySelector('.shengjian-transcribe button')?.innerText==='转写');
       const retryNotice='下载失败，请在 FoilPage 查看（若这次未完成：留在当前抖音视频页，按 F5 刷新；等待视频画面加载后，再点「下载」。）';
       await page.evaluate(({url,message})=>fixtureMessage({type:'shengjian-toast',taskUrl:url,taskId:'abc123def456',stage:'failure',message,error:true},{},()=>{}),{url,message:retryNotice});
       await page.waitForTimeout(300);
@@ -79,8 +84,9 @@ async function verifyDouyinFeedbackStartup(browser) {
       for (const action of ['download','transcribe']) {
         const click = await page.evaluate(action => {
           let preflight;
+          let checks = 0;
           chrome.runtime.sendMessage = (msg, cb) => {
-            if (msg.type === 'shengjian-check-existing') preflight = cb;
+            if (msg.type === 'shengjian-check-existing') { checks++; preflight = cb; }
           };
           const button = document.querySelector(`.shengjian-${action} button`);
           const other = document.querySelector(`.shengjian-player-button:not([data-foilpage="${action}"])`);
@@ -89,10 +95,15 @@ async function verifyDouyinFeedbackStartup(browser) {
           button.click();
           const text = button.innerText;
           const elapsed = performance.now() - start;
+          const busy = button.getAttribute('aria-busy');
+          button.click();
+          other.click();
           const fits = button.scrollWidth <= button.clientWidth && initial.width === button.getBoundingClientRect().width;
           preflight({ok:true,active:true,activeTranscribing:true});
-          return {text,elapsed,fits,other:other.innerText,active:button.innerText};
+          return {text,elapsed,fits,other:other.innerText,active:button.innerText,checks,busy};
         }, action);
+        assert.equal(click.checks,1,'both actions share a single pending request');
+        assert.equal(click.busy,'true');
         assert.equal(click.text,'提交中','the first click updates the pressed button before preflight settles');
         assert.equal(click.active,'处理中');
         assert.equal(click.other,action === 'download' ? '转写' : '下载');
@@ -283,6 +294,284 @@ async function verifyDouyinPlayerLayout(browser) {
   }
 }
 
+async function verifyDouyinCommentDrawerCoords(browser) {
+  const url = 'https://www.douyin.com/?recommend=1';
+  const page = await browser.newPage({ viewport: { width: 1260, height: 900 }, reducedMotion: 'reduce' });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  try {
+    await page.route(url, route => route.fulfill({
+      contentType: 'text/html',
+      body: `<!doctype html><meta charset="utf-8"><style>
+        *{box-sizing:border-box}
+        body{margin:0;background:#161823;color:#fff;font:13px system-ui;overflow:hidden}
+        .sidebar-nav{position:fixed;left:0;top:0;bottom:0;width:75px;background:#161823;border-right:1px solid #262938}
+        .slide-wrap{position:fixed;left:75px;top:56px;width:1117px;height:830px;background:#000}
+        .xgplayer{position:relative;width:1117px;height:830px;background:#0a0b10}
+        xg-video-container{display:block;position:absolute;left:0;top:0;width:777px;height:786px;background:radial-gradient(ellipse at 40% 45%,#36485e,#141922 65%,#090b10)}
+        video{display:block;width:100%;height:100%}
+        .action-rail{position:absolute;left:715px;bottom:86px;width:54px;display:flex;flex-direction:column;gap:14px;align-items:center;color:#e8edf5;font-size:12px}
+        .action-rail span{width:38px;height:38px;border-radius:50%;background:#ffffff1a;display:grid;place-items:center}
+        xg-controls{display:block;position:absolute;left:0;bottom:0;width:777px;height:44px;background:#000}
+        xg-progress{position:absolute;top:0;left:14px;right:14px;height:3px;background:linear-gradient(to right,#fff 10%,#ffffff45 10%)}
+        .xg-inner-controls{display:flex;align-items:center;justify-content:space-between;width:777px;height:44px;padding:0 14px}
+        .xg-left-grid{display:flex;align-items:center;gap:10px;flex:1 1 auto;min-width:0;height:36px}
+        .xg-left-time{white-space:nowrap;color:#d6dce6}
+        .danmu-wrap{display:flex;align-items:center;flex:1 1 auto;min-width:0;height:36px;background:transparent}
+        .danmu-toggle{flex:0 0 auto;width:30px;height:28px;border:0;border-radius:6px;background:transparent;color:#fff}
+        .danmu-input{display:none;flex:0 0 360px;height:28px;border-radius:14px;background:rgba(255,255,255,.16);color:#ccc;padding:0 12px;line-height:28px}
+        .danmu-input.is-open{display:block}
+        .xg-right-grid{display:flex;flex-direction:row-reverse;align-items:center;gap:6px;height:36px;flex:0 0 auto}
+        .xg-native-btn{display:inline-flex;align-items:center;justify-content:center;min-width:30px;height:24px;padding:0 5px;color:#dfe5ee;font-size:12px;white-space:nowrap}
+        #videoSideBar{position:absolute;right:0;top:0;width:340px;height:830px;background:#20222e;border-left:1px solid #303344;display:flex;flex-direction:column;justify-content:space-between;padding:16px}
+        .comment-input{height:40px;border-radius:10px;background:#2e3142;color:#9aa2b4;display:flex;align-items:center;padding:0 12px}
+      </style>
+      <div class="sidebar-nav"></div>
+      <div class="slide-wrap" data-e2e="feed-active-video" data-e2e-vid="7718318172047486395">
+        <div class="xgplayer">
+          <xg-video-container class="xg-video-container"><video></video></xg-video-container>
+          <div class="action-rail"><span>赞</span><span>评</span><span>藏</span><span>转</span></div>
+          <xg-controls class="xgplayer-controls">
+            <xg-progress></xg-progress>
+            <div class="xg-inner-controls">
+              <div class="xg-left-grid">
+                <span class="xg-left-time">00:24 / 04:01</span>
+                <div class="danmu-wrap">
+                  <button type="button" class="danmu-toggle">弹</button>
+                  <div class="danmu-input">发一条友善的弹幕见证当下</div>
+                </div>
+              </div>
+              <div class="xg-right-grid">
+                <xg-icon class="xg-native-btn">全屏</xg-icon>
+                <xg-icon class="xg-native-btn">宽屏</xg-icon>
+                <xg-icon class="xg-native-btn">音量</xg-icon>
+                <xg-icon class="xg-native-btn">小窗</xg-icon>
+                <xg-icon class="xg-native-btn">1.5x</xg-icon>
+                <xg-icon class="xg-native-btn">齿轮</xg-icon>
+              </div>
+            </div>
+          </xg-controls>
+          <aside id="videoSideBar">
+            <div>全部评论 (2611)</div>
+            <div class="comment-input">留下你的精彩评论吧</div>
+          </aside>
+        </div>
+      </div>`,
+    }));
+    await page.addInitScript(() => {
+      globalThis.chrome = { runtime: {
+        getManifest: () => ({ version: '0.1.12' }),
+        onMessage: { addListener() {} },
+        sendMessage(_message, callback) { callback?.({ ok: true }); },
+      } };
+    });
+    await page.goto(url);
+    await page.addStyleTag({ path: path.join(root, 'brand.css') });
+    await page.addStyleTag({ path: path.join(root, 'content.css') });
+    await page.addStyleTag({ path: path.join(root, 'page-actions.css') });
+    await page.addScriptTag({ path: path.join(root, 'douyin-hosts.js') });
+    await page.addScriptTag({ path: path.join(root, 'page-actions.js') });
+    await page.addScriptTag({ path: path.join(root, 'content.js') });
+
+    // 1) 透明左侧占位 + 评论抽屉展开：按钮必须留在原生 .xg-right-grid 空白中段，不误踢到评论区。
+    await page.locator('.xg-right-grid .shengjian-player-control').first().waitFor();
+    const docked = await page.evaluate(() => {
+      const dl = document.querySelector('.shengjian-download').getBoundingClientRect();
+      const tr = document.querySelector('.shengjian-transcribe').getBoundingClientRect();
+      const drawer = document.querySelector('#videoSideBar').getBoundingClientRect();
+      const toggle = document.querySelector('.danmu-toggle').getBoundingClientRect();
+      return { dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom }, tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom }, drawerLeft: drawer.left, toggleRight: toggle.right };
+    });
+    assert.ok(docked.dl.l > docked.toggleRight, `docked download must stay right of danmu toggle: ${JSON.stringify(docked)}`);
+    assert.ok(docked.tr.r < docked.drawerLeft, `docked transcribe must stay strictly left of comment drawer: ${JSON.stringify(docked)}`);
+    await page.screenshot({ path: path.join(output, 'douyin-drawer-docked.png') });
+
+    // Split-view resize without a window resize: only icons fit in the gap.
+    const resizeBar = width => page.evaluate(width => {
+      for (const el of document.querySelectorAll('xg-video-container,xg-controls,.xg-inner-controls')) {
+        el.style.width = width + 'px';
+      }
+      document.querySelector('.action-rail').style.left = (width - 62) + 'px';
+    }, width);
+    const controls = page.locator('.xg-right-grid .shengjian-player-button');
+    assert.deepEqual(await controls.evaluateAll(nodes => nodes.map(n => n.offsetWidth)), [48,48]);
+    await resizeBar(480);
+    await page.waitForSelector('.xg-right-grid[data-shengjian-compact] .shengjian-download');
+    const narrow = await page.evaluate(() => {
+      const elements = Array.from(document.querySelectorAll('.xg-left-time,.danmu-toggle,.xg-native-btn,.shengjian-player-button'));
+      const boxes = elements.map(el => el.getBoundingClientRect()).sort((a,b) => a.left-b.left);
+      const progress = document.querySelector('xg-progress').getBoundingClientRect();
+      const bar = document.querySelector('xg-controls').getBoundingClientRect();
+      const buttons = Array.from(document.querySelectorAll('.shengjian-player-button'));
+      return {
+        hit:elements.every(el => {
+          const rect = el.getBoundingClientRect();
+          return el.contains(document.elementFromPoint(rect.x + rect.width/2,rect.y + rect.height/2));
+        }),
+        fits:boxes.every((r,i) => r.top >= progress.bottom && r.left >= bar.left && r.right <= bar.right
+          && (!i || r.left >= boxes[i-1].right)),
+        sizes:buttons.map(b => b.offsetWidth),
+        labels:buttons.map(b => b.getAttribute('aria-label')).sort(),
+        icons:buttons.every(b => b.querySelector('svg').getBoundingClientRect().width >= 16
+          && b.lastElementChild.offsetWidth <= 1 && b.title === b.getAttribute('aria-label')),
+      };
+    });
+    assert.deepEqual(narrow, {hit:true,fits:true,sizes:[30,30],labels:['下载当前视频','转写当前视频'],icons:true});
+    const clip = {x:75, y:712, width:480, height:174};
+    await page.screenshot({path:path.join(output,'douyin-narrow-inline.png'),clip});
+    await page.evaluate(() => {
+      const original = chrome.runtime.sendMessage;
+      chrome.runtime.sendMessage = (message,callback) => {
+        if (message.type !== 'shengjian-check-existing') return original(message,callback);
+        window.finishCheck = () => callback({ok:true,active:true,activeTranscribing:true});
+      };
+    });
+    const button = page.getByRole('button',{name:'转写当前视频'});
+    await button.click();
+    assert.equal(await button.innerText(),'提交');
+    assert.equal(await button.getAttribute('title'),'正在提交…');
+    assert.ok(await button.evaluate(el => el.scrollWidth <= el.clientWidth && el.offsetWidth === 30));
+    await page.screenshot({path:path.join(output,'douyin-narrow-feedback.png'),clip});
+    // Hold the request open through an actual fallback and redock.
+    await resizeBar(420);
+    await page.waitForSelector('.shengjian-floating-control button[aria-busy=true]');
+    assert.equal(await button.innerText(),'提交中');
+    assert.ok(await page.locator('.danmu-toggle').evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+    }), 'the toggle stays clickable even when its transparent wrapper shrinks to zero width');
+    await page.screenshot({path:path.join(output,'douyin-narrow-fallback.png'),clip:{...clip,width:420}});
+    await resizeBar(480);
+    await page.waitForSelector('.xg-right-grid[data-shengjian-compact] button[aria-busy=true]');
+    assert.equal(await button.innerText(),'提交');
+    assert.equal(await page.locator('.shengjian-player-button').count(),2);
+    await resizeBar(777);
+    await page.waitForFunction(() => document.querySelector('.shengjian-transcribe button')?.innerText === '提交中');
+    assert.deepEqual(await controls.evaluateAll(nodes => nodes.map(n => n.offsetWidth)), [48,48]);
+    await page.evaluate(() => window.finishCheck());
+    assert.equal(await button.innerText(),'处理中');
+    await page.waitForFunction(() => document.querySelector('.shengjian-transcribe button')?.innerText === '转写');
+
+    // 2) 实机半屏无抽屉态（1260px，宽 421px 弹幕输入框 + 连播/清屏/智能全展开，天然空隙仅 ~39px）：
+    //    收窄过宽的弹幕输入框保留完整占位词与「发送」，让「下载 / 转写」稳稳留在底栏内，不飘到画面上！
+    await page.evaluate(() => {
+      document.querySelector('#videoSideBar').style.display = 'none';
+      document.querySelector('xg-video-container').style.width = '1117px';
+      document.querySelector('xg-controls').style.width = '1117px';
+      document.querySelector('.xg-inner-controls').style.width = '1117px';
+      document.querySelector('.action-rail').style.left = '1055px';
+      const rightGrid = document.querySelector('.xg-right-grid');
+      for (const label of ['智能', '清屏', '连播']) {
+        const icon = document.createElement('xg-icon');
+        icon.className = label === '连播' ? 'xg-native-btn xgplayer-autoplay-setting' : 'xg-native-btn';
+        icon.style.minWidth = label === '智能' ? '42px' : '58px';
+        icon.textContent = label;
+        rightGrid.appendChild(icon);
+      }
+      const input = document.querySelector('.danmu-input');
+      input.classList.add('is-open');
+      // 模拟半屏下弹幕框撑满中段（仅留 ~35px 缝隙，必须触发可逆收窄才能把按钮留在底栏内）
+      input.style.cssText = 'display:flex;align-items:center;justify-content:space-between;flex:0 0 510px;width:510px;padding:0 10px 0 14px';
+      input.innerHTML = '<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">😊 发一条友好的弹幕吧</span><button type="button" style="flex:0 0 auto;border:0;border-radius:10px;background:#444;color:#fff;padding:2px 10px">发送</button>';
+      window.dispatchEvent(new Event('resize'));
+    });
+    await page.waitForTimeout(250);
+    await page.locator('.xg-right-grid .shengjian-player-control').first().waitFor();
+    const halfscreen = await page.evaluate(() => {
+      const dl = document.querySelector('.shengjian-download').getBoundingClientRect();
+      const tr = document.querySelector('.shengjian-transcribe').getBoundingClientRect();
+      const pill = document.querySelector('.danmu-input').getBoundingClientRect();
+      const sendBtn = document.querySelector('.danmu-input button').getBoundingClientRect();
+      const bar = document.querySelector('.xg-inner-controls').getBoundingClientRect();
+      const floatingCount = document.querySelectorAll('.shengjian-floating-control, .shengjian-page-floating').length;
+      return {
+        floatingCount,
+        dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom },
+        tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom },
+        pill: { l: pill.left, r: pill.right, w: pill.width },
+        sendRight: sendBtn.right,
+        barRight: bar.right,
+      };
+    });
+    assert.equal(halfscreen.floatingCount, 0, `half-screen with wide danmaku bar must stay docked in control bar: ${JSON.stringify(halfscreen)}`);
+    assert.ok(halfscreen.dl.l >= halfscreen.pill.r - 1, `docked download must not overlap compacted danmaku pill: ${JSON.stringify(halfscreen)}`);
+    assert.ok(halfscreen.pill.w < 500 && halfscreen.pill.w >= 180 && halfscreen.sendRight <= halfscreen.pill.r + 2, `danmaku pill must compact cleanly while keeping send button intact: ${JSON.stringify(halfscreen)}`);
+    assert.ok(halfscreen.tr.r <= halfscreen.barRight, `controls must stay inside control bar right edge: ${JSON.stringify(halfscreen)}`);
+    await page.screenshot({ path: path.join(output, 'douyin-halfscreen-danmaku-docked.png') });
+
+    // 3) 极窄画面区 + 评论抽屉展开（弹幕栏已不能再压到 180px 以下的真实碰撞）：退回播放器内浮动位，
+    //    锚定在视频画面区右侧、控制栏顶边上方 10px，绝不飘进评论抽屉也不上漂到半空。
+    await page.evaluate(() => {
+      document.querySelector('#videoSideBar').style.display = 'flex';
+      document.querySelector('xg-video-container').style.width = '777px';
+      document.querySelector('xg-controls').style.width = '777px';
+      document.querySelector('.xg-inner-controls').style.width = '777px';
+      document.querySelector('.action-rail').style.left = '715px';
+      const rightGrid = document.querySelector('.xg-right-grid');
+      for (const el of Array.from(rightGrid.querySelectorAll('.xg-native-btn')).slice(6)) el.remove();
+      const input = document.querySelector('.danmu-input');
+      input.style.cssText = 'display:flex;align-items:center;justify-content:space-between;flex:0 0 360px;width:360px;padding:0 10px';
+      input.textContent = '00:24 / 04:01'; // non-danmaku fixed obstacle so compaction cannot solve it
+      window.dispatchEvent(new Event('resize'));
+    });
+    await page.locator('.shengjian-floating-control').first().waitFor();
+    const floating = await page.evaluate(() => {
+      const dl = document.querySelector('.shengjian-download').getBoundingClientRect();
+      const tr = document.querySelector('.shengjian-transcribe').getBoundingClientRect();
+      const drawer = document.querySelector('#videoSideBar').getBoundingClientRect();
+      const stage = document.querySelector('xg-video-container').getBoundingClientRect();
+      const bar = document.querySelector('.xg-inner-controls').getBoundingClientRect();
+      return {
+        dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom },
+        tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom },
+        drawerLeft: drawer.left, stageLeft: stage.left, stageRight: stage.right, barTop: bar.top,
+      };
+    });
+    assert.ok(floating.dl.l >= floating.stageLeft + 8, `floating download must stay inside video stage left: ${JSON.stringify(floating)}`);
+    assert.ok(floating.tr.r <= floating.drawerLeft - 68, `floating transcribe must clear right action rail & stay completely out of comment drawer: ${JSON.stringify(floating)}`);
+    assert.ok(floating.barTop - floating.tr.b >= 6 && floating.barTop - floating.tr.b <= 20, `floating buttons must sit cleanly right above control bar: ${JSON.stringify(floating)}`);
+    await page.screenshot({ path: path.join(output, 'douyin-drawer-floating.png') });
+
+    // 4) 左侧障碍收起后：即使外层 .xgplayer 宽度未变，布局指纹变化必须让按钮自动回锚原生底栏。
+    await page.evaluate(() => {
+      const input = document.querySelector('.danmu-input');
+      input.classList.remove('is-open');
+      input.style.cssText = '';
+    });
+    await page.locator('.xg-right-grid .shengjian-player-control').first().waitFor();
+    assert.equal(await page.locator('.shengjian-floating-control').count(), 0, 'controls must auto-redock when left obstacle clears');
+
+    // 5) 极端退回 document.body 页面级浮动位时：也必须锚定视频画面区与控制栏上方，绝不飘到评论抽屉上方。
+    const pageFloating = await page.evaluate(() => {
+      const internals = window.__shengjianContentInternals;
+      const grid = document.querySelector('.xg-right-grid');
+      const player = document.querySelector('.xgplayer');
+      internals.rejectContainer(grid, '7718318172047486395', 60000);
+      internals.rejectContainer(player, '7718318172047486395', 60000);
+      window.dispatchEvent(new Event('hashchange'));
+      return true;
+    });
+    assert.equal(pageFloating, true);
+    await page.locator('.shengjian-page-floating').first().waitFor();
+    const pageFloatRects = await page.evaluate(() => {
+      const dl = document.querySelector('.shengjian-download').getBoundingClientRect();
+      const tr = document.querySelector('.shengjian-transcribe').getBoundingClientRect();
+      const drawer = document.querySelector('#videoSideBar').getBoundingClientRect();
+      const bar = document.querySelector('.xg-inner-controls').getBoundingClientRect();
+      return { dl: { l: dl.left, r: dl.right, t: dl.top, b: dl.bottom }, tr: { l: tr.left, r: tr.right, t: tr.top, b: tr.bottom }, drawerLeft: drawer.left, barTop: bar.top };
+    });
+    assert.ok(pageFloatRects.tr.r <= pageFloatRects.drawerLeft - 68, `page-floating controls must anchor to video stage, never comment drawer: ${JSON.stringify(pageFloatRects)}`);
+    assert.ok(pageFloatRects.barTop - pageFloatRects.tr.b >= 6 && pageFloatRects.barTop - pageFloatRects.tr.b <= 20, `page-floating buttons must align cleanly above control bar: ${JSON.stringify(pageFloatRects)}`);
+    await page.screenshot({ path: path.join(output, 'douyin-drawer-page-floating.png') });
+
+    assert.deepEqual(errors, []);
+    results.push({ surface: 'douyin-comment-drawer-coords', docked, narrow, halfscreen, floating, pageFloatRects });
+  } finally {
+    await page.close();
+  }
+}
+
 async function verifyPopupPairing(browser, popupUrl) {
   for (const configured of [true, false]) {
     const page = await browser.newPage({viewport:{width:360,height:600},reducedMotion:'reduce'});
@@ -432,9 +721,16 @@ async function verifyManifestActions(browser) {
         globalThis.chrome = {runtime:{id:"fixture", onMessage:{addListener(fn){window.dispatchFixture=fn;}},
           sendMessage(message, callback) {
             sent.push(message);
-            if (message.type === "shengjian-library-status") return Promise.resolve({ok:true,saved:true,document:true});
-            if (message.type === "shengjian-open-existing") return Promise.resolve({ok:true});
-            if (message.type === "shengjian-check-existing") callback({ok:true, done:true,document:true});
+            if (message.type === "shengjian-library-status") return Promise.resolve({ok:true,saved:true,document:!window.missing});
+            if (message.type === "shengjian-open-existing") {
+              if (window.holdOpen) return new Promise(resolve=>{ window.completeOpen = resolve; });
+              return Promise.resolve({ok:!window.missing,missing:window.missing});
+            }
+            if (message.type === "shengjian-check-existing") {
+              const finish = () => callback({ok:true, done:true,document:true});
+              if (window.holdCheck) window.finishCheck = finish;
+              else finish();
+            }
             else if (message.type === "shengjian-page-submit") callback({ok:true, job:{id:"fixture",status:"downloading"}});
             else callback({ok:true});
           }}};
@@ -452,12 +748,46 @@ async function verifyManifestActions(browser) {
       const button = page.locator('[data-shengjian-action="download"]');
       const badge = page.locator(".foilpage-library");
       await badge.getByRole("button",{name:/已保存/}).click();
-      await badge.getByRole("button",{name:/打开文稿/}).click();
+      const reader = page.getByRole("button",{name:/打开文稿/});
+      assert.equal(await badge.getByRole("button").count(),1);
+      await reader.evaluate(node=>node.click());
+      await reader.click();
+      assert.equal(await reader.innerText(),"阅读");
       assert.deepEqual(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-open-existing").map(m=>[m.url,m.destination])),
         [[expected,"download"],[expected,"document"]]);
       await page.screenshot({path:path.join(output,platform+"-library-links.png")});
-      await page.locator('[data-shengjian-action="transcribe"]').click();
-      await page.getByText(/已有文稿/).waitFor();
+      const transcribe = page.locator('[data-shengjian-action="transcribe"]');
+      const initial = await transcribe.boundingBox();
+      await page.evaluate(() => { window.missing = true; });
+      await reader.click();
+      await page.getByText("文稿已移除，可重新转写").waitFor();
+      assert.equal(await transcribe.innerText(),"转写");
+      assert.deepEqual(await transcribe.boundingBox(),initial);
+      assert.equal(await page.evaluate(()=>sent.some(m=>m.type==="shengjian-page-submit")),false);
+      await page.locator(".sj-dismiss").click();
+      await page.locator(".sj-text").waitFor({state:"hidden"});
+      await page.evaluate(() => { window.holdCheck = true; });
+      await transcribe.focus();
+      await page.keyboard.press("Enter");
+      await page.keyboard.press("Enter");
+      await button.evaluate(node => node.click());
+      assert.equal(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-check-existing").length),1);
+      assert.equal(await transcribe.getAttribute("aria-busy"),"true");
+      assert.equal(await transcribe.evaluate(node=>document.activeElement===node),true);
+      assert.equal(await transcribe.evaluate(node=>getComputedStyle(node.firstElementChild,"::before").animationName),"none");
+      assert.equal(await page.locator(".sj-text:visible").count(),0);
+      await page.emulateMedia({reducedMotion:"no-preference"});
+      await page.waitForFunction(() => {
+        const icon = document.querySelector('[aria-busy="true"] > span:first-child');
+        return getComputedStyle(icon,"::before").animationName === "fp-turn";
+      });
+      assert.deepEqual(await transcribe.boundingBox(),initial,"pending does not displace the clicked button");
+      await page.emulateMedia({reducedMotion:"reduce"});
+      await page.evaluate(() => { window.missing = false; window.holdCheck = false; finishCheck(); });
+      await page.getByText("已打开文稿").waitFor();
+      assert.equal(await transcribe.innerText(),"阅读");
+      assert.equal(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-open-existing"&&m.destination==="document").length),3);
+      assert.equal(await transcribe.getAttribute("aria-busy"),null);
       assert.equal(await page.evaluate(()=>sent.some(m=>m.type==="shengjian-page-submit")),false);
       await button.click();
       await page.getByRole("dialog").waitFor();
@@ -468,16 +798,57 @@ async function verifyManifestActions(browser) {
       assert.equal(await page.evaluate(()=>sent.some(m=>m.type==="shengjian-page-submit")),false);
       await button.click();
       await page.getByRole("button",{name:"重新下载", exact:true}).click();
-      await page.getByText("已提交下载", {exact:true}).waitFor();
+      await button.getByText("已提交", {exact:true}).waitFor();
+      assert.equal(await button.getAttribute("title"),"已提交下载");
+      await page.locator(".sj-text").waitFor({state:"hidden"});
       assert.deepEqual(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-page-submit").map(m=>m.url)),[expected]);
       await page.evaluate(url => dispatchFixture({type:"shengjian-toast",taskUrl:url,message:"正在下载 42%"},{},()=>{}), expected);
-      await page.locator('[role="progressbar"][aria-valuenow="42"]').waitFor();
+      await button.getByText('42%').waitFor();
+      assert.equal(await button.getAttribute('aria-description'), '正在下载 42%');
+      assert.equal(await button.evaluate(node=>node.style.getPropertyValue('--fp-progress')), '42%');
+      assert.deepEqual(await transcribe.boundingBox(),initial, 'progress does not displace the reader');
       if (platform === "bili") {
         await page.evaluate(() => dispatchFixture({type:"shengjian-toast", taskUrl:"https://www.bilibili.com/video/BV1234567890?p=3", message:"下载成功"},{},()=>{}));
-        assert.equal(await page.locator('[role="progressbar"]').isVisible(), true);
+        assert.equal(await button.innerText(), '42%');
       }
       await page.waitForTimeout(550);
       await page.screenshot({path:path.join(output,platform+"-manifest-progress.png")});
+      for (const width of [536, 410, 352, 320, 280]) {
+        await page.setViewportSize({width,height:640});
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+        const layout = await page.evaluate(() => {
+          const video = document.querySelector("video").getBoundingClientRect();
+          const actions = Array.from(document.querySelectorAll(".foilpage-library, [data-foilpage]"),
+            node=>node.getBoundingClientRect());
+          const overlap = (a,b) => a.top < b.bottom && a.bottom > b.top && a.left < b.right && a.right > b.left;
+          return actions.every((a,i) => a.width && a.left >= 0 && a.right <= innerWidth && !overlap(a,video)
+            && !actions.slice(i+1).some(other => overlap(a,other)));
+        });
+        assert.ok(layout,platform + " " + width + ": controls, progress and saved links must not cover video or one another");
+        if (width === 320) {
+          const saved = await badge.boundingBox(), download = await button.boundingBox();
+          assert.ok(saved.y < download.y + download.height && download.y < saved.y + saved.height,
+            platform + ": saved and player actions share the narrow row");
+          await page.screenshot({path:path.join(output, platform+"-narrow-row.png")});
+        }
+      }
+      if (platform === "youtube") {
+        await page.evaluate(()=>{ window.holdOpen = true; });
+        await reader.click();
+        await page.keyboard.press("Enter");
+        assert.equal(await page.evaluate(()=>sent.filter(m=>m.destination==="document").length),4);
+        assert.equal(await reader.getAttribute("aria-busy"),"true");
+        await page.evaluate(()=>{
+          window.missing = true;
+          history.pushState({}, "", "/watch?v=secondvideo");
+          window.dispatchEvent(new Event("yt-navigate-finish"));
+        });
+        await page.waitForFunction(()=>sent.some(m=>m.type==="shengjian-library-status"&&m.url.endsWith("secondvideo")));
+        await page.evaluate(()=>completeOpen({ok:false,missing:true}));
+        assert.equal(await transcribe.innerText(),"转写");
+        assert.equal(await page.getByText("文稿已移除，可重新转写").count(),0);
+        assert.equal(await page.evaluate(()=>sent.filter(m=>m.type==="shengjian-page-submit").length),1);
+      }
       assert.deepEqual(errors, []);
       results.push({surface:platform+"-manifest", inline:true, duplicateConfirmation:true, expected});
     } finally { await page.close(); }
@@ -498,6 +869,7 @@ async function main(){
     await verifyPopupPairing(browser,`http://127.0.0.1:${server.address().port}/popup.html`);
     await verifyManifestActions(browser);
     await verifyDouyinPlayerLayout(browser);
+    await verifyDouyinCommentDrawerCoords(browser);
     await verifyDouyinFeedbackStartup(browser);
     for(const theme of ['light','dark']){
       const page=await browser.newPage({viewport:{width:360,height:600},colorScheme:theme,reducedMotion:'reduce'});
@@ -560,7 +932,7 @@ async function main(){
       await page.waitForTimeout(100);
       const geometry=await page.evaluate(id=>{
         const video=document.querySelector('video').getBoundingClientRect();
-        const feedback=id==='douyin'?document.querySelector('.shengjian-feedback-host')?.shadowRoot.querySelector('.card'):document.querySelector(id==='bilibili'?'.shengjian-bili-pill':'.shengjian-yt-host');
+        const feedback=id==='douyin'?document.querySelector('.shengjian-feedback-host')?.shadowRoot.querySelector('.card'):document.querySelector('[data-foilpage="download"]');
         const rect=feedback?.getBoundingClientRect();
         const intersects=rect&&rect.left<video.right&&rect.right>video.left&&rect.top<video.bottom&&rect.bottom>video.top;
         return{intersects:Boolean(intersects),video:{top:video.top,bottom:video.bottom},feedback:rect?{top:rect.top,bottom:rect.bottom}:null};
@@ -575,7 +947,7 @@ async function main(){
       } else {
         assert.equal(geometry.intersects,false,`${id} feedback must stay outside the picture`);
       }
-      if(id !== 'douyin') assert.equal(await page.locator('.sj-text').textContent(),'下载成功');
+      if(id !== 'douyin') assert.equal(await page.locator('[data-foilpage="download"]').innerText(),'下载成功');
       await page.screenshot({path:path.join(output,`${id}-fixture.png`),fullPage:true});results.push({surface:id,...geometry});
       // Return to an original video: read its retained progress without
       // replaying a terminal-success event or using the currently selected video.
@@ -587,7 +959,7 @@ async function main(){
       await page.waitForTimeout(1300);
       await page.evaluate(url=>{history.pushState({},'',url);dispatchEvent(new PopStateEvent('popstate'));},url);
       await page.waitForTimeout(1300);
-      const restoredText=await page.evaluate(id=>id==='douyin'?document.querySelector('.shengjian-download button')?.title:document.querySelector('.sj-num b')?.textContent,id);
+      const restoredText=await page.evaluate(id=>id==='douyin'?document.querySelector('.shengjian-download button')?.title:document.querySelector('[data-foilpage="download"]')?.innerText,id);
       if(id==='douyin') {
         assert.equal(restoredText,'已提交下载','Douyin restores the accepted receipt without intermediate progress');
         assert.equal(await page.locator('.shengjian-feedback-host .card.show').count(),0,'restoring a receipt does not show a card');

@@ -324,6 +324,8 @@ def _write_cleanup_state(base_dir: Path, payload: Mapping[str, Any]) -> None:
         ) as stream:
             json.dump(dict(payload), stream, ensure_ascii=False, indent=2)
             stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
             temp_path = Path(stream.name)
         os.replace(temp_path, path)
         temp_path = None
@@ -503,7 +505,7 @@ def storage_overview(controller) -> dict[str, Any]:
             controller.settings.get("model_dir", "") or None,
             endpoint=controller.settings.get("hf_endpoint", ""),
         )
-        for state in manager.list_models():
+        for state in manager.list_models(verify=False):
             if state.bytes_on_disk > 0:
                 model_bytes += int(state.bytes_on_disk)
                 model_count += 1
@@ -775,7 +777,6 @@ def _vacuum_database(controller) -> tuple[int, int, str]:
             vac_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         finally:
             vac_conn.close()
-        controller.reclaim_memory()
     except sqlite3.OperationalError:
         warning = "数据库当前正被后台进程占用，暂未执行压缩"
     except sqlite3.Error as exc:
@@ -808,6 +809,7 @@ def slim_storage(controller, options: Mapping[str, Any] | None = None, *, previe
     removed_empty_shells = 0
     db_before = 0
     db_after = 0
+    should_reclaim_memory = False
 
     with controller._writable_action():
         if do_temp:
@@ -842,6 +844,13 @@ def slim_storage(controller, options: Mapping[str, Any] | None = None, *, previe
                     # Only prune idle compat locks; never drop a lock held by an active transcode thread.
                     for key in [k for k, lk in preview_server._compat_locks.items() if not lk.locked()]:
                         preview_server._compat_locks.pop(key, None)
+                combing_cache = getattr(preview_server, "combing_cache", None)
+                if combing_cache is not None and callable(getattr(combing_cache, "prune_missing", None)):
+                    try:
+                        valid_ids = {str(m["id"]) for m in controller.media.list_media(media_type="video")}
+                        combing_cache.prune_missing(valid_ids)
+                    except Exception:
+                        pass
             breakdown["video_compat"] = freed
 
         if do_covers:
@@ -901,7 +910,12 @@ def slim_storage(controller, options: Mapping[str, Any] | None = None, *, previe
             db_before, db_after, warn = _vacuum_database(controller)
             if warn:
                 warnings.append(warn)
+            else:
+                should_reclaim_memory = True
             breakdown["database"] = max(0, db_before - db_after)
+
+    if should_reclaim_memory and hasattr(controller, "reclaim_memory"):
+        controller.reclaim_memory()
 
     total_freed = sum(breakdown.values())
     return {

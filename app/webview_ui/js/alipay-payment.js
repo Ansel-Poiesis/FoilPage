@@ -12,6 +12,7 @@ window.AlipayPayments = (() => {
   const states = {pending_payment:'待支付',waiting:'待支付',closed:'已关闭',credited:'已支付',refund_review:'订单复核中'};
   const identifier = s => typeof s==='string' && /^[A-Za-z0-9_-]{12,64}$/.test(s);
   const price = s => '¥'+Number(s.amount).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const orderDate = new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'});
   const validOffer = q => q && ['standard','advanced'].includes(q.plan_id) && ['month','year'].includes(q.period)
     && q.months===(q.period==='month'?1:12) && q.currency==='CNY' && typeof q.amount==='string'
     && /^(?:0|[1-9][0-9]{0,8})\.[0-9]{2}$/.test(q.amount) && Number(q.amount)>0
@@ -97,6 +98,19 @@ window.AlipayPayments = (() => {
     const terms=document.createElement('p');terms.className='set-hint';terms.id='alipayTermsNotice';terms.textContent='支付前请确认用户服务协议；退款联系 QQ 2029774968。';PublicTerms.links(terms);body.append(terms);
     let config=null,orders=[],selected=null,busy=false,selection=0,synced='',reviewSynced='',queryUntil=0;
     const tell=(text,error=false)=>{if(valid()){notice.textContent=String(text||'');notice.classList.toggle('is-error',error);}};
+    const orderState=o=>o.status==='credited' && synced===o.order_id?'已到账':states[o.status];
+    function historyLabel(o) {
+      const created=Date.parse(o.created_at);
+      const date=Number.isFinite(created)?orderDate.format(created)+' ':'';
+      return `${date}#${o.order_id.slice(-6)}  ${orderState(o)} ${price(o.snapshot)}`;
+    }
+    function showSelection() {
+      synced=reviewSynced='';
+      tell('');
+      if(selected?.status==='credited' || selected?.status==='refund_review')
+        return run(()=>syncCredits(selected.order_id,selected.status==='refund_review'));
+      render();schedule();
+    }
     function remember(order) {
       const old=orders.find(o=>o.order_id===order.order_id);
       if(old && ['plan_id','period','months','amount','amount_minor','credits','currency'].some(n=>old.snapshot[n]!==order.snapshot[n])) {
@@ -126,8 +140,12 @@ window.AlipayPayments = (() => {
       if(response?.ok!==true || !order || (id && order.order_id!==id)){tell(response?.error||'订单响应无效，请重试',true);return false;}
       const current=remember(order);if(!current)return false;
       if(Number.isSafeInteger(response.retry_after) && response.retry_after>0 && response.retry_after<=300)queryUntil=Date.now()+response.retry_after*1000;
-      if(current.status==='refund_review'){synced='';tell('托管已暂停，积分记录保留');
-        if(reviewSynced!==current.order_id+':'+current.revision)await syncCredits(current.order_id,true);}
+      if(current.status==='closed')tell('');
+      if(current.status==='refund_review'){
+        synced='';
+        if(reviewSynced!==current.order_id+':'+current.revision)await syncCredits(current.order_id,true);
+        else tell('托管已暂停，积分记录保留');
+      }
       if(current.status==='credited' && synced!==current.order_id)await syncCredits(current.order_id);
       return true;
     }
@@ -158,8 +176,10 @@ window.AlipayPayments = (() => {
       if(orders.length || selected) {
         const picker=document.createElement('select');picker.className='ctrl';picker.id='alipayPaymentHistory';picker.setAttribute('aria-label','支付宝订单');picker.disabled=busy;
         if(configured(config) && config.enabled===true)picker.append(new Option('新订单',''));
-        for(const o of orders)picker.append(new Option(`${states[o.status]}（${price(o.snapshot)}）`,o.order_id));
-        picker.value=selected?.order_id||'';picker.onchange=()=>{selected=orders.find(o=>o.order_id===picker.value)||null;tell('');render();schedule();};controls.append(picker);
+        for(const o of orders)picker.append(new Option(historyLabel(o),o.order_id));
+        picker.value=selected?.order_id||'';
+        picker.onchange=()=>{selected=orders.find(o=>o.order_id===picker.value)||null;showSelection();};
+        controls.append(picker);
       }
       if(!selected) {
         const offers=offersFrom(config).filter(q=>q.period==='month');
@@ -180,7 +200,7 @@ window.AlipayPayments = (() => {
         },true));
       } else {
         const status=document.createElement('div');status.id='alipayPaymentState';status.className='manual-payment-state';status.setAttribute('role','status');
-        status.textContent=selected.status==='credited' && synced===selected.order_id?'已到账':states[selected.status];
+        status.textContent=orderState(selected);
         const amount=document.createElement('strong');amount.className='manual-payment-amount';amount.textContent=price(selected.snapshot);
         const quota=document.createElement('div');quota.className='manual-payment-quote';quota.textContent=selected.snapshot.credits.toLocaleString('zh-CN')+' 积分';
         content.append(status,amount,quota);
@@ -188,14 +208,14 @@ window.AlipayPayments = (() => {
         const id=selected.order_id;
         if(config.enabled===true && configured(config) && ['pending_payment','waiting'].includes(selected.status))actions.append(button('继续支付','alipayPaymentResume',async()=>{
           const response=await AppApi.alipayOrder(id,true);if(await accept(response,id) && response.cashier_available===true)await openCashier(id);
-          else if(valid() && selected?.status!=='credited' && selected?.status!=='refund_review')tell('收银台暂不可用，请稍后重试',true);
+          else if(valid() && ['pending_payment','waiting'].includes(selected?.status))tell('收银台暂不可用，请稍后重试',true);
         },true));
         const query=button(selected.status==='credited'?'同步积分':'检查到账','alipayPaymentQuery',async()=>{
           if(selected.status==='credited')await syncCredits(id);
           else {tell('正在检查到账…');const accepted=await accept(await AppApi.queryAlipayOrder(id),id);
             if(accepted && valid() && ['pending_payment','waiting'].includes(selected?.status))tell('暂未到账');}
         });query.disabled=busy || (selected.status!=='credited' && (config.processing_enabled!==true || queryUntil>Date.now()));
-        actions.append(query);content.append(actions);
+        if(selected.status!=='closed'){actions.append(query);content.append(actions);}
       }
       const target=focused?.startsWith('alipayPayment')?mask.querySelector('#'+focused):null;
       if(target && !target.disabled)target.focus({preventScroll:true});
@@ -216,9 +236,7 @@ window.AlipayPayments = (() => {
         if(pending && !sameQuote(pending.snapshot,intent)){tell('已有订单报价与所选套餐不同，请从订单记录确认',true);return;}
         selected=pending||null;
       } else selected=orders.find(o=>['pending_payment','waiting','refund_review'].includes(o.status))||orders[0]||null;
-      tell('');if(selected?.status==='credited')await syncCredits(selected.order_id);
-      else if(selected?.status==='refund_review')await syncCredits(selected.order_id,true);
-      render();schedule();
+      return showSelection();
     }catch(_){if(valid())onConfig?.(null);tell('暂时无法连接支付服务，请重试',true);}
   }
   return {mount,leave,offer,displayOffer};

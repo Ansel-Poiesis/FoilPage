@@ -72,6 +72,14 @@ def post(api, request_id, suffix="", body=None):
                 origin=ORIGIN, body=body or {})[:2]
 
 
+@pytest.mark.parametrize("separator", ["\n", " ", "，", ",", ";", "|"])
+def test_single_link_api_never_queues_only_the_first_url(desktop, separator):
+    with desktop() as (bridge, _, _):
+        response = bridge.download_from_url(BILI + separator + PAGE)
+        assert response["ok"] is False and response["code"] == "multiple_urls"
+        assert bridge.get_tasks() == []
+
+
 def test_offline_link_is_visible_durable_and_local_transfer_uses_original_id(desktop):
     with desktop() as (bridge, api, coordinator):
         first = bridge.download_from_url(BILI + "&token=fixture-secret", "资料", False)

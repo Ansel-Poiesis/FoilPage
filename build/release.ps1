@@ -318,7 +318,7 @@ try {
         throw "Runtime data or model found in release: $($forbidden.FullName -join ', ')"
     }
 
-    $smokeData = Join-Path $env:TEMP ("shengjian-packaged-smoke-$appVersion-" + [guid]::NewGuid().ToString('N'))
+    $smokeData = Join-Path $env:TEMP ("foilpage-packaged-smoke-$appVersion-" + [guid]::NewGuid().ToString('N'))
     if (Test-Path -LiteralPath $smokeData) { throw 'Packaged smoke data must start in a new directory' }
     New-Item -ItemType Directory -Path $smokeData -ErrorAction Stop | Out-Null
     Write-Output "Isolated packaged smoke data: $smokeData"

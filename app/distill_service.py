@@ -371,6 +371,7 @@ def distill_article(
     target_chars: int = 0,
     profile: str = "",
     instruction: str = "",
+    selection: str | None = None,
 ) -> dict:
     """Distill or rewrite a completed document into an independent Markdown tab."""
     if mode not in VALID_DISTILL_MODES:
@@ -386,7 +387,16 @@ def distill_article(
     clean_instruction = str(instruction or "").strip()[:300]
     clean_profile = str(profile or "").strip()
     source_tab, source_text, base_path = _resolve_source_text(manifest)
-    title = str(manifest.get("source_title") or manifest.get("original_source_title") or "").strip()
+    # Keep the source revision for the publish check. Only the chosen text
+    # enters the model request and usage accounting in selection mode.
+    if selection is not None:
+        source_input = selection.strip()
+        if not source_input:
+            raise AgentError("请重新选择要提炼的文字")
+        title = ""
+    else:
+        source_input = source_text
+        title = str(manifest.get("source_title") or manifest.get("original_source_title") or "").strip()
 
     effective = dict(settings)
     operation_id = str(effective.get("_agent_operation_id") or uuid.uuid4().hex)
@@ -404,7 +414,7 @@ def distill_article(
             prompt_version=DISTILL_PROMPT_VERSION,
         )
 
-    stage = AgentStage(effective, "body", source_text, operation_id, cancel_check=cancel_check)
+    stage = AgentStage(effective, "body", source_input, operation_id, cancel_check=cancel_check)
     output_file = distill_path(base_path, run_id)
     try:
         with stage:
@@ -412,7 +422,7 @@ def distill_article(
             if checkpoint:
                 checkpoint(model=stage.model, billing_mode=stage.mode)
             _check_cancel(cancel_check)
-            working_source = source_text
+            working_source = source_input
             if len(working_source) > _SINGLE_PASS_MAX_CHARS:
                 working_source = _condense_long_source(stage_settings, working_source, title, cancel_check)
             _check_cancel(cancel_check)
@@ -451,7 +461,7 @@ def distill_article(
         "profile": clean_profile,
         "instruction": clean_instruction,
         "path": str(output_file),
-        "source_tab": source_tab,
+        "source_tab": "selection" if selection is not None else source_tab,
         "created_at": created_at,
     }
     previous_versions = [v for v in normalize_distill_versions(manifest) if v.get("run_id") != run_id]

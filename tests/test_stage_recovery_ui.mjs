@@ -47,6 +47,29 @@ async function selected(changes = {}, language = 'zh') {
 }
 const button = (page, name) => page.locator('#inspector').getByRole('button', {name, exact:true});
 
+test('model wait opens the models step without retrying', async () => {
+  const p = await selected({status:'queued', download_saved:null, can_keep_download:false,
+    error:'等待转写模型 tiny', error_details:{code:'model_missing',model:'tiny'}});
+  try {
+    assert.match(await p.locator('#inspector').innerText(), /等待转写模型/);
+    await button(p,'准备转写模型').click();
+    await p.waitForSelector('#page-setup.active #setupPanel-models');
+    assert.deepEqual(await p.evaluate(() => actions), []);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
+test('a skipped verification is distinct from a successful transcript and title', async () => {
+  const p = await selected({status:'done',download_saved:null,can_keep_download:false,final_path:'intact.md',
+    error:'',error_details:null,body_status:'done',title_status:'done',verify_status:'skipped'});
+  try {
+    assert.match(await p.locator('#inspector').innerText(), /整理完成 · 标题完成 · 核验未完成/);
+    assert.match(await p.locator('.job-stages').innerText(), /核验\s*未完成/);
+    assert.deepEqual(await p.evaluate(() => actions), []);
+    assert.deepEqual(p.errors, []);
+  } finally { await p.close(); }
+});
+
 test('saved media is actionable even when the transcription failed', async () => {
   const p = await selected();
   try {

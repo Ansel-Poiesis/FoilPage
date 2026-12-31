@@ -23,7 +23,7 @@ class ArgumentParser(argparse.ArgumentParser):
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = ArgumentParser(prog="shengjian-agent", description="控制同一用户已在后台运行的 FoilPage 实例")
+    parser = ArgumentParser(prog="FoilPage-Agent", description="控制同一用户已在后台运行的 FoilPage 实例")
     parser.add_argument("--data-dir", type=Path, help="FoilPage 数据根目录，默认使用当前用户的本地配置")
     parser.add_argument("--timeout", type=float, default=15.0, help="本机请求超时秒数（默认 15）")
     commands = parser.add_subparsers(dest="command", required=True, parser_class=ArgumentParser)
@@ -86,6 +86,8 @@ def _parser() -> argparse.ArgumentParser:
     mcp.add_argument("--allow-processing", action="store_true", help="兼容旧配置；默认完整控制，无需此标志")
     config = commands.add_parser("mcp-config", help="生成无密钥的 MCP 配置，不修改其他 Agent 设置")
     config.add_argument("--format", choices=("json", "codex"), default="json")
+    config.add_argument("--server-name", choices=("foilpage", "shengjian"), default="foilpage", metavar="NAME",
+                        help="配置中的 MCP 服务键名（默认 foilpage，可沿用旧配置名称）")
     config.add_argument("--allow-write", action="store_true")
     config.add_argument("--allow-processing", action="store_true")
     config.add_argument("--read-only", action="store_true")
@@ -94,15 +96,18 @@ def _parser() -> argparse.ArgumentParser:
 
 def mcp_configuration(
     data_dir: Path, *, allow_write: bool = False, allow_processing: bool = False, read_only: bool = False,
+    server_name: str = "foilpage",
 ) -> dict[str, Any]:
     if read_only and (allow_write or allow_processing):
         raise AgentError("invalid_argument", "只读模式不能同时指定旧版写入或处理标志")
+    if server_name not in ("shengjian", "foilpage"):
+        raise AgentError("invalid_argument", "MCP 服务名称只能是 shengjian 或 foilpage")
     # Installed users use the bundled executable; developers use this package.
     # Paths only: credentials stay in the user's protected profile.
     args = ([] if getattr(sys, "frozen", False) else [str(Path(__file__).resolve().parent / "main.py")]) + ["--data-dir", str(data_dir.resolve()), "mcp"]
     if read_only:
         args.append("--read-only")
-    return {"mcpServers": {"shengjian": {"command": sys.executable, "args": args}}}
+    return {"mcpServers": {server_name: {"command": sys.executable, "args": args}}}
 
 
 def _read_input(path: str) -> str:
@@ -233,13 +238,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     serving_mcp = "mcp" in raw_argv
     try:
         args = _parser().parse_args(raw_argv)
+        if not math.isfinite(args.timeout) or not 0 < args.timeout <= 120:
+            raise AgentError("invalid_argument", "连接超时须在 0 到 120 秒之间")
         if args.command == "mcp-config":
-            configuration = mcp_configuration(args.data_dir or default_data_dir(), allow_write=args.allow_write, allow_processing=args.allow_processing, read_only=args.read_only)
+            server_name = args.server_name
+            configuration = mcp_configuration(
+                args.data_dir or default_data_dir(),
+                allow_write=args.allow_write,
+                allow_processing=args.allow_processing,
+                read_only=args.read_only,
+                server_name=server_name,
+            )
             if args.format == "codex":
-                item = configuration["mcpServers"]["shengjian"]
+                item = configuration["mcpServers"][server_name]
                 # JSON strings/arrays are valid TOML strings/arrays here, including
                 # escaped Windows paths. Do not echo credentials or environment.
-                print("[mcp_servers.shengjian]")
+                print(f"[mcp_servers.{server_name}]")
                 print("command = " + json.dumps(item["command"], ensure_ascii=False))
                 print("args = " + json.dumps(item["args"], ensure_ascii=False))
             else:

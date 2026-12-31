@@ -848,6 +848,10 @@ class TestBrowserPairing:
 
     def test_browser_status_configured(self):
         bridge, api = self.make(configured=True, origin="chrome-extension://goednbbhmhdkfbekdfmlieggdpeiikfb")
+        api.pairing_active = True
+        api.pairing_remaining_seconds = 185
+        api.pairing_version = 2
+        api.connected_extension_count = 2
         st = bridge.browser_status()
         assert st["ok"] is True
         assert st["running"] is True
@@ -855,6 +859,10 @@ class TestBrowserPairing:
         assert st["origin"] == "chrome-extension://goednbbhmhdkfbekdfmlieggdpeiikfb"
         assert st["port"] == 18765
         assert st["extension_dir"].endswith("browser-extension")
+        assert st["pairing_active"] is True
+        assert st["pairing_remaining_seconds"] == 185
+        assert st["pairing_version"] == 2
+        assert st["connected_clients"] == 2
 
     def test_browser_status_unconfigured(self):
         bridge, api = self.make(configured=False)
@@ -862,6 +870,9 @@ class TestBrowserPairing:
         assert st["ok"] is True
         assert st["configured"] is False
         assert st["origin"] == ""
+        assert st["pairing_active"] is False
+        assert st["pairing_remaining_seconds"] == 0
+        assert st["connected_clients"] == 0
 
     def test_browser_status_stopped(self):
         bridge, api = self.make(running=False)
@@ -869,14 +880,19 @@ class TestBrowserPairing:
         assert st["ok"] is True
         assert st["running"] is False
         assert st["configured"] is False
+        assert st["pairing_active"] is False
+        assert st["pairing_remaining_seconds"] == 0
+        assert st["connected_clients"] == 0
 
     def test_begin_pairing_starts_window(self):
         bridge, api = self.make()
+        api.pairing_version = 3
         result = bridge.begin_browser_pairing()
         assert result["ok"] is True
         assert api.pairing_calls == 1
         assert result["seconds"] == 120
         assert result["port"] == 18765
+        assert result["pairing_version"] == 3
 
     def test_begin_pairing_no_api(self):
         controller = FakeController()
@@ -1248,7 +1264,10 @@ def test_pick_save_and_open_file_dialogs():
     window = FakeWindow()
     window.dialog_result = ["C:/tmp/backup.zip"]
     bridge, _, _ = make_bridge(window=window)
+    bridge.pick_save_file()
+    assert window.dialog_calls[-1][1]["save_filename"] == "FoilPage.zip"
     saved = bridge.pick_save_file("FoilPage 备份.zip")
+    assert window.dialog_calls[-1][1]["save_filename"] == "FoilPage 备份.zip"
     assert saved["ok"] is True and saved["path"] == "C:/tmp/backup.zip"
     opened = bridge.pick_open_file()
     assert opened["ok"] is True and opened["path"] == "C:/tmp/backup.zip"

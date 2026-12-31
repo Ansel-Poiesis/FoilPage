@@ -131,6 +131,10 @@ def test_destructive_operations_require_exact_true(name, operations):
     ("account.email_verify", {"email": "fixture@example.test", "code": "\ud800"}),
     ("maintenance.export_backup", {"dest_path": "../overwrite.zip"}),
     ("maintenance.import_backup", {"zip_path": "C:relative.zip"}),
+    ("documents.export_subtitles", {"task_id": "job:123456abcdef", "fmt": "srt", "dest_path": "C:\\Users\\test\\CON"}),
+    ("documents.export_subtitles", {"task_id": "job:123456abcdef", "fmt": "srt", "dest_path": "C:\\Users\\test\\CON.srt"}),
+    ("documents.export_subtitles", {"task_id": "job:123456abcdef", "fmt": "srt", "dest_path": "C:\\Users\\test\\normal.srt:evil_ads"}),
+    ("documents.export_subtitles", {"task_id": "job:123456abcdef", "fmt": "srt", "dest_path": "C:\\Users\\test\\..\\Windows\\evil.srt"}),
 ])
 def test_invalid_arguments_are_refused_without_callback(name, arguments, operations):
     adapter, calls = operations
@@ -171,6 +175,10 @@ def test_only_explicit_registry_bindings_are_visible():
         assert item["arguments_schema"]["additionalProperties"] is False
     with pytest.raises(ApplicationOperationError) as caught:
         adapter.call("os_shell", {})
+    assert caught.value.code == "operation_not_found"
+    assert "environment.install_gpu_pack" not in OPERATIONS
+    with pytest.raises(ApplicationOperationError) as caught:
+        adapter.call("environment.install_gpu_pack", {"zip_path": "C:/fixture/gpu.zip"}, confirm=True)
     assert caught.value.code == "operation_not_found"
     with pytest.raises(ApplicationOperationError) as caught:
         adapter.call("settings.read", {})

@@ -5,6 +5,7 @@
 
 window.Setup = (() => {
   let pollTimer = null;
+  let visibilityHandler = null;
   let refreshTicket = null;
   let pageEpoch = 0;
   let configRevision = 0;
@@ -52,6 +53,10 @@ window.Setup = (() => {
 
   function stopPoll() {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    if (visibilityHandler) {
+      document.removeEventListener('visibilitychange', visibilityHandler);
+      visibilityHandler = null;
+    }
   }
 
   const isCurrent = epoch => epoch === pageEpoch && AppState.currentView === 'setup';
@@ -198,7 +203,7 @@ window.Setup = (() => {
   async function complete() {
     if (completionBusy) return;
     const epoch=pageEpoch,account=AppState.settings?.account_login_token;
-    completionBusy=true;document.getElementById('setupNextBtn').disabled=true;
+    completionBusy=true;syncPaging();
     try {
       const result=await AppApi.saveSettings({setup_completed:true});
       if(!isCurrent(epoch) || account!==AppState.settings?.account_login_token)return;
@@ -206,6 +211,17 @@ window.Setup = (() => {
       AppState.settings.setup_completed=true;switchView('workbench');
     } catch(_) {if(isCurrent(epoch))toast('准备尚未保存，请重试','error');}
     finally {completionBusy=false;if(isCurrent(epoch))refreshAccount();}
+  }
+  function syncPaging() {
+    const first = currentStep === 'login', last = currentStep === 'models';
+    const next = document.getElementById('setupNextBtn');
+    document.getElementById('setupPreviousBtn').hidden = first;
+    next.hidden = first && !document.getElementById('setupGuestSkipBtn').hidden;
+    next.textContent = I18n.t(last ? '进入任务 →' : '下一步 →');
+    next.disabled = completionBusy;
+    const skip = document.getElementById('setupWorkbenchBtn');
+    skip.hidden = last;
+    skip.disabled = completionBusy;
   }
   function showStep(key, {focus=false} = {}) {
     if (!STEPS.some(step => step.key === key)) return false;
@@ -220,10 +236,7 @@ window.Setup = (() => {
       document.getElementById('setupPanel-'+step.key).hidden=!selected;
     });
     stage.scrollTop = stepScroll.get(key) || 0;
-    document.getElementById('setupPreviousBtn').disabled = stepIndex() === 0;
-    document.getElementById('setupNextBtn').textContent = stepIndex() === 2 ? '进入任务 →' : '下一步 →';
-    document.getElementById('setupNextBtn').disabled = completionBusy;
-    document.getElementById('setupWorkbenchBtn').hidden = key === 'models';
+    syncPaging();
     if (focus) document.getElementById('setupPanel-'+key).focus({preventScroll:true});
     return true;
   }
@@ -268,8 +281,7 @@ window.Setup = (() => {
     manage.hidden = configured && !loggedIn && !accountNotice;
     const switchBtn = document.getElementById('setupSwitchAccountBtn');
     if (switchBtn) switchBtn.hidden = !loggedIn || pending;
-    document.getElementById('setupNextBtn').disabled = completionBusy;
-    document.getElementById('setupWorkbenchBtn').hidden = currentStep === 'models';
+    syncPaging();
     STEPS.forEach(step => {document.getElementById('setupTab-'+step.key).disabled=false;});
   }
 
@@ -499,6 +511,11 @@ window.Setup = (() => {
     }
   }
 
+  function formatModelOptionLabel(label, status) {
+    if (!status) return label;
+    return label.endsWith('）') ? `${label.slice(0, -1)}，${status}）` : `${label}（${status}）`;
+  }
+
   function renderDefaultRow(data) {
     const box = document.getElementById('setupDefaultRow');
     if (!box) return;
@@ -507,8 +524,9 @@ window.Setup = (() => {
       for (const option of existing.options) {
         const model=(data.models||[]).find(item=>item.name===option.value);
         const ready=modelReady(model,data), label=MODEL_OPTIONS.find(item=>item.value===option.value)?.label || option.value;
+        const status=ready?'':data.download?.name===option.value?'下载中':model?.installed?'缓存不完整':'未下载';
         option.disabled=!ready;
-        option.textContent=label+(ready?'':data.download?.name===option.value?'（下载中）':model?.installed?'（缓存不完整）':'（未下载）');
+        option.textContent=formatModelOptionLabel(label,status);
       }
       syncProtection();return;
     }
@@ -523,8 +541,8 @@ window.Setup = (() => {
     MODEL_OPTIONS.forEach((opt) => {
       const model = (data.models || []).find(item => item.name === opt.value);
       const ready = modelReady(model, data);
-      const suffix = ready ? '' : data.download?.name === opt.value ? '（下载中）' : model?.installed ? '（缓存不完整）' : '（未下载）';
-      const option = el('option', '', opt.label + suffix);
+      const status = ready ? '' : data.download?.name === opt.value ? '下载中' : model?.installed ? '缓存不完整' : '未下载';
+      const option = el('option', '', formatModelOptionLabel(opt.label, status));
       option.value = opt.value;
       option.disabled = !ready;
       option.selected = opt.value === current;
@@ -619,8 +637,11 @@ window.Setup = (() => {
       name.append(badge('verdict-badge ' + meta.cls, meta.label));
       if (t.recommended) name.append(badge('verdict-badge v-rec', '本机推荐'));
       const hint = el('div', 'set-hint');
-      hint.textContent = m.size_label + '（' + m.description + '，' + t.detail + '）'
-        + (dl.name===t.name || modelBusy.has(t.name) ? '（下载中）' : modelReady(m,data) ? '（已安装）' : (m.installed ? '（缓存不完整）' : ''));
+      const statusNote = dl.name === t.name || modelBusy.has(t.name)
+        ? '下载中'
+        : modelReady(m, data) ? '已安装' : (m.installed ? '缓存不完整' : '');
+      const details = [m.description, t.detail, statusNote].filter(Boolean).join('，');
+      hint.textContent = details ? `${m.size_label}（${details}）` : m.size_label;
       left.append(name, hint);
       const act = el('div', 'set-ctrl model-act');
       act.dataset.tour = 'model-' + t.name;
@@ -704,9 +725,27 @@ window.Setup = (() => {
   function startPoll() {
     if (pollTimer || AppState.currentView !== 'setup') return;
     const epoch = pageEpoch;
+    if (!visibilityHandler) {
+      visibilityHandler = () => {
+        if (!isCurrent(epoch) || !downloadName) {
+          stopPoll();
+          return;
+        }
+        if (document.hidden) {
+          if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        } else {
+          if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+          refresh().then(() => {
+            if (isCurrent(epoch) && downloadName && !document.hidden) startPoll();
+          });
+        }
+      };
+      document.addEventListener('visibilitychange', visibilityHandler);
+    }
+    if (document.hidden) return;
     pollTimer = setTimeout(async () => {
       pollTimer = null;
-      if (isCurrent(epoch)) {
+      if (isCurrent(epoch) && !document.hidden) {
         await refresh();
         if (isCurrent(epoch) && downloadName) startPoll();
       }

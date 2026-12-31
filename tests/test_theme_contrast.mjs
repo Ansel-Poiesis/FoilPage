@@ -60,9 +60,87 @@ async function assertThemeContrast(cssPath, label) {
   return seen.size;
 }
 
+function parseHex(hex) {
+  const h = hex.replace("#", "");
+  return [
+    parseInt(h.slice(0, 2), 16),
+    parseInt(h.slice(2, 4), 16),
+    parseInt(h.slice(4, 6), 16),
+  ];
+}
+function mixHex(fg, bg, ratio) {
+  const a = parseHex(fg);
+  const b = parseHex(bg);
+  const parts = [0, 1, 2].map((i) => Math.round(a[i] * ratio + b[i] * (1 - ratio)));
+  return "#" + parts.map((v) => v.toString(16).padStart(2, "0")).join("");
+}
+
+const EXPECTED_THEMES = [
+  "dark",
+  "paper",
+  "dracula",
+  "tokyo-night",
+  "nord",
+  "mocha",
+  "gruvbox",
+  "rose-pine",
+  "latte",
+  "nord-light",
+];
+
 test("app.css 每套主题的 faint/muted 对比度 ≥ 4.5:1", async () => {
   const count = await assertThemeContrast("app/webview_ui/css/app.css", "app.css");
-  assert.ok(count >= 9, `应覆盖深/白岩主题与 8 套社区主题，实际 ${count} 组`);
+  assert.ok(count >= 10, `应覆盖深/白岩主题与 8 套社区主题，实际 ${count} 组`);
+});
+
+test("app.css 全 10 套主题核心语义色对比度均 ≥ 4.5:1（白岩告警按钮 ≥ 5.0:1）", async () => {
+  const css = await readFile(new URL("../app/webview_ui/css/app.css", import.meta.url), "utf8");
+  const byName = new Map(themeBlocks(css).map((b) => [b.name, b.body]));
+  for (const name of EXPECTED_THEMES) {
+    const body = byName.get(name);
+    assert.ok(body, `缺少主题定义: ${name}`);
+    const bg = token(body, "bg");
+    const surface = token(body, "surface");
+    const disabled = token(body, "disabled");
+    const muted = token(body, "muted");
+    const primary = token(body, "primary");
+    const primaryDim = token(body, "primary-dim");
+    const onPrimary = token(body, "on-primary");
+    const danger = token(body, "danger");
+    const dangerDim = token(body, "danger-dim");
+    const onDanger = token(body, "on-danger");
+    const amber = token(body, "amber");
+    const amberDim = token(body, "amber-dim");
+    const blue = token(body, "blue");
+    const blueDim = token(body, "blue-dim");
+
+    const checks = [
+      ["--primary vs --surface", primary, surface, 4.5],
+      ["--primary vs --bg", primary, bg, 4.5],
+      ["--primary vs --primary-dim", primary, primaryDim, 4.5],
+      ["--on-primary vs --primary", onPrimary, primary, 4.5],
+      ["--danger vs --surface", danger, surface, 4.5],
+      ["--danger vs --bg", danger, bg, 4.5],
+      ["--danger vs --danger-dim", danger, dangerDim, 4.5],
+      ["--on-danger vs --danger", onDanger, danger, 4.5],
+      ["--amber vs --surface", amber, surface, 4.5],
+      ["--amber vs --bg", amber, bg, 4.5],
+      ["--amber vs --amber-dim", amber, amberDim, 4.5],
+      ["--amber vs alert-chip(9%)", amber, mixHex(amber, bg, 0.09), name === "paper" ? 5.0 : 4.5],
+      ["--blue vs --surface", blue, surface, 4.5],
+      ["--blue vs --bg", blue, bg, 4.5],
+      ["--blue vs --blue-dim", blue, blueDim, 4.5],
+      ["--muted vs --disabled", muted, disabled, 4.5],
+    ];
+    for (const [pair, fg, b, minRatio] of checks) {
+      assert.ok(fg && b, `[${name}] ${pair} 缺少色值令牌`);
+      const ratio = contrast(fg, b);
+      assert.ok(
+        ratio >= minRatio,
+        `[${name}] ${pair} (${fg} on ${b}) 对比度 ${ratio.toFixed(2)} < ${minRatio}`,
+      );
+    }
+  }
 });
 
 test("product.css 不再拥有主题令牌", async () => {

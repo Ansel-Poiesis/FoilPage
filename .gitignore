@@ -42,7 +42,7 @@ _webview_ui_shots/
 # 遗留临时截图
 _test_screen.png
 
-# 公开分发目录（独立 git 仓库，remote -> shengjian），不进入源码仓库
+# 公开分发目录（独立 Git 仓库），不进入源码仓库
 release_assets/
 
 # Node（UI 冒烟测试本地依赖，不入库）

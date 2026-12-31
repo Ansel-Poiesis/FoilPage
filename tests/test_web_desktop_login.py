@@ -17,7 +17,7 @@ PRIVATE = base64.b64encode(SEED).decode()
 PUBLIC = base64.b64encode(ed25519.public_key(SEED)).decode()
 POLL = 'poll-' + 'a' * 64
 REQUEST = 'desktop-' + 'b' * 64
-URL = 'https://foilpage.early-snipe-7202.chatgpt.site/app.html#desktop-login=' + REQUEST
+URL = 'https://foilpage.keeppoiesis.com/app.html#desktop-login=' + REQUEST
 
 
 class Controller:

@@ -41,7 +41,9 @@ test('local control configuration copies only the selected MCP scope and paths',
   const page=await open();try{
     await page.evaluate(()=>__MOCK__.get_agent_control_config=allowWrite=>{
       window.__requestedAgentWrite=allowWrite;
-      return {ok:true,available:true,configuration:{mcpServers:{shengjian:{command:'fixture-agent.exe',args:allowWrite?['mcp']:['mcp','--read-only']}}}};
+      const args=allowWrite?['mcp']:['mcp','--read-only'];
+      return {ok:true,available:true,configuration:{mcpServers:{foilpage:{command:'fixture-agent.exe',args}}},
+        codex_toml:'[mcp_servers.foilpage]\ncommand = "fixture-agent.exe"\nargs = '+JSON.stringify(args)};
     });
     await page.locator('.sitem[data-section=control]').click();
     const edit=page.getByRole('button',{name:'完整 MCP',exact:true});await edit.click();
@@ -50,10 +52,17 @@ test('local control configuration copies only the selected MCP scope and paths',
     assert((await page.locator('.modal-body').textContent()).includes('可管理内容、模型与转写提示词，并控制任务'));
     await page.getByRole('button',{name:'复制 MCP 配置',exact:true}).click();await page.waitForFunction(()=>!!__copiedGuide);
     const copied=JSON.parse(await page.evaluate(()=>__copiedGuide));
-    assert.deepEqual(copied.mcpServers.shengjian.args,['mcp']);
+    assert.deepEqual(copied.mcpServers.foilpage.args,['mcp']);
     await page.keyboard.press('Escape');assert(await edit.evaluate(e=>e===document.activeElement));
     await page.getByRole('button',{name:'只读 MCP',exact:true}).click();
     await page.getByRole('dialog',{name:'连接您的 Agent'}).waitFor();
+    const format = page.getByLabel('配置格式', {exact:true});
+    await format.selectOption('toml');
+    await page.locator('#copyAgentMcp').click();
+    assert.equal(await page.evaluate(()=>__copiedGuide), '[mcp_servers.foilpage]\ncommand = "fixture-agent.exe"\nargs = ["mcp","--read-only"]');
+    await format.selectOption('json');
+    await page.locator('#copyAgentMcp').click();
+    assert.deepEqual(JSON.parse(await page.evaluate(()=>__copiedGuide)).mcpServers.foilpage.args,['mcp','--read-only']);
     assert.equal(await page.evaluate(()=>__requestedAgentWrite),false);assert.deepEqual(page.errors,[]);
   }finally{await page.close();}
 });

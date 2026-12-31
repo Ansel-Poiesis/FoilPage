@@ -29,9 +29,9 @@ from test_agent_security import (agent_app, add_job, result, TASK_ID, JOB_ID,  #
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "agent" / "main.py"
-READ_TOOLS = {"shengjian_info", "list_tasks", "get_task", "list_documents",
+READ_TOOLS = {"foilpage_info", "shengjian_info", "list_tasks", "get_task", "list_documents",
               "read_document", "get_document_metadata", "list_application_operations",
-              "read_application_state", "call_application_operation"}
+              "read_application_state", "read_application_operation", "call_application_operation"}
 WRITE_TOOLS = {"update_document", "update_document_metadata", "cancel_task", "retry_task"}
 
 
@@ -128,7 +128,7 @@ def test_real_cli_rejects_path_id_and_keeps_private_arguments_out_of_error(agent
     assert code == 2 and failure["error"]["code"] == "invalid_argument"
     code, config = cli(agent_app, "mcp-config")
     assert code == 0
-    entry = config["mcpServers"]["shengjian"]
+    entry = config["mcpServers"]["foilpage"]
     if os.environ.get("SHENGJIAN_AGENT_TEST_EXE"):
         assert entry["command"] == str(Path(os.environ["SHENGJIAN_AGENT_TEST_EXE"]))
         assert entry["args"][0] == "--data-dir"

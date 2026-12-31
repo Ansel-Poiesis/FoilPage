@@ -5,20 +5,24 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sqlite3
+import struct
+import subprocess
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Literal, Mapping, Optional, TypedDict
 
-from .audio import AUDIO_EXTS
+from .audio import AUDIO_EXTS, webm_info
 
 MediaType = Literal["audio", "video"]
 VIDEO_EXTS = {
     ".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".m4v", ".mpeg",
-    ".mpg", ".ts", ".mts", ".m2ts", ".3gp",
+    ".mpg", ".ts", ".mts", ".m2ts", ".3gp", ".webm",
 }
 MEDIA_EXTS = AUDIO_EXTS | VIDEO_EXTS
 SCHEMA_VERSION = 2
@@ -102,6 +106,7 @@ CREATE TABLE IF NOT EXISTS media (
 );
 CREATE INDEX IF NOT EXISTS idx_media_filename ON media(filename COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_media_type_missing ON media(media_type, missing);
+CREATE INDEX IF NOT EXISTS idx_media_created_filename ON media(created_at DESC, filename);
 """
 
 
@@ -149,8 +154,18 @@ def media_file_matches_record(path: Path, media: Mapping[str, object]) -> bool:
     return bool(expected_hash and _sha256(path) == expected_hash)
 
 
+def is_video_file(path: Path) -> bool:
+    extension = path.suffix.lower()
+    return webm_info(path)[0] == "video" if extension == ".webm" else extension in VIDEO_EXTS
+
+
 def _media_type(path: Path) -> MediaType:
     extension = path.suffix.lower()
+    if extension == ".webm":
+        kind, _ = webm_info(path)
+        if not kind:
+            raise MediaTypeError("无法读取 WebM 媒体轨道")
+        return kind
     if extension in AUDIO_EXTS:
         return "audio"
     if extension in VIDEO_EXTS:
@@ -170,7 +185,116 @@ def _display_filename(source: Path, display_name: str) -> str:
     return f"{title[: max(1, 240 - len(suffix))]}{suffix}"
 
 
+_MP4_DURATION_EXTS = frozenset({".mp4", ".m4v", ".m4a", ".mov", ".3gp"})
+
+
+def mp4_duration_sec(path: Path) -> Optional[float]:
+    """Read MP4/MOV/M4A duration directly from ``moov -> mvhd`` without PyAV or FFmpeg."""
+    if path.suffix.lower() not in _MP4_DURATION_EXTS:
+        return None
+    try:
+        file_size = path.stat().st_size
+        if file_size < 32:
+            return None
+        with path.open("rb") as fh:
+            pos = 0
+            moov_data: bytes | None = None
+            while pos + 8 <= file_size:
+                fh.seek(pos)
+                head = fh.read(16)
+                if len(head) < 8:
+                    break
+                size, box_type = struct.unpack_from(">I4s", head, 0)
+                header = 8
+                if size == 1:
+                    if len(head) < 16:
+                        break
+                    size = struct.unpack_from(">Q", head, 8)[0]
+                    header = 16
+                elif size == 0:
+                    size = file_size - pos
+                if size < header or pos + size > file_size:
+                    break
+                if box_type == b"moov":
+                    payload = size - header
+                    if 0 < payload <= 16 * 1024 * 1024:
+                        fh.seek(pos + header)
+                        moov_data = fh.read(payload)
+                    break
+                pos += size
+        if not moov_data:
+            return None
+        cpos = 0
+        end = len(moov_data)
+        while cpos + 8 <= end:
+            csize, ctype = struct.unpack_from(">I4s", moov_data, cpos)
+            cheader = 8
+            if csize == 1:
+                if cpos + 16 > end:
+                    break
+                csize = struct.unpack_from(">Q", moov_data, cpos + 8)[0]
+                cheader = 16
+            elif csize == 0:
+                csize = end - cpos
+            if csize < cheader or cpos + csize > end:
+                break
+            if ctype == b"mvhd":
+                bstart = cpos + cheader
+                bend = cpos + csize
+                if bend - bstart < 20:
+                    return None
+                version = moov_data[bstart]
+                if version == 0 and bend - bstart >= 20:
+                    timescale, duration = struct.unpack_from(">II", moov_data, bstart + 12)
+                elif version == 1 and bend - bstart >= 32:
+                    timescale, duration = struct.unpack_from(">IQ", moov_data, bstart + 20)
+                else:
+                    return None
+                if timescale > 0 and duration > 0:
+                    sec = float(duration) / float(timescale)
+                    if 0.0 < sec < 86400.0 * 30:
+                        return round(sec, 3)
+                return None
+            cpos += csize
+    except OSError:
+        return None
+    return None
+
+
+def _ffmpeg_duration_sec(path: Path) -> Optional[float]:
+    """Bounded FFmpeg header probe fallback for non-MP4 containers in packaged Desktop."""
+    try:
+        if path.stat().st_size < 256:
+            return None
+        from .audio import get_ffmpeg
+
+        ffmpeg = get_ffmpeg()
+        proc = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-i", str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=3.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
+        match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+        if not match:
+            return None
+        sec = int(match.group(1)) * 3600 + int(match.group(2)) * 60 + float(match.group(3))
+        if 0.0 < sec < 86400.0 * 30:
+            return round(sec, 3)
+    except Exception:
+        return None
+    return None
+
+
 def _duration_sec(path: Path) -> Optional[float]:
+    if path.suffix.lower() == ".webm":
+        return webm_info(path)[1]
+    mp4_sec = mp4_duration_sec(path)
+    if mp4_sec is not None:
+        return mp4_sec
     try:
         import av
 
@@ -179,29 +303,106 @@ def _duration_sec(path: Path) -> Optional[float]:
                 return None
             return max(float(container.duration) / 1_000_000, 0.0)
     except Exception:
-        return None
+        pass
+    return _ffmpeg_duration_sec(path)
+
+
+def _is_memory_db(db_path: str) -> bool:
+    raw = str(db_path or "").strip()
+    return raw in ("", ":memory:") or ":memory:" in raw or "mode=memory" in raw
+
+
+_REQUIRED_MEDIA_COLUMNS = frozenset({
+    "id", "canonical_path", "source_path", "filename", "extension",
+    "media_type", "size_bytes", "modified_ns", "content_sha256",
+    "original_content_sha256", "duration_sec", "missing", "created_at", "updated_at",
+})
+_REQUIRED_MEDIA_INDEXES = frozenset({
+    "idx_media_filename",
+    "idx_media_type_missing",
+    "idx_media_created_filename",
+})
 
 
 class MediaStore:
     def __init__(self, db_path: str, *, busy_timeout_ms: int = 5000):
-        self.db_path = str(Path(db_path).resolve())
-        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        if _is_memory_db(db_path):
+            self.db_path = str(db_path)
+        else:
+            self.db_path = str(Path(db_path).resolve())
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        timeout_ms = max(0, int(busy_timeout_ms))
         self._conn = sqlite3.connect(
             self.db_path,
             check_same_thread=False,
-            timeout=max(busy_timeout_ms, 0) / 1000,
+            timeout=timeout_ms / 1000,
         )
         try:
             self._conn.row_factory = sqlite3.Row
             self._supported_schema_version()
             self._conn.execute("PRAGMA foreign_keys=ON")
-            self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._migrate()
+            fk_row = self._conn.execute("PRAGMA foreign_keys").fetchone()
+            if fk_row is None or int(fk_row[0]) != 1:
+                raise MediaStoreError("SQLite 外键约束未启用")
+            self._enable_wal(timeout_ms)
+            if not self._schema_is_current():
+                self._migrate()
         except BaseException:
             self._conn.close()
             raise
+
+    def _enable_wal(self, busy_timeout_ms: int) -> None:
+        deadline = time.monotonic() + busy_timeout_ms / 1000
+        try:
+            while True:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                self._conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+                try:
+                    row = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if not _is_memory_db(self.db_path):
+                        mode = str(row[0]).lower() if row is not None else ""
+                        if mode != "wal":
+                            raise MediaStoreError(f"SQLite WAL 模式未生效: {mode!r}")
+                    self._conn.execute("PRAGMA synchronous=NORMAL")
+                    self._conn.execute("PRAGMA temp_store=MEMORY")
+                    return
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    if not isinstance(code, int) or (code & 0xFF) not in (
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                    ):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(0.01, remaining))
+        finally:
+            self._conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+
+    def _schema_is_current(self) -> bool:
+        self._conn.execute("BEGIN")
+        try:
+            if self._supported_schema_version() != SCHEMA_VERSION:
+                return False
+            tables = {
+                row[0] for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('app_schema', 'media')"
+                )
+            }
+            if tables != {"app_schema", "media"}:
+                return False
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(media)")}
+            if not (_REQUIRED_MEDIA_COLUMNS <= columns):
+                return False
+            indexes = {
+                row[0] for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                )
+            }
+            return _REQUIRED_MEDIA_INDEXES <= indexes
+        finally:
+            self._conn.rollback()
 
     def _supported_schema_version(self) -> int:
         registered = self._conn.execute(
@@ -252,8 +453,9 @@ class MediaStore:
             with self._lock, self._conn:
                 cached = self._conn.execute("SELECT * FROM media WHERE canonical_path=?", (canonical,)).fetchone()
                 if cached is not None and cached["size_bytes"] == stat.st_size and cached["modified_ns"] == stat.st_mtime_ns:
-                    if cached["missing"]:
-                        self._conn.execute("UPDATE media SET missing=0, updated_at=? WHERE id=?", (_now(), cached["id"]))
+                    if cached["missing"] or cached["media_type"] != media_type:
+                        self._conn.execute("UPDATE media SET missing=0, media_type=?, updated_at=? WHERE id=?",
+                                           (media_type, _now(), cached["id"]))
                         return ImportResult(self.get_media(cached["id"]), False)
                     return ImportResult(self._row_to_item(cached), False)
         content_hash = _sha256(source) if cancel_event is None else _sha256(source, cancel_event=cancel_event)
@@ -324,6 +526,17 @@ class MediaStore:
             self._conn.execute("UPDATE media SET original_content_sha256=content_sha256 WHERE id=? AND original_content_sha256 IS NULL", (media_id,))
             return ImportResult(self.get_media(media_id), True)
 
+    def update_duration_if_missing(self, media_id: str, duration_sec: float) -> bool:
+        """Backfill NULL duration_sec on existing media rows without bumping content metadata."""
+        if not media_id or duration_sec is None or duration_sec <= 0:
+            return False
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE media SET duration_sec=? WHERE id=? AND duration_sec IS NULL",
+                (round(float(duration_sec), 3), str(media_id)),
+            )
+            return bool(cur.rowcount)
+
     def import_directory(self, path: str, *, recursive: bool = True) -> ImportSummary:
         root = Path(path).expanduser().resolve(strict=True)
         if not root.is_dir():
@@ -392,6 +605,30 @@ class MediaStore:
                 raise MediaNotFoundError(f"媒体不存在: {media_id}")
             return self._row_to_item(row)
 
+    def get_by_source_path(self, source_path: str) -> Optional[MediaItem]:
+        """Indexed point lookup by canonical_path (with fallback on exact source_path)."""
+        if not source_path:
+            return None
+        try:
+            canonical = os.path.normcase(str(Path(source_path).expanduser().resolve()))
+        except (OSError, RuntimeError, ValueError):
+            canonical = os.path.normcase(os.path.abspath(os.path.expanduser(source_path)))
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM media WHERE canonical_path=?", (canonical,)
+            ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    "SELECT * FROM media WHERE canonical_path=?",
+                    (os.path.normcase(source_path),),
+                ).fetchone()
+            if row is None:
+                row = self._conn.execute(
+                    "SELECT * FROM media WHERE source_path=? LIMIT 1",
+                    (source_path,),
+                ).fetchone()
+            return self._row_to_item(row) if row is not None else None
+
     def list_media(
         self,
         *,
@@ -436,6 +673,33 @@ class MediaStore:
                 )
                 for row in rows
             }
+
+    def correct_webm_types(self, cancel_event: threading.Event) -> int:
+        """Repair pre-probe WebM entries in the background, without relinking changed files."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, source_path, size_bytes, modified_ns FROM media "
+                "WHERE extension='.webm' AND media_type='audio' AND missing=0"
+            ).fetchall()
+        changed = 0
+        for row in rows:
+            if cancel_event.is_set():
+                break
+            source = Path(row["source_path"])
+            try:
+                stat = source.stat()
+            except OSError:
+                continue
+            if (stat.st_size, stat.st_mtime_ns) != (row["size_bytes"], row["modified_ns"]):
+                continue
+            if is_video_file(source) and not cancel_event.is_set():
+                with self._lock, self._conn:
+                    changed += self._conn.execute(
+                        "UPDATE media SET media_type='video', updated_at=? WHERE id=? AND source_path=? "
+                        "AND size_bytes=? AND modified_ns=? AND media_type='audio'",
+                        (_now(), row["id"], row["source_path"], stat.st_size, stat.st_mtime_ns),
+                    ).rowcount
+        return changed
 
     def refresh_missing(
         self,

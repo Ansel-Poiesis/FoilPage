@@ -56,29 +56,92 @@ def _time(value) -> float:
 class ProductEvents:
     def __init__(self, path: Path):
         self.path, self.lock = Path(path), threading.RLock()
+        self._cache_stat: tuple[int, int, int] | None = None
+        self._cache_parsed: dict | None = None
 
-    def _read(self):
+    @staticmethod
+    def _empty_parsed() -> dict:
+        return {'subjects': {}, 'announcements': {'stable': [], 'test': []}}
+
+    def _load_parsed(self) -> dict:
         try:
-            if self.path.stat().st_size > 1_000_000:
-                return {'subjects': {}, 'announcements': {}}
-            value = json.loads(self.path.read_text(encoding='utf-8'))
-            if not isinstance(value.get('subjects'), dict) or not isinstance(value.get('announcements'), dict):
+            st = self.path.stat()
+        except OSError:
+            self._cache_stat = None
+            self._cache_parsed = None
+            return self._empty_parsed()
+        if st.st_size > 1_000_000:
+            self._cache_stat = None
+            self._cache_parsed = None
+            return self._empty_parsed()
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if self._cache_stat == sig and self._cache_parsed is not None:
+            return self._cache_parsed
+        try:
+            raw_text = self.path.read_text(encoding='utf-8')
+            value = json.loads(raw_text)
+            if not isinstance(value, dict) or not isinstance(value.get('subjects'), dict) or not isinstance(value.get('announcements'), dict):
                 raise ValueError('invalid inbox')
-            # Persisted JSON is also untrusted. Preserve only valid cursors and
-            # canonical notices; never expose arbitrary fields from disk.
-            now = datetime.now(timezone.utc).timestamp()
+            # Persisted JSON is also untrusted. Validate once per file revision
+            # and keep canonical public fields + parsed timestamps for fast reads.
             subjects = {}
             for key, record in list(value['subjects'].items())[-100:]:
                 if not isinstance(key, str) or not re.fullmatch(r'[a-f0-9]{64}', key) or not isinstance(record, dict):
                     continue
                 cursor = record.get('cursor', 0)
-                events = self._stored_events(record.get('events'), account=True, now=now)
-                subjects[key] = {'cursor': cursor if type(cursor) is int and 0 <= cursor <= 2**53 - 1 else 0, 'events': events}
-            announcements = {channel: self._stored_events(value['announcements'].get(channel), account=False, now=now, channel=channel)
-                             for channel in ('stable', 'test')}
-            return {'subjects': subjects, 'announcements': announcements}
-        except (OSError, ValueError, TypeError, AttributeError):
-            return {'subjects': {}, 'announcements': {}}
+                entries = self._parse_stored_entries(record.get('events'), account=True)
+                subjects[key] = {
+                    'cursor': cursor if type(cursor) is int and 0 <= cursor <= 2**53 - 1 else 0,
+                    'entries': entries,
+                }
+            announcements = {
+                channel: self._parse_stored_entries(value['announcements'].get(channel), account=False, channel=channel)
+                for channel in ('stable', 'test')
+            }
+            parsed = {'subjects': subjects, 'announcements': announcements}
+        except OSError:
+            # Transient read error (e.g. AV lock) must never poison the cache.
+            self._cache_stat = None
+            self._cache_parsed = None
+            return self._empty_parsed()
+        except (ValueError, TypeError, AttributeError):
+            parsed = self._empty_parsed()
+        try:
+            after = self.path.stat()
+            if (after.st_mtime_ns, after.st_size, after.st_ino) == sig:
+                self._cache_stat = sig
+                self._cache_parsed = parsed
+            else:
+                self._cache_stat = None
+                self._cache_parsed = None
+        except OSError:
+            self._cache_stat = None
+            self._cache_parsed = None
+        return parsed
+
+    def _read(self):
+        parsed = self._load_parsed()
+        now = datetime.now(timezone.utc).timestamp()
+        subjects = {
+            key: {
+                'cursor': record['cursor'],
+                'events': [
+                    dict(public)
+                    for created_ts, expires_ts, public in record['entries']
+                    if created_ts <= now + 300 and expires_ts > now
+                ],
+            }
+            for key, record in parsed['subjects'].items()
+        }
+        announcements = {
+            channel: [
+                dict(public)
+                for created_ts, expires_ts, public in entries
+                if created_ts <= now + 300 and expires_ts > now
+            ]
+            for channel, entries in parsed['announcements'].items()
+        }
+        return {'subjects': subjects, 'announcements': announcements}
 
     def _write(self, data):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,20 +152,22 @@ class ProductEvents:
                 json.dump(data, stream, ensure_ascii=False)
                 stream.flush(); os.fsync(stream.fileno())
             os.replace(name, self.path)
+            self._cache_stat = None
+            self._cache_parsed = None
         finally:
             if name and os.path.exists(name):
                 os.unlink(name)
 
     def cursor(self, subject):
         with self.lock:
-            value = self._read()['subjects'].get(subject, {}).get('cursor', 0)
+            value = self._load_parsed()['subjects'].get(subject, {}).get('cursor', 0)
             return value if type(value) is int and value >= 0 else 0
 
     @classmethod
-    def _stored_events(cls, raw, *, account, now, channel=None):
-        events = []
+    def _parse_stored_entries(cls, raw, *, account, channel=None):
+        entries = []
         if not isinstance(raw, list):
-            return events
+            return entries
         for item in raw[:50]:
             if not isinstance(item, dict):
                 continue
@@ -110,15 +175,23 @@ class ProductEvents:
             if not account:
                 candidate.update(id=item.get('event_id'), published_at=item.get('created_at'))
             try:
-                public = cls._notice(candidate, account=account, now=now)
-                if public and (account or public['channel'] == channel):
-                    events.append(public)
+                created_ts, expires_ts, public = cls._parse_notice_fields(candidate, account=account)
+                if account or public['channel'] == channel:
+                    entries.append((created_ts, expires_ts, public))
             except (ValueError, TypeError, OverflowError):
                 continue
-        return events
+        return entries
+
+    @classmethod
+    def _stored_events(cls, raw, *, account, now, channel=None):
+        return [
+            dict(public)
+            for created_ts, expires_ts, public in cls._parse_stored_entries(raw, account=account, channel=channel)
+            if created_ts <= now + 300 and expires_ts > now
+        ]
 
     @staticmethod
-    def _notice(item, *, account: bool, now: float):
+    def _parse_notice_fields(item, *, account: bool) -> tuple[float, float, dict]:
         if not isinstance(item, dict):
             raise ValueError('invalid notice')
         kind = item.get('kind')
@@ -127,10 +200,10 @@ class ProductEvents:
             raise ValueError('invalid notice kind')
         created = item.get('created_at' if account else 'published_at')
         expires = item.get('expires_at')
-        if _time(created) > now + 300 or _time(expires) < _time(created):
+        created_ts = _time(created)
+        expires_ts = _time(expires)
+        if expires_ts < created_ts:
             raise ValueError('invalid notice lifetime')
-        if _time(expires) <= now:
-            return None
         identifier = item.get('event_id') if account else item.get('id')
         if not isinstance(identifier, str) or not re.fullmatch(r'[a-f0-9]{64}' if account else r'[A-Za-z0-9_.:-]{1,128}', identifier):
             raise ValueError('invalid notice id')
@@ -145,6 +218,15 @@ class ProductEvents:
             if not release_url(item.get('url')):
                 raise ValueError('invalid announcement URL')
             public.update(channel=item['channel'], version=item['version'], url=item['url'])
+        return created_ts, expires_ts, public
+
+    @classmethod
+    def _notice(cls, item, *, account: bool, now: float):
+        created_ts, expires_ts, public = cls._parse_notice_fields(item, account=account)
+        if created_ts > now + 300:
+            raise ValueError('invalid notice lifetime')
+        if expires_ts <= now:
+            return None
         return public
 
     def accept_account(self, subject, response, *, now=None):

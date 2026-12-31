@@ -86,7 +86,7 @@
         paper: "#e7ece5", surface: "#eaf0e8", wash: "#dee7da", line: "#c4d0bf",
         ink: "#27362b", muted: "#52624e", accent: "#326a45", primary: "#326a45",
         primaryHover: "#285838", onPrimary: "#ffffff", successBg: "#dbe6d7",
-        warn: "#996612", warnBg: "#f3ead5", error: "#b53d47", errorBg: "#f5e2e4",
+        warn: "#7b4f08", warnBg: "#f3ead5", error: "#b53d47", errorBg: "#f5e2e4",
       }),
       dark: Object.freeze({
         paper: "#2b342e", surface: "#354039", wash: "#414d44", line: "#46524a",
@@ -120,6 +120,7 @@
 
   function progressLabelFor(task) {
     if (task?.cancel_requested && !isTerminalTask(task?.status)) return "等待连接后取消";
+    if (task?.status === "queued" && (task.error_details || task.error)?.code === "model_missing") return "等待转写模型";
     if (task?.status === "awaiting_browser" && task.error?.diagnostic?.fallback_pending) return "正在重试下载";
     if (task?.status === "failed" && task.error?.code === "douyin_verification_required") return "抖音要求网页校验，请在视频页完成验证后重试";
     const name = task?.status === "done" && task?.job_id ? task.transcription_label || "转写成功" : STATUS_NAMES[task?.status] || task?.status || "等待中";
@@ -136,6 +137,7 @@
     if (status === "downloading") return task.is_gallery ? "正在下载图集" : "正在下载";
     if (["received", "resolving"].includes(status)) return "解析链接";
     if (status === "awaiting_browser") return "等待浏览器下载";
+    if (status === "queued" && (task.error_details || task.error)?.code === "model_missing") return "等待转写模型";
     if (["imported", "queued"].includes(status)) return "等待转写";
     if (["transcribing", "running"].includes(status)) return "正在转写";
     if (status === "done") {
