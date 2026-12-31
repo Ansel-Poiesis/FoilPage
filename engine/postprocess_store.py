@@ -13,34 +13,109 @@ import json
 import secrets
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 
 
+def _is_memory_db(db_path: str) -> bool:
+    raw = str(db_path or "").strip()
+    return raw in ("", ":memory:") or ":memory:" in raw or "mode=memory" in raw
+
+
+def _safe_state_json(raw: object) -> dict | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 class PostprocessStore:
-    def __init__(self, db_path: str = ":memory:") -> None:
+    def __init__(self, db_path: str = ":memory:", *, busy_timeout_ms: int = 5000) -> None:
+        self.db_path = db_path
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=5)
-        self._conn.row_factory = sqlite3.Row
-        self.ensure_schema()
+        timeout_ms = max(0, int(busy_timeout_ms))
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=timeout_ms / 1000)
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            fk_row = self._conn.execute("PRAGMA foreign_keys").fetchone()
+            if fk_row is None or int(fk_row[0]) != 1:
+                raise RuntimeError("SQLite 外键约束未启用")
+            self._enable_wal(timeout_ms)
+            self.ensure_schema()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _enable_wal(self, busy_timeout_ms: int) -> None:
+        deadline = time.monotonic() + busy_timeout_ms / 1000
+        try:
+            while True:
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                self._conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+                try:
+                    row = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if not _is_memory_db(self.db_path):
+                        mode = str(row[0]).lower() if row is not None else ""
+                        if mode != "wal":
+                            raise RuntimeError(f"SQLite WAL 模式未生效: {mode!r}")
+                    self._conn.execute("PRAGMA synchronous=NORMAL")
+                    self._conn.execute("PRAGMA temp_store=MEMORY")
+                    return
+                except sqlite3.OperationalError as exc:
+                    code = getattr(exc, "sqlite_errorcode", None)
+                    if not isinstance(code, int) or (code & 0xFF) not in (
+                        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+                    ):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(0.01, remaining))
+        finally:
+            self._conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+
+    def _schema_is_current(self) -> bool:
+        self._conn.execute("BEGIN")
+        try:
+            has_table = self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='postprocess_runs'"
+            ).fetchone()
+            if has_table is None:
+                return False
+            indexes = {
+                row[0] for row in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' "
+                    "AND name IN ('idx_postprocess_subject', 'idx_postprocess_kind_status')"
+                )
+            }
+            return indexes == {"idx_postprocess_subject", "idx_postprocess_kind_status"}
+        finally:
+            self._conn.rollback()
 
     def ensure_schema(self) -> None:
         """A restored older archive can legitimately lack desktop receipts."""
         with self._lock:
-            if not self._conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='postprocess_runs'"
-            ).fetchone():
-                with self._conn:
-                    self._conn.execute("""CREATE TABLE IF NOT EXISTS postprocess_runs (
-                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                    run_id TEXT NOT NULL UNIQUE,
-                    kind TEXT NOT NULL,
-                    subject TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    state_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )""")
-                    self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_postprocess_subject
-                    ON postprocess_runs(kind,subject,sequence)""")
+            if self._schema_is_current():
+                return
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute("""CREATE TABLE IF NOT EXISTS postprocess_runs (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL,
+                subject TEXT NOT NULL,
+                status TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )""")
+                self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_postprocess_subject
+                ON postprocess_runs(kind,subject,sequence)""")
+                self._conn.execute("""CREATE INDEX IF NOT EXISTS idx_postprocess_kind_status
+                ON postprocess_runs(kind,status)""")
 
     def start(self, kind: str, subject: str, state: dict) -> dict:
         value = {**state, "run_id": secrets.token_hex(12), "running": True, "status": "running"}
@@ -94,10 +169,12 @@ class PostprocessStore:
 
     def update(self, run_id: str, **changes) -> dict:
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute("SELECT * FROM postprocess_runs WHERE run_id=?", (run_id,)).fetchone()
             if row is None:
                 raise ValueError("后台处理记录不存在")
-            value = {**json.loads(row["state_json"]), **changes, "run_id": run_id}
+            base = _safe_state_json(row["state_json"]) or {}
+            value = {**base, **changes, "run_id": run_id}
             self._conn.execute(
                 "UPDATE postprocess_runs SET status=?,state_json=?,updated_at=? WHERE run_id=?",
                 (value["status"], json.dumps(value, ensure_ascii=False), self._now(), run_id),
@@ -112,34 +189,45 @@ class PostprocessStore:
                 query += " AND subject=?"
                 args.append(subject)
             row = self._conn.execute(query + " ORDER BY sequence DESC LIMIT 1", args).fetchone()
-            return json.loads(row["state_json"]) if row else None
+            return _safe_state_json(row["state_json"]) if row else None
 
     def unfinished(self, kind: str) -> list[dict]:
         with self._lock:
-            return [{"subject": row["subject"], **json.loads(row["state_json"])} for row in self._conn.execute(
+            items: list[dict] = []
+            for row in self._conn.execute(
                 "SELECT subject,state_json FROM postprocess_runs WHERE kind=? AND status='running'", (kind,)
-            )]
+            ):
+                parsed = _safe_state_json(row["state_json"])
+                if parsed is not None:
+                    items.append({"subject": row["subject"], **parsed})
+            return items
 
     def interrupt_running(self) -> None:
         """Called at desktop startup/shutdown; never silently reissue a paid call."""
-        with self._lock, self._conn:
-            rows = self._conn.execute("SELECT * FROM postprocess_runs WHERE status='running'").fetchall()
-            for row in rows:
-                state = json.loads(row["state_json"])
-                state.update(running=False, status="failed", code="interrupted", retryable=True)
-                message = "上次处理已中断，可重新执行；已完成的资料保留"
-                if row["kind"] in ("translation", "distill", "verify"):
-                    state["error"] = message
-                else:
-                    pending = [value for value in state.get("task_ids", [])
-                               if value not in state.get("processed_ids", [])]
-                    state.update(message=message, errors=[message],
-                                 failed_ids=state.get("failed_ids", []) + pending,
-                                 failed=state.get("failed", 0) + len(pending))
-                self._conn.execute(
-                    "UPDATE postprocess_runs SET status='failed',state_json=?,updated_at=? WHERE run_id=?",
-                    (json.dumps(state, ensure_ascii=False), self._now(), row["run_id"]),
-                )
+        with self._lock:
+            if self._conn.execute(
+                "SELECT 1 FROM postprocess_runs WHERE status='running' LIMIT 1"
+            ).fetchone() is None:
+                return
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                rows = self._conn.execute("SELECT * FROM postprocess_runs WHERE status='running'").fetchall()
+                for row in rows:
+                    state = _safe_state_json(row["state_json"]) or {"run_id": row["run_id"]}
+                    state.update(running=False, status="failed", code="interrupted", retryable=True)
+                    message = "上次处理已中断，可重新执行；已完成的资料保留"
+                    if row["kind"] in ("translation", "distill", "verify"):
+                        state["error"] = message
+                    else:
+                        pending = [value for value in state.get("task_ids", [])
+                                   if value not in state.get("processed_ids", [])]
+                        state.update(message=message, errors=[message],
+                                     failed_ids=state.get("failed_ids", []) + pending,
+                                     failed=state.get("failed", 0) + len(pending))
+                    self._conn.execute(
+                        "UPDATE postprocess_runs SET status='failed',state_json=?,updated_at=? WHERE run_id=?",
+                        (json.dumps(state, ensure_ascii=False), self._now(), row["run_id"]),
+                    )
 
     @staticmethod
     def _now() -> str:

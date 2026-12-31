@@ -137,9 +137,9 @@ def test_codex_config_reconfigures_ascii_output_without_initialization_noise(tmp
     directory = tmp_path / "FoilPage 资料"
     assert cli.main(["--data-dir", str(directory), "mcp-config", "--format", "codex"]) == 0
     output = stdout_bytes.getvalue().decode("utf-8")
-    assert output.splitlines()[0] == "[mcp_servers.shengjian]"
+    assert output.splitlines()[0] == "[mcp_servers.foilpage]"
     assert "FoilPage 资料" in output
-    assert tomllib.loads(output)["mcp_servers"]["shengjian"]["args"][-1] == "mcp"
+    assert tomllib.loads(output)["mcp_servers"]["foilpage"]["args"][-1] == "mcp"
     assert stderr_bytes.getvalue() == b""
 
 
@@ -148,14 +148,14 @@ def test_mcp_config_does_not_read_profile_and_is_independent_of_cwd(tmp_path: Pa
         raise AssertionError("config must not read credentials")
     monkeypatch.setattr(cli.AgentClient, "from_data_dir", forbidden)
     assert cli.main(["--data-dir", str(tmp_path), "mcp-config", "--allow-write"]) == 0
-    result = json.loads(capsys.readouterr().out)["mcpServers"]["shengjian"]
+    result = json.loads(capsys.readouterr().out)["mcpServers"]["foilpage"]
     assert Path(result["command"]).is_absolute()
     assert Path(result["args"][0]).name == "main.py"
     assert Path(result["args"][0]).is_absolute()
     assert result["args"][-1] == "mcp"
     assert "env" not in result
     assert cli.main(["--data-dir", str(tmp_path), "mcp-config", "--format", "codex"]) == 0
-    codex = tomllib.loads(capsys.readouterr().out)["mcp_servers"]["shengjian"]
+    codex = tomllib.loads(capsys.readouterr().out)["mcp_servers"]["foilpage"]
     assert Path(codex["command"]).is_absolute()
     assert codex["args"][-1] == "mcp"
 
@@ -198,7 +198,7 @@ def test_cli_destructive_action_requires_confirm_before_profile(recording_client
 
 def test_cli_read_only_configuration_uses_one_flag_and_no_credentials(capsys):
     assert cli.main(["mcp-config", "--read-only"]) == 0
-    server = json.loads(capsys.readouterr().out)["mcpServers"]["shengjian"]
+    server = json.loads(capsys.readouterr().out)["mcpServers"]["foilpage"]
     assert server["args"][-2:] == ["mcp", "--read-only"]
     assert "env" not in server
 

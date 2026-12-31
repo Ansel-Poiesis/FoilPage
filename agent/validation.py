@@ -11,12 +11,19 @@ from engine.agent_protocol import AGENT_MAX_TEXT_BYTES, AGENT_MAX_CURSOR_CHARS
 
 
 _TASK_ID = re.compile(r"^(?:job|dl):[a-f0-9]{12}$")
+_DOC_TASK_ID = re.compile(r"^job:[a-f0-9]{12}$")
 _REVISION = re.compile(r"^[a-f0-9]{64}$")
 
 
 def task_id(value: str) -> str:
     if not isinstance(value, str) or not _TASK_ID.fullmatch(value):
         raise AgentError("invalid_argument", "任务 ID 必须是 job: 或 dl: 加 12 位小写十六进制")
+    return value
+
+
+def document_task_id(value: str) -> str:
+    if not isinstance(value, str) or not _DOC_TASK_ID.fullmatch(value):
+        raise AgentError("invalid_argument", "文稿任务 ID 必须是 job: 加 12 位小写十六进制")
     return value
 
 
@@ -92,3 +99,18 @@ def metadata_changes(
     if not result:
         raise AgentError("invalid_argument", "请至少指定一个标题、标签或分类字段")
     return result
+
+
+def prompt_text(value: str, *, max_length: int = 1000, required: bool = False) -> str:
+    if not isinstance(value, str):
+        raise AgentError("invalid_argument", "提示参数必须是文本")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise AgentError("invalid_argument", "提示参数必须是有效 UTF-8") from None
+    cleaned = value.strip()
+    if required and not cleaned:
+        raise AgentError("invalid_argument", "提示参数不能为空")
+    if len(cleaned) > max_length or any(ord(char) < 32 and char not in "\t\n\r" for char in cleaned):
+        raise AgentError("invalid_argument", "提示参数超出长度限制或包含非法控制字符")
+    return cleaned

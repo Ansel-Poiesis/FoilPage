@@ -17,6 +17,8 @@ test('shared contract is pure and bounds task progress consistently', () => {
   assert.deepEqual(plain(contract.TERMINAL), ['done', 'failed', 'cancelled']);
   assert.equal(contract.isTerminalTask('done'), true);
   assert.equal(contract.isTerminalTask('retryable'), false);
+  assert.equal(contract.rowStatusText({status:'queued',error_details:{code:'model_missing'}}), '等待转写模型');
+  assert.equal(contract.progressLabelFor({status:'queued',error:{code:'model_missing'}}), '等待转写模型');
   assert.equal(contract.progressFor({status: 'done'}), 1);
   assert.equal(contract.progressFor({status: 'downloading', progress: -2}), 0);
   assert.equal(contract.progressFor({status: 'downloading', progress: 4}), 1);
@@ -84,10 +86,10 @@ test('generated desktop and extension assets stay synchronized with the brand so
 });
 
 test('all script surfaces load the contract and brand tokens in dependency order', async () => {
-  const [html, popup, manifest, biliCss, youtubeCss, main] = await Promise.all([
+  const [html, popup, manifest, actionsCss, main] = await Promise.all([
     read('app/webview_ui/index.html'), read('browser-extension/popup.html'),
-    read('browser-extension/manifest.json'), read('browser-extension/content-bili.css'),
-    read('browser-extension/content-youtube.css'), read('browser-extension/content-main.js'),
+    read('browser-extension/manifest.json'), read('browser-extension/page-actions.css'),
+    read('browser-extension/content-main.js'),
   ]);
   assert.ok(html.indexOf('js/ui-contract.js') < html.indexOf('js/api.js'));
   assert.ok(html.indexOf('css/brand.css') > html.indexOf('css/product.css'));
@@ -95,14 +97,19 @@ test('all script surfaces load the contract and brand tokens in dependency order
   const parsed = JSON.parse(manifest);
   for (const entry of parsed.content_scripts) {
     assert.equal(entry.css?.[0], entry.world === 'MAIN' ? undefined : 'brand.css');
-    if (entry.js?.includes('content-bili.js') || entry.js?.includes('content-youtube.js')) {
-      assert.equal(entry.js[0], 'ui-contract.js');
+    if (entry.world !== 'MAIN') {
+      assert.equal(entry.css.at(-1), 'page-actions.css');
+      if (!entry.js.includes('content.js')) assert.equal(entry.js[0], 'ui-contract.js');
     }
   }
   assert.doesNotMatch(main, /FoilPageContract/);
-  for (const css of [biliCss, youtubeCss]) {
-    assert.match(css, /var\(--fp-pill-bg\)/);
-    assert.match(css, /var\(--fp-pill-done-bg\)/);
-    assert.match(css, /var\(--fp-pill-error-bg\)/);
+  for (const platform of ['bili', 'yt', 'x']) {
+    assert.ok(actionsCss.includes(`.shengjian-${platform}-pill`));
+  }
+  for (const state of ['', 'done-', 'error-']) {
+    for (const property of ['bg', 'text', 'border']) {
+      const token = `--fp-pill-${state}${property}`;
+      assert.ok(actionsCss.includes(`var(${token})`), `shared receipt must use ${token}`);
+    }
   }
 });

@@ -151,3 +151,28 @@ def test_distill_falls_back_to_final_when_raw_deleted_and_validates_target_chars
     finally:
         bridge.close_postprocessing()
         controller.close()
+
+
+def test_selection_distill_only_sends_excerpt_and_preserves_full_source(tmp_path):
+    _store, controller, bridge, job_id, raw_path, final_path = _make_done_job(tmp_path)
+    try:
+        original = (raw_path.read_bytes(), final_path.read_bytes())
+        with mock.patch("app.distill_service.chat_completion", return_value="## 选段摘要") as chat:
+            assert not bridge.distill_text(job_id, selection="  ")["ok"]
+            chat.assert_not_called()
+            excerpt = "第一成本下降 40%"
+            assert bridge.distill_text(job_id, selection=excerpt)["ok"]
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and bridge.get_distill_status(job_id)["running"]:
+                time.sleep(0.05)
+            assert bridge.get_distill_status(job_id)["status"] == "done"
+            chat.assert_called_once()
+            prompt = chat.call_args.args[1][-1]["content"]
+            assert prompt.endswith(excerpt) and "第二效率翻倍" not in prompt
+            assert "示例演讲" not in prompt and "完整整理稿原文内容" not in prompt
+            data = bridge.get_reader("job:" + job_id, "distill")
+            assert data["distill_source_tab"] == data["distill_versions"][0]["source_tab"] == "selection"
+            assert (raw_path.read_bytes(), final_path.read_bytes()) == original
+    finally:
+        bridge.close_postprocessing()
+        controller.close()

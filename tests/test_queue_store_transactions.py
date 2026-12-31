@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """Actual independent SQLite connections exercise queue writer ordering."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import sqlite3
 import threading
 
@@ -9,6 +10,81 @@ import pytest
 
 from engine.queue_store import CancellationRequestedError, QueueStateError, QueueStore
 from test_queue_store import _job, _manifest, _ts
+
+
+def test_independent_writers_reserve_one_source_and_requeue_cannot_revive_a_duplicate(tmp_path):
+    database = str(tmp_path / "reserve.db")
+    with closing(QueueStore(database)) as first, closing(QueueStore(database)) as second:
+        old = _job("old")
+        first.enqueue(old)
+        first.request_cancel("old")
+        ready = threading.Barrier(2)
+
+        def submit(store, identifier):
+            ready.wait(timeout=5)
+            return store.enqueue_if_idle(_job(identifier))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(submit, first, "a")
+            b = pool.submit(submit, second, "b")
+            assert sorted([a.result(), b.result()]) == [False, True]
+        with pytest.raises(QueueStateError, match="同一媒体"):
+            first.requeue("old")
+        claimed = second.claim_next("runner")
+        assert not first.enqueue_if_idle(_job("other"))
+        assert first.claim_next("another") is None
+        second.update_status(claimed["id"], "retryable", worker_id="runner")
+        assert not first.enqueue_if_idle(_job("other"))
+        assert second.requeue(claimed["id"])["status"] == "queued"
+        second.request_cancel(claimed["id"])
+        assert first.requeue("old")["status"] == "queued"
+
+
+def test_legacy_same_source_jobs_are_serialized_without_blocking_other_sources(tmp_path):
+    database = str(tmp_path / "legacy-duplicates.db")
+    with closing(QueueStore(database)) as first, closing(QueueStore(database)) as second:
+        for identifier in ("a", "b"):
+            first.enqueue(_job(identifier))
+        first.enqueue({**_job("c"), "source_path": str(tmp_path / "other.wav")})
+        assert first.claim_next("one")["id"] == "a"
+        assert second.claim_next("two")["id"] == "c"
+        assert second.claim_next("three") is None
+        first.save_manifest(_manifest("a"), worker_id="one")
+        assert second.claim_next("three")["id"] == "b"
+
+
+def test_settlement_merges_only_billing_into_latest_publication_and_rejects_a_new_version(tmp_path):
+    database = str(tmp_path / "billing.db")
+    with closing(QueueStore(database)) as desktop, closing(QueueStore(database)) as worker:
+        worker.enqueue(_job("published"))
+        epoch = worker.claim_next("runner")["epoch"]
+        result = _manifest("published")
+        worker.save_manifest(result, worker_id="runner", epoch=epoch)
+        desktop.replace_manifest({**result, "translation_status": "done", "translation_path": "translated.md"})
+        assert desktop.record_document_open("published") == 1
+        statements = []
+        worker._conn.set_trace_callback(statements.append)
+        assert worker.merge_settlement(result, {
+            "body_usage_units": 2, "translation_path": "stale.md", "body_status": "cancelled"
+        }, epoch=epoch)
+        assert statements[0].strip().upper() == "BEGIN IMMEDIATE"
+        fresh = desktop.get_manifest("published")
+        assert fresh["translation_path"] == "translated.md" and fresh["open_count"] == 1
+        assert "body_status" not in fresh
+        assert fresh["body_usage_units"] == desktop.get_job("published")["body_usage_units"] == 2
+        # Reverse order: a desktop result based on a pre-settlement snapshot.
+        desktop.replace_manifest({**result, "body_usage_units": 0, "distill_path": "summary.md"},
+                                 postprocess_prefix="distill_")
+        fresh = desktop.get_manifest("published")
+        assert fresh["distill_path"] == "summary.md" and fresh["translation_path"] == "translated.md"
+        assert fresh["body_usage_units"] == desktop.get_job("published")["body_usage_units"] == 2
+        assert fresh["open_count"] == 1
+        assert not worker.merge_settlement(result, {"body_usage_units": 9}, epoch=epoch - 1)
+        desktop.replace_manifest({**fresh, "final_path": "new-output.md"})
+        assert not worker.merge_settlement(result, {"body_usage_units": 9})
+        with pytest.raises(QueueStateError, match="文稿来源已变更"):
+            desktop.replace_manifest(result, postprocess_prefix="translation_")
+        assert desktop.get_manifest("published")["body_usage_units"] == 2
 
 
 @pytest.mark.parametrize("operation", ["progress", "manifest", "cancel", "recover"])

@@ -54,21 +54,67 @@ class _DualLock:
 
 
 class PostprocessBridgeMixin:
+    def _get_busy_docs_lock(self) -> threading.Lock:
+        lock = self.__dict__.get("_busy_docs_lock")
+        if lock is None:
+            lock = threading.Lock()
+            self.__dict__["_busy_docs_lock"] = lock
+        return lock
+
+    @property
+    def _batch_agent(self) -> dict:
+        return self.__dict__.get("_batch_agent_state", {})
+
+    @_batch_agent.setter
+    def _batch_agent(self, value: dict) -> None:
+        with self._get_busy_docs_lock():
+            self.__dict__["_batch_agent_state"] = value
+
+    @property
+    def _translation(self) -> dict:
+        return self.__dict__.get("_translation_state", {})
+
+    @_translation.setter
+    def _translation(self, value: dict) -> None:
+        with self._get_busy_docs_lock():
+            self.__dict__["_translation_state"] = value
+
+    @property
+    def _distill(self) -> dict:
+        return self.__dict__.get("_distill_state", {})
+
+    @_distill.setter
+    def _distill(self, value: dict) -> None:
+        with self._get_busy_docs_lock():
+            self.__dict__["_distill_state"] = value
+
+    @property
+    def _verify(self) -> dict:
+        return self.__dict__.get("_verify_state", {})
+
+    @_verify.setter
+    def _verify(self, value: dict) -> None:
+        with self._get_busy_docs_lock():
+            self.__dict__["_verify_state"] = value
+
+    @property
+    def _synthesis(self) -> dict:
+        return self.__dict__.get("_synthesis_state", {})
+
+    @_synthesis.setter
+    def _synthesis(self, value: dict) -> None:
+        with self._get_busy_docs_lock():
+            self.__dict__["_synthesis_state"] = value
+
     def _publish_result(self, updated: dict, prefix: str) -> None:
-        # Caller holds both publication locks. Model work runs outside those
-        # locks, so another tab may already have published a newer result.
-        current = self.controller.queue.get_manifest(updated["job_id"])
-        if not current or current.get("text_outputs_cleared") or any(
-            current.get(key) != updated.get(key) for key in ("raw_path", "final_path", "segments_path")
-        ):
-            raise RuntimeError("文稿来源已变更，请重新执行")
-        current.update((key, value) for key, value in updated.items() if key.startswith(prefix))
-        self.controller.queue.replace_manifest(current)
+        # The desktop's publication locks do not cover worker settlements.
+        self.controller.queue.replace_manifest(updated, postprocess_prefix=prefix)
 
     def _init_postprocessing(self, postprocess_store) -> None:
         from engine.postprocess_store import PostprocessStore
 
         self._postprocess = postprocess_store if postprocess_store is not None else PostprocessStore()
+        self._busy_docs_lock = threading.Lock()
         self._recover_postprocess()
         self._postprocess_stop = threading.Event()
         self._postprocess_threads: list[threading.Thread] = []
@@ -88,6 +134,10 @@ class PostprocessBridgeMixin:
             "running": False, "task_id": "", "status": "", "error": "", "verdict": "", "score": 0,
         }
         self._verify_failures: dict[str, str] = {}
+        self._synthesis: dict = {
+            "running": False, "run_id": "", "status": "", "mode": "", "doc_count": 0,
+            "title": "", "markdown": "", "source_titles": [], "model": "", "error": "",
+        }
 
     def _recover_postprocess(self) -> None:
         # Publishing the manifest can finish just before the desktop exits.
@@ -125,6 +175,10 @@ class PostprocessBridgeMixin:
             self._postprocess.interrupt_running()
 
 
+    def _register_postprocess_thread(self, thread: threading.Thread) -> None:
+        self._postprocess_threads = [t for t in self._postprocess_threads if t.is_alive()]
+        self._postprocess_threads.append(thread)
+
     def close_postprocessing(self) -> None:
         with self._lock:
             if self._postprocess_closed:
@@ -136,6 +190,7 @@ class PostprocessBridgeMixin:
                 or self._batch_agent.get("running")
                 or self._distill.get("running")
                 or self._verify.get("running")
+                or self._synthesis.get("running")
             )
         for thread in threads:
             if thread is not threading.current_thread():
@@ -153,6 +208,8 @@ class PostprocessBridgeMixin:
         托管模式计费搭既有 body 阶段积分；BYOK 走用户自配 API。同一时间仅
         一个翻译在跑，进度经 get_translation_status 轮询。
         """
+        if error := self._prepare_hosted_service():
+            return error
         with self._lock:
             if error := self._restore_entry_error():
                 return error
@@ -173,10 +230,8 @@ class PostprocessBridgeMixin:
             if not settings.get("agent_enabled"):
                 return {"ok": False, "error": "请先在设置 - 整理与转译中启用 Agent 转译"}
             if settings.get("agent_billing_mode") == "hosted":
-                if self._work_entry_error() is not None:
-                    return {"ok": False, "code": "login_required", "error": "云端托管 AI 需要先登录 FoilPage 账号；也可在「设置 → 文本整理」改用自带密钥（BYOK）"}
-                if not self.get_subscription_status().get("hosted_agent_ready"):
-                    return {"ok": False, "error": "云端托管暂不可用或积分不足，请前往「订阅」页检查余额，或改用自带密钥（BYOK）"}
+                if error := self._hosted_entry_error():
+                    return error
             elif not str(settings.get("agent_api_key") or "").strip():
                 return {"ok": False, "error": "请先在设置 - 整理与转译中配置 API Key"}
             if self._translation.get("running"):
@@ -197,7 +252,7 @@ class PostprocessBridgeMixin:
                 self._postprocess.interrupt_running()
                 return {"ok": False, "error": "应用正在退出，请重新打开后再翻译"}
             thread.start()
-            self._postprocess_threads.append(thread)
+            self._register_postprocess_thread(thread)
         return {"ok": True, "started": True, "run_id": run_id}
 
 
@@ -330,6 +385,7 @@ class PostprocessBridgeMixin:
         target_chars: int = 0,
         profile: str = "",
         instruction: str = "",
+        selection: str | None = None,
     ) -> dict:
         """Secondary AI distillation (essence extraction or target-length rewrite).
 
@@ -339,6 +395,8 @@ class PostprocessBridgeMixin:
         """
         from app.distill_service import MAX_TARGET_CHARS, MIN_TARGET_CHARS, VALID_DISTILL_MODES
 
+        if error := self._prepare_hosted_service():
+            return error
         with self._lock:
             if error := self._restore_entry_error():
                 return error
@@ -362,6 +420,8 @@ class PostprocessBridgeMixin:
             if clean_profile and clean_profile not in valid_profiles and not clean_profile.startswith("custom:"):
                 return {"ok": False, "error": "写作风格无效"}
             clean_instruction = str(instruction or "").strip()[:300]
+            if selection is not None and (not isinstance(selection, str) or not selection.strip()):
+                return {"ok": False, "error": "请重新选择要提炼的文字"}
             job = self.controller.queue.get_job(bare)
             if job is None or job.get("status") != "done":
                 return {"ok": False, "error": "只有已完成的文稿才能提炼或改写"}
@@ -372,10 +432,8 @@ class PostprocessBridgeMixin:
             if not settings.get("agent_enabled"):
                 return {"ok": False, "error": "请先在设置 - 文本整理中启用 AI 整理"}
             if settings.get("agent_billing_mode") == "hosted":
-                if self._work_entry_error() is not None:
-                    return {"ok": False, "code": "login_required", "error": "云端托管 AI 需要先登录 FoilPage 账号；也可在「设置 → 文本整理」改用自带密钥（BYOK）"}
-                if not self.get_subscription_status().get("hosted_agent_ready"):
-                    return {"ok": False, "error": "云端托管暂不可用或积分不足，请前往「订阅」页检查余额，或改用自带密钥（BYOK）"}
+                if error := self._hosted_entry_error():
+                    return error
             elif not str(settings.get("agent_api_key") or "").strip():
                 return {"ok": False, "error": "请先在设置 - 文本整理中配置 API Key"}
             if self._distill.get("running"):
@@ -390,7 +448,7 @@ class PostprocessBridgeMixin:
             run_id = self._distill["run_id"]
         thread = threading.Thread(
             target=self._distill_worker,
-            args=(bare, mode, resolved_chars, clean_profile, clean_instruction, run_id),
+            args=(bare, mode, resolved_chars, clean_profile, clean_instruction, run_id, selection),
             daemon=True,
             name=f"distill-{bare}",
         )
@@ -399,7 +457,7 @@ class PostprocessBridgeMixin:
                 self._postprocess.interrupt_running()
                 return {"ok": False, "error": "应用正在退出，请重新打开后再执行"}
             thread.start()
-            self._postprocess_threads.append(thread)
+            self._register_postprocess_thread(thread)
         return {"ok": True, "started": True, "run_id": run_id}
 
     def get_distill_status(self, task_id: str) -> dict:
@@ -433,6 +491,7 @@ class PostprocessBridgeMixin:
         profile: str,
         instruction: str,
         run_id: str = "",
+        selection: str | None = None,
     ) -> None:
         from app.distill_service import (
             _resolve_source_text,
@@ -469,6 +528,7 @@ class PostprocessBridgeMixin:
             updated = distill_article(
                 manifest, settings,
                 mode=mode, target_chars=target_chars, profile=profile, instruction=instruction,
+                selection=selection,
             )
             with _DualLock(self._lock, getattr(self.controller, "media_action_lock", None)):
                 if self._postprocess_stop.is_set():
@@ -528,6 +588,8 @@ class PostprocessBridgeMixin:
 
     def verify_transcript_text(self, task_id: str) -> dict:
         """Run an on-demand Agent secondary verification pass on a completed document."""
+        if error := self._prepare_hosted_service():
+            return error
         with self._lock:
             if error := self._restore_entry_error():
                 return error
@@ -546,10 +608,8 @@ class PostprocessBridgeMixin:
             if not settings.get("agent_enabled"):
                 return {"ok": False, "error": "请先在设置 - 文本整理中启用 AI 整理"}
             if settings.get("agent_billing_mode") == "hosted":
-                if self._work_entry_error() is not None:
-                    return {"ok": False, "code": "login_required", "error": "云端托管 AI 需要先登录 FoilPage 账号；也可在「设置 → 文本整理」改用自带密钥（BYOK）"}
-                if not self.get_subscription_status().get("hosted_agent_ready"):
-                    return {"ok": False, "error": "云端托管暂不可用或积分不足，请前往「订阅」页检查余额，或改用自带密钥（BYOK）"}
+                if error := self._hosted_entry_error():
+                    return error
             elif not str(settings.get("agent_api_key") or "").strip():
                 return {"ok": False, "error": "请先在设置 - 文本整理中配置 API Key"}
             if self._verify.get("running"):
@@ -572,7 +632,7 @@ class PostprocessBridgeMixin:
                 self._postprocess.interrupt_running()
                 return {"ok": False, "error": "应用正在退出，请重新打开后再核验"}
             thread.start()
-            self._postprocess_threads.append(thread)
+            self._register_postprocess_thread(thread)
         return {"ok": True, "started": True, "run_id": run_id}
 
     def get_verify_status(self, task_id: str) -> dict:
@@ -673,6 +733,18 @@ class PostprocessBridgeMixin:
                     self._invalidate_preview_cache(write_res.get("path"))
                     updated_text = new_text
                     new_revision = str(write_res.get("revision") or "")
+                    try:
+                        if self.controller.settings.get("asr_glossary_enabled", True):
+                            from engine.glossary import record_glossary_corrections
+                            merged, changed = record_glossary_corrections(
+                                self.controller.settings.get("asr_glossary"),
+                                [(quote, new_val)],
+                                source="auto",
+                            )
+                            if changed > 0:
+                                self.controller.save_settings({"asr_glossary": merged})
+                    except Exception:
+                        pass
                 remaining = [item for idx, item in enumerate(issues) if idx != issue_index]
 
             manifest["verify_issues"] = remaining
@@ -932,6 +1004,8 @@ class PostprocessBridgeMixin:
         valid_profiles = {"", "auto", "emotional_copy", "consulting", "knowledge"}
         if profile and (profile not in valid_profiles and not profile.startswith("custom:")):
             return {"ok": False, "error": "内容策略无效"}
+        if error := self._prepare_hosted_service():
+            return error
         with self._lock:
             if error := self._processing_entry_error():
                 return error
@@ -963,10 +1037,8 @@ class PostprocessBridgeMixin:
             if not settings.get("agent_enabled") and retry_stage != "title":
                 return {"ok": False, "error": "请先在设置 - 整理与转译中启用 Agent 转译"}
             if settings.get("agent_billing_mode") == "hosted":
-                if self._work_entry_error() is not None:
-                    return {"ok": False, "code": "login_required", "error": "云端托管 AI 需要先登录 FoilPage 账号；也可在「设置 → 文本整理」改用自带密钥（BYOK）"}
-                if not self.get_subscription_status().get("hosted_agent_ready"):
-                    return {"ok": False, "error": "云端托管暂不可用或积分不足，请前往「订阅」页检查余额，或改用自带密钥（BYOK）"}
+                if error := self._hosted_entry_error():
+                    return error
             elif not str(settings.get("agent_api_key") or "").strip():
                 return {"ok": False, "error": "请先在设置 - 整理与转译中配置 API Key"}
             if not jobs:
@@ -990,7 +1062,7 @@ class PostprocessBridgeMixin:
                 self._postprocess.interrupt_running()
                 return {"ok": False, "error": "应用正在退出，请重新打开后再整理"}
             thread.start()
-            self._postprocess_threads.append(thread)
+            self._register_postprocess_thread(thread)
         return {"ok": True, "started": True, "count": len(jobs), "run_id": run_id}
 
 
@@ -1017,14 +1089,26 @@ class PostprocessBridgeMixin:
             from engine.device import device_id
             settings["_agent_device_id"] = device_id(str(self.settings_store.base_dir))
         try:
+            import inspect as _inspect
+            batch_kwargs: dict[str, object] = {
+                "delete_source": True,
+                "cancel_check": self._postprocess_stop.is_set,
+                "progress": progress,
+                "publication_lock": _DualLock(self._lock, getattr(self.controller, "media_action_lock", None)),
+            }
+            try:
+                bsig = _inspect.signature(batch_apply_agent_translation)
+                if "settings_store" in bsig.parameters or any(
+                    p.kind == _inspect.Parameter.VAR_KEYWORD for p in bsig.parameters.values()
+                ):
+                    batch_kwargs["settings_store"] = self.settings_store
+            except (TypeError, ValueError):
+                pass
             result = batch_apply_agent_translation(
                 job_ids,
                 self.controller.queue,
                 settings,
-                delete_source=True,
-                cancel_check=self._postprocess_stop.is_set,
-                progress=progress,
-                publication_lock=_DualLock(self._lock, getattr(self.controller, "media_action_lock", None)),
+                **batch_kwargs,
             )
         except Exception as exc:  # 整批失败兜底，保证状态可读
             with self._lock:
@@ -1065,9 +1149,181 @@ class PostprocessBridgeMixin:
         return None
 
     def is_document_busy_for_deletion(self, job_id: str) -> bool:
+        """Check postprocess activity under the leaf ``_busy_docs_lock`` without ``self._lock``.
+
+        Safe to call while holding ``controller.media_action_lock`` (e.g. from
+        ``StorageRetentionScheduler``) without risking an AB-BA lock cycle
+        against ``_DualLock(bridge._lock, controller.media_action_lock)``.
+        """
         bare = str(job_id or "").removeprefix("job:")
         if not bare:
             return False
+        with self._get_busy_docs_lock():
+            batch = self.__dict__.get("_batch_agent_state")
+            translation = self.__dict__.get("_translation_state")
+            distill = self.__dict__.get("_distill_state")
+            verify = self.__dict__.get("_verify_state")
+        if isinstance(batch, dict) and batch.get("running"):
+            return True
+        for state in (translation, distill, verify):
+            if isinstance(state, dict) and state.get("running") and state.get("task_id") == bare:
+                return True
+        return False
+
+    def synthesize_documents(
+        self,
+        task_ids: list[str],
+        mode: str = "compare",
+        question: str = "",
+    ) -> dict:
+        """Start an asynchronous cross-document synthesis over 2..10 completed transcripts."""
+        from app.synthesis_service import MAX_SYNTHESIS_DOCS, MIN_SYNTHESIS_DOCS, SYNTHESIS_MODES
+        import uuid as _uuid
+
+        chosen_mode = str(mode or "compare").strip().lower()
+        if chosen_mode not in SYNTHESIS_MODES:
+            return {"ok": False, "error": "不支持的联合提炼模式"}
+        clean_question = " ".join(str(question or "").split()).strip()[:1000]
+        if chosen_mode == "qa" and not clean_question:
+            return {"ok": False, "error": "跨篇问答需要输入具体问题"}
+        if not isinstance(task_ids, list) or not (MIN_SYNTHESIS_DOCS <= len(task_ids) <= MAX_SYNTHESIS_DOCS):
+            return {"ok": False, "error": f"请选择 {MIN_SYNTHESIS_DOCS}–{MAX_SYNTHESIS_DOCS} 篇已完成文稿进行联合提炼"}
+
+        if error := self._prepare_hosted_service():
+            return error
         with self._lock:
-            return self._library_deletion_busy([bare]) is not None
+            if error := self._restore_entry_error():
+                return error
+            if self._postprocess_stop.is_set():
+                return {"ok": False, "error": "应用正在退出，请重新打开后再操作"}
+            if self._synthesis.get("running"):
+                return {"ok": False, "error": "正在执行联合提炼，请稍候完成"}
+            settings = dict(self.controller.settings)
+            if settings.get("agent_billing_mode") == "hosted":
+                if error := self._hosted_entry_error():
+                    return error
+            elif not str(settings.get("agent_api_key") or "").strip():
+                return {"ok": False, "error": "请先在「设置 → 整理与转译」配置 AI API Key"}
+
+            docs_payload: list[dict[str, object]] = []
+            seen: set[str] = set()
+            for raw_id in task_ids:
+                if not isinstance(raw_id, str):
+                    continue
+                bare = raw_id[4:] if raw_id.startswith("job:") else ("" if raw_id.startswith("dl:") else raw_id.strip())
+                if not bare or bare in seen:
+                    continue
+                seen.add(bare)
+                job = self.controller.queue.get_job(bare)
+                if not job or job.get("status") != "done":
+                    continue
+                manifest = self.controller.queue.get_manifest(bare) or {}
+                body_text = ""
+                for tab in ("final", "raw"):
+                    try:
+                        res = self.controller.read_document_text(bare, tab)
+                        body_text = str(res.get("text") or "")
+                        if body_text.strip():
+                            break
+                    except Exception:
+                        continue
+                if not body_text.strip():
+                    continue
+                title = str(
+                    job.get("source_title")
+                    or manifest.get("source_title")
+                    or manifest.get("original_source_title")
+                    or bare
+                ).strip()
+                docs_payload.append({
+                    "task_id": f"job:{bare}",
+                    "tab": tab,
+                    "title": title,
+                    "tags": list(job.get("tags") or manifest.get("agent_tags") or []),
+                    "duration_sec": manifest.get("duration_sec") or 0,
+                    "text": body_text,
+                })
+            if len(docs_payload) < MIN_SYNTHESIS_DOCS:
+                return {"ok": False, "error": f"所选文稿中不足 {MIN_SYNTHESIS_DOCS} 篇有效已完成正文"}
+
+            run_id = _uuid.uuid4().hex
+            if settings.get("agent_billing_mode") == "hosted":
+                from engine.device import device_id
+                settings["_agent_device_id"] = device_id(str(self.settings_store.base_dir))
+            settings["_synthesis_operation_id"] = f"synthesis:{run_id}"
+            self._synthesis = {
+                "running": True,
+                "run_id": run_id,
+                "status": "running",
+                "mode": chosen_mode,
+                "doc_count": len(docs_payload),
+                "title": "",
+                "markdown": "",
+                "source_titles": [str(d["title"]) for d in docs_payload],
+                "model": "",
+                "error": "",
+            }
+            thread = threading.Thread(
+                target=self._synthesis_worker,
+                args=(run_id, docs_payload, settings, chosen_mode, clean_question),
+                name=f"foilpage-synth-{run_id[:8]}",
+                daemon=True,
+            )
+            self._register_postprocess_thread(thread)
+            thread.start()
+            return {"ok": True, "run_id": run_id, "count": len(docs_payload), "mode": chosen_mode}
+
+    def get_synthesis_status(self) -> dict:
+        with self._lock:
+            return dict(self._synthesis)
+
+    def _synthesis_worker(
+        self,
+        run_id: str,
+        docs_payload: list[dict[str, object]],
+        settings: dict[str, object],
+        mode: str,
+        question: str,
+    ) -> None:
+        from app.synthesis_service import synthesize_documents as run_synthesis
+        from engine.agent_client import agent_failure_metadata
+
+        try:
+            result = run_synthesis(
+                docs_payload,
+                settings,
+                mode=mode,
+                question=question,
+                cancel_check=self._postprocess_stop.is_set,
+            )
+            with self._lock:
+                if self._synthesis.get("run_id") == run_id:
+                    self._synthesis = {
+                        "running": False,
+                        "run_id": run_id,
+                        "status": "done",
+                        "mode": str(result.get("mode") or mode),
+                        "doc_count": int(result.get("doc_count") or len(docs_payload)),
+                        "title": str(result.get("title") or ""),
+                        "markdown": str(result.get("markdown") or ""),
+                        "source_titles": list(result.get("source_titles") or []),
+                        "source_refs": list(result.get("source_refs") or []),
+                        "model": str(result.get("model") or ""),
+                        "error": "",
+                    }
+        except Exception as exc:
+            failure = agent_failure_metadata(exc, "synthesis")
+            err_msg = (
+                "操作已中断，请重新发起联合提炼"
+                if self._postprocess_stop.is_set()
+                else (failure.get("synthesis_error") or str(exc) or "联合提炼未完成，请稍后重试")
+            )
+            with self._lock:
+                if self._synthesis.get("run_id") == run_id:
+                    self._synthesis = {
+                        **self._synthesis,
+                        "running": False,
+                        "status": "failed",
+                        "error": err_msg,
+                    }
 

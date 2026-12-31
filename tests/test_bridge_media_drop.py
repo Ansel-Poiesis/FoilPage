@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -11,6 +13,8 @@ import pytest
 
 from app.bridge import Bridge
 from app.controller import AppController
+from app.transcript_replay import frame_revision
+from engine import audio
 from engine.media_store import ImportResult
 from engine.settings import SettingsStore
 from account_auth_fixtures import grant_account
@@ -89,6 +93,12 @@ def test_mixed_import_keeps_valid_file_and_returns_sanitized_partial_failures(in
     assert result["ok"] is True and result["imported"] == 1
     assert len(result["enqueued"]) == 1 and result["failed"] == 3
     assert len(result["errors"]) == 3 and str(tmp_path) not in "\n".join(result["errors"])
+    assert result["items"] == [
+        {"name": good.name, "status": "queued", "task_id": "job:" + result["enqueued"][0]},
+        {"name": "missing.wav", "status": "failed", "reason": "missing"},
+        {"name": "unsupported.txt", "status": "failed", "reason": "unavailable"},
+        {"name": "", "status": "failed", "reason": "invalid"},
+    ]
     assert len(controller.queue.list_jobs()) == 1
 
 
@@ -99,9 +109,36 @@ def test_same_path_and_content_create_one_job_and_active_reimport_creates_none(i
     result = bridge.import_files([str(first), str(first), str(duplicate)])
     assert result["imported"] == 1 and len(result["enqueued"]) == 1
     assert result["skipped"] == 2 and result["failed"] == 0
+    assert [item["status"] for item in result["items"]] == ["queued", "duplicate", "duplicate"]
     repeated = bridge.import_files([str(first), str(duplicate)])
     assert repeated["ok"] is True and repeated["enqueued"] == [] and repeated["skipped"] == 2
+    assert [item["status"] for item in repeated["items"]] == ["skipped", "duplicate"]
     assert len(controller.queue.list_jobs()) == 1 and len(controller.media.list_media()) == 1
+
+
+def test_webm_import_and_legacy_repair_use_actual_tracks(instance, tmp_path):
+    bridge, controller, _window = instance
+    video, sound = tmp_path / "视频.webm", tmp_path / "声音.WEBM"
+    corrupt = media(tmp_path, "broken.webm", b"not media")
+    tone = [audio.get_ffmpeg(), "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=d=1"]
+    subprocess.run([*tone, "-c:a", "libopus", str(sound)], check=True, timeout=10)
+    subprocess.run([*tone, "-f", "lavfi", "-i", "color=s=32x32:d=1", "-c:v", "libvpx",
+                    "-c:a", "libopus", str(video)], check=True, timeout=10)
+    with mock.patch.object(bridge, "schedule_video_combing_check") as check:
+        result = bridge.import_files([str(video), str(sound), str(corrupt)])
+        check.assert_called_once()
+    assert [row["status"] for row in result["items"]] == ["queued", "queued", "failed"]
+    assert {row["source_path"]: row["media_type"] for row in bridge.get_tasks()} == {
+        str(video): "video", str(sound): "audio",
+    }
+    assert audio.is_audio_file(str(sound)) and not audio.is_audio_file(str(video))
+    assert frame_revision({"source_path": str(video)}, {}, "", [])
+    assert not frame_revision({"source_path": str(sound)}, {}, "", [])
+    store = controller.media
+    with store._conn:
+        store._conn.execute("UPDATE media SET media_type='audio'")
+    assert store.correct_webm_types(threading.Event()) == 1
+    assert [row["source_path"] for row in store.list_media(media_type="video")] == [str(video)]
 
 
 def test_folder_dialog_imports_real_supported_files_recursively(instance, tmp_path):

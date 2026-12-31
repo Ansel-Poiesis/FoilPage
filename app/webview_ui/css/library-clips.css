@@ -1,0 +1,106 @@
+/* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
+#libClipsBtn:not([hidden]), .lib-clip-surface button:where([data-clip-action]) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 34px; padding: 6px 10px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--text); cursor: pointer;
+  font: var(--weight-control) 15px/1.4 var(--font-ui); white-space: nowrap;
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+}
+#libClipsBtn:not([hidden]) { color: var(--primary); background: var(--primary-dim); }
+#libClipsBtn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; }
+#libClipsBtn b { font-variant-numeric: tabular-nums; font-weight: var(--weight-control); }
+#libClipsBtn:not([hidden]):is(:hover, :focus-visible, [aria-expanded=true]),
+.lib-clip-surface button:where([data-clip-action]):is(:hover, :focus-visible) { color: var(--primary); background: var(--hover); }
+#libClipsBtn:active, .lib-clip-surface button[data-clip-action]:active { box-shadow: var(--neo-inset-soft); }
+.lib-clip-surface {
+  position: fixed; z-index: calc(var(--z-modal) - 1);
+  border: 1px solid var(--border-hover); border-radius: var(--radius-panel);
+  background: var(--surface); box-shadow: var(--neo-popover);
+  font: 15px/1.5 var(--font-ui); color: var(--text); -webkit-app-region: no-drag;
+}
+#libClipActions {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 3px;
+  max-width: calc(100vw - 16px); padding: 5px;
+}
+#libClipActions [data-clip-action="copy"] { min-width: 5em; }
+#libClipActions::after {
+  content: ""; position: absolute; width: 9px; height: 9px; bottom: -6px;
+  left: var(--clip-tip); transform: translateX(-50%) rotate(45deg);
+  border: solid var(--border-hover); border-width: 0 1px 1px 0; background: var(--surface);
+}
+#libClipActions.is-below::after { top: -6px; bottom: auto; transform: translateX(-50%) rotate(225deg); }
+#libClipActions [data-clip-action="distill"] { color: var(--primary); }
+.lib-clip-surface :is([data-clip-action="all"], [data-clip-action="add"], [data-clip-action="save"]) {
+  color: var(--on-primary); background: var(--primary);
+}
+.lib-clip-surface :is([data-clip-action="all"], [data-clip-action="add"], [data-clip-action="save"]):is(:hover, :focus-visible) {
+  color: var(--on-primary); background: var(--primary-hover);
+}
+#libClipsPanel {
+  inset: 0; margin: auto; width: min(670px, calc(100vw - 32px)); height: min(690px, calc(100vh - 52px));
+  display: flex; flex-direction: column; padding: 16px 22px;
+}
+#libClipsPanel :is(header, footer, .lib-clip-source, .lib-clip-filters, .lib-clip-actions) {
+  display: flex; gap: 10px; justify-content: space-between; align-items: center;
+}
+#libClipsPanel [hidden] { display: none; }
+#libClipsPanel header span { flex: 1; color: var(--text2); font-variant-numeric: tabular-nums; }
+#libClipsPanel strong { font-size: 20px; }
+#libClipsPanel footer { padding-top: 14px; border-top: 1px solid var(--border); justify-content: flex-end; flex-wrap: wrap; }
+#libClipsPanel .lib-clip-actions { gap: 4px; flex-wrap: wrap; justify-content: flex-start; }
+#libClipsPanel [data-clip-action="all"] { margin-left: auto; }
+#libClipsPanel :is(input, textarea)::placeholder { color: var(--text2); }
+#libClipsPanel button:disabled { cursor: default; opacity: .65; }
+#libClipsPanel :is(button, input, select, textarea) { font-size: 1rem; }
+#libClipsPanel :is(input, textarea) {
+  min-width: 0; border: 1px solid var(--border-hover); border-radius: 9px;
+  padding: 9px 12px; background: var(--surface); color: var(--text); font-family: var(--font-ui);
+}
+#libClipsPanel :is(button, input, select, textarea):focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.lib-clip-filters { margin-block: 14px 4px; }
+.lib-clip-filters input { flex: 1; }
+.lib-clip-filters :is(input, select) { height: 44px; min-width: 0; }
+.lib-clip-filters select { width: min(34%, 12em); }
+.lib-clip-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+.lib-clip-list section { padding: 14px 1px; }
+.lib-clip-list section + section { border-top: 1px solid var(--border); }
+.lib-clip-list p {
+  white-space: pre-wrap; overflow-wrap: anywhere; font: 17px/1.7 var(--font-reading);
+  margin: 4px 0 10px; user-select: text; -webkit-user-select: text;
+}
+.lib-clip-list .lib-clip-note { color: var(--text2); font: 1rem/1.65 var(--font-ui); }
+.lib-clip-list .lib-clip-empty { margin: 2em 1em; text-align: center; color: var(--text2); }
+.lib-clip-edit { display: grid; gap: 8px; margin-top: 10px; }
+.lib-clip-edit textarea { resize: vertical; line-height: 1.6; }
+#libClipsPanel .lib-clip-edit .lib-clip-actions { justify-content: flex-end; }
+#libClipsPanel [data-clip-action="topic"] {
+  max-width: 100%; white-space: normal; overflow-wrap: anywhere; color: var(--primary); background: var(--primary-dim);
+}
+#libClipsPanel .lib-clip-source span { color: var(--text2); }
+#libClipsPanel [data-clip-action="jump"] {
+  flex: 1 1 0; min-width: 0; padding-inline: 3px; white-space: normal; text-align: left; justify-content: flex-start;
+  overflow-wrap: anywhere; color: var(--primary);
+}
+#libClipsPanel [data-clip-action="remove"] { flex: none; color: var(--text2); margin-left: auto; }
+#libClipsPanel [data-clip-action="remove"][data-confirm="yes"] { color: var(--danger); }
+@media(max-width: 600px) {
+  #libClipsPanel { padding: 10px 12px; height: calc(100vh - 32px); }
+  #libClipsPanel button[data-clip-action] { padding-inline: 7px; }
+}
+.reader-body .lib-clip-target {
+  border-radius: 5px; background-color: var(--primary-dim); box-shadow: 0 0 0 5px var(--primary-dim);
+}
+@container library-reader (max-width: 530px) {
+  #libClipsBtn span { display: none; }
+  #libClipsBtn:not([hidden]) { padding-inline: 7px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes clip-enter { from { opacity: 0; transform: translateY(3px); } }
+  .lib-clip-surface { animation: clip-enter 130ms var(--ease-out); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #libClipsBtn, .lib-clip-surface button { transition: none; }
+}
+@media (forced-colors: active) {
+  .reader-body .lib-clip-target, .lib-clip-surface button { outline: 1px solid ButtonText; }
+}

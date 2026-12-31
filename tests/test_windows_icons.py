@@ -12,10 +12,26 @@ from unittest import mock
 import pytest
 
 from app.windows_icons import NativeWindowIcons, WindowsIconApi
-from app.tray import windows_file_icon_type
+from app.tray import TrayController, windows_file_icon_type
 
 ROOT = Path(__file__).resolve().parents[1]
 ICO = ROOT / "assets/icons/foilpage.ico"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows notification area menu")
+@pytest.mark.parametrize("version", ["", "0.2.0"])
+def test_tray_uses_current_product_name(version):
+    tray = TrayController(icon_path=ICO, show=mock.Mock(), quit_app=mock.Mock(), version=version)
+    with mock.patch("app.tray.windows_file_icon_type") as factory:
+        icon_type = factory.return_value
+        icon = icon_type.return_value
+        icon.run_detached.side_effect = lambda setup: setup(icon)
+        assert tray.start()
+        _, _, title, menu = icon_type.call_args.args
+        assert title == f"FoilPage {version}".strip()
+        assert menu.items[0].text == f"打开 {title}"
+        assert menu.items[-1].text == "退出 FoilPage"
+        tray.stop()
 
 
 def fake_api():

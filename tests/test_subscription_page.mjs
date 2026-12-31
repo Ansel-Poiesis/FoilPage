@@ -90,14 +90,14 @@ test("subscription page shows the free local tier and two formal tier cards", as
     assert.equal(await comparisonCell(page,'月付积分','standard').textContent(),'500 积分/次');
     assert.equal(await page.getByRole('rowheader',{name:'年付积分',exact:true}).count(),0);
     assert.equal(await comparisonCell(page,'字幕视觉校对（自带密钥）','standard').textContent(),'包含');
-    assert.equal(await comparisonCell(page,'转写并发','standard').textContent(),'2 路并发转写');
-    assert.equal(await comparisonCell(page,'转写并发','advanced').textContent(),'4 路并发转写');
+    assert.equal(await comparisonCell(page,'转写并发','standard').textContent(),'托管 2 路');
+    assert.equal(await comparisonCell(page,'转写并发','advanced').textContent(),'托管 4 路');
     assert.equal(await page.locator(".plan-quota-note").count(), 1, "积分换算说明统一收在帮助中，避免重复占据方案表头");
     assert(await page.locator(".plan-quota-note").first().textContent().then(text => text.includes("1 积分")));
     assert.equal(await page.getByRole('heading',{name:'当前使用',exact:true}).count(),0);
     assert.equal(await page.locator('#softwareAccessCard').count(),0,'TASK-8.29：使用权卡已随解锁门槛移除');
     const examples = await page.locator("#quotaExamples").textContent();
-    for (const part of ["一分钟口播", "2 积分", "8 积分"]) {
+    for (const part of ["一分钟口播", "2 积分", "14,000 字，7 积分"]) {
       assert(examples.includes(part), "换算表缺少：" + part);
     }
     await page.screenshot({path:path.join(shots, "tiers.png"), fullPage:true});
@@ -118,7 +118,7 @@ test('compact comparison keeps local and BYOK capabilities out of paid features'
     assert.equal(await page.getByRole('rowheader').count(),5,'首屏只展开五项核心差别');
     assert.equal(await page.locator('#subscriptionFeatureRows').isVisible(),false);
     assert.equal(await page.locator('.plan-card').first().locator('.plan-name').textContent(),'自带服务');
-    assert.equal(await comparisonCell(page,'转写并发','free').textContent(),'1 路并发转写');
+    assert.equal(await comparisonCell(page,'转写并发','free').textContent(),'本地可调');
     for(const plan of ['free','standard','advanced']) {
       for(const feature of ['本地转写与自带密钥整理','视觉校对与批量整理（自带密钥）']) assert.equal(await comparisonCell(page,feature,plan).textContent(),'包含');
     }

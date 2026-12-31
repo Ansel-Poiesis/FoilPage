@@ -51,12 +51,24 @@ class FailedTaskRetention:
         return days, hours, superseded_hours
 
     def _connect(self, *, write=False):
-        connection = sqlite3.connect(Path(self.database_path).as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=5)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        if not write:
-            connection.execute("PRAGMA query_only=ON")
-        return connection
+        connection = sqlite3.connect(
+            Path(self.database_path).as_uri() + ("?mode=rw" if write else "?mode=ro"),
+            uri=True,
+            timeout=5,
+        )
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA foreign_keys=ON")
+            fk_row = connection.execute("PRAGMA foreign_keys").fetchone()
+            if fk_row is None or int(fk_row[0]) != 1:
+                raise RuntimeError("SQLite 外键约束未启用")
+            if not write:
+                connection.execute("PRAGMA query_only=ON")
+            return connection
+        except BaseException:
+            connection.close()
+            raise
 
     @staticmethod
     def _candidates(connection, cutoff):

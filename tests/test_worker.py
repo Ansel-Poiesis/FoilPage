@@ -139,7 +139,7 @@ def test_delete_process_files_keeps_final_and_manifest():
         final = job_dir / "样片.md"
         manifest = job_dir / "样片_manifest.json"
         segments = job_dir / "样片_segments.json"
-        extra = job_dir / "sample.wav"
+        extra = job_dir / "样片.wav"
         for path in (raw, final, manifest, segments, extra):
             path.write_text("x", encoding="utf-8")
 
@@ -148,7 +148,7 @@ def test_delete_process_files_keeps_final_and_manifest():
             "final_path": str(final),
         })
 
-        assert not raw.exists(), "原始稿应被删除"
+        assert raw.exists(), "已登记原稿必须保留"
         assert not extra.exists(), "中间音频应被删除"
         assert final.exists(), "最终稿应保留"
         assert manifest.exists(), "manifest 应保留"
@@ -172,7 +172,7 @@ def test_delete_process_files_agent_article_keeps_article():
             "final_path": str(article),
         })
 
-        assert not raw.exists(), "原始稿应被删除"
+        assert raw.exists(), "整理后仍须保留原始稿"
         assert article.exists(), "Agent 文章应保留"
         assert manifest.exists(), "manifest 应保留"
     finally:
@@ -294,3 +294,94 @@ def test_worker_title_backfill_respects_setting(monkeypatch):
             _cleanup(store2, db2)
     finally:
         _cleanup(store, db_path)
+
+
+def test_worker_decouples_asr_semaphore_from_high_concurrency_agent_and_auto_verify(tmp_path, monkeypatch):
+    """ASR 受 asr_concurrency 保护防显存争抢，同时 Agent 与自动复核可高并发重叠执行。"""
+    import threading
+    import time
+
+    db_path = str(tmp_path / "queue.db")
+    store = queue_store.QueueStore(db_path)
+    try:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir(exist_ok=True)
+        sources = []
+        jids = []
+        for idx in range(3):
+            src = tmp_path / f"clip_{idx}.mp4"
+            src.write_bytes(b"mp4")
+            sources.append(src)
+            jid = f"pipe00{idx}"
+            jids.append(jid)
+            store.enqueue({
+                "id": jid, "source_path": str(src), "output_dir": str(out_dir),
+                "status": "queued", "whisper_model": "tiny", "device": "cpu",
+                "language": "zh", "content_mode": "raw",
+                "created_at": "2026-01-01T00:00:00", "updated_at": "2026-01-01T00:00:00",
+                "error": None, "raw_path": None, "final_path": None,
+            })
+
+        state_lock = threading.Lock()
+        asr_active = 0
+        asr_peak = 0
+        agent_barrier = threading.Barrier(3)
+        verify_flags: list[bool] = []
+
+        def fake_run(_src, _out, _m, _d, _l, _mdir, job_id, **_k):
+            nonlocal asr_active, asr_peak
+            with state_lock:
+                asr_active += 1
+                asr_peak = max(asr_peak, asr_active)
+            try:
+                time.sleep(0.05)
+                idx = int(job_id[-1])
+                # Real runs give each job its own sidecar path.
+                job_dir = out_dir / job_id
+                job_dir.mkdir()
+                return _agent_manifest(job_id, str(sources[idx]), str(job_dir))
+            finally:
+                with state_lock:
+                    asr_active -= 1
+
+        def fake_agent(manifest, *_a, **_k):
+            # 3 个任务必须同时进入 Agent 阶段，证明 ASR=1 没有阻塞总并发=4 的 LLM 阶段
+            agent_barrier.wait(timeout=3)
+            return {**manifest, "agent_status": "done", "body_status": "done"}
+
+        def fake_verify(manifest, *_a, **kwargs):
+            with state_lock:
+                verify_flags.append(bool(kwargs.get("auto_apply_fixes")))
+            return {**manifest, "verify_status": "done", "verify_verdict": "pass", "verify_auto_fixed_count": 1}
+
+        monkeypatch.setattr("run_engine.run", fake_run)
+        monkeypatch.setattr("app.agent_service.apply_agent_translation", fake_agent)
+        monkeypatch.setattr("app.agent_service.apply_agent_verification", fake_verify)
+
+        w = worker.Worker(
+            store, model="tiny", device="cpu", language="zh", worker_id="pipe-w",
+            concurrency=4, asr_concurrency=1, poll=0.02,
+            agent_settings=grant_account({
+                "agent_enabled": True,
+                "agent_verify_enabled": True,
+                "title_optimization_enabled": False,
+                "delete_source_after_translation": False,
+            }, tmp_path),
+        )
+        t = threading.Thread(target=w._run_forever_concurrent, daemon=True)
+        t.start()
+        try:
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if all(store.get_job(j)["status"] == "done" for j in jids):
+                    break
+                time.sleep(0.05)
+        finally:
+            w._request_stop()
+            t.join(timeout=3)
+
+        assert all(store.get_job(j)["status"] == "done" for j in jids)
+        assert asr_peak == 1
+        assert verify_flags == [True, True, True]
+    finally:
+        store.close()

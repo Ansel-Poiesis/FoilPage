@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Mapping
 
-from .media_store import MediaImportCancelled, VIDEO_EXTS, MediaStoreError
+from .media_store import MediaImportCancelled, VIDEO_EXTS, MediaStoreError, is_video_file
 
 
 def _ordinary(path: Path) -> bool:
@@ -58,6 +58,7 @@ class VideoCatalog:
         self._last_request = float("-inf")
         self._configuration = None
         self._seen: dict[str, tuple[int, int, str]] = {}
+        self._checked_webm = False
         self._state = {"state": "idle", "running": False, "visited": 0, "created": 0,
                        "unchanged": 0, "skipped": 0, "errors": 0, "roots_count": 0,
                        "revision": 0, "started_at": None, "finished_at": None, "limited": False,
@@ -207,6 +208,9 @@ class VideoCatalog:
                                             confirmed_present.add(key)
                                             bump(unchanged=1)
                                             continue
+                                if not is_video_file(Path(entry.path)):
+                                    bump(skipped=1)
+                                    continue
                                 flush(force=True)
                                 try:
                                     result = self.media.import_file(
@@ -229,6 +233,10 @@ class VideoCatalog:
                 if len(visited) > self.max_files or cancel_event.is_set():
                     break
             flush(force=True)
+            if not self._checked_webm and hasattr(self.media, "correct_webm_types"):
+                if self.media.correct_webm_types(cancel_event):
+                    changed = True
+                self._checked_webm = not cancel_event.is_set()
             # Keep records even when files disappear. Availability is metadata,
             # not authority to remove tasks, documents or original media.
             if not cancel_event.is_set():
@@ -240,6 +248,9 @@ class VideoCatalog:
                     changed = True
             with self._lock:
                 state = "cancelled" if cancel_event.is_set() else "done"
+                if state == "done" and not self._state["limited"]:
+                    # Prune entries no longer present on disk after a full scan.
+                    self._seen = {key: value for key, value in self._seen.items() if key in visited}
                 self._state.update(state=state, running=False, finished_at=self.wall_clock(), changed=changed)
                 self._state["revision"] += 1
         except Exception:

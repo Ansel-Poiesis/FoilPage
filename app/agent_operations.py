@@ -43,7 +43,18 @@ class Operation:
     destructive: bool = False
     external: bool = False
     processing: bool = False
+    idempotent: bool | None = None
     secret_inputs: tuple[str, ...] = ()
+
+    @property
+    def readonly(self) -> bool:
+        return self.read_only
+
+    @property
+    def is_idempotent(self) -> bool:
+        if self.idempotent is not None:
+            return self.idempotent
+        return self.read_only
 
     @property
     def schema(self) -> dict:
@@ -71,23 +82,22 @@ OPERATIONS: dict[str, Operation] = {
     "application.resource_status": _op("get_resource_status", "application", "本地服务与资源占用收束状态", read_only=True),
     "application.curb_resources": _op("curb_resources_now", "application", "立即或待当前任务结束后收束本地服务与内存占用", {
         "mode": _field("string", required=False, maximum=24)}),
-    "application.wake_services": _op("wake_local_services", "application", "恢复休眠中的本地服务与 Worker"),
+    "application.wake_services": _op("wake_local_services", "application", "恢复休眠中的本地服务与 Worker", idempotent=True),
     "application.service_window": _op("arm_service_window", "application", "开启限时活跃窗口并在到期后自动收束本地服务与占用（0 为取消）", {
         "minutes": _field("integer"), "mode": _field("string", required=False, maximum=24)}),
     "application.window": _op("get_window_chrome", "application", "窗口状态", read_only=True),
     "application.update_check": _op("check_update", "application", "检查应用更新", read_only=True, external=True),
     "application.quit": _op("quit_app", "application", "正常退出应用及本实例 Worker", destructive=True),
-    "window.minimize": _op("minimize_window", "application", "最小化应用窗口"),
+    "window.minimize": _op("minimize_window", "application", "最小化应用窗口", idempotent=True),
     "window.maximize": _op("toggle_maximize_window", "application", "切换窗口最大化"),
-    "window.hide": _op("hide_window", "application", "驻留托盘"),
+    "window.hide": _op("hide_window", "application", "驻留托盘", idempotent=True),
     "settings.read": _op("get_agent_settings", "settings", "读取日常设置、模型和提示词及 revision；密钥只显示是否配置", read_only=True),
     "settings.update": _op("save_agent_settings", "settings", "按 revision 保存指定设置；密钥仅写入 DPAPI，不返回", {
         "changes": _field("object"), "expected_revision": REVISION}, secret_inputs=("changes.agent_api_key",)),
-    "settings.launch_at_startup": _op("set_launch_at_startup", "settings", "设置开机自启", {"enabled": _field("boolean")}),
-    "settings.native_theme": _op("set_native_theme", "settings", "同步原生主题", {"theme": NAME}),
+    "settings.launch_at_startup": _op("set_launch_at_startup", "settings", "设置开机自启", {"enabled": _field("boolean")}, idempotent=True),
+    "settings.native_theme": _op("set_native_theme", "settings", "同步原生主题", {"theme": NAME}, idempotent=True),
     "environment.check": _op("get_setup_check", "environment", "检查 GPU、模型、目录与磁盘", read_only=True),
     "environment.apply_fixes": _op("apply_setup_fixes", "environment", "按现有检测方案配置环境，不自动下载模型"),
-    "environment.install_gpu_pack": _op("install_gpu_pack", "environment", "从本地 ZIP 安装 GPU 加速包，替换现有包", {"zip_path": STR}, destructive=True),
     "models.list": _op("get_models", "models", "模型完整性、安装状态及下载进度", read_only=True),
     "models.download": _op("download_model", "models", "下载指定受支持模型，返回提交状态", {"name": NAME}, external=True),
     "models.delete": _op("delete_model", "models", "删除指定模型缓存", {"name": NAME}, destructive=True),
@@ -99,20 +109,20 @@ OPERATIONS: dict[str, Operation] = {
     "media.list": _op("get_downloaded_videos", "media", "已有视频及可执行操作", read_only=True),
     "media.preview": _op("get_video_preview", "media", "取得登记视频的本地预览地址", {"media_id": NAME}, read_only=True),
     "media.open_location": _op("open_video_location", "media", "打开登记视频所在位置", {"media_id": NAME}),
-    "media.close_preview": _op("close_media_preview", "media", "关闭本实例媒体预览服务"),
+    "media.close_preview": _op("close_media_preview", "media", "关闭本实例媒体预览服务", idempotent=True),
     "media.delete": _op("delete_video", "media", "按应用规则删除下载视频或移除导入记录，保留转写文本", {"media_id": NAME}, destructive=True),
     "media.import": _op("import_files", "media", "导入本地媒体并按既有配置入队", {"paths": PATHS}, processing=True),
     "downloads.submit": _op("download_from_url", "tasks", "提交视频下载，可独立选择画质与随后转写", {
         "url": STR, "title": _field("string", required=False, maximum=240), "transcribe": _field("boolean", required=False), "quality": _field("string", required=False, maximum=32)}, external=True, processing=True),
     "downloads.retry": _op("retry_downloads", "tasks", "重试指定下载", {"task_ids": IDS}, external=True, processing=True),
     "downloads.transcribe": _op("transcribe_download", "tasks", "为已有下载提交转写", {"download_id": NAME}, processing=True),
-    "tasks.cancel_batch": _op("cancel_tasks", "tasks", "取消指定任务并保留历史文件", {"task_ids": IDS}),
+    "tasks.cancel_batch": _op("cancel_tasks", "tasks", "取消指定任务并保留历史文件", {"task_ids": IDS}, idempotent=True),
     "tasks.requeue_batch": _op("requeue_tasks", "tasks", "重新处理指定任务，沿用业务额度和模型配置", {"task_ids": IDS}, processing=True),
     "tasks.retranscribe_batch": _op("retranscribe_tasks", "tasks", "重新转写指定任务", {"task_ids": IDS}, processing=True),
     "tasks.translate_batch": _op("batch_agent_translate", "tasks", "批量整理已有正文，可能收费并按现有设置删除源视频", {"task_ids": IDS}, processing=True, external=True, destructive=True),
     "tasks.translation_status": _op("get_batch_agent_status", "tasks", "批量整理实际进度", read_only=True),
     "tasks.open_source": _op("open_video_page", "tasks", "打开指定任务的原视频页", {"task_id": NAME}, external=True),
-    "tasks.set_category": _op("set_category", "tasks", "为明确选中的任务设置分类", {"task_ids": IDS, "category": NAME}),
+    "tasks.set_category": _op("set_category", "tasks", "为明确选中的任务设置分类", {"task_ids": IDS, "category": NAME}, idempotent=True),
     "tasks.delete": _op("delete_tasks", "tasks", "永久删除指定任务记录与应用所属产物", {"task_ids": IDS}, destructive=True),
     "tasks.delete_texts": _op("delete_texts", "tasks", "删除指定文本产物，保留视频与任务", {"task_ids": IDS}, destructive=True),
     "tasks.delete_files": _op("delete_files", "tasks", "删除指定任务所属文件", {"task_ids": IDS}, destructive=True),
@@ -121,6 +131,14 @@ OPERATIONS: dict[str, Operation] = {
     "documents.verify": _op("verify_transcript_text", "documents", "对已完成文稿执行 Agent 二次核验，排查幻听、错词、漏段与编造，不修改原文", {"task_id": NAME}, processing=True, external=True),
     "documents.verify_status": _op("get_verify_status", "documents", "读取指定文稿的转写核验进度与结果", {"task_id": NAME}, read_only=True),
     "documents.export_subtitles": _op("export_subtitles", "documents", "导出指定文稿字幕，目标同名文件会被替换", {"task_id": NAME, "fmt": NAME, "dest_path": STR}, destructive=True),
+    "documents.archive_corpus": _op("archive_document_to_corpus", "documents", "将指定已完成文稿附带 YAML 头信息归档到已配置的语料目录", {"task_id": NAME}),
+    "documents.batch_archive_corpus": _op("batch_archive_to_corpus", "documents", "批量将指定已完成文稿归档到已配置的语料目录", {"task_ids": IDS}),
+    "documents.synthesize": _op("synthesize_documents", "documents", "对 2 至 10 篇已完成文稿执行跨篇联合提炼或跨篇问答", {
+        "task_ids": IDS, "mode": _field("string", required=False, maximum=24), "question": _field("string", required=False, maximum=1000)}, processing=True, external=True),
+    "documents.synthesis_status": _op("get_synthesis_status", "documents", "读取跨文稿联合提炼的当前进度与 Markdown 结果", read_only=True),
+    "glossary.read": _op("get_glossary", "settings", "读取个人易错词库及自学习开关", read_only=True),
+    "glossary.save": _op("save_glossary_entry", "settings", "向个人易错词库添加或更新一条手动纠错词条", {"wrong": NAME, "right": NAME}, idempotent=True),
+    "glossary.delete": _op("delete_glossary_entry", "settings", "从个人易错词库删除指定误听词条", {"wrong": NAME}, idempotent=True),
     "account.status": _op("get_subscription_status", "account", "当前账户与订阅状态，不返回会话或许可证", read_only=True),
     "account.email_start": _op("email_login_start", "account", "向用户指定邮箱请求验证码", {"email": NAME}, external=True),
     "account.email_verify": _op("email_login_verify", "account", "提交用户输入验证码完成登录或绑定", {
@@ -176,6 +194,34 @@ OPERATIONS: dict[str, Operation] = {
     "maintenance.export_diagnostics": _op("export_diagnostics", "maintenance", "导出脱敏诊断，目标同名文件会被替换", {"dest_path": STR}, destructive=True),
 }
 AGENT_BRIDGE_METHODS = frozenset(spec.method for spec in OPERATIONS.values())
+READ_ONLY_OPERATIONS: tuple[str, ...] = tuple(name for name, spec in OPERATIONS.items() if spec.read_only)
+READ_ONLY_OPERATION_SET: frozenset[str] = frozenset(READ_ONLY_OPERATIONS)
+
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_LOOPBACK_PREVIEW_URL_KEYS = frozenset({
+    "preview_url", "compat_url", "decomb_url", "repair_url", "thumbnail_url",
+})
+_LOOPBACK_PREVIEW_URL_RE = re.compile(
+    r"^http://127\.0\.0\.1:([1-9]\d{0,4})/(?:video|cover)/[A-Za-z0-9_-]{1,128}"
+    r"\?(?:key|token)=[A-Za-z0-9_-]{8,128}(?:&(?:compat|decomb|repair)=1)*$"
+)
+
+
+def _is_windows_reserved_name(name: str) -> bool:
+    stem = name.split(".", 1)[0].rstrip(" ").upper()
+    return stem in _WINDOWS_RESERVED_NAMES
+
+
+def _is_safe_loopback_preview_url(value: str) -> bool:
+    match = _LOOPBACK_PREVIEW_URL_RE.fullmatch(value)
+    if not match:
+        return False
+    port = int(match.group(1))
+    return 1 <= port <= 65535
 
 _SECRET_KEYS = frozenset({
     "agent_api_key", "local_api_token", "account_login_token", "account_pending_login_token", "license_token",
@@ -192,7 +238,9 @@ _AUTO_RETENTION_NUMERIC_SETTINGS = frozenset({
 })
 
 
-def public_result(value: Any, *, redact: tuple[str, ...] = (), depth: int = 0) -> Any:
+def public_result(
+    value: Any, *, redact: tuple[str, ...] = (), depth: int = 0, allow_loopback_preview_urls: bool = False,
+) -> Any:
     """Strip secret fields and short-lived auth/payment/media URLs recursively."""
     if depth > 14:
         return None
@@ -203,6 +251,19 @@ def public_result(value: Any, *, redact: tuple[str, ...] = (), depth: int = 0) -
                 continue
             if key == "secret_fields" and isinstance(item, dict):
                 result[key] = {name: configured is True for name, configured in item.items() if type(name) is str}
+                continue
+            if (
+                allow_loopback_preview_urls
+                and depth == 0
+                and key in _LOOPBACK_PREVIEW_URL_KEYS
+                and isinstance(item, str)
+                and _is_safe_loopback_preview_url(item)
+            ):
+                safe_url = item
+                for secret in redact:
+                    if secret:
+                        safe_url = safe_url.replace(secret, "[已隐藏]")
+                result[key] = safe_url
                 continue
             result[key] = public_result(item, redact=redact, depth=depth + 1)
         return result
@@ -242,11 +303,24 @@ def _validate_value(value: Any, schema: dict) -> None:
 
 
 def _local_path(value: str) -> None:
-    drive, _ = ntpath.splitdrive(value)
-    absolute = Path(value).is_absolute() or (bool(re.fullmatch(r"[A-Za-z]:", drive)) and ntpath.isabs(value))
-    if (not value or value.startswith(("\\\\", "//")) or "\x00" in value or
-            not absolute or "://" in value):
+    drive, tail = ntpath.splitdrive(value)
+    has_valid_drive = bool(re.fullmatch(r"[A-Za-z]:", drive))
+    absolute = Path(value).is_absolute() or (has_valid_drive and ntpath.isabs(value))
+    if (
+        not value
+        or value.startswith(("\\\\", "//"))
+        or "\x00" in value
+        or not absolute
+        or "://" in value
+        or (drive and not has_valid_drive)
+        or ":" in tail
+    ):
         raise ApplicationOperationError(400, "invalid_request", "文件参数须为本机绝对路径，不能使用网络路径或地址")
+    for part in re.split(r"[\\/]+", tail):
+        if not part:
+            continue
+        if part == ".." or _is_windows_reserved_name(part):
+            raise ApplicationOperationError(400, "invalid_request", "文件参数不能包含上级目录跳转或系统保留设备名")
 
 
 class AgentOperations:
@@ -264,6 +338,7 @@ class AgentOperations:
                 continue
             items.append({"operation": name, "category": spec.category, "description": spec.description,
                           "available": spec.method in self.facade, "read_only": spec.read_only,
+                          "readonly": spec.read_only, "idempotent": spec.is_idempotent,
                           "requires_confirmation": spec.destructive, "external": spec.external,
                           "confirmation_conditions": ["启用处理后自动删除、启用失败记录定期清理，或关闭删除确认时需要 confirm=true"] if name == "settings.update" else [],
                           "may_process_media": spec.processing, "secret_inputs": list(spec.secret_inputs),
@@ -341,7 +416,11 @@ class AgentOperations:
             # Provider exceptions can embed credentials or source URLs. Keep
             # error details in the application, never expose repr/tracebacks.
             raise ApplicationOperationError(409, "operation_failed", "应用未完成此操作，请读取相关状态后再处理") from None
-        result = public_result(result, redact=tuple(secrets))
+        result = public_result(
+            result,
+            redact=tuple(secrets),
+            allow_loopback_preview_urls=(operation == "media.preview"),
+        )
         if isinstance(result, dict) and result.get("ok") is False:
             code = result.get("code")
             code = code if isinstance(code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code) else "operation_rejected"

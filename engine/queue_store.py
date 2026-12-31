@@ -11,12 +11,12 @@ import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, ContextManager, Iterator, Optional
+from typing import Callable, ContextManager, Iterable, Iterator, Optional
 
 from . import validate
 from .contracts import Job, Manifest
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -41,12 +41,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     heartbeat_at     TEXT,
     attempts         INTEGER NOT NULL DEFAULT 0,
     max_attempts     INTEGER NOT NULL DEFAULT 3,
-    cancel_requested INTEGER NOT NULL DEFAULT 0
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    epoch            INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_created
     ON jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_jobs_created_id
     ON jobs(created_at, id);
+CREATE INDEX IF NOT EXISTS idx_jobs_source_status
+    ON jobs(source_path, status);
+CREATE INDEX IF NOT EXISTS idx_jobs_active_status
+    ON jobs(status, created_at) WHERE status IN ('queued', 'running', 'retryable');
 
 CREATE TABLE IF NOT EXISTS manifests (
     job_id         TEXT PRIMARY KEY,
@@ -83,6 +88,8 @@ _MIGRATION_COLUMNS = {
     "body_enabled_override": "INTEGER",
     # 2026-11-02：重新转写可按单任务覆盖整理力度（None=沿用全局设置）。
     "agent_level_override": "TEXT",
+    # BE-09：单调租约代次，防止假死旧 Worker 覆盖新接管任务的状态与产物。
+    "epoch": "INTEGER NOT NULL DEFAULT 0",
 }
 
 
@@ -146,7 +153,7 @@ def _stage_metadata(value: dict, *, strict: bool = False) -> dict:
 
 
 _MANIFEST_STRING_FIELDS = frozenset({
-    "source_title", "original_source_title", "segments_path", "agent_profile",
+    "source_title", "original_source_title", "segments_path", "subtitle_anchor_path", "agent_profile",
     "agent_model", "agent_status", "agent_prompt_version", "agent_editing_level",
     "agent_fidelity_fallback_reason",
     "title_status", "title_skill_version", "title_model", "title_error",
@@ -163,7 +170,8 @@ _MANIFEST_STRING_FIELDS = frozenset({
 # 保真降级只记录固定分类（编造数字 / 成稿过短），不接受任意文本。
 _FIDELITY_FALLBACK_REASONS = frozenset({"", "numbers", "short", "numbers+short"})
 _MANIFEST_BOOL_FIELDS = frozenset({
-    "agent_vision_used", "agent_fidelity_fallback",
+    "agent_vision_used", "agent_calibration_used", "agent_fidelity_fallback",
+    "subtitle_anchor_used", "verify_vision_used",
     "text_outputs_cleared",
     "asr_low_confidence",
 })
@@ -172,7 +180,9 @@ _MANIFEST_FLOAT_FIELDS = frozenset({
     "asr_avg_logprob", "asr_no_speech_prob",
 })
 _MANIFEST_INT_FIELDS = frozenset({
-    "agent_vision_frames", "distill_actual_chars", "verify_score", "open_count",
+    "agent_vision_frames", "agent_vision_notes_count", "agent_doubts_resolved",
+    "speaker_count", "verify_vision_frames",
+    "distill_actual_chars", "verify_score", "verify_auto_fixed_count", "open_count",
 })
 _MANIFEST_METADATA_FIELDS = (
     _MANIFEST_STRING_FIELDS | _MANIFEST_BOOL_FIELDS | _MANIFEST_INT_FIELDS |
@@ -240,6 +250,18 @@ def _manifest_metadata(value: dict, *, strict: bool = False) -> dict:
             raise validate.ContractValidationError(f"Manifest.{key} 元数据类型非法")
     return metadata
 
+# A waiting job still owns its input and can be cancelled just like other queued work.
+_WAITING_MODEL = "CASE WHEN json_valid(error) THEN COALESCE(json_extract(error,'$.code')='model_missing',0) ELSE 0 END"
+
+# Independent verification updates the manifest after the job is complete.
+# Read only its status, in the same snapshot as the task. Older or malformed
+# metadata must not hide the job or leak verification notes into list rows.
+_JOB_SELECT = """
+    SELECT j.*, CASE WHEN json_valid(m.metadata_json)
+        THEN json_extract(m.metadata_json, '$.verify_status') END AS verify_status
+    FROM jobs AS j LEFT JOIN manifests AS m ON m.job_id = j.id
+"""
+
 _UPDATE_TRANSITIONS = {
     "queued": frozenset({"cancelled"}),
     "running": frozenset({"retryable", "failed", "cancelled"}),
@@ -266,12 +288,41 @@ class CancellationRequestedError(QueueStateError):
     pass
 
 
+class LeaseLostError(QueueStoreError):
+    pass
+
+
+def _is_memory_db(db_path: str) -> bool:
+    raw = str(db_path or "").strip()
+    return raw in ("", ":memory:") or ":memory:" in raw or "mode=memory" in raw
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
 def _error_json(error: Optional[dict]) -> Optional[str]:
     return json.dumps(error, ensure_ascii=False) if error else None
+
+
+def _safe_json_dict(raw: object) -> Optional[dict]:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _safe_json_tags(raw: object) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (ValueError, TypeError):
+        return []
+    return [tag for tag in parsed if isinstance(tag, str)] if isinstance(parsed, list) else []
 
 
 def _source_paths_equivalent(first: str, second: str) -> bool:
@@ -303,6 +354,9 @@ class QueueStore:
             # application cannot safely migrate it back to its own version.
             self._supported_schema_version()
             self._conn.execute("PRAGMA foreign_keys=ON")
+            fk_row = self._conn.execute("PRAGMA foreign_keys").fetchone()
+            if fk_row is None or int(fk_row[0]) != 1:
+                raise QueueStoreError("SQLite 外键约束未启用")
             self._enable_wal(max(0, int(busy_timeout_ms)))
             # Complete databases are common to desktop/worker/Agent connections.
             # Opening one must not contend with real queue writers just to stamp
@@ -326,7 +380,13 @@ class QueueStore:
                 remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
                 self._conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
                 try:
-                    self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    row = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if not _is_memory_db(self.db_path):
+                        mode = str(row[0]).lower() if row is not None else ""
+                        if mode != "wal":
+                            raise QueueStoreError(f"SQLite WAL 模式未生效: {mode!r}")
+                    self._conn.execute("PRAGMA synchronous=NORMAL")
+                    self._conn.execute("PRAGMA temp_store=MEMORY")
                     return
                 except sqlite3.OperationalError as exc:
                     code = getattr(exc, "sqlite_errorcode", None)
@@ -395,12 +455,19 @@ class QueueStore:
                 return False
             indexes = {row["name"]: row for row in self._conn.execute("PRAGMA index_list(jobs)")}
             expected_indexes = (
-                ("idx_jobs_status_created", [("status", 0, "BINARY", True), ("created_at", 0, "BINARY", True)]),
-                ("idx_jobs_created_id", [("created_at", 0, "BINARY", True), ("id", 0, "BINARY", True)]),
+                ("idx_jobs_status_created", 0, [("status", 0, "BINARY", True), ("created_at", 0, "BINARY", True)]),
+                ("idx_jobs_created_id", 0, [("created_at", 0, "BINARY", True), ("id", 0, "BINARY", True)]),
+                ("idx_jobs_source_status", 0, [("source_path", 0, "BINARY", True), ("status", 0, "BINARY", True)]),
+                ("idx_jobs_active_status", 1, [("status", 0, "BINARY", True), ("created_at", 0, "BINARY", True)]),
             )
-            for index_name, expected_columns in expected_indexes:
+            for index_name, expected_partial, expected_columns in expected_indexes:
                 index = indexes.get(index_name)
-                if index is None or index["unique"] != 0 or index["partial"] != 0 or index["origin"] != "c":
+                if (
+                    index is None
+                    or index["unique"] != 0
+                    or index["partial"] != expected_partial
+                    or index["origin"] != "c"
+                ):
                     return False
                 index_columns = [(row["name"], row["desc"], row["coll"], row["cid"] >= 0)
                                  for row in self._conn.execute(f"PRAGMA index_xinfo({index_name})")
@@ -441,13 +508,32 @@ class QueueStore:
         # independent desktop/worker connections cannot validate a stale row or
         # upgrade a stale WAL read snapshot. The existing busy_timeout applies
         # here; failures roll back the complete operation without replaying it.
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            yield
+        with self._lock:
+            if self._conn.in_transaction:
+                yield
+                return
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                yield
 
     def enqueue(self, job: Job) -> None:
         with self._lock, self._conn:
             self._insert_queued(self._conn, job)
+
+    def _source_in_use(self, source: str, *, exclude: str | None = None) -> bool:
+        return self._conn.execute(
+            """SELECT 1 FROM jobs WHERE source_path=? AND status IN ('queued','running','retryable')
+               AND (? IS NULL OR id<>?) LIMIT 1""",
+            (source, exclude, exclude),
+        ).fetchone() is not None
+
+    def enqueue_if_idle(self, job: Job) -> bool:
+        """Check and reserve a source in one writer transaction across processes."""
+        with self._write_transaction():
+            if self._source_in_use(job["source_path"]):
+                return False
+            self._insert_queued(self._conn, job)
+            return True
 
     @staticmethod
     def _insert_queued(connection: sqlite3.Connection, job: Job) -> None:
@@ -480,12 +566,47 @@ class QueueStore:
         error: Optional[dict] = None,
         *,
         worker_id: Optional[str] = None,
+        epoch: int | None = None,
     ) -> Job:
         if status not in validate._JOB_STATUSES:
             raise validate.ContractValidationError(f"Job.status 非法: {status!r}")
         with self._write_transaction():
             row = self._require_job_row(job_id)
             current = row["status"]
+            if epoch is not None:
+                expected_epoch = int(epoch)
+                if (
+                    current != "running"
+                    or row["epoch"] != expected_epoch
+                    or (worker_id is not None and row["worker_id"] != worker_id)
+                ):
+                    raise LeaseLostError(f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}")
+                if status not in _UPDATE_TRANSITIONS[current]:
+                    raise QueueStateError(f"非法状态转换: {current} -> {status}")
+                where = "WHERE id=:id AND status='running' AND epoch=:epoch"
+                params = {
+                    "id": job_id,
+                    "status": status,
+                    "error": _error_json(error),
+                    "updated_at": _now(),
+                    "epoch": expected_epoch,
+                }
+                if worker_id is not None:
+                    where += " AND worker_id=:worker_id"
+                    params["worker_id"] = worker_id
+                cursor = self._conn.execute(
+                    f"""
+                    UPDATE jobs
+                       SET status=:status, error=:error, updated_at=:updated_at,
+                           worker_id=NULL, claimed_at=NULL, heartbeat_at=NULL,
+                           cancel_requested=0
+                     {where}
+                    """,
+                    params,
+                )
+                if cursor.rowcount == 0:
+                    raise LeaseLostError(f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}")
+                return self._row_to_job(self._require_job_row(job_id))
             if status not in _UPDATE_TRANSITIONS[current]:
                 raise QueueStateError(f"非法状态转换: {current} -> {status}")
             self._assert_owner(row, worker_id)
@@ -511,15 +632,27 @@ class QueueStore:
         manifest: Manifest,
         *,
         worker_id: Optional[str] = None,
+        epoch: int | None = None,
     ) -> None:
         validate.validate_manifest(manifest)
         with self._write_transaction():
             row = self._require_job_row(manifest["job_id"])
-            if row["status"] != "running":
-                raise QueueStateError(
-                    f"manifest 只能完成 running 作业，当前为 {row['status']}"
-                )
-            self._assert_owner(row, worker_id)
+            if epoch is not None:
+                expected_epoch = int(epoch)
+                if (
+                    row["status"] != "running"
+                    or row["epoch"] != expected_epoch
+                    or (worker_id is not None and row["worker_id"] != worker_id)
+                ):
+                    raise LeaseLostError(
+                        f"Worker 租约代次已失效: job_id={manifest['job_id']}, epoch={expected_epoch}"
+                    )
+            else:
+                if row["status"] != "running":
+                    raise QueueStateError(
+                        f"manifest 只能完成 running 作业，当前为 {row['status']}"
+                    )
+                self._assert_owner(row, worker_id)
             if row["cancel_requested"]:
                 raise CancellationRequestedError("作业已请求取消，拒绝保存 manifest")
             if not _source_paths_equivalent(manifest["source_path"], row["source_path"]):
@@ -565,33 +698,44 @@ class QueueStore:
                 """,
                 self._manifest_row(manifest_to_save),
             )
+            update_params = {
+                "job_id": manifest["job_id"],
+                "raw_path": manifest["raw_path"],
+                "final_path": manifest["final_path"],
+                "content_mode": manifest["content_mode"],
+                "updated_at": _now(),
+                "tags": completed_tags,
+            }
+            where_clause = "WHERE id=:job_id AND status='running'"
+            if epoch is not None:
+                where_clause += " AND epoch=:epoch"
+                update_params["epoch"] = int(epoch)
+                if worker_id is not None:
+                    where_clause += " AND worker_id=:worker_id"
+                    update_params["worker_id"] = worker_id
             cursor = self._conn.execute(
-                """
+                f"""
                 UPDATE jobs
                    SET status='done', progress=1.0, raw_path=:raw_path, final_path=:final_path,
                        content_mode=:content_mode, error=NULL, updated_at=:updated_at, worker_id=NULL,
                        claimed_at=NULL, heartbeat_at=NULL, cancel_requested=0, tags=:tags
-                 WHERE id=:job_id AND status='running'
+                 {where_clause}
                 """,
-                {
-                    "job_id": manifest["job_id"],
-                    "raw_path": manifest["raw_path"],
-                    "final_path": manifest["final_path"],
-                    "content_mode": manifest["content_mode"],
-                    "updated_at": _now(),
-                    "tags": completed_tags,
-                },
+                update_params,
             )
             if cursor.rowcount != 1:
+                if epoch is not None:
+                    raise LeaseLostError(
+                        f"Worker 租约代次已失效: job_id={manifest['job_id']}, epoch={int(epoch)}"
+                    )
                 raise QueueStateError("完成作业失败：running 行未更新")
             self._write_stage_metadata(manifest["job_id"], manifest)
 
-    def replace_manifest(self, manifest: Manifest) -> None:
-        """Replace the presentation result of a completed job after Agent retranslation."""
+    def replace_manifest(self, manifest: Manifest, *, postprocess_prefix: str = "") -> None:
+        """Publish a result, merging postprocessing fields under the same SQLite lock."""
         validate.validate_manifest(manifest)
-        with self._lock, self._conn:
+        with self._write_transaction():
             # Serialize the cleared-marker check with writers on other connections.
-            self._conn.execute("BEGIN IMMEDIATE")
             row = self._require_job_row(manifest["job_id"])
             if row["status"] != "done":
                 raise QueueStateError("只有已完成任务可重转译")
@@ -600,8 +744,15 @@ class QueueStore:
             current = self._conn.execute(
                 "SELECT * FROM manifests WHERE job_id=?", (manifest["job_id"],)
             ).fetchone()
-            if current and self._row_to_manifest(current).get("text_outputs_cleared"):
+            live = self._row_to_manifest(current) if current else None
+            if live and live.get("text_outputs_cleared"):
                 raise QueueStateError("文本已删除，请重新转写后再生成产物")
+            if postprocess_prefix:
+                if not live or any(live.get(key) != manifest.get(key)
+                                   for key in ("raw_path", "final_path", "segments_path")):
+                    raise QueueStateError("文稿来源已变更，请重新执行")
+                live.update((key, value) for key, value in manifest.items() if key.startswith(postprocess_prefix))
+                manifest = live
             self._conn.execute(
                 """
                 UPDATE manifests SET source_sha256=:source_sha256, backend=:backend,
@@ -619,6 +770,33 @@ class QueueStore:
                  _now(), manifest["job_id"]),
             )
             self._write_stage_metadata(manifest["job_id"], manifest)
+
+    def merge_settlement(self, published: Manifest, metadata: dict, *, epoch: int | None = None) -> bool:
+        """Merge billing counters into the live result after the remote call has finished."""
+        charges = {key: value for key, value in _stage_metadata(metadata, strict=True).items()
+                   if key.endswith(("_billing_mode", "_usage_units", "_request_count"))}
+        if not charges:
+            return False
+        job_id = published["job_id"]
+        with self._write_transaction():
+            job = self._require_job_row(job_id)
+            if job["status"] != "done" or (epoch is not None and job["epoch"] != epoch):
+                return False
+            row = self._conn.execute(
+                "SELECT final_path, metadata_json FROM manifests WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if not row or row["final_path"] != published["final_path"]:
+                return False
+            current = _safe_json_dict(row["metadata_json"])
+            if current is None or current.get("text_outputs_cleared"):
+                return False
+            current.update(charges)
+            self._conn.execute(
+                "UPDATE manifests SET metadata_json=? WHERE job_id=?",
+                (json.dumps(current, ensure_ascii=False), job_id),
+            )
+            self._write_stage_metadata(job_id, charges)
+            return True
 
     def record_document_open(self, job_id: str) -> int:
         """Atomically increment the open count in manifest metadata without altering jobs.updated_at."""
@@ -649,7 +827,14 @@ class QueueStore:
             )
             return next_count
 
-    def _write_stage_metadata(self, job_id: str, changes: dict) -> None:
+    def _write_stage_metadata(
+        self,
+        job_id: str,
+        changes: dict,
+        *,
+        worker_id: Optional[str] = None,
+        epoch: int | None = None,
+    ) -> None:
         row = self._require_job_row(job_id)
         try:
             current = json.loads(row["stage_metadata_json"])
@@ -657,30 +842,148 @@ class QueueStore:
             current = {}
         current = _stage_metadata(current if isinstance(current, dict) else {})
         current.update(_stage_metadata(changes, strict=True))
-        self._conn.execute("UPDATE jobs SET stage_metadata_json=?, updated_at=? WHERE id=?",
-                           (json.dumps(current, ensure_ascii=False), _now(), job_id))
+        where = "WHERE id=?"
+        params: list[object] = [json.dumps(current, ensure_ascii=False), _now(), job_id]
+        if epoch is not None:
+            where += " AND status='running' AND epoch=?"
+            params.append(int(epoch))
+            if worker_id is not None:
+                where += " AND worker_id=?"
+                params.append(worker_id)
+        cursor = self._conn.execute(
+            f"UPDATE jobs SET stage_metadata_json=?, updated_at=? {where}",
+            params,
+        )
+        if epoch is not None and cursor.rowcount == 0:
+            raise LeaseLostError(
+                f"Worker 租约代次已失效: job_id={job_id}, epoch={int(epoch)}"
+            )
 
-    def set_stage_metadata(self, job_id: str, changes: dict, *, worker_id: Optional[str] = None) -> None:
+    def set_stage_metadata(
+        self,
+        job_id: str,
+        changes: dict,
+        *,
+        worker_id: Optional[str] = None,
+        epoch: int | None = None,
+    ) -> None:
         """Persist execution snapshots even when ASR/AI is cancelled before a manifest exists."""
         with self._write_transaction():
             row = self._require_job_row(job_id)
-            self._assert_owner(row, worker_id)
-            self._write_stage_metadata(job_id, changes)
+            self._assert_owner(row, worker_id, epoch=epoch)
+            self._write_stage_metadata(job_id, changes, worker_id=worker_id, epoch=epoch)
 
     def get_job(self, job_id: str) -> Optional[Job]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM jobs WHERE id=?", (job_id,)
+                _JOB_SELECT + " WHERE j.id=?", (job_id,)
             ).fetchone()
             return self._row_to_job(row) if row else None
 
-    def set_source_title(self, job_id: str, title: str) -> None:
+    def get_jobs_by_ids(self, job_ids: Iterable[str]) -> dict[str, dict]:
+        """Batch fetch jobs by ID, chunked at <=500 parameters per SQLite query."""
+        unique = list(dict.fromkeys(jid for jid in job_ids if isinstance(jid, str) and jid))
+        if not unique:
+            return {}
+        found: dict[str, dict] = {}
+        with self._lock:
+            for start in range(0, len(unique), 500):
+                batch = unique[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    _JOB_SELECT + f" WHERE j.id IN ({marks})",
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    found[row["id"]] = self._row_to_job(row)
+        return found
+
+    def archive_completed_jobs(self, job_ids: Iterable[str] | None = None) -> int:
+        """Archive unarchived done jobs in a single write transaction."""
+        now = _now()
+        if job_ids is None:
+            with self._write_transaction():
+                cursor = self._conn.execute(
+                    "UPDATE jobs SET archived=1, updated_at=? WHERE status='done' AND archived=0",
+                    (now,),
+                )
+                return cursor.rowcount
+        unique = list(dict.fromkeys(jid for jid in job_ids if isinstance(jid, str) and jid))
+        if not unique:
+            return 0
+        total = 0
+        with self._write_transaction():
+            for start in range(0, len(unique), 500):
+                batch = unique[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                cursor = self._conn.execute(
+                    f"UPDATE jobs SET archived=1, updated_at=? WHERE status='done' AND archived=0 AND id IN ({marks})",
+                    (now, *batch),
+                )
+                total += cursor.rowcount
+        return total
+
+    def _set_result_categories_returning(self, job_ids: Iterable[str], category: str) -> list[str]:
+        clean = " ".join(str(category or "").replace("\x00", "").split()).strip()[:40]
+        if not clean:
+            raise ValueError("文本分类不能为空")
+        unique = list(dict.fromkeys(jid for jid in job_ids if isinstance(jid, str) and jid))
+        if not unique:
+            return []
+        now = _now()
+        updated_set: set[str] = set()
+        with self._write_transaction():
+            for start in range(0, len(unique), 500):
+                batch = unique[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                rows = self._conn.execute(
+                    f"UPDATE jobs SET result_category=?, updated_at=? WHERE status='done' AND id IN ({marks}) RETURNING id",
+                    (clean, now, *batch),
+                ).fetchall()
+                updated_set.update(row[0] for row in rows)
+        return [jid for jid in unique if jid in updated_set]
+
+    def set_result_categories_batch(self, job_ids: Iterable[str], category: str) -> int:
+        """Batch update result_category for done jobs in a single write transaction."""
+        return len(self._set_result_categories_returning(job_ids, category))
+
+    def set_source_title(
+        self,
+        job_id: str,
+        title: str,
+        *,
+        worker_id: Optional[str] = None,
+        epoch: int | None = None,
+    ) -> None:
         """Persist a human title without changing the media file path."""
         clean = " ".join(str(title or "").replace("\x00", "").split()).strip()[:240]
         if not clean:
             return
         with self._write_transaction():
-            self._require_job_row(job_id)
+            row = self._require_job_row(job_id)
+            if epoch is not None:
+                self._assert_owner(row, worker_id, epoch=epoch, allow_completed_epoch=True)
+                expected_epoch = int(epoch)
+                where = "WHERE id=? AND epoch=?"
+                params: list[object] = [clean, _now(), job_id, expected_epoch]
+                if row["status"] == "running":
+                    where += " AND status='running'"
+                    if worker_id is not None:
+                        where += " AND worker_id=?"
+                        params.append(worker_id)
+                else:
+                    where += " AND status='done'"
+                cursor = self._conn.execute(
+                    f"UPDATE jobs SET source_title=?, updated_at=? {where}",
+                    params,
+                )
+                if cursor.rowcount == 0:
+                    raise LeaseLostError(
+                        f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}"
+                    )
+                return
+            if worker_id is not None:
+                self._assert_owner(row, worker_id)
             self._conn.execute(
                 "UPDATE jobs SET source_title=?, updated_at=? WHERE id=?",
                 (clean, _now(), job_id),
@@ -954,23 +1257,46 @@ class QueueStore:
         with self._lock:
             if status is None:
                 rows = self._conn.execute(
-                    "SELECT * FROM jobs ORDER BY created_at, id"
+                    _JOB_SELECT + " ORDER BY j.created_at, j.id"
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT * FROM jobs WHERE status=? ORDER BY created_at, id",
+                    _JOB_SELECT + " WHERE j.status=? ORDER BY j.created_at, j.id",
                     (status,),
                 ).fetchall()
             return [self._row_to_job(row) for row in rows]
+
+    def waiting_models(self) -> list[tuple[str, str]]:
+        """Group waiting rows by requested model and user selection at deferral."""
+        with self._lock:
+            return [(row[0], row[1]) for row in self._conn.execute(
+                f"""SELECT DISTINCT whisper_model, COALESCE(json_extract(error, '$.selected_model'), whisper_model)
+                    FROM jobs WHERE status='queued' AND {_WAITING_MODEL}"""
+            )]
+
+    def resume_waiting_model(self, requested: str, selected_at_wait: str, ready: str) -> int:
+        """Only wake jobs still waiting for this model. A cancel or a newer claim wins."""
+        with self._write_transaction():
+            return self._conn.execute(
+                f"""UPDATE jobs SET whisper_model=?, error=NULL, updated_at=?
+                    WHERE whisper_model=? AND status='queued' AND cancel_requested=0 AND {_WAITING_MODEL}
+                      AND COALESCE(json_extract(error, '$.selected_model'), whisper_model)=?""",
+                (ready, _now(), requested, selected_at_wait),
+            ).rowcount
 
     def claim_next(self, worker_id: str = "worker-0") -> Optional[Job]:
         if not worker_id.strip():
             raise ValueError("worker_id 不得为空")
         with self._lock:
+            # Read-only fast-check avoids taking an idle BEGIN IMMEDIATE write lock.
+            if self._conn.execute(
+                f"SELECT 1 FROM jobs WHERE status='queued' AND cancel_requested=0 AND NOT ({_WAITING_MODEL}) LIMIT 1"
+            ).fetchone() is None:
+                return None
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
                 row = self._conn.execute(
-                    """
+                    f"""
                     WITH queued AS (
                         SELECT id, attempts, max_attempts, created_at,
                                CASE WHEN json_valid(error) THEN COALESCE(
@@ -978,8 +1304,13 @@ class QueueStore:
                                    AND COALESCE(json_extract(error, '$.attempt_refunded'), 0)=0,
                                    0
                                ) ELSE 0 END AS refund_shutdown
-                          FROM jobs
-                         WHERE status='queued' AND cancel_requested=0
+                          FROM jobs AS pending
+                          WHERE status='queued' AND cancel_requested=0
+                            AND NOT ({_WAITING_MODEL})
+                            AND NOT EXISTS (
+                                SELECT 1 FROM jobs AS active
+                                 WHERE active.source_path=pending.source_path AND active.status='running'
+                            )
                     )
                     SELECT id, attempts, refund_shutdown FROM queued
                      WHERE attempts - refund_shutdown < max_attempts
@@ -997,7 +1328,7 @@ class QueueStore:
                        SET status='running', worker_id=:worker_id,
                            claimed_at=:now, heartbeat_at=:now,
                            attempts=:attempts, updated_at=:now, error=NULL,
-                           progress=0
+                           progress=0, epoch=epoch+1
                      WHERE id=:id AND status='queued'
                     """,
                     {"worker_id": worker_id, "now": now, "id": row["id"],
@@ -1014,8 +1345,20 @@ class QueueStore:
                     self._conn.execute("ROLLBACK")
                 raise
 
-    def heartbeat(self, job_id: str, worker_id: str) -> bool:
+    def heartbeat(self, job_id: str, worker_id: str, *, epoch: int | None = None) -> bool:
         with self._lock, self._conn:
+            if epoch is not None:
+                expected_epoch = int(epoch)
+                cursor = self._conn.execute(
+                    """
+                    UPDATE jobs SET heartbeat_at=:now, updated_at=:now
+                     WHERE id=:id AND status='running' AND worker_id=:worker_id AND epoch=:epoch
+                    """,
+                    {"now": _now(), "id": job_id, "worker_id": worker_id, "epoch": expected_epoch},
+                )
+                if cursor.rowcount == 0:
+                    raise LeaseLostError(f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}")
+                return True
             cursor = self._conn.execute(
                 """
                 UPDATE jobs SET heartbeat_at=:now, updated_at=:now
@@ -1025,13 +1368,31 @@ class QueueStore:
             )
             return cursor.rowcount == 1
 
-    def update_progress(self, job_id: str, progress: float, worker_id: str) -> Job:
+    def update_progress(
+        self,
+        job_id: str,
+        progress: float,
+        worker_id: str,
+        *,
+        epoch: int | None = None,
+    ) -> Job:
         """Persist determinate progress for the worker that owns a running job."""
         value = float(progress)
         if not 0.0 <= value <= 1.0:
             raise validate.ContractValidationError("Job.progress 必须在 [0,1]")
         with self._write_transaction():
             row = self._require_job_row(job_id)
+            if epoch is not None:
+                expected_epoch = int(epoch)
+                if row["status"] != "running" or row["worker_id"] != worker_id or row["epoch"] != expected_epoch:
+                    raise LeaseLostError(f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}")
+                cursor = self._conn.execute(
+                    "UPDATE jobs SET progress=?, updated_at=? WHERE id=? AND status='running' AND worker_id=? AND epoch=?",
+                    (value, _now(), job_id, worker_id, expected_epoch),
+                )
+                if cursor.rowcount == 0:
+                    raise LeaseLostError(f"Worker 租约代次已失效: job_id={job_id}, epoch={expected_epoch}")
+                return self._row_to_job(self._require_job_row(job_id))
             if row["status"] != "running":
                 raise QueueStateError("只能更新 running 作业的进度")
             self._assert_owner(row, worker_id)
@@ -1081,6 +1442,8 @@ class QueueStore:
                 )
             if row["attempts"] >= row["max_attempts"]:
                 raise QueueStateError("已达到最大尝试次数，不能重排队")
+            if self._source_in_use(row["source_path"], exclude=job_id):
+                raise QueueStateError("同一媒体已有活跃转写任务")
             self._conn.execute(
                 """
                 UPDATE jobs
@@ -1095,6 +1458,16 @@ class QueueStore:
     def recover_stale_jobs(self, lease_timeout_sec: float = 300.0) -> list[str]:
         if lease_timeout_sec < 0:
             raise ValueError("lease_timeout_sec 必须 >= 0")
+        # Cheap read-only existence check avoids acquiring BEGIN IMMEDIATE when
+        # no running job exists. Whenever any running row exists, lease expiry
+        # validation still happens strictly inside BEGIN IMMEDIATE below.
+        with self._lock:
+            has_running = self._conn.execute(
+                "WITH _running_probe AS (SELECT 1 FROM jobs WHERE status='running' LIMIT 1) "
+                "SELECT 1 FROM _running_probe"
+            ).fetchone()
+        if has_running is None:
+            return []
         cutoff = (datetime.now() - timedelta(seconds=lease_timeout_sec)).isoformat(
             timespec="seconds"
         )
@@ -1145,33 +1518,53 @@ class QueueStore:
                 recovered.append(row["id"])
         return recovered
 
-    def requeue_interrupted(self, job_id: str, *, worker_id: str | None = None) -> bool:
+    def requeue_interrupted(
+        self,
+        job_id: str,
+        *,
+        worker_id: str | None = None,
+        epoch: int | None = None,
+        deferred: dict | None = None,
+    ) -> bool:
         """Return an interrupted claim and restore its retry allowance.
 
-        Lease ownership and user-cancel flags guard the state transition.
+        Pending cancellation wins when an unavailable prerequisite defers work.
+        Shutdown callers still own the transition to cancelled on a false return.
         The refund marker also distinguishes these rows from older shutdowns.
         """
         with self._write_transaction():
             cursor = self._conn.execute(
                 """
                 UPDATE jobs
-                   SET status='queued', progress=0, attempts=MAX(0, attempts - 1),
-                       error=:error, updated_at=:now,
+                   SET status=CASE WHEN cancel_requested THEN 'cancelled' ELSE 'queued' END,
+                       progress=0, attempts=MAX(0, attempts - 1),
+                       error=CASE WHEN cancel_requested THEN NULL ELSE :error END,
+                       cancel_requested=0, updated_at=:now,
                        worker_id=NULL, claimed_at=NULL, heartbeat_at=NULL
-                 WHERE id=:id AND status='running' AND cancel_requested=0
+                 WHERE id=:id AND status='running' AND (cancel_requested=0 OR :deferred)
                    AND (:worker_id IS NULL OR worker_id=:worker_id)
+                   AND (:epoch IS NULL OR epoch=:epoch)
                 """,
                 {
-                    "error": _error_json({
-                        "code": "worker_shutdown_requeued",
-                        "message": "应用退出中断，任务已重新排队",
-                        "attempt_refunded": True,
-                    }),
+                    "error": _error_json({**(deferred or {
+                        "code": "worker_shutdown_requeued", "message": "应用退出中断，任务已重新排队",
+                    }), "attempt_refunded": True}),
+                    "deferred": deferred is not None,
                     "now": _now(),
                     "id": job_id,
                     "worker_id": worker_id,
+                    "epoch": None if epoch is None else int(epoch),
                 },
             )
+            if cursor.rowcount and deferred and deferred["code"] == "model_missing":
+                # Newly queued siblings need not demux large videos to discover
+                # the same missing cache. Preserve retries and shutdown markers.
+                self._conn.execute(
+                    """UPDATE jobs SET error=?, updated_at=?
+                       WHERE status='queued' AND whisper_model=? AND attempts=0
+                         AND error IS NULL AND cancel_requested=0""",
+                    (_error_json(deferred), _now(), deferred["model"]),
+                )
             return cursor.rowcount > 0
 
     def close(self) -> None:
@@ -1188,7 +1581,30 @@ class QueueStore:
         return row
 
     @staticmethod
-    def _assert_owner(row: sqlite3.Row, worker_id: Optional[str]) -> None:
+    def _assert_owner(
+        row: sqlite3.Row,
+        worker_id: Optional[str],
+        *,
+        epoch: int | None = None,
+        allow_completed_epoch: bool = False,
+    ) -> None:
+        if epoch is not None:
+            expected_epoch = int(epoch)
+            if allow_completed_epoch and row["status"] == "done":
+                if row["epoch"] != expected_epoch:
+                    raise LeaseLostError(
+                        f"Worker 租约代次已失效: job_id={row['id']}, epoch={expected_epoch}"
+                    )
+                return
+            if (
+                row["status"] != "running"
+                or row["epoch"] != expected_epoch
+                or (worker_id is not None and row["worker_id"] != worker_id)
+            ):
+                raise LeaseLostError(
+                    f"Worker 租约代次已失效: job_id={row['id']}, epoch={expected_epoch}"
+                )
+            return
         if worker_id is not None and row["worker_id"] != worker_id:
             raise QueueStateError(
                 f"Worker 租约不匹配: expected={row['worker_id']!r}, got={worker_id!r}"
@@ -1242,7 +1658,7 @@ class QueueStore:
             "progress": float(row["progress"]),
             "source_title": row["source_title"] or "",
             "result_category": row["result_category"] or "未分类",
-            "error": json.loads(row["error"]) if row["error"] else None,
+            "error": _safe_json_dict(row["error"]),
             "raw_path": row["raw_path"],
             "final_path": row["final_path"],
             "created_at": row["created_at"],
@@ -1258,13 +1674,16 @@ class QueueStore:
             ),
             "agent_level_override": row["agent_level_override"],
             "archived": bool(row["archived"]),
-            "tags": json.loads(row["tags"]) if row["tags"] else [],
+            "tags": _safe_json_tags(row["tags"]),
+            "epoch": int(row["epoch"]),
         }
         try:
             metadata = json.loads(row["stage_metadata_json"])
         except (ValueError, TypeError):
             metadata = {}
         job.update(_stage_metadata(metadata if isinstance(metadata, dict) else {}))
+        if "verify_status" in row.keys() and row["verify_status"] in ("done", "skipped"):
+            job["verify_status"] = row["verify_status"]
         return job
 
     @staticmethod

@@ -125,7 +125,10 @@ test('desktop shows durable pairing only and uses the installed fixed directory 
     assert.equal(await page.locator('#extensionPath').textContent(), fixedPath);
     assert.match(await page.locator('#browserHint').textContent(), /升级后刷新已打开的视频页/);
     assert.doesNotMatch(await page.locator('#browserStatus').textContent(), /在线|已连接|已更新|最新/);
+    assert(await page.locator('#openExtPage').isHidden());
+    assert(await page.locator('#pairBrowser').isVisible());
     await page.getByText('首次安装与后续更新', {exact:true}).click();
+    assert(await page.locator('#openExtPage').isVisible());
     const guidance = await page.locator('#page-browser details').textContent();
     assert.match(guidance, /固定目录/);
     assert.match(guidance, /任务完成、弹窗关闭后，插件空闲重载/);

@@ -10,18 +10,19 @@
   // 只在顶层页面运行（iframe 内不注入，与抖音 content.js 一致）。
   if (window.top !== window) return;
 
+  const PLATFORM = "bilibili";
   const SCRIPT_EPOCH = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const INITIAL_RUNTIME_ID = String(chrome?.runtime?.id || "");
   let disposed = false;
   const isContextInvalidated = () => Boolean(INITIAL_RUNTIME_ID && !chrome?.runtime?.id);
-  try { globalThis.__shengjianBiliCleanup?.(); } catch { /* ignore */ }
+  const activeTeardowns = (globalThis.__fpActiveTeardown && typeof globalThis.__fpActiveTeardown === "object")
+    ? globalThis.__fpActiveTeardown
+    : (globalThis.__fpActiveTeardown = Object.create(null));
   try {
-    if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
-      window.dispatchEvent(new CustomEvent("shengjian-content-superseded", {
-        detail: { platform: "bilibili", epoch: SCRIPT_EPOCH },
-      }));
-    }
-  } catch { /* ignore in minimal test sandboxes */ }
+    const prevTeardown = activeTeardowns[PLATFORM];
+    if (typeof prevTeardown === "function") prevTeardown();
+  } catch { /* ignore */ }
+  try { globalThis.__shengjianBiliCleanup?.(); } catch { /* ignore */ }
   try {
     document.querySelectorAll?.(".shengjian-bili-host, .shengjian-bili-pill")?.forEach?.((el) => el.remove());
   } catch { /* ignore */ }
@@ -244,17 +245,24 @@
     }
     pill.inert = true;
     pill.classList.add("is-fading");
-    pillTimers.fade = setTimeout(() => pill.remove(), 420);
+    pillTimers.fade = setTimeout(() => pill.remove(), 240);
   }
 
   function armPillHide(ms) {
     clearTimeout(pillTimers.hide);
     pillTimers.hide = setTimeout(() => {
-      if (!findPill()?.contains(document.activeElement)) dismissPill();
+      const pill = findPill();
+      if (!pill) return;
+      if (pill.matches(":hover, :focus-within")) {
+        armPillHide(2400);
+        return;
+      }
+      dismissPill();
     }, ms);
   }
 
   function showPillText(text, options = {}) {
+    globalThis.FoilPageActions?.clearTaskReceipt?.();
     const pill = ensurePill();
     if (!pill) return;
     clearPillTimers();
@@ -266,13 +274,19 @@
     const textEl = pill.querySelector(".sj-text");
     textEl.textContent = String(text || "");
     pill.title = String(options.title || textEl.textContent);
-    if (!options.launch) armPillHide(options.autoHideMs || pillHoldFor(text, options.error ? "error" : "text"));
+    if (!launch) armPillHide(options.autoHideMs || pillHoldFor(text, options.error ? "error" : "text"));
   }
 
   function tweenPillPercent(target, duration, onDone) {
     const pill = findPill();
     if (!pill) return;
     const valueEl = pill.querySelector(".sj-num b");
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      valueEl.textContent = String(target);
+      pillPercentShown = target;
+      onDone?.();
+      return;
+    }
     const from = pillPercentShown;
     const start = performance.now();
     if (pillTimers.raf) cancelAnimationFrame(pillTimers.raf);
@@ -333,6 +347,11 @@
 
   function applyPillStatus(message, error = false) {
     const status = pillStatusFor(message, error);
+    if (globalThis.FoilPageActions?.showTaskReceipt?.(message, status)) {
+      const previous = findPill();
+      if (previous && !previous.classList.contains("is-hidden") && !previous.inert) dismissPill();
+      return;
+    }
     if (status.mode === "done") showPillDone(message);
     else if (status.mode === "percent") showPillPercent(status.percent, message);
     else showPillText(status.text, { error: status.mode === "error", title: message });
@@ -358,35 +377,41 @@
     button.dataset.foilpage = action;
     globalThis.FoilPageActions?.drawIcon(icon, action);
     const text = document.createElement("span");
+    text.setAttribute?.("aria-live", "polite");
     text.textContent = label;
     button.append(icon, text);
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      submit(button, action);
+      if (button.getAttribute("aria-disabled") !== "true") submit(button, action, event.isTrusted);
     });
     return button;
   }
 
-  function submit(button, action) {
+  let pendingSubmit = null;
+  function submit(button, action, trusted) {
+    const report = (message, error) => showPillText(message, { error });
+    if (action === "transcribe" && globalThis.FoilPageActions?.readDocument?.(button, trusted, report)) return;
     const videoId = videoIdFromLocation();
     if (!videoId) {
       showPillText("未识别当前视频，请在视频播放页重试", { error: true });
       return;
     }
     const targetUrl = canonicalUrl(videoId);
+    if (pendingSubmit && pendingSubmit.target === targetUrl) return;
+    pendingSubmit?.restore?.();
     const revision = ++feedbackRevision;
     const siblings = Array.from(document.querySelectorAll?.(".shengjian-bili-button") || [button]);
-    siblings.forEach((btn) => { btn.disabled = true; });
+    siblings.forEach(btn => btn.setAttribute("aria-disabled", "true"));
+    globalThis.FoilPageActions?.clearTaskReceipt?.();
     button.setAttribute("aria-busy", "true");
-    button.classList.add("is-busy");
     const restore = () => {
-      siblings.forEach((btn) => { btn.disabled = false; });
+      if (pendingSubmit?.restore === restore) pendingSubmit = null;
+      siblings.forEach(btn => btn.removeAttribute("aria-disabled"));
       button.removeAttribute("aria-busy");
-      button.classList.remove("is-busy");
     };
+    pendingSubmit = { target: targetUrl, restore };
     const beginSubmission = () => {
-      showPillText("正在提交…");
       sendRuntimeMessage({
         type: "shengjian-page-submit",
         url: targetUrl,
@@ -407,7 +432,8 @@
           const job = response.job;
           if (job?.status === "failed") showPillText("任务失败，请在 FoilPage 查看", { error: true, launch: true });
           else if (job?.status === "done") applyPillStatus(job.transcription_label || (job.job_id ? "转写成功" : "下载成功"), Boolean(job.transcription_error));
-          else showPillText(job?.download_complete && action === "transcribe" ? "已复用下载，正在转写" : "已提交下载");
+          else applyPillStatus(job?.download_complete && action === "transcribe" ? "已复用下载，正在转写"
+            : action === "transcribe" ? "已提交转写" : "已提交下载");
           return;
         }
         if (!response?.ok) {
@@ -432,15 +458,14 @@
       if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
       if (action === "transcribe" && check.document) {
         restore();
-        globalThis.FoilPageActions?.refreshLibrary?.(targetUrl);
-        showPillText("已有文稿，点「打开文稿」查看");
+        globalThis.FoilPageActions?.readDocument?.(button, trusted, report, targetUrl);
         return;
       }
       if (check.active && (action === "download" || check.activeTranscribing)) {
         restore();
-        showPillText(check.activeTranscribing && action === "transcribe"
-          ? "该视频已在处理中，转写会自动接续（进度见 FoilPage 任务页）"
-          : "该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）");
+        applyPillStatus(check.activeTranscribing && action === "transcribe"
+          ? "已在处理中，转写会自动接续"
+          : "已在处理中");
         return;
       }
       if (check.done && action === "download") {
@@ -544,42 +569,37 @@
     const rr = right.getBoundingClientRect?.();
     if (!br || !lr || !rr) return null;
     // 拦截尚未完成布局的 0 高度/0 宽度瞬态（如 B 站水合首帧）。
-    if (br.width < 260 || br.height < 27 || lr.width <= 0 || rr.width <= 0) return null;
-    // 按两个按钮本身实际渲染宽度计算所需空间，绝不复用 .above-player 整行宽度（否则
-    // 一旦退到播放器上方就永远无法迁回原生底栏）。
-    const buttons = Array.from(host?.querySelectorAll?.(".shengjian-bili-button") || []);
-    const buttonsWidth = buttons.reduce((sum, btn) => sum + (btn.getBoundingClientRect?.().width || 0), 0)
-      + Math.max(0, buttons.length - 1) * 4;
-    // 外置动作行的按钮比播放器内按钮宽，切换时使用内嵌宽度，避免误判放不下。
-    const hostWidth = host.classList?.contains?.("above-player") ? 128 : Math.max(128, Math.ceil(buttonsWidth > 40 ? buttonsWidth : 128));
+    if (br.width <= 0 || br.height < 27 || lr.width <= 0 || rr.width <= 0) return null;
+    // 两个固定宽度的操作和中间 4px 间隔。不能用当前形态的宽度判断下一档，
+    // 否则图标、文字及外置行会在同一空隙反复切换。
+    const fullWidth = 2 * 60 + 4;
+    const compactWidth = 2 * 28 + 4;
     const pad = 8;
-    const minLeft = br.left + pad;
-    const maxRight = br.right - pad;
+    const minLeft = Math.max(0, br.left) + pad;
+    const maxRight = Math.min(window.innerWidth || br.right, br.right) - pad;
     const occupied = collectOccupiedIntervals(bottom, left, right, host);
     let cursor = minLeft;
     let best = null;
+    // 优先保留文字，同档选最靠右的一处。末端边界参与同一轮空隙判断。
+    occupied.push([maxRight + pad, maxRight + pad]);
     for (const [oLeft, oRight] of occupied) {
-      const gapStart = cursor;
       const gapEnd = Math.min(maxRight, oLeft - pad);
-      if (gapEnd - gapStart >= hostWidth) {
-        best = { left: gapStart, right: gapEnd };
+      const space = gapEnd - cursor;
+      if (space >= fullWidth || (space >= compactWidth && (!best || best.compact))) {
+        best = { rightOffset: br.right - gapEnd, compact: space < fullWidth, bottomStyle };
       }
       cursor = Math.max(cursor, oRight + pad);
     }
-    if (maxRight - cursor >= hostWidth) {
-      best = { left: cursor, right: maxRight };
-    }
-    if (!best) return null;
-    // 优先紧贴右侧控件左缘定位（用 right 锚定，缩放时不会撞进右侧画质/音量/全屏按钮）。
-    const rightOffset = Math.max(pad, Math.round(br.right - best.right));
-    return { rightOffset, bottomStyle };
+    return best;
   }
 
   let resizeObserver = null;
   let observedTargets = [];
-  function observePlayerLayout(player, bottom) {
+  function observePlayerLayout(player, bottom, left, right) {
     if (typeof ResizeObserver !== "function") return;
-    const targets = [player, bottom].filter(Boolean);
+    // 画质、时长和弹幕框都可能在播放器尺寸不变时挤占中间空位。
+    const center = bottom?.querySelectorAll?.(".bpx-player-control-bottom-center, input, textarea") || [];
+    const targets = [player, bottom, left, right, ...center].filter(Boolean);
     if (targets.length === observedTargets.length && targets.every((t, i) => t === observedTargets[i])) return;
     resizeObserver?.disconnect?.();
     observedTargets = targets;
@@ -624,14 +644,14 @@
     const outerAnchor = findOuterPlayerAnchor(player);
     const outerMount = outerAnchor?.parentElement || player.parentElement;
     const bottom = player.querySelector(".bpx-player-control-bottom");
-    observePlayerLayout(player, bottom);
     const left = bottom?.querySelector(".bpx-player-control-bottom-left");
     const right = bottom?.querySelector(".bpx-player-control-bottom-right");
+    observePlayerLayout(player, bottom, left, right);
     const slot = findBottomFreeSlot(bottom, left, right, host);
     if (slot) {
       if (pill?.parentElement === host && outerMount) outerMount.insertBefore(pill, outerAnchor);
-      if (host.parentElement !== bottom) bottom.insertBefore(host, right);
-      host.className = "shengjian-bili-host in-controls";
+      if (host.parentElement !== bottom) bottom.insertBefore(host, right.parentElement === bottom ? right : null);
+      host.className = slot.compact ? "shengjian-bili-host in-controls fp-compact" : "shengjian-bili-host in-controls";
       host.style.removeProperty("width");
       host.style.removeProperty("margin-left");
       host.style.removeProperty("left");
@@ -693,8 +713,8 @@
       else if (job.status === "failed") showPillText(job.download_complete ? "转写失败，请在 FoilPage 查看" : "下载失败，请在 FoilPage 查看",{error:true});
       else if (job.status === "cancelled") showPillText("任务已取消");
       else if (job.queued || job.waiting_connection) showPillText("任务已保留，等待 FoilPage 连接", { launch: true });
-      else if (["transcribing","queued","imported"].includes(job.status)) showPillText("正在转写");
-      else applyPillStatus(job.status === "downloading" ? `正在下载 ${Math.round(Number(job.progress || 0)*100)}%` : "正在下载");
+      else if (job.status === "transcribing") applyPillStatus("正在转写");
+      else applyPillStatus(globalThis.FoilPageContract.progressLabelFor(job));
     });
   }
   let lastKey = `${location.pathname || ""}${location.search || ""}|${videoIdFromLocation()}`;
@@ -703,6 +723,7 @@
   let observer = null;
   const teardown = () => {
     if (disposed) return;
+    pendingSubmit?.restore?.();
     globalThis.FoilPageActions?.clearLibrary?.();
     disposed = true;
     clearPillTimers();
@@ -715,9 +736,10 @@
     window.removeEventListener?.("hashchange", queueCheck);
     window.removeEventListener?.("pageshow", queueCheck);
     window.removeEventListener?.("resize", queueCheck);
-    window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
     document.removeEventListener?.("visibilitychange", onVisibilityChange);
     chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+    if (activeTeardowns[PLATFORM] === teardown) delete activeTeardowns[PLATFORM];
+    if (globalThis.__shengjianBiliCleanup === teardown) delete globalThis.__shengjianBiliCleanup;
   };
   const check = () => {
     checkScheduled = false;
@@ -727,6 +749,7 @@
     const key = currentId ? canonicalUrl(currentId) : (location.pathname || "");
     if (key !== lastKey) {
       lastKey = key;
+      pendingSubmit?.restore?.();
       restoredVideoId = "";
       pillPercentShown = null;
       clearPillTimers();
@@ -748,13 +771,17 @@
   const onVisibilityChange = () => {
     if (!document.hidden) queueCheck();
   };
-  const onSuperseded = (event) => {
-    if (event?.detail?.platform === "bilibili" && event?.detail?.epoch !== SCRIPT_EPOCH) {
-      teardown();
-    }
-  };
-  const onRuntimeMessage = (message, _sender, sendResponse) => {
+  const onRuntimeMessage = (message, sender, sendResponse) => {
     if (disposed || isContextInvalidated()) { teardown(); return undefined; }
+    if (message?.type === "shengjian-content-superseded") {
+      if ((!INITIAL_RUNTIME_ID || sender?.id === INITIAL_RUNTIME_ID)
+          && (!message.platform || message.platform === PLATFORM)
+          && message.epoch !== SCRIPT_EPOCH) {
+        teardown();
+        sendResponse?.({ ok: true });
+      }
+      return undefined;
+    }
     if (message?.type === "shengjian-toast") {
       if (message.taskUrl && message.taskUrl !== canonicalUrl(videoIdFromLocation())) return undefined;
       if (["submitted", "download", "transcribe", "failure"].includes(message.stage)) globalThis.FoilPageActions?.refreshLibrary?.(message.taskUrl);
@@ -775,9 +802,9 @@
   window.addEventListener("hashchange", queueCheck, { passive: true });
   window.addEventListener("pageshow", queueCheck, { passive: true });
   window.addEventListener("resize", queueCheck, { passive: true });
-  window.addEventListener?.("shengjian-content-superseded", onSuperseded);
   document.addEventListener?.("visibilitychange", onVisibilityChange, { passive: true });
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  activeTeardowns[PLATFORM] = teardown;
   globalThis.__shengjianBiliCleanup = teardown;
 
   // Test/diagnostics hook（与 content.js 一致，Node vm 可用）。

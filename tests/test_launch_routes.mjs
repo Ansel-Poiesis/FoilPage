@@ -257,11 +257,11 @@ for (const firstRun of [false,true]) {
   });
 }
 
-test('preparation comes before tasks and the faq sits above subscription and settings',async()=>{
+test('reading takes precedence over tools and the faq sits above subscription and settings',async()=>{
   const page=await open();
   try {
-    const nav=await page.locator('.nav-row').evaluateAll(nodes=>nodes.map(node=>node.dataset.page));
-    assert.deepEqual(nav.slice(0,4),['setup','workbench','videos','library']);
+    const nav=await page.locator('.nav-row').evaluateAll(nodes=>nodes.map(node=>node.dataset.page || node.dataset.libraryAction));
+    assert.deepEqual(nav.slice(0,9),['library','clips','explore','workbench','videos','browser','links','import','setup']);
     // 先生 2026-10-19：新手引导移出导航；底部组＝常见问题→订阅→设置。
     assert.equal(nav.includes('guide'),false);
     assert.deepEqual(nav.slice(-3),['faq','subscription','settings']);

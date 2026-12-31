@@ -78,10 +78,12 @@ class TaskNotifications:
         notify_transcribe: bool = True,
     ) -> list[dict]:
         candidates: list[dict] = []
+        seen_keys: set[str] = set()
         for task in tasks:
             key = str(task.get("task_id") or "")
             if not key:
                 continue
+            seen_keys.add(key)
             status = str(task.get("status") or "")
             stamp = str(task.get("updated_at") or "")
             current = (status, stamp)
@@ -110,6 +112,9 @@ class TaskNotifications:
                 "target_view": target_view,
                 "target_tab": "final" if target_view == "library" else "",
             })
+        if len(self._states) > len(seen_keys):
+            for stale_key in self._states.keys() - seen_keys:
+                del self._states[stale_key]
         self._primed = True
         if not candidates:
             return []

@@ -15,10 +15,18 @@ from app.agent_operations import OPERATIONS
 from test_agent_operations import operation_arguments
 
 
+def test_packaged_mcp_version_comes_from_the_bundled_manifest(tmp_path, monkeypatch):
+    from agent import mcp_server
+
+    (tmp_path / "package.json").write_text('{"version":"9.8.7"}', encoding="utf-8")
+    monkeypatch.setattr(mcp_server, "__file__", str(tmp_path / "agent" / "mcp_server.py"))
+    assert build_server(RecordingClient(), read_only=True).version == "9.8.7"
+
+
 TASK = "job:123456abcdef"
 REVISION = "a" * 64
-READ_TOOLS = {"shengjian_info", "list_tasks", "get_task", "list_documents", "read_document", "get_document_metadata"}
-APP_TOOLS = {"list_application_operations", "read_application_state", "call_application_operation"}
+READ_TOOLS = {"foilpage_info", "shengjian_info", "list_tasks", "get_task", "list_documents", "read_document", "get_document_metadata"}
+APP_TOOLS = {"list_application_operations", "read_application_state", "read_application_operation", "call_application_operation"}
 WRITE_TOOLS = {"update_document", "update_document_metadata", "cancel_task", "retry_task"}
 
 

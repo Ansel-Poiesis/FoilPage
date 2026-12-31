@@ -49,3 +49,39 @@ def test_extract_frame_data_urls_supports_thumbnail_bounds(tmp_path: Path) -> No
     vf = cmd[cmd.index("-vf") + 1]
     assert "min(480,iw)" in vf and "min(720,ih)" in vf
     assert cmd[cmd.index("-q:v") + 1] == "6"
+
+
+def test_parse_locator_seconds_handles_points_ranges_and_invalid() -> None:
+    from engine.video_frames import parse_locator_seconds
+
+    assert parse_locator_seconds("2:21") == (141.0, 141.0)
+    assert parse_locator_seconds("[0:00-0:25]") == (0.0, 25.0)
+    assert parse_locator_seconds("1:02:05") == (3725.0, 3725.0)
+    assert parse_locator_seconds("0:30-0:10") == (10.0, 30.0)
+    assert parse_locator_seconds("not-a-time") is None
+    assert parse_locator_seconds("1:99") is None
+    assert parse_locator_seconds("") is None
+
+
+def test_build_targeted_timestamps_allocates_within_budget_and_clamps() -> None:
+    from engine.video_frames import build_targeted_timestamps
+
+    # Single tight point gets 3 frames centered around target timestamp.
+    single = build_targeted_timestamps([(10.0, 11.0)], duration_sec=60.0, max_frames=10)
+    assert len(single) == 3
+    assert [idx for idx, _ in single] == [0, 0, 0]
+    assert single[0][1] < single[1][1] < single[2][1]
+
+    # 5 targets get 2 frames each (10 total, bounded by max_frames=10).
+    five = build_targeted_timestamps(
+        [(10.0, 11.0), (20.0, 21.0), (30.0, 31.0), (40.0, 41.0), (50.0, 51.0)],
+        duration_sec=60.0,
+        max_frames=10,
+    )
+    assert len(five) == 10
+    assert [sum(1 for idx, _ in five if idx == i) for i in range(5)] == [2, 2, 2, 2, 2]
+
+    # Wide interval samples interior points and clamps to video duration.
+    wide = build_targeted_timestamps([(50.0, 62.0)], duration_sec=59.0, max_frames=10)
+    assert all(0.0 <= ts <= 58.95 for _, ts in wide)
+    assert len(wide) >= 2

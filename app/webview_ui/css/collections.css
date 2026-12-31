@@ -1,0 +1,67 @@
+/* Copyright (c) 2026 Ansel
+ * SPDX-License-Identifier: MPL-2.0 */
+.page.collection.active { display: flex; padding: 0; min-height: 0; overflow: hidden; }
+.collection-main {
+  display: flex; flex: 1; min-width: 0; min-height: 0;
+  max-width: 1150px; margin-inline: auto; padding: 18px clamp(14px,3vw,42px) 14px;
+}
+.collection-main [hidden] { display: none !important; }
+.collection-main :is(.explore-page,.passage-page), #page-clips #libClipsPanel {
+  display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; gap: 14px;
+  font-size: 1rem;
+}
+#page-clips #libClipsPanel {
+  position: static; width: auto; height: auto; z-index: auto; margin: 0; border: 0;
+  padding: 0; background: none; box-shadow: none; border-radius: 0;
+}
+#page-clips .lib-clip-filters { margin: 0; }
+#page-clips .lib-clip-list section { padding: 20px 4px; }
+#page-clips .lib-clip-list p:not(.lib-clip-note,.lib-clip-empty) {
+  font: 1.2rem/1.78 var(--font-reading); max-width: 43em;
+}
+#page-clips .lib-clip-source button { color: var(--primary); font-weight: var(--weight-control); }
+#page-clips .lib-clip-note { max-width: 48em; padding: 9px 14px; border-radius: 8px; background: var(--primary-dim); }
+.collection-main .research-panel { flex: 1; min-height: 0; max-height: none; gap: 13px; }
+.collection-main :is(.research-list,.passage-scroll) { flex: 1; overflow: auto; min-height: 0; scrollbar-width: none; }
+.collection-main .research-panel .research-item { padding: 16px 10px; gap: 16px; }
+.collection-main .research-link { gap: 6px; }
+.collection-main .research-link strong { font-size: 1.12rem; }
+.collection-main .research-link .doc-hit { font-size: 1rem; }
+.collection-main .research-tools input { flex: 1; min-width: 0; height: 44px; font-size: 1rem; }
+.collection-main :is(.btn,select) { font-size: 1rem; min-height: 36px; }
+.collection-main footer {
+  flex: none; display: flex; align-items: center; justify-content: flex-end;
+  flex-wrap: wrap; gap: 10px; border-top: 1px solid var(--border); padding-top: 14px;
+}
+.collection-main [data-clear], .collection-main [data-passage-back] { margin-inline-end: auto; }
+.collection-main .passage-step .btn { font-size: 22px; padding: 0; }
+#page-start.active { overflow-y: auto; scrollbar-width: none; padding: 0; }
+.first-read { max-width: 990px; padding: clamp(22px,6vh,72px) clamp(20px,5vw,72px); margin: 0 auto; font-size: 1rem; line-height: 1.7; }
+.first-read h1:focus { outline: none !important; }
+.first-read h1 { margin: 0; font-size: clamp(26px,3.2vw,42px); font-weight: 600; line-height: 1.4; outline: none; }
+.first-read h2 { font-weight: 600; font-size: 1.3rem; line-height: 1.4; margin: 0; }
+.first-note { color: var(--text2); margin: 10px 0 22px; }
+.first-head,.first-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.first-head { justify-content: space-between; }
+.first-read .btn { font-size: 1rem; min-height: 42px; }
+.first-actions { margin: 20px 0; }
+.first-listen { border-radius: var(--radius-panel); padding: clamp(20px,3.5vw,42px); background: var(--primary-dim); position: relative; overflow: hidden; margin: 28px 0 38px; }
+.first-listen p { margin: 10px 0 24px; max-width: 57%; }
+.first-wave { position: absolute; top: 18%; bottom: 18%; right: -1%; width: 40%; display: flex; gap: 2px; align-items: center; }
+.first-wave i { flex: 1; background: var(--primary); opacity: .38; border-radius: 8px; }
+.first-pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 28px; padding: 26px 0; border-top: 1px solid var(--border); }
+.first-pair p { font: 1.28rem/1.85 var(--font-reading); margin: 12px 0 0; user-select: text; }
+.first-pair mark { color: var(--primary); background: var(--primary-dim); text-decoration: underline; text-underline-offset: .2em; }
+.first-read audio { width: 100%; }
+@media(max-width: 750px) {
+  .first-pair { grid-template-columns: 1fr; gap: 18px; padding-block: 17px; }
+  .first-wave { display: none; }
+  .first-listen p { max-width: none; }
+  .first-actions { gap: 8px; }
+}
+@media(max-width:730px){
+  .collection-main { padding-block: 12px; }
+  .collection-main footer, #page-clips #libClipsPanel footer { gap: 6px; padding-top: 10px; }
+  .collection-main :is(.btn,button[data-clip-action]) { padding-inline: 9px; }
+  .collection-main .research-panel .research-item { gap: 10px; }
+}

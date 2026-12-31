@@ -332,6 +332,42 @@ test('refund review and closed orders cannot open cashier or report newly receiv
     assert.equal((await p.evaluate(()=>__alipayCalls)).some(c=>c[0]==='open'),false);assert.deepEqual(p.errors,[]);
   }finally{await p.close();}}
 });
+for(const action of ['query','resume','poll'])test(`closed order clears pending feedback and actions after ${action}`,async()=>{
+  const p=await open();try{
+    await instrument(p,{requests:[order('waiting')],fastPoll:action==='poll'});
+    await p.evaluate(()=>{__alipayNext='closed';});
+    await dialog(p);
+    if(action!=='poll')await p.locator(action==='query'?'#alipayPaymentQuery':'#alipayPaymentResume').click();
+    await p.waitForFunction(()=>document.querySelector('#alipayPaymentState')?.textContent==='已关闭');
+    assert.equal(await p.locator('#alipayPaymentNotice').textContent(),'');
+    assert.equal(await p.locator('#alipayPaymentQuery,#alipayPaymentResume,#alipayPaymentCreate').count(),0);
+    assert.deepEqual(await p.evaluate(()=>__alipayCalls),[action==='query'?['query',id]:['status',id,action==='resume']]);
+    assert.deepEqual(p.errors,[]);
+  }finally{await p.close();}
+});
+for(const refreshFail of [false,true])test(`history selection verifies each paid or reviewed order without starting payment; failure=${refreshFail}`,async()=>{
+  const p=await open();try{
+    const paid={...order('credited'),order_id:'order_00111111',created_at:'invalid'};
+    const review={...order('refund_review'),order_id:'order_00222222',created_at:''};
+    await instrument(p,{requests:[order(),paid,review],refreshFail});await dialog(p);
+    const history=p.locator('#alipayPaymentHistory');
+    const select=async value=>{await history.selectOption(value);await p.waitForSelector('#alipayPaymentHistory:enabled');};
+    assert.doesNotMatch(await history.textContent(),/Invalid|undefined/);
+    await select(paid.order_id);
+    const paidState=refreshFail?'已支付':'已到账';
+    assert.equal(await p.locator('#alipayPaymentState').textContent(),paidState);
+    assert.ok((await history.locator('option:checked').textContent()).includes(paidState));
+    assert.match(await p.locator('#alipayPaymentNotice').textContent(),refreshFail?/验签/:/积分已到账/);
+    await select(review.order_id);
+    assert.equal(await p.locator('#alipayPaymentState').textContent(),'订单复核中');
+    assert.match(await p.locator('#alipayPaymentNotice').textContent(),refreshFail?/验签/:/托管已暂停/);
+    assert.equal(await p.locator('#alipayPaymentResume').count(),0);
+    await select(id);
+    assert.equal(await p.locator('#alipayPaymentNotice').textContent(),'');
+    assert.equal(await p.locator('#alipayPaymentResume').count(),1);
+    assert.deepEqual(await p.evaluate(()=>__alipayCalls),[['refresh'],['refresh']]);assert.deepEqual(p.errors,[]);
+  }finally{await p.close();}
+});
 test('processing-only mode provides order recovery and no payment controls',async()=>{
   const disabled={...capability,enabled:false};const p=await open({alipayPayments:disabled});
   try{await instrument(p,{requests:[order()],config:disabled});assert.equal(await p.locator('#alipayPaymentOpen').textContent(),'查看订单');await dialog(p);
@@ -416,8 +452,15 @@ test('signed account expiry closes private order and hides the payment entry',as
   }finally{await p.close();}
 });
 for(const theme of ['dark','paper'])test(`${theme} compact payment supports narrow viewport and keyboard`,async()=>{
-  const p=await open({theme},{width:560,height:620});try{await instrument(p,{requests:[order()]});await dialog(p);
+  const p=await open({theme},{width:560,height:620});try{
+    const first={...order(),created_at:'2026-10-07T12:00:00'};
+    const second={...first,order_id:'order_00222222'};
+    await instrument(p,{requests:[first,second]});await dialog(p);
     await p.waitForSelector('#alipayPaymentQuery');assert.equal(await p.locator('.app').evaluate(n=>n.inert),true);
+    const labels=await p.locator('#alipayPaymentHistory option').allTextContents();
+    assert.match(labels[1],/2026\/10\/07.*#abcdef.*待支付.*19\.80/);
+    assert.match(labels[2],/2026\/10\/07.*#222222.*待支付.*19\.80/);
+    assert.equal(labels.join('').includes(id),false);
     assert.equal(await p.locator('.modal').evaluate(n=>n.scrollWidth>n.clientWidth+1),false);
     assert.ok(await p.locator('#alipayPaymentResume').evaluate(n=>n.getBoundingClientRect().height)>=44);
     await p.screenshot({path:path.join(shots,`${theme}-560.png`),fullPage:true});await p.keyboard.press('Escape');

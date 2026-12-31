@@ -144,6 +144,40 @@ def test_historical_outputs_and_nested_current_root_restore_without_collisions(l
     reopened.close()
 
 
+def test_worker_audio_cleanup_keeps_registered_drafts_and_timeline_restorable(library, tmp_path, monkeypatch):
+    from app.worker import Worker
+    import run_engine
+
+    job = _job("020202020202")
+    job["output_dir"] = library.settings["output_dir"]
+    library.queue.enqueue(job)
+    manifest = _manifest(job["id"])
+    directory = Path(job["output_dir"]) / job["id"]
+    directory.mkdir()
+    drafts = {"raw_path": "sample_raw.md", "final_path": "sample.md", "segments_path": "sample_segments.json"}
+    for key, name in drafts.items():
+        path = directory / name
+        path.write_text(key, encoding="utf-8")
+        manifest[key] = str(path)
+    intermediate = directory / "sample.wav"
+    intermediate.write_bytes(b"synthetic")
+    monkeypatch.setattr(run_engine, "run", lambda *args, **kw: dict(manifest))
+    worker = Worker(library.queue, agent_settings={"delete_process_files_after_transcribe": True})
+    assert worker.step() and library.queue.get_job(job["id"])["status"] == "done"
+    assert not intermediate.exists()
+    archive = tmp_path / "backup.zip"
+    assert export_backup(library, library.settings_store, str(archive))["ok"]
+    target = SettingsStore(base_dir=tmp_path / "restored")
+    restored = AppController(target)
+    try:
+        assert import_backup(restored, target, str(archive))["ok"]
+        record = restored.queue.get_manifest(job["id"])
+        for key in drafts:
+            assert Path(record[key]).read_text(encoding="utf-8") == key
+    finally:
+        restored.close()
+
+
 def test_missing_registered_text_reports_all_paths_and_keeps_old_archive(library, tmp_path):
     record = _complete(library, "missing", library.settings["output_dir"], "fixture")
     archive = tmp_path / "backup.zip"
@@ -154,6 +188,9 @@ def test_missing_registered_text_reports_all_paths_and_keeps_old_archive(library
     result = export_backup(library, library.settings_store, str(archive))
     assert not result["ok"] and not result["complete"]
     assert set(result["missing_files"]) == {record["raw_path"], record["translation_path"]}
+    example = Path(result["missing_files"][0])
+    assert example.name in result["error"] and str(example.parent) in result["error"]
+    assert "原备份未替换" in result["error"]
     assert archive.read_bytes() == previous
     assert not list(tmp_path.glob(".foilpage-backup-*"))
 

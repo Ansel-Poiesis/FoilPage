@@ -8,18 +8,19 @@
 
   if (window.top !== window) return;
 
+  const PLATFORM = "x";
   const SCRIPT_EPOCH = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const INITIAL_RUNTIME_ID = String(chrome?.runtime?.id || "");
   let disposed = false;
   const isContextInvalidated = () => Boolean(INITIAL_RUNTIME_ID && !chrome?.runtime?.id);
-  try { globalThis.__shengjianXCleanup?.(); } catch { /* ignore */ }
+  const activeTeardowns = (globalThis.__fpActiveTeardown && typeof globalThis.__fpActiveTeardown === "object")
+    ? globalThis.__fpActiveTeardown
+    : (globalThis.__fpActiveTeardown = Object.create(null));
   try {
-    if (typeof CustomEvent === "function" && typeof window.dispatchEvent === "function") {
-      window.dispatchEvent(new CustomEvent("shengjian-content-superseded", {
-        detail: { platform: "x", epoch: SCRIPT_EPOCH },
-      }));
-    }
-  } catch { /* ignore in minimal test sandboxes */ }
+    const prevTeardown = activeTeardowns[PLATFORM];
+    if (typeof prevTeardown === "function") prevTeardown();
+  } catch { /* ignore */ }
+  try { globalThis.__shengjianXCleanup?.(); } catch { /* ignore */ }
   try {
     document.querySelectorAll?.(".shengjian-x-host, .shengjian-x-pill")?.forEach?.((el) => el.remove());
   } catch { /* ignore */ }
@@ -222,10 +223,9 @@
       dismissPill();
     });
     pill.addEventListener("focusout", () => {
-      if (!pill.classList.contains("is-hidden") && !pill.classList.contains("has-launch")) {
-        clearTimeout(pillTimers.hide);
-        armPillHide(2400);
-      }
+      if (pill.inert || pill.classList.contains("has-launch")) return;
+      clearTimeout(pillTimers.hide);
+      armPillHide(2400);
     });
     host.append(pill);
     mountHost(host, info);
@@ -241,16 +241,23 @@
     }
     pill.inert = true;
     pill.classList.add("is-fading");
-    pillTimers.fade = setTimeout(() => pill.classList.add("is-hidden"), 420);
+    pillTimers.fade = setTimeout(() => pill.classList.add("is-hidden"), 240);
   }
 
   function armPillHide(ms) {
     pillTimers.hide = setTimeout(() => {
-      if (!findPill()?.contains(document.activeElement)) dismissPill();
+      const pill = findPill();
+      if (!pill) return;
+      if (pill.matches(":hover, :focus-within")) {
+        armPillHide(2400);
+        return;
+      }
+      dismissPill();
     }, ms);
   }
 
   function showPillText(text, options = {}) {
+    globalThis.FoilPageActions?.clearTaskReceipt?.();
     const info = statusInfoFromLocation();
     const pill = findPill() || (info ? ensureHost(info).querySelector(".shengjian-x-pill") : null);
     if (!pill) return;
@@ -262,13 +269,18 @@
     pill.classList.toggle("has-launch", Boolean(launch));
     pill.querySelector(".sj-text").textContent = String(text || "");
     pill.title = String(options.title || text || "");
-    if (!options.launch) {
+    if (!launch) {
       armPillHide(options.autoHideMs || pillHoldFor(text, options.error ? "error" : "text"));
     }
   }
 
   function applyPillStatus(message, error = false) {
     const status = pillStatusFor(message, error);
+    if (globalThis.FoilPageActions?.showTaskReceipt?.(message, status)) {
+      const previous = findPill();
+      if (previous && !previous.classList.contains("is-hidden") && !previous.inert) dismissPill();
+      return;
+    }
     const pill = findPill();
     if (!pill) {
       if (status.mode === "error") showPillText(status.text, { error: true, autoHideMs: 7000 });
@@ -320,17 +332,21 @@
     button.dataset.foilpage = action;
     globalThis.FoilPageActions?.drawIcon(icon, action);
     const text = document.createElement("span");
+    text.setAttribute("aria-live", "polite");
     text.textContent = label;
     button.append(icon, text);
     button.addEventListener("click", (event) => {
       event.preventDefault();
       event.stopPropagation();
-      submit(button, action);
+      if (button.getAttribute("aria-disabled") !== "true") submit(button, action, event.isTrusted);
     });
     return button;
   }
 
-  function submit(button, action) {
+  let pendingSubmit = null;
+  function submit(button, action, trusted) {
+    const report = (message, error) => showPillText(message, { error });
+    if (action === "transcribe" && globalThis.FoilPageActions?.readDocument?.(button, trusted, report)) return;
     const info = statusInfoFromLocation();
     if (!hasVideoOnStatusPage(info)) {
       showPillText("未识别当前推文，请打开具体视频推文页后重试", { error: true });
@@ -338,18 +354,20 @@
     }
     const targetUrl = canonicalUrl(info);
     const targetKey = videoIdFromLocation();
+    if (pendingSubmit && pendingSubmit.target === targetUrl) return;
+    pendingSubmit?.restore?.();
     const revision = ++feedbackRevision;
     const siblings = Array.from(findHost()?.querySelectorAll?.(".shengjian-x-button") || [button]);
-    siblings.forEach((btn) => { btn.disabled = true; });
+    siblings.forEach(btn => btn.setAttribute("aria-disabled", "true"));
+    globalThis.FoilPageActions?.clearTaskReceipt?.();
     button.setAttribute("aria-busy", "true");
-    button.classList.add("is-busy");
     const restore = () => {
-      siblings.forEach((btn) => { btn.disabled = false; });
+      if (pendingSubmit?.restore === restore) pendingSubmit = null;
+      siblings.forEach(btn => btn.removeAttribute("aria-disabled"));
       button.removeAttribute("aria-busy");
-      button.classList.remove("is-busy");
     };
+    pendingSubmit = { target: targetUrl, restore };
     const beginSubmission = () => {
-      showPillText("正在提交…");
       sendRuntimeMessage({
         type: "shengjian-page-submit",
         url: targetUrl,
@@ -370,7 +388,8 @@
           const job = response.job;
           if (job?.status === "failed") showPillText("任务失败，请在 FoilPage 查看", { error: true, launch: true });
           else if (job?.status === "done") applyPillStatus(job.transcription_label || (job.job_id ? "转写成功" : "下载成功"), Boolean(job.transcription_error));
-          else showPillText(job?.download_complete && action === "transcribe" ? "已复用下载，正在转写" : "已提交下载");
+          else applyPillStatus(job?.download_complete && action === "transcribe" ? "已复用下载，正在转写"
+            : action === "transcribe" ? "已提交转写" : "已提交下载");
           return;
         }
         if (!response?.ok) {
@@ -394,15 +413,14 @@
       if (chrome.runtime.lastError || !check?.ok) { beginSubmission(); return; }
       if (action === "transcribe" && check.document) {
         restore();
-        globalThis.FoilPageActions?.refreshLibrary?.(targetUrl);
-        showPillText("已有文稿，点「打开文稿」查看");
+        globalThis.FoilPageActions?.readDocument?.(button, trusted, report, targetUrl);
         return;
       }
       if (check.active && (action === "download" || check.activeTranscribing)) {
         restore();
-        showPillText(check.activeTranscribing && action === "transcribe"
-          ? "该视频已在处理中，转写会自动接续（进度见 FoilPage 任务页）"
-          : "该视频正在处理中，无需重复提交（进度见 FoilPage 任务页）");
+        applyPillStatus(check.activeTranscribing && action === "transcribe"
+          ? "已在处理中，转写会自动接续"
+          : "已在处理中");
         return;
       }
       if (check.done && action === "download") {
@@ -449,8 +467,8 @@
       else if (job.status === "failed") showPillText(job.download_complete ? "转写失败，请在 FoilPage 查看" : "下载失败，请在 FoilPage 查看", { error: true });
       else if (job.status === "cancelled") showPillText("任务已取消");
       else if (job.queued || job.waiting_connection) showPillText("任务已保留，等待 FoilPage 连接", { launch: true });
-      else if (["transcribing", "queued", "imported"].includes(job.status)) showPillText("正在转写");
-      else applyPillStatus(job.status === "downloading" ? `正在下载 ${Math.round(Number(job.progress || 0) * 100)}%` : "正在下载");
+      else if (job.status === "transcribing") applyPillStatus("正在转写");
+      else applyPillStatus(globalThis.FoilPageContract.progressLabelFor(job));
     });
   }
 
@@ -460,6 +478,7 @@
   let checkScheduled = false;
   const teardown = () => {
     if (disposed) return;
+    pendingSubmit?.restore?.();
     globalThis.FoilPageActions?.clearLibrary?.();
     disposed = true;
     for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
@@ -467,8 +486,10 @@
     observer?.disconnect?.();
     globalThis.FoilPageActions?.closeConfirmDialogs?.();
     window.removeEventListener?.("popstate", queueCheck);
-    window.removeEventListener?.("shengjian-content-superseded", onSuperseded);
+    window.removeEventListener?.("resize", queueCheck);
     chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
+    if (activeTeardowns[PLATFORM] === teardown) delete activeTeardowns[PLATFORM];
+    if (globalThis.__shengjianXCleanup === teardown) delete globalThis.__shengjianXCleanup;
   };
   const check = () => {
     checkScheduled = false;
@@ -476,6 +497,7 @@
     const key = location.pathname;
     if (key !== lastKey) {
       lastKey = key;
+      pendingSubmit?.restore?.();
       restoredKey = "";
       for (const k of ["hide", "fade"]) clearTimeout(pillTimers[k]);
       globalThis.FoilPageActions?.closeConfirmDialogs?.();
@@ -493,19 +515,23 @@
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(check);
     else setTimeout(check, 16);
   };
-  const onSuperseded = (event) => {
-    if (event?.detail?.platform === "x" && event?.detail?.epoch !== SCRIPT_EPOCH) {
-      teardown();
-    }
-  };
   const sameTweetUrl = (left, right) => {
     if (!left || !right) return false;
     if (left === right) return true;
     const strip = (u) => String(u).replace(/\/video\/\d+$/i, "");
     return strip(left) === strip(right);
   };
-  const onRuntimeMessage = (message, _sender, sendResponse) => {
+  const onRuntimeMessage = (message, sender, sendResponse) => {
     if (disposed || isContextInvalidated()) { teardown(); return undefined; }
+    if (message?.type === "shengjian-content-superseded") {
+      if ((!INITIAL_RUNTIME_ID || sender?.id === INITIAL_RUNTIME_ID)
+          && (!message.platform || message.platform === PLATFORM)
+          && message.epoch !== SCRIPT_EPOCH) {
+        teardown();
+        sendResponse?.({ ok: true });
+      }
+      return undefined;
+    }
     if (message?.type === "shengjian-current-x-video") {
       const info = statusInfoFromLocation();
       sendResponse?.({ url: hasVideoOnStatusPage(info) ? canonicalUrl(info) : "" });
@@ -529,8 +555,9 @@
     subtree: true,
   });
   window.addEventListener("popstate", queueCheck, { passive: true });
-  window.addEventListener?.("shengjian-content-superseded", onSuperseded);
+  window.addEventListener("resize", queueCheck, { passive: true });
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
+  activeTeardowns[PLATFORM] = teardown;
   globalThis.__shengjianXCleanup = teardown;
 
   globalThis.__shengjianXInternals = {

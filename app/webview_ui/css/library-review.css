@@ -1,0 +1,124 @@
+/* Copyright (c) 2026 Ansel | SPDX-License-Identifier: MPL-2.0 */
+#page-library.is-reviewing > .lib,
+.main:has(#page-library.is-reviewing.active) :is(#libraryCommands,#materialBack),
+.lib-review [hidden], .review-window-actions [hidden] { display: none; }
+.review-window-actions {
+  display: flex; align-items: center; justify-content: flex-end; gap: 6px;
+  margin-inline-start: auto; -webkit-app-region: no-drag;
+}
+.lib-review {
+  display: flex; width: 100%; height: 100%; overflow: hidden; background: var(--bg);
+  border: 1px solid var(--neo-border); border-radius: var(--radius-panel);
+  box-shadow: var(--neo-panel); container: review-space / inline-size;
+}
+.review-rail, .review-main { display: flex; flex-direction: column; min-height: 0; }
+.review-rail { flex: 0 0 min(302px, 34%); min-width: 0; border-right: 1px solid var(--border); }
+.review-main { flex: 1; min-width: 0; background: var(--surface); }
+.review-heading, .review-actions, .review-label {
+  display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+}
+.review-heading {
+  min-height: 52px; padding: 7px 14px; justify-content: space-between;
+  border-bottom: 1px solid var(--border); color: var(--amber);
+}
+.review-heading strong { font: var(--weight-heading) 15px/1.5 var(--font-ui); font-variant-numeric: tabular-nums; }
+.review-window-actions .btn, .lib-review .btn {
+  display: inline-flex; align-items: center; justify-content: center; min-height: 34px;
+  white-space: nowrap; font: var(--weight-control) 14px/1.4 var(--font-ui); padding: 6px 11px;
+}
+.lib-review .btn.ghost, .review-window-actions .btn.ghost {
+  border: 0; color: var(--text2); box-shadow: none; background: transparent;
+}
+.lib-review .btn.ghost:is(:hover,:focus-visible):enabled,
+.review-window-actions .btn.ghost:is(:hover,:focus-visible):enabled {
+  background: var(--hover); color: var(--primary);
+}
+.lib-review :is(.review-doc,.review-play,button):disabled { opacity: .52; cursor: default; }
+#libReviewList, #libReviewBody {
+  flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; overscroll-behavior: contain;
+}
+#libReviewList { padding: 6px 8px; }
+#libReviewList .review-doc {
+  display: block; width: 100%; min-width: 0; text-align: left; padding: 12px;
+  color: var(--text); font: var(--weight-control) 15px/1.5 var(--font-ui); background: transparent;
+  border: 0; border-bottom: 1px solid var(--border); border-radius: var(--radius-control);
+  cursor: pointer; transition: color .14s, background-color .14s;
+}
+#libReviewList .review-doc:hover { background: var(--hover); }
+#libReviewList .review-doc[aria-current] {
+  background: var(--primary-dim); box-shadow: var(--neo-control); border-bottom-color: transparent;
+}
+.review-doc-title {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden; overflow-wrap: anywhere;
+}
+.review-flag { display: block; color: var(--amber); margin-top: 6px; font: var(--weight-control) 14px/1.4 var(--font-ui); }
+#libReviewBody {
+  padding: clamp(18px, 3cqi, 38px) clamp(22px, 5cqi, 64px); color: var(--text); user-select: text;
+  font: 1.13em/1.9 var(--font-reading); overflow-wrap: anywhere;
+}
+#libReviewBody:focus { outline: none; }
+#libReviewResume {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 4px 14px; background: var(--primary-dim); color: var(--text2);
+  font: var(--weight-control) 1rem/1.5 var(--font-ui);
+}
+#libReviewResume[hidden] { display: none; }
+#libReviewResume .btn { color: var(--primary); margin-inline-start: auto; font-size: 1rem; }
+#libReviewBody > * { max-width: 65ch; margin-inline: auto; }
+.review-title {
+  font: var(--weight-heading) 1.34em/1.55 var(--font-ui);
+  border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 22px;
+}
+.review-label, .review-hint, .review-play, #libReviewFeedback {
+  color: var(--text2); font: var(--weight-control) 15px/1.6 var(--font-ui);
+}
+.review-label { gap: 12px; margin-block: 20px 10px; }
+.review-play {
+  color: var(--primary); background: var(--primary-dim); padding: 4px 10px;
+  border: 0; border-radius: 8px; cursor: pointer; font-variant-numeric: tabular-nums;
+}
+.review-play:hover, .review-play.is-replaying { text-decoration: underline; }
+.review-passage, .review-suggestion { white-space: pre-wrap; margin-bottom: 16px; }
+.review-passage mark {
+  color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, transparent);
+  border-radius: 3px; padding-block: 2px;
+}
+.review-note { padding-top: 16px; border-top: 1px solid var(--border); }
+.review-suggestion { color: var(--primary); }
+.review-hint { margin-block: 12px; color: var(--muted); }
+#libReviewBody .review-editor { width: 100%; height: 100%; user-select: text; font: inherit; resize: none; }
+#libReviewFeedback { padding: 10px 18px; border-top: 1px solid var(--border); color: var(--primary); }
+#libReviewFeedback.is-error { color: var(--danger); }
+#libReviewShowList { display: none; }
+.review-actions { margin-left: auto; }
+@container review-space (max-width: 760px) {
+  .lib-review:not(.show-queue) .review-rail, .lib-review.show-queue .review-main { display: none; }
+  .review-rail { flex-basis: 100%; border: 0; }
+  #libReviewShowList { display: inline-flex; }
+  #libReviewPosition { font-size: 0; }
+  #libReviewPosition::after { content: attr(data-count); font-size: 14px; }
+  #libReviewPosition[data-count=""] { display: none; }
+  #libReviewBody { padding-block: 14px; }
+  .review-title { font-size: 1.16em; margin-bottom: 10px; padding-bottom: 10px; }
+  .review-label { margin-block: 10px 6px; }
+  .review-heading { padding: 6px; }
+  .review-heading .btn { padding-inline: 8px; }
+}
+.review-original { border-top: 1px solid var(--border); margin-block: 16px; }
+.review-original summary {
+  padding-block: 12px; color: var(--text2); cursor: pointer; font: var(--weight-control) 15px/1.6 var(--font-ui);
+}
+.review-original summary:hover { color: var(--primary); }
+@media (max-width: 760px) {
+  .main:has(#page-library.is-reviewing.active) .topbar { flex-wrap: wrap; row-gap: 4px; }
+  .main:has(#page-library.is-reviewing.active) #windowChrome { margin-left: 0; }
+  .review-window-actions .btn { padding-inline: 7px; }
+}
+@media (max-width: 542px) {
+  .main:has(#page-library.is-reviewing.active) #windowChrome { margin-left: auto; }
+  .review-window-actions { order: 1; flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #libReviewList .review-doc { transition: none; }
+}

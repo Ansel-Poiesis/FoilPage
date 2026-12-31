@@ -100,7 +100,7 @@ class TrayController:
             version_suffix = f" {self.version}" if self.version else ""
             menu_items = [
                 pystray.MenuItem(
-                    f"\u6253\u5f00\u58f0\u7b3a{version_suffix}", lambda *_args: self.show(), default=True
+                    f"打开 {APP_NAME}{version_suffix}", lambda *_args: self.show(), default=True
                 ),
             ]
             if self.curb_resources is not None:
@@ -118,9 +118,9 @@ class TrayController:
                     )
                 )
             if self.version:
-                menu_items.append(pystray.MenuItem(f"\u7248\u672c {self.version}", None, enabled=False))
+                menu_items.append(pystray.MenuItem(f"版本 {self.version}", None, enabled=False))
             menu_items.append(
-                pystray.MenuItem("\u9000\u51fa\u58f0\u7b3a", lambda *_args: self.quit_app())
+                pystray.MenuItem(f"退出 {APP_NAME}", lambda *_args: self.quit_app())
             )
             menu = pystray.Menu(*menu_items)
             icon_type = windows_file_icon_type(pystray.Icon, self.icon_path)

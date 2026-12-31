@@ -705,3 +705,68 @@ def test_cleanup_safety_guards_busy_doc_offline_output_audio_and_exfat_fallback(
     with controller._stage_library_removal("job-exfat", exfat_dir, {sample_file}):
         pass
     assert not sample_file.exists()
+
+
+def test_failed_cleanup_rechecks_status_after_acquiring_writer(env, tmp_path):
+    controller, _, _ = env
+    jid = _make_job(controller, tmp_path / "test.mp4", status="failed")
+    completed = []
+
+    def finish_retry(sql):
+        # A worker commits after confirmation but immediately before SQLite
+        # takes the cleanup writer lock. Callback exceptions are swallowed.
+        if sql == "BEGIN IMMEDIATE" and not completed:
+            with sqlite3.connect(controller.queue.db_path, timeout=0.1) as worker:
+                worker.execute("UPDATE jobs SET status='done' WHERE id=?", (jid,))
+            worker.close()
+            completed.append(jid)
+
+    db = controller.queue._conn
+    db.set_trace_callback(finish_retry)
+    try:
+        result = controller.clean_failed_and_cancelled_tasks({"job:" + jid})
+    finally:
+        db.set_trace_callback(None)
+    assert completed == [jid]
+    assert result["removed"] == 0
+    assert controller.queue.get_job(jid)["status"] == "done"
+
+
+def test_failed_cleanup_rolls_back_linked_download_and_preserves_receipt(env, tmp_path):
+    controller, _, _ = env
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"original")
+    jid = _make_job(controller, source, status="failed")
+    final = Path(controller.queue.get_job(jid)["final_path"])
+    store = controller.downloads
+    request_id = uuid.uuid4().hex
+    did = store.create(
+        "https://example.com/video", "test", "generic", {"client_request_id": request_id},
+    )["id"]
+    store.transition(did, "resolving")
+    store.transition(did, "failed", job_id=jid)
+    db = controller.queue._conn
+    with db:
+        db.execute(
+            "INSERT INTO manifests(job_id,source_path,backend,model,language,duration_sec,"
+            "raw_path,final_path,content_mode,prompt_version,created_at) "
+            "SELECT id,source_path,'local',whisper_model,language,1,raw_path,final_path,"
+            "content_mode,'v1',created_at FROM jobs WHERE id=?", (jid,),
+        )
+        db.execute(
+            "CREATE TRIGGER stop_download_delete BEFORE DELETE ON download_jobs "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic cleanup failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic cleanup failure"):
+        controller.clean_failed_and_cancelled_tasks({"job:" + jid})
+    assert not db.in_transaction
+    assert controller.queue.get_job(jid) and store.get(did)
+    assert db.execute("SELECT 1 FROM manifests WHERE job_id=?", (jid,)).fetchone()
+    assert not store.client_request_cancelled(request_id)
+    db.execute("DROP TRIGGER stop_download_delete")
+    result = controller.clean_failed_and_cancelled_tasks({"job:" + jid})
+    assert result["removed"] == 2 and result["removed_visible"] == 1
+    assert store.client_request_cancelled(request_id)
+    assert not db.execute("SELECT 1 FROM manifests WHERE job_id=?", (jid,)).fetchone()
+    assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert source.read_bytes() == b"original" and final.is_file()

@@ -7,7 +7,7 @@ BYOK 调用不应进入这个模块；服务端授权层负责判断调用来源
 
 积分粒度按本机实测校准：184 条真实转写的字/分钟中位数为 345（长视频
 语速更慢），一分钟口播 ≈400 字、十分钟 ≈3,500 字、一小时 ≈14,000 字，
-对应 1/2/8 积分（见 engine.subscription.QUOTA_EXAMPLES）。
+标准模型仅整理正文时对应 1/2/7 积分（见 engine.subscription.QUOTA_EXAMPLES）。
 """
 from __future__ import annotations
 

@@ -129,16 +129,22 @@ test('托管模型推荐随所选模型变化', async()=>{
   } finally {await page.close();}
 });
 
-test('所选托管档位已被服务端摘下时，自动回到默认档而不是每次整理都报不可用', async()=>{
+test('服务端下架所选档位时保留原配置，用户明确选择后才换档', async()=>{
   const page=await openAgent({agent_billing_mode:'hosted',agent_hosted_model:'qwen-turbo'});
   try {
     await page.evaluate(()=>{const original=window.__MOCK__.get_subscription_status;
-      window.__MOCK__.get_subscription_status=()=>({...original(),hosted_agent_models:[
-        {model:'qwen-plus',label:'qwen-plus 忠实整理',cost_multiplier:1},{model:'deepseek-flash',label:'deepseek-flash 润色优化',cost_multiplier:3}]});});
+      window.__MOCK__.get_subscription_status=()=>({...original(),
+        hosted_agent_ready:AppState.settings.agent_hosted_model!=='qwen-turbo',
+        hosted_agent_state:AppState.settings.agent_hosted_model==='qwen-turbo'?'model_unavailable':'ready',
+        hosted_agent_reason:'所选托管模型不可用，请在设置中重新选择',
+        hosted_agent_models:[{model:'qwen-plus',label:'qwen-plus 忠实整理',cost_multiplier:1}]});});
     await page.getByRole('button',{name:'检查托管服务'}).click();
-    await page.waitForFunction(s=>document.querySelector(s)?.value==='',MODEL);
+    await page.waitForFunction(s=>document.querySelector(s)?.selectedOptions[0]?.textContent.includes('不可用'),MODEL);
+    assert.equal(await page.locator(MODEL).inputValue(),'qwen-turbo');
+    assert.deepEqual((await saved(page)).filter(x=>'agent_hosted_model' in x),[]);
+    await page.locator(MODEL).selectOption('');
     await page.waitForFunction(()=>window.__fixtureCallArgs.filter(x=>x[0]==='save_settings').some(x=>x[1].agent_hosted_model===''));
-    assert.equal(await page.locator(MODEL).locator('option').count(),3);
+    await page.waitForFunction(s=>document.querySelector(s)?.options.length===2,MODEL);
     assert.doesNotMatch(await page.locator(MODEL).locator('xpath=..').innerText(),/qwen-turbo/);
     assert.deepEqual(page.errors,[]);
   } finally {await page.close();}

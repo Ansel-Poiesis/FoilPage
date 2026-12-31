@@ -86,10 +86,10 @@ def test_hidden_tracked_source_changes_do_not_receive_provenance(checkout, flag)
 
 def test_smoke_data_records_directory_name_without_build_machine_path(checkout):
     root = checkout
-    missing = root.parent / "shengjian-packaged-smoke-missing"
+    missing = root.parent / "foilpage-packaged-smoke-missing"
     assert run(root, "--smoke-data", str(missing)).returncode != 0
     assert not (root / "dist_installer" / "RELEASE-MANIFEST-9.8.7.json").exists()
-    smoke = root.parent / "shengjian-packaged-smoke-9.8.7-sample"
+    smoke = root.parent / "foilpage-packaged-smoke-9.8.7-sample"
     smoke.mkdir()
     assert run(root, "--smoke-data", str(smoke)).returncode == 0
     facts = json.loads(

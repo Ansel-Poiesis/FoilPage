@@ -1,0 +1,45 @@
+/* Copyright (c) 2026 Ansel
+ * SPDX-License-Identifier: MPL-2.0 */
+#readerFacts {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+  flex: none; padding: 9px 16px; background: var(--surface);
+  border-bottom: 1px solid var(--border); font-size: 1rem;
+}
+#readerFacts > select { width: auto; max-width: 9em; min-height: 34px; }
+#readerFacts .fact-position {
+  display: flex; align-items: baseline; min-width: 0; flex: 1 1 8em; gap: 10px;
+}
+#readerFacts [data-fact-value] {
+  color: var(--primary); overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+#readerFacts [data-fact-count] {
+  font-variant-numeric: tabular-nums; color: var(--text2); white-space: nowrap;
+}
+#readerFacts .fact-controls { display: flex; gap: 6px; align-items: center; margin-inline-start: auto; }
+#readerFacts .icon-btn { width: 34px; height: 34px; font-size: 22px; line-height: 1; }
+#readerFacts .btn { min-height: 34px; white-space: nowrap; }
+#readerFacts [hidden] { display: none; }
+#readerFacts + #readerSources { margin-top: 6px; }
+#readerSources .source-tools > .source-label {
+  flex: 1; min-width: 6em; margin: 0; line-height: 1.4;
+  color: var(--primary); font-weight: var(--weight-control);
+}
+#readerSources .source-tools [hidden] { display: none; }
+#readerSources .source-cue mark {
+  background: var(--primary-dim); color: var(--primary);
+  font-weight: var(--weight-control); text-decoration: underline;
+}
+#readerBody::highlight(reader-facts) {
+  background-color: color-mix(in srgb,var(--primary) 14%,transparent);
+  text-decoration: underline var(--primary);
+}
+#readerBody::highlight(reader-fact-current) {
+  color: var(--on-primary); background-color: var(--primary);
+}
+@media (max-width: 700px) {
+  #readerFacts { padding: 6px 9px; gap: 6px; }
+  #readerFacts .fact-controls { gap: 3px; }
+}
+@media (forced-colors: active) {
+  #readerBody::highlight(reader-fact-current) { color: HighlightText; background-color: Highlight; }
+}

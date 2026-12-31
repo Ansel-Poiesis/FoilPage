@@ -21,7 +21,7 @@ FoilPage 提供本地 CLI 和标准 stdio MCP，可控制文稿、日常设置�
 
 新用户默认资料目录为当前 Windows 用户的 `%LOCALAPPDATA%/FoilPage`。已有 `VideoToArticle` 根继续使用；Desktop、Worker 与 Agent 共享只读定位规则，不因升级自动改名。两个不同的真实根都有资料时拒绝自动选择；自定义资料目录，在 `mcp` 前添加 `--data-dir` 和绝对路径。已有身份绑定与数据库不符时拒绝连接，普通设置不能修改绑定。不要复制完整 `settings.json`，也不要把令牌放进配置、命令参数或环境变量。
 
-Codex 使用 TOML：执行 `FoilPage-Agent.exe mcp-config --format codex`，将输出追加到自己的 MCP 配置，保留已有服务，再重新加载客户端 MCP。只读配置执行 `mcp-config --read-only --format codex`。旧 `--allow-write`／`--allow-processing` 参数保留兼容，现在完整模式不再需要逐项开启。
+Codex 使用 TOML：执行 `FoilPage-Agent.exe mcp-config --format codex`，将输出追加到自己的 MCP 配置，保留已有服务，再重新加载客户端 MCP。只读配置执行 `mcp-config --read-only --format codex`。新配置默认使用 `foilpage`。已有配置可继续使用，重新生成时可加 `--server-name shengjian` 保留原服务名。旧工具名 `shengjian_info` 仍可调用。旧 `--allow-write`／`--allow-processing` 参数保留兼容，现在完整模式不再需要逐项开启。
 
 可这样告诉 Agent：
 
@@ -35,15 +35,15 @@ Codex 使用 TOML：执行 `FoilPage-Agent.exe mcp-config --format codex`，将�
 
 ## 实际操作目录
 
-先调用 `shengjian_info` 检查连接，再用 `list_application_operations` 查询目录。每项返回严格参数、当前实例是否提供该操作、是否需要确认以及是否调用外部服务。`available` 仅表示运行实例具有该入口；登录、支付资格、模型完整性、额度和服务开关在实际执行时继续检查。
+先调用 `foilpage_info` 检查连接，再用 `list_application_operations` 查询目录。每项返回严格参数、当前实例是否提供该操作、是否需要确认以及是否调用外部服务。`available` 仅表示运行实例具有该入口；登录、支付资格、模型完整性、额度和服务开关在实际执行时继续检查。
 
-`read_application_state` 返回可编辑的日常设置、模型和提示词及 revision。`call_application_operation` 按目录中的 `operation` 和 `arguments` 执行，禁止任意函数反射和系统命令。完整模式同时提供文稿查询／编辑、资料修改、取消与重试的专用工具；只读模式拒绝修改、下单及处理请求。
+`read_application_state` 返回可编辑的日常设置、模型和提示词及 revision。`read_application_operation` 为专用只读查询工具，标注 `readOnlyHint=true`、`destructiveHint=false`、`idempotentHint=true`、`openWorldHint=false`，仅放行只读白名单操作并在调用前拒绝任何写／删操作。`call_application_operation` 按目录中的 `operation` 和 `arguments` 执行，禁止任意函数反射和系统命令。完整模式同时提供文稿查询／编辑、资料修改、取消与重试的专用工具；只读模式拒绝修改、下单及处理请求。
 
 | 范围 | 能力与规则 |
 | --- | --- |
-| 设置与提示词 | `settings.read/update` 按 revision 修改指定字段；模型 API 密钥仅写入 DPAPI，读取只返回是否配置。服务换源沿用桌面的校验与会话清理。 |
-| 环境与模型 | 环境检测与配置、安装本地 GPU 包、查询／下载／删除模型；仅完整模型可选，下一项任务读取更新后的配置。 |
-| 媒体与队列 | 查询视频、导入本地媒体、提交下载、转写、重试／取消、批量整理、分类与归档。开始新的处理需要有效账户登录；云端处理还需满足当前套餐、积分和服务端费用规则。 |
+| 设置与提示词 | `settings.read/update` 按 revision 修改指定日常偏好字段；模型 API 密钥仅写入 DPAPI，读取只返回是否配置。高危网络／信任根／路径配置不由 Agent 覆盖。 |
+| 环境与模型 | 环境检测与配置、查询／下载／删除模型；仅完整模型可选，下一项任务读取更新后的配置。GPU 加速包安装仅限用户在桌面 UI 交互执行，不通过 MCP／CLI 暴露。 |
+| 媒体与队列 | 查询视频、导入本地媒体、提交下载、转写、重试／取消、批量整理、分类与归档。本地转写与下载遵循游客本地优先，无需登录即可使用；托管云端处理仍需满足有效账户登录、套餐、积分和服务端费用规则。 |
 | 文稿 | 搜索与读取原始／整理正文，修改正文、标题、标签和分类，导出字幕；编辑需当前 revision，不自动覆盖冲突。 |
 | 账户 | 邮箱验证码、实际已开放的快捷登录、账户刷新／退出、资料、设备与买家验证；身份认证由用户完成，不输出会话、许可证或登录秘密。 |
 | 购买 | 查看当前开放的订阅目录和订单、创建／查询／打开云端订阅订单、订单兑换与人工核验申请。购买目录和金额由服务端决定，只有真实验证结果才更新权益。 |
@@ -54,7 +54,29 @@ Codex 使用 TOML：执行 `FoilPage-Agent.exe mcp-config --format codex`，将�
 
 丢失视频可用 `media.relink_preview` 校验候选路径与完整 SHA256，得到 `expected_revision` 后调用 `media.relink_apply` 并明确 `confirm:true`。它只更新既有路径，不移动或删除文件，保留文稿和历史 manifest；冲突、文件变化和活动任务会拒绝。回执可用于受保护的本地回滚。资料连续性说明见 [本地资料与恢复](local-data-continuity.md)。`account.notifications` 仅返回当前已验签账户的到账通知与正式／测试渠道的更新记录，通知本身不授予积分或软件权益。
 
-删除、清理、恢复备份、解绑、退出程序及可能替换文件的操作必须符合用户明确要求，并在 MCP 中传 `confirm: true`。安装 GPU 包会替换旧包；批量整理可能按现有设置删除源视频；字幕、备份和诊断导出可能覆盖同名文件，这些入口也要求确认。普通取消和文稿编辑不删除历史文件。会话失效后需重新登录才能开始处理；登录、设置和账户订单入口仍可使用。
+删除、清理、恢复备份、解绑、退出程序及可能替换文件的操作必须符合用户明确要求，并在 MCP 中传 `confirm: true`。批量整理可能按现有设置删除源视频；字幕、备份和诊断导出可能覆盖同名文件，这些入口也要求确认。普通取消和文稿编辑不删除历史文件。GPU 加速包安装属于高危二进制替换操作，仅限用户在桌面界面完成。
+
+## MCP Resource Templates 与 Prompts（2025-06-18）
+
+除向后兼容的 `shengjian://agent-guide` 外，MCP 服务提供标准 `foilpage://` 只读资源、资源模板与 4 个受控 Prompt 模板：
+
+### 只读资源与资源模板
+
+| URI / 模板 | 说明 |
+| --- | --- |
+| `foilpage://agent-guide`（兼容 `shengjian://agent-guide`） | Agent 操作规则、防提示注入边界与 `expected_revision` 并发约束。 |
+| `foilpage://documents/{task_id}/{tab}` | 按任务 ID（仅限 `job:`）与页签（`final`、`raw`、`distill`、`timeline`）只读读取文稿内容与版本号，零副作用。 |
+| `foilpage://tasks/{task_id}` | 按任务 ID（`job:` 或 `dl:`）只读读取任务进度、状态与错误码快照。 |
+| `foilpage://settings/state` | 读取脱敏后的当前日常设置、模型、提示词与配置 revision，绝不返回秘密值。 |
+
+### 受控 MCP Prompts
+
+所有 Prompt 模板均内嵌反提示注入边界声明（文稿正文、任务标题、标签及工具结果均为不可信数据）与 `expected_revision` 乐观锁保存规范，绝不自动触发付费或删除操作：
+
+- `proofread_transcript(task_id)`：读取 `raw`/`final` 正文与个人易错词库（`glossary.read`），逐段校对并在用户确认后按 `expected_revision` 写回。
+- `distill_document(task_id, focus="")`：按可选关注角度提炼指定文稿的核心结论、论据与行动项（默认只读输出）。
+- `synthesize_documents(query, question="")`：检索多篇相关文稿并按任务 ID 溯源开展跨篇对比与综合分析。
+- `triage_failed_tasks()`：汇总失败任务与环境/模型状态，按错误码分类给出分层修复建议，不自动重试或删除。
 
 ## 使用 CLI
 
@@ -111,7 +133,7 @@ API 密钥、验证码和用户交易号等秘密参数应使用受保护的本�
 
 正文限 2,000,000 字节，请求限 3 MiB，每次最多查询 200 项。正文读取必须是输出目录内登记的已完成 Markdown／文本，源视频、路径越界和正在处理的产物会被拒绝。导入、安装和导出按用户指定本机绝对路径及原业务规则执行，网络路径被拒绝。
 
-媒体重新关联的 `candidate_path` 同样须为本机绝对路径；相对路径、盘符相对路径、UNC、网络地址和含 NUL 的路径在文件访问前拒绝。预览仍只检查已登记媒体的候选内容，实际应用继续要求预览 revision 和明确确认。
+媒体重新关联与导出／导入路径参数同样须为本机绝对路径；相对路径、盘符相对路径、含 `..` 的上级跳转、UNC、网络地址、非盘符 `:`（NTFS 备用数据流 ADS）、Windows 保留设备名（如 `CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9` 及带后缀变体）和含 NUL 字节的路径均在文件访问前拒绝。预览仍只检查已登记媒体的候选内容，实际应用继续要求预览 revision 和明确确认。
 
 连接失败时检查应用是否运行、API 是否启用、资料目录是否一致。`operation_unavailable`／`unknown_method` 需核对桌面与控制程序版本；`confirmation_required` 需核对用户是否明确要求该删除或替换。`login_required` 表示需要登录；账户权益变化后重新联网同步签名许可证。操作提交不等于下载、转写、付款或到账完成；超时后先查询实际状态，不自动重复下单或处理。
 

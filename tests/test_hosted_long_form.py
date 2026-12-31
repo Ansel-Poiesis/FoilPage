@@ -210,13 +210,41 @@ def test_the_same_transcript_fits_once_the_server_announces_more_slots():
     assert result.request_count == 5 and not result.fidelity_fallback
 
 
-def test_byok_never_chunks_even_for_very_long_transcripts():
-    raw = "自带密钥的整理由用户自己的接口决定超时，" * 900  # 约 18000 字
+def test_byok_long_transcript_chunks_in_parallel_and_supports_single_shot_opt_out():
+    import threading
+
+    raw = "自带密钥的长文分段并行整理能够降低超时与漏修概率，" * 700  # 约 16800 字
     settings = {"agent_billing_mode": "byok", "agent_api_key": "fixture", "agent_model": "fixture",
                 "agent_profile": "knowledge", "agent_editing_level": "balanced", "agent_vision_enabled": False}
-    with mock.patch("engine.agent_client._chat", return_value="# 标题\n\n" + raw) as chat:
-        rewrite_transcript(raw, settings)
-    assert chat.call_count == 1 and "这是一份长转写" not in chat.call_args.args[2][1]["content"]
+    seen_indices: list[int] = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(2)
+
+    def parallel_chat(_settings, _key, messages, **_kwargs):
+        content = messages[1]["content"]
+        # 至少两段并发到达同一屏障，证明确实并行执行而非串行
+        if "第 1/" in content or "第 2/" in content:
+            barrier.wait(timeout=3)
+        marker = content.split("第 ", 1)[1].split("/", 1)[0]
+        idx = int(marker)
+        with lock:
+            seen_indices.append(idx)
+        body_part = content.split("原始转写如下：\n\n", 1)[1]
+        if idx == 1:
+            return f"<!-- FoilPage 标签: 长文 -->\n# 标题\n\n## 第1段\n\n{body_part}"
+        return f"## 第{idx}段\n\n{body_part}"
+
+    with mock.patch("engine.agent_client._chat", side_effect=parallel_chat) as chat:
+        result = rewrite_transcript(raw, settings)
+    assert chat.call_count >= 3
+    assert result.fidelity_fallback is False
+    assert result.markdown.index("## 第1段") < result.markdown.index("## 第2段") < result.markdown.index("## 第3段")
+
+    # 显式设 agent_byok_chunk_chars=0 时回到单次整篇模式
+    single_settings = {**settings, "agent_byok_chunk_chars": 0}
+    with mock.patch("engine.agent_client._chat", return_value="# 标题\n\n" + raw) as single_chat:
+        rewrite_transcript(raw, single_settings)
+    assert single_chat.call_count == 1 and "这是一份长转写" not in single_chat.call_args.args[2][1]["content"]
 
 
 def test_unlisted_hosted_model_gives_an_actionable_message():

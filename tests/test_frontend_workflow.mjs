@@ -66,8 +66,8 @@ async function library(page, taskId = 'job:one') {
 }
 
 async function followReaderVideo(page) {
-  const trigger = page.locator('#readerMenuBtn');
-  if (await trigger.getAttribute('aria-expanded') === 'false') await trigger.click();
+  if (!await page.locator('.doc-context-menu').isVisible()) await page.locator('#readerBody').press('Shift+F10');
+  if (await page.locator('[data-act=related]').isVisible()) await page.click('[data-act=related]');
   await page.getByRole('menuitem', {name: '在视频库定位', exact: true}).click();
 }
 
@@ -114,10 +114,11 @@ test('video links include archived text and choose the latest matching transcrip
   const page = await open();
   try {
     await page.locator('[data-page=videos]').click();
-    await page.locator('.video-card[data-video-id=video-two] .video-menu-trigger').click();
+    await page.locator('.video-card[data-video-id=video-two]').click({button:'right'});
     await page.getByRole('menuitem', {name: '查看转写结果', exact: true}).click();
     await page.waitForFunction(() => document.querySelector('#readerBody h1')?.textContent === '整理稿 job:archived');
-    await page.locator('#readerMenuBtn').click();
+    await page.locator('#readerBody').press('Shift+F10');
+    if (await page.locator('[data-act=related]').isVisible()) await page.click('[data-act=related]');
     assert.equal(await page.getByRole('menuitem', {name: '查看任务', exact: true}).count(), 0);
     await followReaderVideo(page);
     await page.locator('.video-card.is-located[data-video-id=video-two]').waitFor();
@@ -131,12 +132,14 @@ test('a different document row can locate its video while the current document s
   const page = await open();
   try {
     await library(page);
-    await page.locator('.doc[data-doc-id="job:two"] .doc-menu-trigger').click();
+    await page.locator('.doc[data-doc-id="job:two"] .doc-open').click({button:'right'});
+    if (await page.locator('[data-act=related]').isVisible()) await page.click('[data-act=related]');
     await page.getByRole('menuitem', {name: '在视频库定位', exact: true}).click();
     await page.locator('.video-card.is-located[data-video-id=video-two]').waitFor();
     await page.locator('#materialBack').click();
     await page.waitForFunction(() => Library.currentTaskId() === 'job:one');
-    await page.locator('#readerMenuBtn').click();
+    await page.locator('#readerBody').press('Shift+F10');
+    if (await page.locator('[data-act=related]').isVisible()) await page.click('[data-act=related]');
     await page.getByRole('menuitem', {name: '查看任务', exact: true}).click();
     await page.waitForFunction(() => AppState.currentView === 'workbench' && AppState.selected.has('job:one'));
     assert.deepEqual(page.errors, []);
@@ -421,7 +424,7 @@ test('batch retry is single flight and an interrupted submission is recorded as 
     await page.getByRole('button', {name: '重试/重新转写', exact: true}).evaluate(button => { button.click(); button.click(); });
     assert.equal(await page.evaluate(() => __retryCalls), 1);
     await page.evaluate(() => __failRetry(new Error('请求中断')));
-    await page.getByText('已提交 0 · 跳过 0 · 等待浏览器 0 · 未确认 2', {exact: true}).waitFor();
+    await page.getByText('已提交 0，跳过 0，等待浏览器 0，未确认 2', {exact: true}).waitFor();
     await page.locator('.batch-receipt summary').click();
     assert(await page.getByText('应用操作未完成，请重试', {exact: true}).isVisible());
     assert.deepEqual(page.errors, []);
@@ -476,6 +479,84 @@ test('the latest translation-view choice wins while a translation read is pendin
     await page.evaluate(() => __finishTranslation());
     assert.equal(await page.locator('#readerBody h1').textContent(), '整理稿 job:one');
     assert(await page.locator('#editReaderBtn').isEnabled());
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('reader copy preserves selection, offers full Markdown or plain text and restores focus without resizing', async () => {
+  const page = await open();
+  try {
+    await library(page);
+    const button = page.locator('#copyReaderBtn'), format = page.locator('#copyReaderFormat');
+    await page.evaluate(() => {
+      window.copies = [];
+      navigator.clipboard.writeText = async text => copies.push(text);
+      getSelection().selectAllChildren(document.querySelector('#readerBody p'));
+    });
+    const before = await button.boundingBox();
+    await button.click();
+    await page.waitForSelector('#copyReaderBtn[data-copied]');
+    assert.deepEqual(await page.evaluate(() => copies), ['保留的段落。']);
+    assert.deepEqual(await button.boundingBox(), before);
+    await format.click();
+    await page.locator('.ctx-menu [data-act=copy-plain]').click();
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'copyReaderFormat');
+    await format.press('ArrowDown');
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.act), 'copy-all');
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await page.evaluate(() => copies.slice(1)), [
+      '整理稿 job:one\n\n保留的段落。\n\n新内容。', await page.evaluate(() => __workflowText['job:one'].final),
+    ]);
+    await format.press('ArrowUp');
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.act), 'copy-plain');
+    await page.keyboard.press('Escape');
+    assert.equal(await format.getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.evaluate(() => document.activeElement.id), 'copyReaderFormat');
+    await page.waitForSelector('#copyReaderBtn:not([data-copied])');
+    assert.deepEqual(await button.boundingBox(), before);
+    await page.locator('#editReaderBtn').click();
+    assert(await page.locator('#readerCopy').isHidden());
+    assert.deepEqual(page.errors, []);
+  } finally { await page.close(); }
+});
+
+test('compact reader copies the active translation, surfaces clipboard refusal and ignores a stale acknowledgement', async () => {
+  const page = await open({width: 560});
+  try {
+    await page.evaluate(() => {
+      __workflowDocs[0].has_translation = true;
+      const read = __MOCK__.get_reader;
+      __MOCK__.get_reader = (id, tab) => tab === 'translation'
+        ? {ok: true, text: '# A translated draft'} : read(id, tab);
+      navigator.clipboard.writeText = async text => { window.copiedText = text; };
+    });
+    await library(page);
+    const button = page.locator('#copyReaderBtn');
+    await page.locator('#readerTranslationBtn').click();
+    await page.locator('#readerTransTabs [data-view=page]').click();
+    await page.locator('.translation-badge').waitFor();
+    await button.click();
+    assert.equal(await page.evaluate(() => copiedText), '# A translated draft');
+    await page.locator('#copyReaderFormat').click();
+    await page.locator('[data-act=copy-plain]').click();
+    assert.equal(await page.evaluate(() => copiedText), 'A translated draft');
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = async () => { throw new Error('denied'); };
+      document.execCommand = () => false;
+    });
+    await button.click();
+    await page.locator('#toast.err').waitFor();
+    assert.equal(await button.getAttribute('data-copied'), null);
+    assert.equal(await button.getAttribute('aria-busy'), null);
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () => new Promise(resolve => { window.finishCopy = resolve; });
+    });
+    await button.click();
+    assert.equal(await button.getAttribute('aria-busy'), 'true');
+    await library(page, 'job:two');
+    await page.evaluate(() => finishCopy());
+    assert.equal(await button.getAttribute('data-copied'), null);
+    assert.equal(await button.getAttribute('aria-busy'), null);
     assert.deepEqual(page.errors, []);
   } finally { await page.close(); }
 });

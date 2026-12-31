@@ -181,7 +181,7 @@ def test_default_zh_prompt_is_neutral_and_hotwords_forwarded() -> None:
     transcribe_audio("sample.wav", model, model_name="tiny", language="zh")
     prompt = model.calls[0]["initial_prompt"]
     # 内置默认提示只做标点引导，不得夹带话题偏向（任何领域的视频都可能出现）。
-    assert "标点符号" in prompt
+    assert "标点符号" in prompt and "停顿" in prompt
     assert "产品评测" not in prompt and "生活分享" not in prompt
 
     model = _capturing_model()
@@ -197,6 +197,103 @@ def test_empty_prompt_disables_prompt_and_non_zl_default_has_no_prompt() -> None
     model = _capturing_model()
     transcribe_audio("sample.wav", model, model_name="tiny", language="zh", initial_prompt="")
     assert model.calls[0]["initial_prompt"] is None
+
+
+def test_merge_title_hotwords_prioritizes_user_and_ignores_placeholders() -> None:
+    from engine.asr import merge_title_hotwords
+
+    merged = merge_title_hotwords(
+        "实测 DeepSeek V4.1 与 Colab 运行 Qwen3.5 35B 无审查模型",
+        user_hotwords="FoilPage, deepseek",
+    )
+    tokens = merged.split()
+    assert tokens[0] == "FoilPage"
+    assert tokens[1] == "deepseek"  # 保留用户大小写并按大小写不敏感去重
+    assert "V4.1" in tokens or "Colab" in tokens
+    assert "35B" in tokens
+    assert len(merged) <= 160
+
+    # Synthetic placeholder titles must not pollute hotwords.
+    assert merge_title_hotwords("browser-media-1797334534000", "") == ""
+    assert merge_title_hotwords("browser-media-1797334534000", "Whisper") == "Whisper"
+    assert merge_title_hotwords("video_12345.mp4", "") == ""
+
+
+def test_run_engine_forwards_none_prompt_and_merged_title_hotwords(tmp_path) -> None:
+    from app import run_engine
+
+    audio_file = tmp_path / "demo.wav"
+    audio_file.write_bytes(b"fake-wav")
+    captured: dict = {}
+
+    def fake_transcribe(_wav, _model, _device, _lang, _model_dir, _cancel, _progress, **kwargs):
+        captured.update(kwargs)
+        return {
+            "text": "这是一段测试语音内容。",
+            "language": "zh",
+            "language_probability": 0.99,
+            "duration_sec": 3.0,
+            "avg_logprob": -0.1,
+            "no_speech_prob": 0.01,
+            "backend": "local",
+            "model": "tiny",
+            "segments": [{"start": 0.0, "end": 3.0, "text": "这是一段测试语音内容。"}],
+        }, "cpu"
+
+    with (
+        mock.patch("app.run_engine._transcribe_with_device_fallback", side_effect=fake_transcribe),
+        mock.patch("app.run_engine.dll.add_runtime_dll_dirs"),
+        mock.patch("engine.subtitles.extract_subtitle_anchor", return_value=("示例", ["罗卡角", "新模型"])),
+    ):
+        run_engine.run(
+            str(audio_file),
+            str(tmp_path / "out"),
+            "tiny",
+            "cpu",
+            "zh",
+            "",
+            job_id="asrprompt01",
+            source_title="DeepSeek Flash 实测",
+            initial_prompt=None,
+            hotwords="FoilPage，沈从文",
+            glossary_hotwords=" ".join(f"词典{i}" for i in range(24)),
+        )
+
+    assert captured["initial_prompt"] is None
+    terms = captured["hotwords"].split()
+    assert terms[:2] == ["FoilPage", "沈从文"]
+    assert {"DeepSeek", "罗卡角", "词典0"} <= set(terms)
+    assert len(terms) == 12
+
+
+def test_hotword_spelling_and_priority_across_sources():
+    from engine.asr import merge_title_hotwords
+    from engine.subtitles import extract_subtitle_anchor_terms
+
+    typed = "C++，FoilPage,  1.25 -8% 沈从文 让·雷诺"
+    captions = extract_subtitle_anchor_terms("C# 和 C++、.NET 与 GPT-4o 以及 OpenAI")
+    assert {"C++", "C#", ".NET", "GPT-4o", "OpenAI"} <= set(captions)
+    hints = merge_title_hotwords(
+        "foilpage C++ 与 .NET", typed, subtitle_terms=captions,
+        glossary_hotwords="FOILPAGE 沈从文 测试条目",
+    ).split()
+    assert hints[:6] == ["C++", "FoilPage", "1.25", "-8%", "沈从文", "让·雷诺"]
+    assert {"C#", ".NET", "GPT-4o", "OpenAI", "测试条目"} <= set(hints)
+    assert len(hints) == len(set(t.casefold() for t in hints))
+    assert merge_title_hotwords("video123", "1.25 甲乙丙丁 甲", max_chars=6) == "1.25 甲"
+    assert merge_title_hotwords("browser-media-123", "", glossary_hotwords="历史词") == "历史词"
+    full = [f"自定{i}" for i in range(12)]
+    assert merge_title_hotwords("其他", ",".join(full), glossary_hotwords="词典").split() == full
+
+
+@pytest.mark.parametrize("with_credit", [True, False])
+def test_mixed_text_respects_number_and_latin_boundaries_without_inventing_spaces(with_credit):
+    lines = ["编号 123", " 456，Open ", "AI 的", " 模型 GPT-", "4o。"]
+    if with_credit:
+        lines.insert(1, "字幕由 Amara.org 社群提供")
+    model = SimpleNamespace(transcribe=lambda *_args, **_kw: (
+        iter(_segment(line) for line in lines), _info("zh")))
+    assert transcribe_audio("fake.wav", model)["text"] == "编号 123 456，Open AI 的模型 GPT-4o。"
 
     model = _capturing_model()
     transcribe_audio("sample.wav", model, model_name="tiny", language="en")

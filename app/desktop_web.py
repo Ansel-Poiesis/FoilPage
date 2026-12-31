@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from contextlib import nullcontext
 import ctypes
 import ctypes.wintypes
+from datetime import date
 import hashlib
 import http.client
 import json
@@ -31,6 +33,7 @@ log = logging.getLogger("shengjian.desktop")
 from app.bridge import APP_VERSION, Bridge
 from app import ci_runner
 from app.controller import AppController
+from app.folder_watcher import FolderWatcher
 from app.local_api import LocalApiServer
 from app.client_config import CLIENT_CONFIG_COMPATIBILITY_VERSION
 from app.process_manager import SingleInstance, WorkerProcessManager, worker_command
@@ -118,6 +121,26 @@ def _resource_path(*parts: str) -> Path:
 WEBVIEW_UI_DIR = _resource_path("app", "webview_ui")
 
 PUSH_INTERVAL_SECONDS = 2.0
+PLAN_EXPIRY_CHECK_INTERVAL_SECONDS = 300.0
+_LIGHT_NATIVE_THEMES = frozenset({"paper", "light", "latte", "nord-light"})
+_TERMINAL_TASK_STATUSES = frozenset({"done", "failed", "cancelled"})
+
+
+def _notification_poll_interval(
+    *,
+    has_active_tasks: bool,
+    window_hidden: bool,
+    is_curbed: bool,
+    idle_ticks: int,
+) -> float:
+    """Compute adaptive notification poll delay: snappy when active, quiet when idle/hidden."""
+    if has_active_tasks:
+        return 1.0
+    if is_curbed or window_hidden:
+        return 10.0
+    if idle_ticks >= 2:
+        return 3.0
+    return 1.0
 
 
 def _instance_event_names(base_dir: Path) -> tuple[str, str]:
@@ -282,28 +305,35 @@ class WebDesktopApp:
         self._resize_callback = None
         self._native_drag = None
         self._native_icons = None
+        self._folder_watcher = FolderWatcher()
         self._notification_identity = register_identity(_resource_path("assets", "icons", "foilpage.png")) if not demo else False
         self.tray: TrayController | None = None
         self.local_api: LocalApiServer | None = None
         self._push_timer: threading.Timer | None = None
+        self._push_wake = threading.Event()
+        self._push_thread: threading.Thread | None = None
         self._notification_stop = threading.Event()
         self._notification_thread: threading.Thread | None = None
         self._notification_events: list[dict] = []
         self._notification_events_lock = threading.Lock()
         self._quit_watchdog_armed = False
-        _init_theme = settings.get("theme")
-        self._native_theme = "light" if _init_theme == "paper" else "dark"
+        _init_theme = str(settings.get("theme") or "").strip().lower()
+        self._native_theme = "light" if _init_theme in _LIGHT_NATIVE_THEMES else "dark"
 
-        command = worker_command(
-            ROOT,
-            settings["database_path"],
-            model_dir=settings.get("model_dir", ""),
-            settings_dir=str(self.settings_store.base_dir),
-            poll=settings["poll_seconds"],
-            heartbeat=settings["heartbeat_seconds"],
-            lease_timeout=settings["lease_timeout_seconds"],
-            concurrency=self._effective_concurrency(),
-        )
+        # Keep the database bound to this desktop. Re-evaluate limits on every
+        # spawn, including supervised restarts. The worker reads the model cache
+        # from the same settings snapshot as the other per-job ASR options.
+        def command():
+            return worker_command(
+                ROOT,
+                settings["database_path"],
+                settings_dir=str(self.settings_store.base_dir),
+                poll=settings["poll_seconds"],
+                heartbeat=settings["heartbeat_seconds"],
+                lease_timeout=settings["lease_timeout_seconds"],
+                concurrency=self._effective_concurrency(),
+                asr_concurrency=self._effective_asr_concurrency(),
+            )
         self.worker = WorkerProcessManager(
             command,
             auto_restart=settings.get("worker_auto_restart", True),
@@ -408,15 +438,27 @@ class WebDesktopApp:
         if self.bridge._model_download.get("name"):
             reasons.append("model_download")
         scan_status = getattr(self.controller, "video_catalog", None)
-        if scan_status is not None and callable(getattr(scan_status, "status", None)):
-            try:
-                if scan_status.status().get("running"):
-                    reasons.append("video_scan")
-            except Exception:
-                pass
+        if scan_status is not None:
+            probe = getattr(scan_status, "snapshot", None)
+            if not callable(probe):
+                probe = getattr(scan_status, "status", None)
+            if callable(probe):
+                try:
+                    info = probe()
+                    if isinstance(info, Mapping) and info.get("running"):
+                        reasons.append("video_scan")
+                except Exception:
+                    pass
         api = self.local_api
         if api is not None and getattr(api, "pairing_active", False):
             reasons.append("browser_pairing")
+        playback_probe = getattr(self.bridge, "is_video_playback_active", None)
+        if callable(playback_probe):
+            try:
+                if playback_probe():
+                    reasons.append("video_playback")
+            except Exception:
+                pass
         return bool(reasons), reasons
 
     def _stop_worker_for_curb(self) -> None:
@@ -450,6 +492,7 @@ class WebDesktopApp:
                     agent_operations=self.bridge.agent_operations_facade(),
                     app_version=CLIENT_CONFIG_COMPATIBILITY_VERSION,
                     watchdog_allowed=self._local_api_allowed,
+                    on_video_imported=self.bridge.schedule_video_combing_check,
                 )
                 recover = False
             self.local_api.start(recover=recover)
@@ -580,9 +623,9 @@ class WebDesktopApp:
     def start(self, *, debug: bool = False) -> None:
         log.info("app.start, launching webview")
         # push_state() 依赖已绑定的 GUI：在 webview.start() 进入 GUI 循环前
-        # 直接调用 evaluate_js 会阻塞（pywebview 等待 GUI 线程），因此延迟到
-        # 循环启动后在后台线程再开启 2s 状态推送。
-        threading.Thread(target=self._launch_push_timer_later, daemon=True).start()
+        # 直接调用 evaluate_js 会阻塞（pywebview 等待 GUI 线程），因此延迟 1s
+        # 由单条常驻后台线程驱动状态推送。
+        self._start_push_timer(initial_delay=1.0)
         self._notification_thread = threading.Thread(target=self._notification_loop, daemon=True)
         self._notification_thread.start()
         self._start_instance_event_watcher()
@@ -673,52 +716,95 @@ class WebDesktopApp:
 
 
     def set_native_theme(self, theme: str) -> None:
-        """设置原生标题栏主题色（dark/paper），未安装时先记录待用。"""
-        raw = str(theme or "").lower()
-        resolved = "light" if raw in {"paper", "light"} else "dark"
+        """设置原生标题栏主题色（paper/light/latte/nord-light 为浅色，其余深色），未安装时先记录待用。"""
+        raw = str(theme or "").strip().lower()
+        resolved = "light" if raw in _LIGHT_NATIVE_THEMES else "dark"
         self._native_theme = resolved
         hwnd = self._native_hwnd()
         if hwnd:
             _set_dwm_window_colors(hwnd, dark=resolved == "dark")
 
+    def _ensure_push_wake(self) -> threading.Event:
+        wake = getattr(self, "_push_wake", None)
+        if wake is None:
+            wake = threading.Event()
+            self._push_wake = wake
+        return wake
+
     def _launch_push_timer_later(self) -> None:
-        import time
+        self._start_push_timer(initial_delay=1.0)
 
-        time.sleep(1.0)
-        self._start_push_timer()
+    def _start_push_timer(self, *, initial_delay: float = 0.0) -> None:
+        wake = self._ensure_push_wake()
+        existing = getattr(self, "_push_thread", None)
+        if existing is not None and existing.is_alive():
+            wake.set()
+            return
+        thread = threading.Thread(
+            target=self._push_loop,
+            args=(initial_delay,),
+            name="shengjian-state-push",
+            daemon=True,
+        )
+        self._push_thread = thread
+        thread.start()
 
-    def _start_push_timer(self) -> None:
-        def loop() -> None:
-            if self._closed:
-                return
+    def _push_loop(self, initial_delay: float = 0.0) -> None:
+        wake = self._ensure_push_wake()
+        stop = getattr(self, "_notification_stop", None)
+
+        def _stopping() -> bool:
+            return bool(self._closed) or (stop is not None and stop.is_set())
+
+        if initial_delay > 0 and not _stopping():
+            wake.wait(initial_delay)
+            wake.clear()
+        while not _stopping():
             hidden = bool(getattr(self, "_window_hidden", False))
-            guard = getattr(self, "resource_guard", None)
-            try:
-                if not hidden:
+            if not hidden:
+                try:
                     with (getattr(self, "_notification_events_lock", None) or nullcontext()):
                         events, self._notification_events = self._notification_events, []
                     self.bridge.push_state(events)
-            finally:
-                if not self._closed:
-                    interval = 5.0 if (hidden or (guard is not None and guard.is_curbed)) else PUSH_INTERVAL_SECONDS
-                    self._push_timer = threading.Timer(interval, loop)
-                    self._push_timer.daemon = True
-                    self._push_timer.start()
-
-        loop()
+                except Exception:
+                    if _stopping():
+                        return
+                    log.debug("状态推送失败", exc_info=True)
+            if _stopping():
+                return
+            hidden = bool(getattr(self, "_window_hidden", False))
+            guard = getattr(self, "resource_guard", None)
+            if hidden:
+                interval = 60.0
+            elif guard is not None and guard.is_curbed:
+                interval = 5.0
+            else:
+                interval = PUSH_INTERVAL_SECONDS
+            wake.wait(interval)
+            wake.clear()
 
     def _plan_expiry_notice_once(self) -> None:
         """套餐到期预警（先生 2026-10-14）：距到期不足 3 天或已过期时，每天
         至多一条系统通知；去重键写回设置。本地转写不受影响，仅云端权益。"""
         try:
-            from datetime import date
+            stop = getattr(self, "_notification_stop", None)
+            if getattr(self, "_closed", False) or (stop is not None and stop.is_set()):
+                return
             if not self.controller.settings.get("task_notifications", True):
                 return
-            notice = self.bridge.get_subscription_status().get("plan_expiry_notice")
+            # 生产环境下仅读取纯本地缓存的订阅评估结果，绝不在通知线程触发 12s 同步网络自愈；
+            # 后台刷新由 sync_subscription_in_background() 独立承担。
+            if (
+                isinstance(self.bridge, Bridge)
+                and "get_subscription_status" not in getattr(self.bridge, "__dict__", {})
+            ):
+                sub_status = self.bridge._subscription_status_locked()
+            else:
+                sub_status = self.bridge.get_subscription_status()
+            notice = sub_status.get("plan_expiry_notice") if isinstance(sub_status, Mapping) else None
             if not notice:
                 return
             today = date.today().isoformat()
-            import hashlib
             scope = [str(self.controller.settings.get("subscription_server_url") or "").rstrip("/"),
                 str(self.controller.settings.get("account_user_id") or "local"), str(notice["date"]), str(notice["expired"])]
             notice_key = hashlib.sha256(json.dumps(scope, ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -731,7 +817,7 @@ class WebDesktopApp:
             if last_key == notice_key and time.monotonic() - last_attempt < 60:
                 return
             self._plan_expiry_notice_attempt = (notice_key, time.monotonic())
-            local_note = "本地功能登录即可继续使用"
+            local_note = "本地转写与下载无需登录即可继续使用"
             countdown = "24 小时内" if notice["days"] == 0 else f"{notice['days']} 天后"
             message = (f"套餐已到期（{notice['date']}）：云端整理暂停；{local_note}，可在订阅页续费"
                        if notice["expired"] else
@@ -748,65 +834,136 @@ class WebDesktopApp:
         # 首次错误附带一行磁盘剩余/库体积诊断，用于区分真满与瞬时锁/配额。
         db_error_delay = 1.0
         guard = getattr(self, "resource_guard", None)
+        last_tasks_snapshot: object = None
+        last_has_active_tasks = False
+        idle_ticks = 0
+        last_expiry_check_at: float | None = None
+        last_expiry_check_day = ""
+
+        def _stopping() -> bool:
+            return bool(self._closed) or self._notification_stop.is_set()
+
         while not self._notification_stop.is_set():
-            wait_seconds = 10.0 if (guard is not None and guard.is_curbed) else 1.0
+            wait_seconds = _notification_poll_interval(
+                has_active_tasks=last_has_active_tasks,
+                window_hidden=bool(getattr(self, "_window_hidden", False)),
+                is_curbed=bool(guard is not None and guard.is_curbed),
+                idle_ticks=idle_ticks,
+            )
             if guard is not None:
-                guard.wake_event.wait(wait_seconds)
-                guard.wake_event.clear()
+                woke = guard.wake_event.wait(wait_seconds)
+                if woke:
+                    guard.wake_event.clear()
+                    idle_ticks = 0
                 if self._notification_stop.is_set():
                     return
             elif self._notification_stop.wait(wait_seconds):
                 return
             try:
-                # Serialize database reads with shutdown; the last poll must
-                # finish before controller.close releases its connections.
+                # 缩小 _close_lock 临界区：仅在读取 DB 快照与轻量状态检查瞬间持锁；
+                # 通知弹窗、保留清理、订阅预警与资源收束全部在锁外执行，绝不阻塞 _close()。
                 with self._close_lock:
-                    if self._closed or self._notification_stop.is_set():
+                    if _stopping():
                         return
                     tasks_snapshot = self.bridge.get_notification_tasks()
+                    settings_snapshot = (
+                        dict(self.controller.settings)
+                        if isinstance(self.controller.settings, dict)
+                        else self.controller.settings
+                    )
+                if _stopping():
+                    return
+                if last_tasks_snapshot is not None and tasks_snapshot is last_tasks_snapshot:
+                    events: list[dict] = []
+                    has_active_tasks = last_has_active_tasks
+                else:
+                    last_tasks_snapshot = tasks_snapshot
+                    has_active_tasks = any(
+                        str(task.get("status") or "") not in _TERMINAL_TASK_STATUSES
+                        for task in tasks_snapshot
+                    )
+                    last_has_active_tasks = has_active_tasks
                     if isinstance(self._notifications, TaskNotifications):
                         # Windows banners and sounds can be muted without losing in-app results.
-                        external = self.controller.settings.get("task_notifications", True)
+                        external = settings_snapshot.get("task_notifications", True)
                         events = self._notifications.update(
                             tasks_snapshot,
-                            notify_download=external and self.controller.settings.get("notify_on_download_complete", True),
-                            notify_transcribe=external and self.controller.settings.get("notify_on_transcribe_complete", True),
+                            notify_download=external and settings_snapshot.get("notify_on_download_complete", True),
+                            notify_transcribe=external and settings_snapshot.get("notify_on_transcribe_complete", True),
                         )
                     else:
                         events = self._notifications.update(
                             tasks_snapshot,
-                            enabled=self.controller.settings.get("task_notifications", True),
+                            enabled=settings_snapshot.get("task_notifications", True),
                         )
-                    self.bridge.sync_subscription_in_background()
-                    self.bridge.sync_product_notifications_in_background()
-                    with self.controller.media_action_lock:
-                        self.controller.failed_task_retention.run_if_due(self.controller.settings)
-                    # StorageRetentionScheduler acquires its own lock BEFORE controller._writable_action()
-                    # (media_action_lock). Never wrap it in media_action_lock here or manual
-                    # run_auto_cleanup_now() triggers an AB-BA deadlock.
-                    retention = self.controller.storage_retention
-                    if isinstance(retention, StorageRetentionScheduler):
-                        retention.run_if_due(
-                            self.controller,
-                            self.controller.settings,
-                            preview_server=getattr(self.bridge, "_media_preview", None),
-                            busy_document_check=getattr(self.bridge, "is_document_busy_for_deletion", None),
-                            busy_media_ids=getattr(self.bridge, "active_deinterlace_media_ids", lambda: frozenset())(),
-                        )
-                    else:
-                        retention.run_if_due(
-                            self.controller,
-                            self.controller.settings,
-                            preview_server=getattr(self.bridge, "_media_preview", None),
-                        )
+                if events:
+                    with (getattr(self, "_notification_events_lock", None) or nullcontext()):
+                        self._notification_events.extend(events)
+                        self._notification_events[:] = self._notification_events[-10:]
+                    push_wake = getattr(self, "_push_wake", None)
+                    if push_wake is not None and not getattr(self, "_window_hidden", False):
+                        push_wake.set()
+                if _stopping():
+                    return
+                self.bridge.sync_subscription_in_background()
+                self.bridge.sync_product_notifications_in_background()
+                if _stopping():
+                    return
+                with self.controller.media_action_lock:
+                    if _stopping():
+                        return
+                    self.controller.failed_task_retention.run_if_due(self.controller.settings)
+                if _stopping():
+                    return
+                # StorageRetentionScheduler acquires its own lock BEFORE controller._writable_action()
+                # (media_action_lock). Never wrap it in media_action_lock here or manual
+                # run_auto_cleanup_now() triggers an AB-BA deadlock.
+                retention = self.controller.storage_retention
+                if isinstance(retention, StorageRetentionScheduler):
+                    retention.run_if_due(
+                        self.controller,
+                        self.controller.settings,
+                        preview_server=getattr(self.bridge, "_media_preview", None),
+                        busy_document_check=getattr(self.bridge, "is_document_busy_for_deletion", None),
+                        busy_media_ids=getattr(self.bridge, "active_deinterlace_media_ids", lambda: frozenset())(),
+                    )
+                else:
+                    retention.run_if_due(
+                        self.controller,
+                        self.controller.settings,
+                        preview_server=getattr(self.bridge, "_media_preview", None),
+                    )
+                if _stopping():
+                    return
+                watcher = getattr(self, "_folder_watcher", None)
+                if watcher is not None:
+                    watcher.poll_if_due(
+                        self.controller,
+                        self.controller.settings,
+                        on_enqueued=lambda: self.bridge._notify_work_enqueued("transcription"),
+                    )
+                if _stopping():
+                    return
+                now_mono = time.monotonic()
+                today_iso = date.today().isoformat()
+                if (
+                    last_expiry_check_at is None
+                    or today_iso != last_expiry_check_day
+                    or (now_mono - last_expiry_check_at) >= PLAN_EXPIRY_CHECK_INTERVAL_SECONDS
+                ):
+                    last_expiry_check_at = now_mono
+                    last_expiry_check_day = today_iso
                     self._plan_expiry_notice_once()
-                    if guard is not None:
-                        guard.tick()
-                with (getattr(self, "_notification_events_lock", None) or nullcontext()):
-                    self._notification_events.extend(events)
-                    self._notification_events[:] = self._notification_events[-10:]
+                if _stopping():
+                    return
+                if guard is not None:
+                    guard.tick()
+                idle_ticks = 0 if (has_active_tasks or events) else min(idle_ticks + 1, 10)
                 db_error_delay = 1.0
             except sqlite3.OperationalError as error:
+                if _stopping():
+                    return
+                idle_ticks = 0
                 if db_error_delay <= 1.0:
                     log.error(
                         "任务通知数据库读取失败，开始退避: %s; %s",
@@ -816,6 +973,8 @@ class WebDesktopApp:
                 self._notification_stop.wait(db_error_delay)
                 db_error_delay = min(db_error_delay * 2, 30.0)
             except Exception:
+                if _stopping():
+                    return
                 log.exception("任务通知检查失败")
 
     def _database_health_snapshot(self) -> str:
@@ -877,14 +1036,19 @@ class WebDesktopApp:
         except Exception:
             pass
         if not self._closed:
-            def _push_after_show() -> None:
-                try:
-                    with (getattr(self, "_notification_events_lock", None) or nullcontext()):
-                        events, self._notification_events = self._notification_events, []
-                    self.bridge.push_state(events)
-                except Exception:
-                    pass
-            threading.Thread(target=_push_after_show, name="shengjian-show-push", daemon=True).start()
+            push_wake = getattr(self, "_push_wake", None)
+            if push_wake is not None:
+                push_wake.set()
+            push_thread = getattr(self, "_push_thread", None)
+            if push_thread is None or not push_thread.is_alive():
+                def _push_after_show() -> None:
+                    try:
+                        with (getattr(self, "_notification_events_lock", None) or nullcontext()):
+                            events, self._notification_events = self._notification_events, []
+                        self.bridge.push_state(events)
+                    except Exception:
+                        pass
+                threading.Thread(target=_push_after_show, name="shengjian-show-push", daemon=True).start()
         # Keep native navigation restricted to known pages and opaque local IDs.
         target = re.fullmatch(r"(document|download):([0-9a-f]{12})", page)
         if target or page in {"setup", "subscription", "workbench", "videos", "library", "browser", "links", "import", "settings"}:
@@ -925,18 +1089,37 @@ class WebDesktopApp:
         return service_http.worker_environment(os.environ, policy)
 
     def _effective_concurrency(self) -> int:
-        """云端套餐并发独立；已验签的本地试用与解锁使用三任务并发。"""
+        """BYOK 本地/自带密钥模式默认 8 路流水线高并发（可由 worker_concurrency 调优）；托管模式走订阅档位。"""
+        try:
+            current_settings = self.settings_store.load()
+        except Exception:
+            current_settings = {}
+        billing_mode = str(current_settings.get("agent_billing_mode") or "byok").strip().lower()
+        if billing_mode != "hosted" or not (current_settings.get("agent_enabled")
+                                            or current_settings.get("title_optimization_enabled")):
+            try:
+                configured = int(current_settings.get("worker_concurrency") or 0)
+            except (TypeError, ValueError):
+                configured = 0
+            return max(1, min(16, configured)) if configured >= 1 else 8
         try:
             from engine.subscription import FREE_CONCURRENCY, status as subscription_status
             from engine.device import device_id
 
-            st = subscription_status(self.settings_store.load(), device_id=device_id(self.settings_store.base_dir))
+            st = subscription_status(current_settings, device_id=device_id(self.settings_store.base_dir))
             if st.get("active"):
                 return int(st.get("max_concurrency") or FREE_CONCURRENCY)
         except Exception:
             pass
-        # TASK-8.29：解锁门槛下线——登录用户沿用原解锁档的 3 并发。
-        return 3
+        # Unlimited credits do not imply unlimited hosted concurrency.
+        return 1
+
+    def _effective_asr_concurrency(self) -> int:
+        try:
+            val = int(self.settings_store.load().get("asr_concurrency") or 0)
+            return max(0, min(4, val))
+        except Exception:
+            return 0
 
     def _notify_bubble(self, title: str, message: str) -> bool:
         """Notification-area bubble for task completion / failure.
@@ -1025,6 +1208,9 @@ class WebDesktopApp:
         stop = getattr(self, "_notification_stop", None)
         if stop is not None:
             stop.set()
+        push_wake = getattr(self, "_push_wake", None)
+        if push_wake is not None:
+            push_wake.set()
         guard = getattr(self, "resource_guard", None)
         if guard is not None:
             guard.wake_event.set()
@@ -1042,11 +1228,16 @@ class WebDesktopApp:
         notification_thread = getattr(self, "_notification_thread", None)
         if notification_thread is not None and notification_thread is not threading.current_thread():
             notification_thread.join(timeout=3)
+        push_thread = getattr(self, "_push_thread", None)
+        if push_thread is not None and push_thread is not threading.current_thread():
+            push_thread.join(timeout=1)
         log.info("正在退出，收尾中…")
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
+            if push_wake is not None:
+                push_wake.set()
             if self._push_timer is not None:
                 self._push_timer.cancel()
                 self._push_timer = None
@@ -1070,7 +1261,21 @@ class WebDesktopApp:
             if bridge is not None:
                 cleanups.append(bridge.close_postprocessing)
                 cleanups.append(bridge.close_media_preview)
-            cleanups.append(self.controller.close)
+            def _close_controller() -> None:
+                if (
+                    notification_thread is not None
+                    and notification_thread is not threading.current_thread()
+                    and notification_thread.is_alive()
+                ):
+                    notification_thread.join(timeout=0.5)
+                    if notification_thread.is_alive():
+                        log.warning(
+                            "通知与清理线程仍在运行，跳过强制关闭共享数据库连接以交由进程退出回收"
+                        )
+                        return
+                self.controller.close()
+
+            cleanups.append(_close_controller)
             cleanups.append(shutdown_notifier)
             if tray is not None:
                 cleanups.append(tray.stop)

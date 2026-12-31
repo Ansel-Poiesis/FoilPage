@@ -10,10 +10,11 @@ from pathlib import Path
 from threading import Event
 from typing import Callable, Iterable
 
-from .media_store import VIDEO_EXTS
+from .media_store import VIDEO_EXTS, is_video_file
 
 ScanProgress = Callable[[int, int, str], None]
 _scandir = os.scandir
+_VIDEO_EXT_SUFFIXES = tuple(sorted(VIDEO_EXTS))
 
 SKIPPED_DIRECTORY_NAMES = frozenset({
     "$recycle.bin",
@@ -109,12 +110,12 @@ def scan_local_videos(
                         stack.append(entry.path)
                     continue
                 if (
-                    entry.name.casefold().endswith(tuple(VIDEO_EXTS))
+                    entry.name.casefold().endswith(_VIDEO_EXT_SUFFIXES)
                     and entry.is_file(follow_symlinks=False)
                 ):
                     path = os.path.abspath(entry.path)
                     file_key = os.path.normcase(path)
-                    if file_key not in seen_files:
+                    if file_key not in seen_files and is_video_file(Path(path)):
                         seen_files.add(file_key)
                         result.paths.append(path)
             except OSError as exc:

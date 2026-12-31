@@ -15,7 +15,8 @@ mcp_datas = (collect_data_files("mcp") + copy_metadata("mcp", recursive=True)
 a = Analysis(
     [os.path.join(ROOT, "agent", "main.py")], pathex=[ROOT],
     binaries=[],
-    datas=mcp_datas + [(os.path.join(ROOT, "docs", "agent-control.md"), "docs")],
+    datas=mcp_datas + [(os.path.join(ROOT, "docs", "agent-control.md"), "docs"),
+                       (os.path.join(ROOT, "package.json"), ".")],
     hiddenimports=["win32crypt", *mcp_imports],
     excludes=[
         "pytest", "_pytest", "PyInstaller", "torch", "numpy", "webview", "faster_whisper",

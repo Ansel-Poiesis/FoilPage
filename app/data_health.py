@@ -38,11 +38,18 @@ def _parse_ts(value: object) -> float:
             return 0.0
 
 
+from engine.download_store import DownloadStore
+
+
 def stale_browser_downloads(controller, *, stale_hours: float = DEFAULT_STALE_HOURS) -> list[dict]:
     """列出超过阈值仍未收到浏览器结果的下载任务。"""
     now = _time.time()
     stale: list[dict] = []
-    for item in controller.downloads.list(limit=1000):
+    if isinstance(controller.downloads, DownloadStore):
+        candidates = controller.downloads.list_all_by_statuses(STALE_BROWSER_STATUSES)
+    else:
+        candidates = controller.downloads.list(STALE_BROWSER_STATUSES, limit=None)
+    for item in candidates:
         if item.get("status") not in STALE_BROWSER_STATUSES:
             continue
         updated = _parse_ts(item.get("updated_at"))

@@ -1,5 +1,7 @@
 # 第三方组件
 
+首用示例的音频和参考文字来自 Conneau 等人的 [Google FLEURS 普通话测试集](https://huggingface.co/datasets/google/fleurs/tree/d7c758a6dceecd54a98cac43404d3d576e721f07/data/cmn_hans_cn)第 1869 号，依 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 使用。音频截取 1.870 至 7.050 秒，转换为 24 kHz 单声道 WAV，波形据此生成。参考文稿节选与本机识别样例用于演示回听。
+
 FoilPage 自有源码采用 MPL-2.0。第三方代码、依赖、字体、模型和二进制按各自原始许可分发。
 
 | 仓库内组件 | 材料位置 | 许可 |

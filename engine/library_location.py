@@ -3,9 +3,11 @@
 """Shared profile location and identity checks, without opening a new library."""
 from __future__ import annotations
 
+import ntpath
 import os
 import re
 import sqlite3
+import stat
 import sys
 import uuid
 from contextlib import closing
@@ -14,6 +16,90 @@ from typing import Mapping
 
 INITIALIZED_MARKER = ".library-initialized"
 _IDENTITY = re.compile(r"[a-f0-9]{32}\Z")
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def is_unc_or_device_path(raw: str | os.PathLike[str]) -> bool:
+    """Return True if ``raw`` is a UNC share or Windows device/NT namespace path.
+
+    Normalizes forward slashes to backslashes first so mixed-slash UNC variants
+    like ``\\/host\\share`` and ``/\\host\\share`` (which Windows resolves as
+    ``\\\\host\\share`` and triggers outbound SMB/NTLM) are rejected before any
+    filesystem call.
+    """
+    text = os.fspath(raw) if isinstance(raw, os.PathLike) else str(raw or "")
+    norm = text.strip().replace("/", "\\")
+    if not norm:
+        return False
+    if norm.startswith("\\\\") or norm.startswith("\\??\\"):
+        return True
+    drive, _tail = ntpath.splitdrive(norm)
+    if drive and not (
+        len(drive) == 2 and drive[0].isascii() and drive[0].isalpha() and drive[1] == ":"
+    ):
+        return True
+    return False
+
+
+def is_link_or_reparse(path: str | os.PathLike[str]) -> bool:
+    """Return True if ``path`` is a symlink or Windows reparse point (incl. NTFS Junction).
+
+    Uses ``os.lstat`` (never dereferencing ``stat()``) so NTFS junctions are
+    detected reliably on Windows Python 3.11 where ``Path.is_symlink()`` returns
+    False for junctions.
+    """
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError):
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(reparse_flag and (getattr(st, "st_file_attributes", 0) & reparse_flag))
+
+
+def has_link_or_reparse_ancestor(path: str | os.PathLike[str]) -> bool:
+    """Return True if ``path`` or any ancestor up to the root is a symlink or reparse point.
+
+    Must be called BEFORE any ``.resolve()`` dereferences intermediate NTFS
+    junctions or symlinks. Walks the raw lexical path segments before any
+    ``..`` collapse so paths like ``junc\\..\\other`` cannot evade the check.
+    """
+    raw_text = os.fspath(path) if isinstance(path, os.PathLike) else str(path or "")
+    if not raw_text or "\x00" in raw_text:
+        return False
+    if is_unc_or_device_path(raw_text):
+        return True
+    try:
+        raw = Path(raw_text).expanduser()
+    except (OSError, RuntimeError, ValueError):
+        return True
+    if not raw.is_absolute():
+        try:
+            raw = Path.cwd() / raw
+        except OSError:
+            pass
+    cursor = raw
+    while True:
+        if is_link_or_reparse(cursor):
+            return True
+        parent = cursor.parent
+        if parent == cursor:
+            break
+        cursor = parent
+    return False
+
+
+def is_windows_reserved_name(name: str) -> bool:
+    """Return True if ``name`` targets a Windows reserved device name (with or without suffix)."""
+    if not isinstance(name, str) or not name:
+        return False
+    stem = name.split(".", 1)[0].rstrip(" ").upper()
+    return stem in _WINDOWS_RESERVED_NAMES
 
 
 class LibraryLocationError(RuntimeError):
@@ -61,6 +147,8 @@ def default_library_root(environment: Mapping[str, str] | None = None) -> Path:
 
 def validate_storage_path(path: str | Path, *, environment: Mapping[str, str] | None = None) -> Path:
     """Reject owned data and backup destinations inside an application install."""
+    if is_unc_or_device_path(path):
+        raise LibraryLocationError("资料和备份不支持网络共享或设备路径")
     value = Path(path).expanduser()
     if not value.is_absolute():
         raise LibraryLocationError("资料位置必须是绝对路径")

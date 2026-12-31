@@ -257,7 +257,9 @@ def test_text_cleanup_uses_recorded_output_root_and_cleans_generated_translation
     if os.name == "nt":
         with mock.patch("app.bridge.subprocess.Popen") as explorer:
             assert bridge.open_path(reader["path"])["ok"]
-            explorer.assert_called_once_with(["explorer.exe", "/select,", reader["path"]])
+            explorer.assert_called_once()
+            cmd = explorer.call_args.args[0]
+            assert cmd[0].lower().endswith("explorer.exe") and cmd[1:] == ["/select,", reader["path"]]
     assert controller.delete_texts([job_id]) == [job_id]
     assert not directory.exists()
     assert Path(manifest["source_path"]).is_file()

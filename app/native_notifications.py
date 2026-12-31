@@ -18,6 +18,7 @@ APP_ID = "Ansel.ShengJian.Desktop"
 APP_NAME = "FoilPage"
 _XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _FAILURE_COOLDOWN_SEC = 60.0
+_IDLE_SHUTDOWN_SEC = 120.0
 
 
 def register_identity(icon_path: Path) -> bool:
@@ -57,12 +58,16 @@ def _powershell_path() -> Path:
 
 
 class _PersistentToastWorker:
-    """Keep a hidden PowerShell WinRT host warm so repeated toasts fire in <30ms."""
+    """Keep a hidden PowerShell WinRT host warm so repeated toasts fire in <30ms,
+    then automatically shut it down after idle silence to reclaim 55-90 MiB RAM."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, idle_timeout_sec: float = _IDLE_SHUTDOWN_SEC) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._cooldown_until: float = 0.0
+        self._idle_timeout_sec: float = max(0.0, float(idle_timeout_sec))
+        self._last_used_at: float = 0.0
+        self._idle_timer: threading.Timer | None = None
 
     def _start_locked(self) -> subprocess.Popen[str] | None:
         if self._proc is not None and self._proc.poll() is None:
@@ -106,6 +111,7 @@ class _PersistentToastWorker:
                 self._kill_proc(proc)
                 return None
             self._proc = proc
+            self._last_used_at = time.monotonic()
             return proc
         except (OSError, subprocess.SubprocessError):
             return None
@@ -145,13 +151,59 @@ class _PersistentToastWorker:
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
         except Exception:
             try:
                 proc.kill()
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        finally:
+            stdout = getattr(proc, "stdout", None)
+            if stdout is not None and not getattr(stdout, "closed", False):
+                try:
+                    stdout.close()
+                except Exception:
+                    pass
+
+    def _arm_idle_timer_locked(self, delay: float | None = None) -> None:
+        if self._idle_timeout_sec <= 0 or self._proc is None:
+            return
+        if self._idle_timer is not None and self._idle_timer.is_alive():
+            return
+        wait_sec = self._idle_timeout_sec if delay is None else max(0.01, float(delay))
+        timer = threading.Timer(wait_sec, self._on_idle_timeout)
+        timer.name = "foilpage-toast-idle"
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _on_idle_timeout(self) -> None:
+        with self._lock:
+            self._idle_timer = None
+            if self._proc is None:
+                return
+            if self._proc.poll() is not None:
+                self._stop_locked()
+                return
+            if self._idle_timeout_sec <= 0:
+                return
+            remaining = self._idle_timeout_sec - (time.monotonic() - self._last_used_at)
+            if remaining > 0.02:
+                self._arm_idle_timer_locked(remaining)
+                return
+            self._stop_locked()
 
     def _stop_locked(self) -> None:
+        timer, self._idle_timer = self._idle_timer, None
+        if timer is not None:
+            timer.cancel()
         proc, self._proc = self._proc, None
         self._kill_proc(proc)
 
@@ -170,6 +222,8 @@ class _PersistentToastWorker:
                 reply = self._readline_with_timeout(proc, 2.5)
                 if reply == "OK":
                     self._cooldown_until = 0.0
+                    self._last_used_at = time.monotonic()
+                    self._arm_idle_timer_locked()
                     return True
                 self._stop_locked()
                 self._cooldown_until = time.monotonic() + _FAILURE_COOLDOWN_SEC

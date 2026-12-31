@@ -4,6 +4,7 @@
 'use strict';
 window.DocumentSearch = (() => {
   const highlighter = 'foilpage-hit';
+  let resize;
 
   async function fetchResults(query, current) {
     const hits = new Map();
@@ -41,48 +42,58 @@ window.DocumentSearch = (() => {
     const before = Array.from(text.slice(0, start));
     content.append((before.length > 14 ? '…' : '') + before.slice(-14).join(''), mark, text.slice(end));
     snippet.append(source, content);
-    row.querySelector('.doc-meta').before(snippet);
+    const meta = row.querySelector('.doc-meta');
+    if (meta) meta.before(snippet);
+    else row.append(snippet);
   }
 
   function clear() {
+    resize?.disconnect();
+    resize = null;
     window.CSS?.highlights?.delete(highlighter);
     const bar = document.getElementById('readerMatches');
     if (bar) { bar.hidden = true; bar.replaceChildren(); }
   }
 
-  // Source offsets include Markdown syntax. Re-anchor each block against
-  // a bounded source window before choosing among repeated phrases.
-  function find(body, match, text) {
+  // Project the exact UTF-16 source interval through the same renderer as the
+  // reader. Markers only enter an inert template, never the live document.
+  function project(body, match, text) {
+    const {start,end} = match;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end || end > text.length) return;
     const needle = match.snippet.slice(match.match_start, match.match_end);
-    if (!needle) return null;
-    const literal = needle.replace(/[.*+?^{}$()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
-    const pattern = new RegExp(literal, 'giu');
-    let best = null, distance = Infinity, sourceOffset = 0;
-    for (const block of body.children) {
-      if (block.id === 'readerHeading' || block.id === 'distillMetaBar' || block.hidden) continue;
-      const value = block.textContent;
-      const sample = value.trim().slice(0, 35);
-      const pos = sample ? text.slice(sourceOffset, sourceOffset + 1024).indexOf(sample) : -1;
-      if (pos > 0) sourceOffset += pos;
-      pattern.lastIndex = 0;
-      let hit;
-      while ((hit = pattern.exec(value))) {
-        const delta = Math.abs(sourceOffset + hit.index - match.start);
-        if (delta < distance) {
-          best = {block, start:hit.index, end:hit.index + hit[0].length};
-          distance = delta;
-        }
-      }
-      sourceOffset += value.length;
-      if (best && sourceOffset > match.start + distance) break;
+    if (!needle) return;
+    const blocks = Array.from(body.children).filter(b => !['readerHeading','distillMetaBar'].includes(b.id));
+    if (match.tab === 'timeline') {
+      const before = text.slice(0,start);
+      const block = blocks[before.split(/\r?\n/).length-1];
+      const offset = start-before.lastIndexOf('\n')-1;
+      if (block?.textContent.slice(offset,offset+needle.length) === needle)
+        return {block,start:offset,end:offset+needle.length};
+      return;
     }
-    if (!best) {
-      const title = body.querySelector('.reader-doc-title');
-      pattern.lastIndex = 0;
-      const hit = title && pattern.exec(title.textContent);
-      if (!hit) return null;
-      best = {block:title, start:hit.index, end:hit.index + hit[0].length};
+    const left = '\uE000', right = '\uE001';
+    if (text.includes(left) || text.includes(right)) return;
+    const template = document.createElement('template');
+    template.innerHTML = Markdown.render(text.slice(0,start)+left+text.slice(start,end)+right+text.slice(end));
+    const rendered = Array.from(template.content.children);
+    // The reader folds a redundant leading H1 into its title area.
+    if (rendered.length === blocks.length+1 && rendered[0].tagName === 'H1') {
+      blocks.unshift(body.querySelector('#readerHeading .reader-doc-title'));
     }
+    if (rendered.length !== blocks.length) return;
+    const index = rendered.findIndex(el => el.textContent.includes(left));
+    const block = blocks[index];
+    if (!block || block.hidden) return;
+    const marked = rendered[index].textContent;
+    const from = marked.indexOf(left), to = marked.indexOf(right);
+    if (to <= from || marked.slice(from+1,to) !== needle ||
+        marked.replace(left,'').replace(right,'') !== block.textContent) return;
+    return {block,start:from,end:to-1};
+  }
+
+  function find(body, match, text) {
+    const best = project(body,match,text);
+    if (!best) return null;
     const walker = document.createTreeWalker(best.block, NodeFilter.SHOW_TEXT);
     const range = document.createRange();
     let offset = 0, node;
@@ -106,7 +117,7 @@ window.DocumentSearch = (() => {
     status.className = 'reader-hit-status';
     status.setAttribute('role', 'status');
     const count = hit.matches.length;
-    const resultLabel = label(match) + ' · ' + (index + 1) + ' / ' + count + (hit.has_more_matches ? '+' : '');
+    const resultLabel = label(match) + '：' + (index + 1) + ' / ' + count + (hit.has_more_matches ? '+' : '');
     status.textContent = range ? resultLabel : I18n.t('正文未定位，请重新搜索');
     bar.append(status);
     if (count > 1) {
@@ -132,7 +143,18 @@ window.DocumentSearch = (() => {
         const selection = window.getSelection();
         selection.removeAllRanges(); selection.addRange(range);
       }
-      body.scrollTop += range.getBoundingClientRect().top - body.getBoundingClientRect().top - body.clientHeight * 0.33;
+      const reveal = () => {
+        body.scrollTop += range.getBoundingClientRect().top - body.getBoundingClientRect().top - body.clientHeight * 0.33;
+      };
+      reveal();
+      // A transcript panel and then its playback bar can shrink the reader twice.
+      // Leave the user's scroll position alone when the hit is still visible.
+      resize = new ResizeObserver(() => {
+        if (!status.isConnected || !body.contains(range.startContainer)) return;
+        const rect = range.getBoundingClientRect(), viewport = body.getBoundingClientRect();
+        if (rect.top < viewport.top || rect.bottom > viewport.bottom) reveal();
+      });
+      resize.observe(body);
     }
   }
 
