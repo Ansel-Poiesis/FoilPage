@@ -120,6 +120,7 @@ def status(settings: Mapping[str, Any], *, now: datetime | None = None, device_i
     active = bool(settings.get("subscription_active", False))
     notice_eligible = plan_id in PLAN_MAP
     verified_balance = None
+    signed_pack = None
     signed_concurrency = None
     beta_access = {"version": 1, "active": False, "unlimited_credits": False, "expires_at": None, "revoked": False}
     order_review = {"paused": False, "count": 0, "paused_orders": 0, "message": ""}
@@ -128,7 +129,7 @@ def status(settings: Mapping[str, Any], *, now: datetime | None = None, device_i
     if public_key:
         # Production entitlements come from a current signed license. A stale
         # local boolean or edited balance cannot grant paid capabilities.
-        from engine.license import LicenseError, verify_license, signed_max_concurrency, signed_beta_access
+        from engine.license import LicenseError, verify_license, signed_max_concurrency, signed_beta_access, signed_credit_pack
         try:
             if not device_id:
                 raise LicenseError("未提供当前设备标识")
@@ -140,6 +141,7 @@ def status(settings: Mapping[str, Any], *, now: datetime | None = None, device_i
             signed_concurrency = signed_max_concurrency(payload)
             if (expected_account and str(settings.get("account_login_token") or "").strip()
                     and payload.get("sub") == expected_account and payload.get("device_id") == device_id):
+                signed_pack = signed_credit_pack(payload)
                 beta_access = signed_beta_access(payload, now=current.timestamp())
             plan_id = str(payload.get("plan_id") or "free")
             notice_eligible = plan_id in PLAN_MAP
@@ -166,6 +168,7 @@ def status(settings: Mapping[str, Any], *, now: datetime | None = None, device_i
         except (LicenseError, TypeError, ValueError, OverflowError):
             active = False
             notice_eligible = False
+            signed_pack = None
             beta_access = {**beta_access, "active": False, "unlimited_credits": False}
     plan = PLAN_MAP.get(plan_id) if active else None
     if active and plan is None:
@@ -202,7 +205,17 @@ def status(settings: Mapping[str, Any], *, now: datetime | None = None, device_i
                 notice = previous
     if not license_verified or order_review["paused"] or beta_access["active"]:
         notice = None
+    pack = signed_pack or 0
+    concurrency = FREE_CONCURRENCY
+    if active and plan:
+        concurrency = signed_concurrency if signed_concurrency is not None else int(plan["max_concurrency"])
+    elif pack and not order_review["paused"]:
+        concurrency = min(2, signed_concurrency or 1)
+    available = (balance if active else 0) + pack if signed_pack is not None else balance
     return {
+        "billing_version": 2 if signed_pack is not None else 1,
+        "credit_pack_balance": pack,
+        "legacy_credit_balance": verified_balance if verified_balance is not None else balance,
         "active": active,
         # 本地 license 是否通过验签（含有效期）。False + 仍有登录令牌 =
         # 可自愈状态：续期 license 即可，不应把用户顶到登录墙。
@@ -212,7 +225,7 @@ def status(settings: Mapping[str, Any], *, now: datetime | None = None, device_i
         "expires_at": expires if active else None,
         "entitlements": list(plan["entitlements"]) if active and plan else list(FREE_ENTITLEMENTS),
         "monthly_agent_units": quota,
-        "max_concurrency": (signed_concurrency if signed_concurrency is not None else int(plan["max_concurrency"])) if active and plan else FREE_CONCURRENCY,
+        "max_concurrency": concurrency,
         "credit_balance": balance,
         "beta_access": beta_access,
         "unlimited_credits": beta_access["unlimited_credits"],
@@ -220,7 +233,7 @@ def status(settings: Mapping[str, Any], *, now: datetime | None = None, device_i
         "plan_expiry_notice": notice,
         "agent_usage_period": state["usage_period"],
         "agent_usage_used": state["usage_used"],
-        "agent_usage_remaining": 0 if order_review["paused"] else balance,
+        "agent_usage_remaining": 0 if order_review["paused"] else available,
     }
 
 

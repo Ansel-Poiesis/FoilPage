@@ -222,29 +222,36 @@ def translate_article(
             effective = stage.settings
             if checkpoint:
                 checkpoint(model=stage.model, billing_mode=stage.mode)
-            translations: list[str] = []
+            batches: list[list[str]] = []
             batch: list[str] = []
             batch_chars = 0
-
-            def run_batch(current: list[str]) -> list[str]:
-                _check_cancel(cancel_check)
-                try:
-                    return _translate_batch(effective, current, target)
-                except AgentError as exc:
-                    if exc.code != "translation_segment_mismatch":
-                        raise
-                    # 段数错位偶发：原批重问一次，仍失败才判失败。
-                    _check_cancel(cancel_check)
-                    return _translate_batch(effective, current, target)
-
             for segment in segments:
                 if batch and (len(batch) >= _MAX_BATCH_SEGMENTS or batch_chars + len(segment) > _MAX_BATCH_CHARS):
-                    translations.extend(run_batch(batch))
+                    batches.append(batch)
                     batch, batch_chars = [], 0
                 batch.append(segment)
                 batch_chars += len(segment)
             if batch:
-                translations.extend(run_batch(batch))
+                batches.append(batch)
+            if stage.call_limit and len(batches) > stage.call_limit:
+                error = AgentError("翻译分批超过托管请求上限，请拆分文稿或使用自带密钥")
+                error.code = "hosted_input_too_long"
+                raise error
+
+            translations: list[str] = []
+            retries = stage.call_limit - len(batches)
+            for current in batches:
+                _check_cancel(cancel_check)
+                try:
+                    translated = _translate_batch(effective, current, target)
+                except AgentError as exc:
+                    if exc.code != "translation_segment_mismatch" or (stage.call_limit and not retries):
+                        raise
+                    # Reserve a call for every remaining batch before retrying a mismatch.
+                    retries -= 1
+                    _check_cancel(cancel_check)
+                    translated = _translate_batch(effective, current, target)
+                translations.extend(translated)
             from app.agent_service import _atomic_write
             _check_cancel(cancel_check)
             # Both files are private to this attempt until the caller publishes

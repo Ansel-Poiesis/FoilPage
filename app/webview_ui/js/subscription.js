@@ -307,6 +307,8 @@ window.Subscription = (() => {
   function buildSubscription() {
     const epoch = viewEpoch;
     const currentView = () => epoch === viewEpoch && AppState.currentView === 'subscription';
+    const tr = (zh,en) => window.I18n?.language==='en' ? en : zh;
+    const points = value => value.toLocaleString('zh-CN',{maximumFractionDigits:1})+tr(' 分',' credits');
     const pane = document.createElement('div');
     const accountSummary = document.createElement('div'); accountSummary.className = 'account-summary'; accountSummary.id = 'accountSummary';
     const status = document.createElement('span'); status.textContent = '云端积分';
@@ -322,25 +324,62 @@ window.Subscription = (() => {
     reviewNotice.className = 'set-hint subscription-review'; reviewNotice.id = 'orderReviewNotice';
     reviewNotice.setAttribute('role', 'status'); reviewNotice.hidden = true;
     let accountReviewPaused = false, accountRecordedBalance = null;
+    let active = { active: false, plan_id: 'free' };
+    let packSeen = false, freshPayment = false;
+    const packBilling = () => packSeen || active.billing_version===2
+      || serviceContract.alipay_payments?.billing_version===2 || alipayConfig?.billing_version===2;
+    const packBalanceReady = () => active.billing_version===2 && Number.isFinite(active.credit_pack_balance) && active.credit_pack_balance>=0;
+    const reviewPaused = () => active.order_review?.paused===true || accountReviewPaused;
+    const canPurchase = config => !packBilling() || (config?.billing_version===2 && packBalanceReady()
+      && config.processing_enabled===true && freshPayment && paymentPhase==='ready'
+      && servicePhase==='ready' && alipayContextCurrent() && !reviewPaused());
+    const packSummary = (paused,unlimited) => {
+      status.textContent = paused ? tr('积分权益复核中','Credits under review')
+        : unlimited ? tr('内测免扣积分','Beta, no credit charges') : tr('积分包余额','Pack balance');
+      balance.textContent = !s().account_login_token ? '' : !packBalanceReady() ? tr('请在「管理与帮助 → 账户操作」同步积分','Sync credits in Manage & help → Account actions')
+        : points(active.credit_pack_balance)+tr('，不过期',', no expiry');
+      expiry.textContent = '';
+      const legacy=active.legacy_credit_balance ?? active.credit_balance;
+      if (legacy>0 || active.active) {
+        const until=String(active.expires_at || '').slice(0,10);
+        expiry.textContent=tr('旧套餐 ','Legacy plan ')+points(legacy ?? 0)
+          + (paused ? tr('（保留）',' (preserved)') : !active.active ? tr('（已冻结）',' (frozen)') : until ? tr('，至 ',', until ')+until : '');
+      }
+      expiryNotice.hidden=true;
+      expiryNotice.textContent='';
+      if (active.plan_expiry_notice && legacy>0 && !paused && !unlimited) {
+        expiryNotice.hidden=false;
+        expiryNotice.textContent=active.plan_expiry_notice.expired
+          ? tr('旧套餐已到期，剩余积分已冻结。积分包可继续使用。','Your legacy plan has expired. Only legacy credits are frozen.')
+          : tr('旧套餐即将到期，届时剩余旧积分会冻结。积分包不受影响。','Your legacy plan expires soon. Only unused legacy credits will freeze.');
+      }
+    };
     const refreshSummary = () => {
       clearTimeout(betaExpiryTimer);
-      const paused = active.order_review?.paused === true || accountReviewPaused;
+      const paused = reviewPaused();
       reviewNotice.hidden = !paused;
       reviewNotice.textContent = paused ? '订单权益正在复核，托管已暂停，积分记录保留，请联系支持' : '';
       const unlimited = !paused && betaEnabled(active);
-      const expiryInfo = (!paused && !unlimited) ? active.plan_expiry_notice : null;
-      expiryNotice.hidden = !expiryInfo;
-      expiryNotice.textContent = expiryInfo
-        ? (expiryInfo.expired
-            ? `云端套餐已到期（${expiryInfo.date}），托管整理已暂停；可在下方续购。软件使用权单独计算。`
-            : `云端套餐将在${expiryInfo.days === 0 ? ' 24 小时内' : ' ' + expiryInfo.days + ' 天后'}（${expiryInfo.date}）到期，届时托管整理暂停；可在下方续购。软件使用权单独计算。`)
-        : '';
-      status.textContent = paused ? '积分权益复核中' : active.active && active.plan ? active.plan.name + '（云端积分）' : '云端积分';
-      const credits = paused ? accountRecordedBalance ?? active.credit_balance ?? 0 : active.credit_balance ?? active.agent_usage_remaining ?? 0;
-      balance.textContent = unlimited ? '余额 ∞ 积分' : s().account_login_token || paused ? (paused ? '保留 ' : '余额 ') + credits.toLocaleString('zh-CN') + ' 积分' : '';
-      balance.classList.toggle('is-unlimited', unlimited);
-      if(unlimited)balance.setAttribute('aria-label','卡密积分不限量');else balance.removeAttribute('aria-label');
-      expiry.textContent = unlimited ? '卡密已生效' : active.active && active.expires_at ? '至 ' + String(active.expires_at).slice(0, 10) : '';
+      if (packBilling()) {
+        packSummary(paused,unlimited);
+        status.classList.toggle('is-unlimited',unlimited);
+        balance.classList.remove('is-unlimited');
+        balance.removeAttribute('aria-label');
+      } else {
+        const expiryInfo = (!paused && !unlimited) ? active.plan_expiry_notice : null;
+        expiryNotice.hidden = !expiryInfo;
+        expiryNotice.textContent = expiryInfo
+          ? (expiryInfo.expired
+              ? `云端套餐已到期（${expiryInfo.date}），托管整理已暂停；可在下方续购。软件使用权单独计算。`
+              : `云端套餐将在${expiryInfo.days === 0 ? ' 24 小时内' : ' ' + expiryInfo.days + ' 天后'}（${expiryInfo.date}）到期，届时托管整理暂停；可在下方续购。软件使用权单独计算。`)
+          : '';
+        status.textContent = paused ? '积分权益复核中' : active.active && active.plan ? active.plan.name + '（云端积分）' : '云端积分';
+        const credits = paused ? accountRecordedBalance ?? active.credit_balance ?? 0 : active.credit_balance ?? active.agent_usage_remaining ?? 0;
+        balance.textContent = unlimited ? '余额 ∞ 积分' : s().account_login_token || paused ? (paused ? '保留 ' : '余额 ') + credits.toLocaleString('zh-CN') + ' 积分' : '';
+        balance.classList.toggle('is-unlimited', unlimited);
+        if(unlimited)balance.setAttribute('aria-label','卡密积分不限量');else balance.removeAttribute('aria-label');
+        expiry.textContent = unlimited ? '卡密已生效' : active.active && active.expires_at ? '至 ' + String(active.expires_at).slice(0, 10) : '';
+      }
       refreshBetaCard();
       const expires = Date.parse(active.beta_access?.expires_at || '');
       if (unlimited && Number.isFinite(expires)) betaExpiryTimer=setTimeout(()=>{if(currentView())refreshSummary();},Math.min(expires-Date.now()+1,2147483647));
@@ -372,8 +411,8 @@ window.Subscription = (() => {
       betaInput.disabled = actionBusy.has('beta_redeem') || actionBusy.has('logout');
       betaSubmit.textContent = actionBusy.has('beta_redeem') ? '正在兑换…' : '兑换';
       betaSummary.textContent = enabled ? '卡密已生效' : '卡密兑换';
-      betaBalance.hidden = !enabled;
-      betaBalance.textContent = enabled ? '原有余额 ' + (active.credit_balance ?? 0).toLocaleString('zh-CN') + ' 积分' : '';
+      betaBalance.hidden = !enabled || packBilling();
+      betaBalance.textContent = !betaBalance.hidden ? '原有余额 ' + (active.credit_balance ?? 0).toLocaleString('zh-CN') + ' 积分' : '';
       if (!s().account_login_token) {betaInput.value='';betaMessage.textContent='请先登录';}
     };
     let betaConsentPending = false;
@@ -427,7 +466,7 @@ window.Subscription = (() => {
     const helpSummary = document.createElement('summary'); helpSummary.textContent = '订阅帮助';
     const quotaPolicy = document.createElement('p'); quotaPolicy.id = 'quotaPolicy'; quotaPolicy.className = 'plan-quota-note';
     const useHelp = document.createElement('p'); useHelp.className = 'set-hint';
-    useHelp.textContent = '本地转写只需登录，不消耗云端积分；云端正文与标题整理按套餐积分分别计量。自带密钥由服务商计费，不消耗 FoilPage 积分。';
+    useHelp.textContent = '本地转写免费，不消耗云端积分。旧套餐的正文与拟题分别计费。自带密钥由服务商计费。';
     helpDetails.append(helpSummary, hint, quotaPolicy, examples, useHelp); helpGroup.appendChild(helpDetails);
     const grid = document.createElement('div');
     const capabilityNotice = document.createElement('p'); capabilityNotice.id = 'subscriptionServiceStatus';
@@ -460,7 +499,7 @@ window.Subscription = (() => {
     alipayContextCurrent = () => currentView() && mountedTrust === trustKey() && mountedPaymentKey === paymentCacheKey()
       && !!s().account_login_token && window.AccountAccess.allowed();
     if (cachedPayment) openAlipayOffer = AlipayPayments.mount(alipayPaymentEntry, cachedPayment, {
-      isCurrent:alipayContextCurrent,
+      isCurrent:alipayContextCurrent,canPurchase,
       onSynced:status=>{if(alipayContextCurrent()){active=status;AppState.subscription=status;refreshSummary();renderCards();}},
       onConfig:config=>{if(alipayContextCurrent()){alipayConfig=config;confirmedAlipay.set(mountedPaymentKey,config);renderCards();}},
     });
@@ -506,9 +545,62 @@ window.Subscription = (() => {
     const annualDiscount = (monthly, yearly) => monthly && yearly
       && Math.round(Number(yearly.amount) * 100) === Math.round(Number(monthly.amount) * 100 * 12 * .8)
       ? '（八折）' : '';
-    let active = { active: false, plan_id: 'free' };
     let lastPlans = [];
 
+    const renderCreditPacks = () => {
+      // Legacy manual offers cannot charge a pack account, even on a mixed-version response.
+      manualPaymentEntry.hidden=true;
+      if (!packSeen) {
+        packSeen=true;
+        ManualPayments.leave();
+        if(!betaDetails.matches(':focus-within'))betaDetails.open=false;
+        alipayPaymentEntry.after(betaDetails,pane.querySelector('#subscriptionTermsNotice'));
+        grid.className='plan-grid pack-grid';
+        grid.setAttribute('aria-label',tr('一次性积分包','One-time credit packs'));
+        featureToggle.hidden=true;
+        const intro=document.createElement('p');intro.className='pack-intro';
+        intro.append(tr('按需购买，积分不过期，不自动续费。两档均可同时整理 2 篇。','Pay once. Credits never expire. Both packs support two concurrent tasks. '), PublicTerms.creditPackLink());
+        const rule=document.createElement('p');rule.className='set-hint pack-pricing';
+        rule.textContent=tr('按原稿计费，每 200 字符 0.1 分，向上取整，每篇最低 0.5 分，含首次拟题。','Each 200 input characters costs 0.1 credit, rounded up. Minimum 0.5 per draft, first title included.');
+        const extras=document.createElement('p');extras.className='set-hint pack-pricing';
+        extras.textContent=tr('单独拟题最多 1 分。双稿核验另计，最多按 7,500 字符收费。','A standalone title costs up to 1 credit. Cross-checking two drafts is billed separately for up to 7,500 characters.');
+        const local=document.createElement('p');local.className='set-hint pack-pricing';
+        local.textContent=tr('本地转写免费，自带密钥由服务商计费。','Local transcription is free. Your provider bills you for your API key.');
+        tiers.insertBefore(intro,capabilityNotice);
+        tiers.append(rule,extras,local);
+        helpSummary.textContent=tr('积分怎么扣','How charges work');
+        hint.textContent=tr('本地转写、文本库、摘录和探索免费。自带密钥由服务商计费。','Local transcription, library, excerpts and exploration are free. Your provider bills you for your own API key.');
+        useHelp.textContent=tr('旧套餐仍有效且余额足够时，按原规则优先扣旧积分。否则整项从积分包扣除，两种余额不合并。','An active legacy plan pays for a whole step at its original rate if it can cover it. Otherwise the pack pays for that step in full. Balances cannot be combined.');
+        refreshSummary();
+      }
+      quotaPolicy.textContent=tr('正文 3,500 字符扣 1.8 分，14,000 字符扣 7 分，均已含首次拟题。','A 3,500-character draft costs 1.8 credits. A 14,000-character draft costs 7. Both include the first title.');
+      examples.hidden=false;
+      examples.textContent=tr('14,000 字符的正文再做双稿核验，最多共扣 10.8 分。','With a cross-check, the 14,000-character draft costs up to 10.8 credits in total.');
+      const privateQuote=alipayConfig?.billing_version===2 && alipayContextCurrent() ? alipayConfig : null;
+      const source=privateQuote || (serviceContract.alipay_payments?.billing_version===2 ? serviceContract.alipay_payments : null);
+      const ready=canPurchase(privateQuote) && !!openAlipayOffer;
+      const yuan=n=>'¥'+n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
+      for(const id of ['light','regular']) {
+        const quote=AlipayPayments.displayOffer(source,id,'once');
+        const payable=ready && AlipayPayments.offer(privateQuote,id,'once');
+        const actionLabel=payable ? tr('支付宝购买','Buy with Alipay')
+          : reviewPaused() ? tr('复核中，暂不可购买','On hold during review')
+          : !s().account_login_token && quote?.purchasable ? tr('请先登录','Sign in first')
+          : quote?.status==='merchant_limit' ? tr('超过单笔限额','Above transaction limit')
+          : tr('购买暂未开放','Purchases unavailable');
+        const card=planCard({
+          name:AlipayPayments.packName(id),
+          price:quote ? yuan(Number(quote.amount)) : '—',
+          selectedQuota:quote ? points(quote.credits)+tr('，每 100 分 ',', per 100 credits ')+yuan(quote.amount_minor/quote.credits) : '',
+          note:quote ? tr('每篇 14,000 字符，可整理 ','At 14,000 characters each, covers ')+Math.floor(quote.credits/7).toLocaleString('zh-CN')+tr(' 篇正文和标题',' drafts with titles') : '',
+          actionLabel,disabled:!payable,
+          onAction:()=>{if(payable && canPurchase(privateQuote))openAlipayOffer(payable);},
+        });
+        card.dataset.planId=id;
+        card.querySelector('button').setAttribute('aria-label',AlipayPayments.packName(id)+' '+actionLabel);
+        grid.append(card);
+      }
+    };
     const renderCards = () => {
       if (!currentView()) return;
       capabilityNotice.dataset.state = servicePhase;
@@ -519,6 +611,7 @@ window.Subscription = (() => {
       if(alipayEntryButton)alipayEntryButton.disabled=servicePhase==='error';
       const comparisonScroll = grid.scrollLeft;
       grid.textContent = '';
+      if(packBilling())return renderCreditPacks();
       const table = document.createElement('table');
       table.className = 'plan-comparison';
       const caption = document.createElement('caption'); caption.className = 'sr-only';
@@ -715,11 +808,12 @@ window.Subscription = (() => {
       const unreachable = !c || c.readiness?.blocking?.includes('服务暂时不可达') || (c.ok === false && !c.login_methods);
       servicePhase = unreachable ? 'error' : 'ready';
       if (!unreachable) {PublicTerms.observe(c);serviceContract = c; confirmedContracts.set(mountedTrust, c);}
-      ManualPayments.mount(manualPaymentEntry, serviceContract.manual_payments, {isCurrent:currentView,onSynced:status=>{
+      ManualPayments.mount(manualPaymentEntry, packBilling()?null:serviceContract.manual_payments, {isCurrent:()=>currentView() && !packBilling(),onSynced:status=>{
         active=status;AppState.subscription=status;refreshSummary();renderCards();
       }});
       // Public health cannot authorize an account in a closed sales test.
       recheckPrivatePayment = () => {
+      freshPayment = false;
       const paymentRevision = ++alipayConfigRevision;
       const paymentAccount = accountKey() + '\u0000' + String(s().account_user_id || '');
       const paymentAuthRevision = authRevision, paymentAccessRevision = s().account_access?.revision;
@@ -732,7 +826,7 @@ window.Subscription = (() => {
       const cacheKey = paymentCacheKey();
       alipayConfig = confirmedAlipay.get(cacheKey) || null;
       paymentPhase = alipayConfig ? 'ready' : paymentContextCurrent() ? 'loading' : 'signedout';
-      const mountAlipay = config => AlipayPayments.mount(alipayPaymentEntry, config, {isCurrent:paymentContextCurrent,onConfig:latest=>{
+      const mountAlipay = config => AlipayPayments.mount(alipayPaymentEntry, config, {isCurrent:paymentContextCurrent,canPurchase,onConfig:latest=>{
         if (!paymentContextCurrent()) return;
         alipayConfig=latest;confirmedAlipay.set(cacheKey,latest);renderCards();
       },onSynced:status=>{
@@ -743,7 +837,7 @@ window.Subscription = (() => {
       if (paymentContextCurrent()) AppApi.alipayPaymentConfig().then(config => {
         if (!paymentContextCurrent() || paymentAccessRevision !== s().account_access?.revision) return;
         if (config?.ok !== true) {paymentPhase='error';renderCards();return;}
-        paymentPhase='ready';confirmedAlipay.set(cacheKey,config);
+        freshPayment=true;paymentPhase='ready';confirmedAlipay.set(cacheKey,config);
         alipayConfig=config;
         if(document.getElementById('alipayPaymentBody'))pendingPaymentMount=()=>{if(paymentContextCurrent()){openAlipayOffer=mountAlipay(config);renderCards();}};
         else openAlipayOffer=mountAlipay(config);
@@ -1068,6 +1162,7 @@ window.Subscription = (() => {
             accountReviewPaused = value.order_review?.paused === true;
             accountRecordedBalance = Number.isSafeInteger(value.credit_balance) && value.credit_balance >= 0 ? value.credit_balance : null;
             refreshSummary();
+            renderCards();
             refreshBuyerControls(); refreshActions();
           }
           deviceManagementPending = management;

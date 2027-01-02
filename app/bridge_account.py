@@ -818,7 +818,7 @@ class AccountBridgeMixin:
                               expected_beta_status: str | None = None) -> dict:
         """Verify the signed license before updating account or balance locally."""
         from engine.device import device_id
-        from engine.license import LicenseError, verify_license, signed_beta_access
+        from engine.license import LicenseError, verify_license, signed_beta_access, signed_credit_pack
         settings = self.controller.settings
         public_key = str(settings.get("subscription_license_public_key") or "").strip()
         key = public_key or str(settings.get("subscription_verify_key") or "").strip()
@@ -843,6 +843,7 @@ class AccountBridgeMixin:
                         or expected_beta_status == "expired" and (beta["active"] or not beta["expires_at"]
                             or datetime.fromisoformat(beta["expires_at"]) > datetime.now(timezone.utc))):
                     raise ValueError("内测资格与签名许可证不一致")
+            signed_credit_pack(payload)
             balance = payload.get("credit_balance", 0)
             if type(balance) is not int or balance < 0:
                 raise ValueError("积分余额无效")

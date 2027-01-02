@@ -12,11 +12,11 @@ let browser;
 before(async()=>{browser=await chromium.launch({headless:true});});
 after(async()=>{await browser?.close();});
 
-async function openAgent(settings) {
+async function openAgent(settings,subscriptionStatus) {
   const page=await browser.newPage({viewport:{width:1280,height:860},reducedMotion:'reduce'});
   page.setDefaultTimeout(6000); page.errors=[];
   page.on('pageerror',error=>page.errors.push(error.message));
-  await page.addInitScript(installMock,{hostedReady:true,settings});
+  await page.addInitScript(installMock,{hostedReady:true,settings,subscriptionStatus});
   await page.goto(pathToFileURL(path.join(root,'app/webview_ui/index.html')).href,{waitUntil:'domcontentloaded',timeout:30000});
   await page.waitForSelector('.nav-row[aria-current=page]');
   await page.locator('[data-page=settings]').click();
@@ -27,6 +27,24 @@ const saved=page=>page.evaluate(()=>window.__fixtureCallArgs.filter(x=>x[0]==='s
 const TITLE='[aria-label="AI 优化标题"]', MODE='select[aria-label="AI 调用方式"]', MODEL='select[aria-label="托管模型"]';
 const settled=async(page,selector)=>{await page.getByRole('dialog').waitFor({state:'detached'});await page.waitForFunction(s=>{const el=document.querySelector(s);return el&&!el.disabled;},selector);};
 
+test('积分包对正文和独立拟题分别说明，切换调用方式也展示相同规则',async()=>{
+  for(const hosted of [false,true]){
+    const page=await openAgent({agent_billing_mode:hosted?'hosted':'byok',title_optimization_enabled:!hosted},{billing_version:2});
+    try{
+      if(hosted){
+        assert.match(await page.locator('.set-row',{has:page.locator(TITLE)}).innerText(),/首次拟题.*最多扣 1 分/);
+        assert.match(await page.locator('.set-row',{has:page.locator(MODEL)}).innerText(),/0\.1 分.*0\.5 分/);
+        await page.locator(TITLE).click();
+      } else await page.locator(MODE).selectOption('hosted');
+      const dialog=page.getByRole('dialog');
+      assert.match(await dialog.innerText(),/首次拟题.*最多扣 1 分/);
+      assert.doesNotMatch(await dialog.innerText(),/基数积分|另计积分/);
+      assert.equal(await page.locator('#titleBillingOk').isDisabled(),true);
+      await page.locator('#dlgCancel').click();
+      assert.deepEqual(page.errors,[]);
+    }finally{await page.close();}
+  }
+});
 test('托管下打开标题优化：未勾选不能确认，取消后开关保持关闭且不算失败', async()=>{
   const page=await openAgent({agent_billing_mode:'hosted'});
   try {
