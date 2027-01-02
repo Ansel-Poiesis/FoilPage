@@ -537,6 +537,7 @@ class Worker:
                         raise EngineError("cancelled", "作业已取消") from exc
                     from engine.agent_client import agent_failure_metadata
                     failure = agent_failure_metadata(exc, "body")
+                    agent_settings["_agent_body_failed"] = True
                     persist_stages({"body_status": "cancelled" if self.store.is_cancel_requested(job["id"]) else "skipped",
                                     "body_usage_units": 0,
                                     "body_quota_exceeded": getattr(exc, "code", "") == "quota_exceeded",

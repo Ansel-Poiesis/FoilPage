@@ -16,13 +16,19 @@ window.PublicTerms = (() => {
     if(Number.isSafeInteger(v) && v > 0 && v <= 1000000) versions.set(service(), Math.max(v, versions.get(service()) || 0));
   }
   function open(id='user-agreement') {
-    if(!metadata.documents.some(d=>d.id===id)) return;
+    const pack = id === 'credit-pack';
+    if(!pack && !metadata.documents.some(d=>d.id===id)) return;
     const previous=document.activeElement;
     const isLight=getComputedStyle(document.body).colorScheme==='light'
       || ['paper','latte','nord-light'].includes(document.body.dataset.theme);
     const dialog=document.createElement('dialog');dialog.className='public-terms-dialog';dialog.setAttribute('aria-label','条款与用户须知全文');
     const frame=document.createElement('iframe');frame.title='用户条款与须知全文';
-    frame.src='terms.html?theme='+(isLight?'light':'dark')+'#'+id;
+    const theme=isLight?'light':'dark';
+    frame.src=pack?'credit-pack-terms.html?theme='+theme:'terms.html?theme='+theme+'#'+id;
+    if(pack) {
+      frame.title=window.I18n?.language==='en'?'Credit pack terms':'积分包购买说明';
+      dialog.setAttribute('aria-label',frame.title);
+    }
     frame.setAttribute('sandbox','allow-same-origin');frame.referrerPolicy='no-referrer';
     frame.addEventListener('load',()=>{
       try {
@@ -38,6 +44,12 @@ window.PublicTerms = (() => {
     const finish=()=>{dialog.close();dialog.remove();if(previous?.isConnected)previous.focus({preventScroll:true});};
     close.onclick=finish;dialog.addEventListener('cancel',e=>{e.preventDefault();finish();});
     dialog.append(close,frame);document.body.append(dialog);dialog.showModal();close.focus();
+  }
+  function creditPackLink() {
+    const button=document.createElement('button');button.type='button';button.className='terms-link credit-pack-terms';
+    button.textContent=window.I18n?.language==='en'?'Credit pack terms':'积分包购买说明';
+    button.onclick=()=>open('credit-pack');
+    return button;
   }
   function links(host) {
     for(const d of metadata.documents) {
@@ -88,5 +100,5 @@ window.PublicTerms = (() => {
     const text=document.createElement('p');text.textContent='购买与兑换前请阅读条款，卡密兑换保留原有积分余额。退款及反馈：QQ '+metadata.contact_qq;
     block.append(text);links(block);host.append(block);
   }
-  return {observe,open,links,consent,accepted,ensureAccepted,notice,version};
+  return {observe,open,links,creditPackLink,consent,accepted,ensureAccepted,notice,version};
 })();

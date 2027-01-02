@@ -15,6 +15,7 @@ from typing import Callable, ContextManager, Iterable, Iterator, Optional
 
 from . import validate
 from .contracts import Job, Manifest
+from .usage import is_credit_amount
 
 SCHEMA_VERSION = 11
 
@@ -130,8 +131,9 @@ _STAGE_STRING_FIELDS = frozenset({"body_status", "title_status", "original_sourc
 _STAGE_BOOL_FIELDS = frozenset({"body_enabled_snapshot", "title_enabled_snapshot",
     # 积分耗尽标记：呈现层据此显示"请充值"而不是笼统的"处理失败"。
     "body_quota_exceeded", "title_quota_exceeded"})
-_STAGE_INT_FIELDS = frozenset({"body_usage_units", "title_usage_units", "body_request_count", "title_request_count"})
-_STAGE_FIELDS = _STAGE_STRING_FIELDS | _STAGE_BOOL_FIELDS | _STAGE_INT_FIELDS
+_STAGE_INT_FIELDS = frozenset({"body_request_count", "title_request_count"})
+_STAGE_CREDIT_FIELDS = frozenset({"body_usage_units", "title_usage_units"})
+_STAGE_FIELDS = _STAGE_STRING_FIELDS | _STAGE_BOOL_FIELDS | _STAGE_INT_FIELDS | _STAGE_CREDIT_FIELDS
 
 
 def _stage_metadata(value: dict, *, strict: bool = False) -> dict:
@@ -140,6 +142,7 @@ def _stage_metadata(value: dict, *, strict: bool = False) -> dict:
         item = value[key]
         valid = (isinstance(item, str) if key in _STAGE_STRING_FIELDS else
                  isinstance(item, bool) if key in _STAGE_BOOL_FIELDS else
+                 is_credit_amount(item) if key in _STAGE_CREDIT_FIELDS else
                  isinstance(item, int) and not isinstance(item, bool) and item >= 0)
         if valid and key.endswith("_status"):
             valid = item in {"disabled", "pending", "running", "done", "skipped", "failed", "cancelled"}

@@ -19,6 +19,14 @@ const capability={configured:true,enabled:true,processing_enabled:true,provider:
 const order=(status='pending_payment',revision=1)=>({order_id:id,status,revision,
   created_at:new Date().toISOString(),updated_at:new Date().toISOString(),
   snapshot:{plan_id:'standard',period:'month',months:1,amount:'19.80',amount_minor:1980,credits:500,currency:'CNY'}});
+const packs=(closed=false)=>{
+  const flags={purchasable:!closed,status:closed?'sales_closed':'ready'};
+  return {...capability,billing_version:2,enabled:!closed,catalog:['light','regular'].map((id,i)=>({
+    id,...flags,offers:[{id:'alipay-'+id+'-once-v1',product_kind:'credit_pack',plan_id:id,period:'once',months:0,
+      amount:i?'24.00':'6.00',amount_minor:i?2400:600,credits:i?500:100,currency:'CNY',...flags}],
+  }))};
+};
+const packStatus={billing_version:2,credit_pack_balance:41.7,legacy_credit_balance:0,agent_usage_remaining:41.7};
 let browser;
 before(async()=>{fs.mkdirSync(shots,{recursive:true});browser=await chromium.launch({headless:true});});
 after(async()=>{await browser?.close();});
@@ -66,6 +74,127 @@ const planCard = (p,index=1) => p.locator('.plan-card').nth(index);
 const planAction = (p,index=1) => planCard(p,index).locator('button.btn');
 async function cardDialog(p,index=1){await planAction(p,index).click();await p.waitForSelector('#alipayPaymentBody');}
 
+test('pack quotes use private permission, keep fractional balances for free accounts and open bundled terms',async()=>{
+  const p=await open({alipayPayments:packs(true),alipayPaymentConfig:{ok:true,...packs()},subscriptionStatus:packStatus});
+  try{
+    await p.waitForSelector('.pack-grid button:enabled');
+    assert.equal(await p.locator('.plan-card').count(),2);
+    assert.equal(await p.locator('.plan-comparison').count(),0);
+    assert.match(await p.locator('#accountSummary').innerText(),/41\.7 分.*不过期/);
+    assert.match(await planCard(p,0).innerText(),/轻量包[\s\S]*6\.00[\s\S]*100 分[\s\S]*14 篇/);
+    assert.match(await planCard(p,1).innerText(),/常用包[\s\S]*24\.00[\s\S]*500 分[\s\S]*4\.80[\s\S]*71 篇/);
+    await p.screenshot({path:path.join(shots,'pack-1280.png')});
+    await p.locator('.pack-intro .credit-pack-terms').click();
+    const frame=p.frameLocator('.public-terms-dialog iframe');
+    assert.match(await frame.locator('h1').innerText(),/积分包购买说明/);
+    await p.locator('.public-terms-dialog button').click();
+    await instrument(p,{config:packs()});await cardDialog(p,1);
+    assert.equal(await p.locator('#alipayPaymentOffer').inputValue(),'1');
+    assert.match(await p.locator('.manual-payment-quote').innerText(),/500 积分.*不过期/);
+    await p.locator('.manual-payment-quote .credit-pack-terms').click();
+    assert.match(await frame.locator('h1').innerText(),/积分包购买说明/);
+    await p.locator('.public-terms-dialog button').click();
+    assert.deepEqual(await p.evaluate(()=>__alipayCalls),[]);
+    await p.screenshot({path:path.join(shots,'pack-checkout.png')});
+    await create(p);
+    assert.deepEqual(await p.evaluate(()=>__alipayCalls[0].slice(0,3)),['create','regular','once']);
+    assert.match(await p.locator('.manual-payment-quote').innerText(),/常用包.*500 积分/);
+    assert.match(await p.locator('#accountSummary').innerText(),/41\.7 分/);
+    await p.evaluate(()=>{
+      const status=__MOCK__.get_subscription_status;
+      __MOCK__.get_subscription_status=()=>({...status(),credit_pack_balance:541.7,agent_usage_remaining:541.7});
+      __alipayNext='credited';
+    });
+    await p.locator('#alipayPaymentQuery').click();
+    await p.waitForFunction(()=>document.querySelector('#alipayPaymentState')?.textContent==='已到账');
+    assert.match(await p.locator('#accountSummary').innerText(),/541\.7 分/);
+    assert.deepEqual(p.errors,[]);
+  } finally{await p.close();}
+});
+test('pack sales cannot rely on public health, stale quotes or unrecognized account versions',async()=>{
+  const broken=packs();broken.catalog[0].offers[0].amount_minor=1;broken.catalog[1].offers[0].plan_id='light';
+  for(const [config,extra] of [[packs(true),{}],[{ok:false},{}],[broken,{}],[capability,{}],[packs(),{subscriptionStatus:{}}],
+    [packs(),{orderReview:true}],[{...packs(),max_order_amount_minor:599},{}],[{...packs(),processing_enabled:false},{}]]) {
+    const p=await open({alipayPayments:packs(),alipayPaymentConfig:{ok:true,...config},subscriptionStatus:packStatus,...extra});
+    try{
+      await p.waitForSelector('.pack-grid');
+      assert.equal(await p.locator('.pack-grid button:enabled').count(),0);
+      if(extra.orderReview) {
+        assert.match(await p.locator('#accountSummary').innerText(),/复核.*|41\.7/);
+        assert.match(await p.locator('#orderReviewNotice').innerText(),/暂停/);
+      }
+      assert.deepEqual(p.errors,[]);
+    }finally{await p.close();}
+  }
+});
+test('pack balances stay separate while legacy credits are active and old sales do not leak through',async()=>{
+  const status={...packStatus,active:true,plan_id:'advanced',expires_at:'2030-09-30T00:00:00Z',legacy_credit_balance:115,credit_balance:115,agent_usage_remaining:156.7};
+  const p=await open({alipayPayments:packs(true),manualPayments:{...capability,provider:'alipay_personal'},subscriptionStatus:status});
+  try{
+    const text=await p.locator('#accountSummary').innerText();
+    assert.match(text,/41\.7 分/);
+    assert.match(text,/旧套餐 115 分.*2030-09-30/);
+    assert.doesNotMatch(text,/156\.7|已冻结/);
+    assert.equal(await p.locator('#manualPaymentOpen').count(),0);
+    assert.equal(await p.locator('.pack-grid button:enabled').count(),0);
+    await p.locator('#subscriptionTools summary').first().click();
+    await p.locator('#subscriptionHelp summary').click();
+    assert.match(await p.locator('#subscriptionHelp').innerText(),/按原规则优先扣旧积分.*两种余额不合并/);
+    assert.deepEqual(p.errors,[]);
+  }finally{await p.close();}
+});
+test('pack checkout blocks stale repricing even after an authenticated offer was visible',async()=>{
+  const p=await open({alipayPayments:packs(),subscriptionStatus:packStatus});
+  try{
+    const changed=packs();changed.catalog[0].offers[0].credits=105;
+    await instrument(p,{config:changed});
+    await cardDialog(p,0);
+    assert.match(await p.locator('#alipayPaymentNotice').innerText(),/报价已变更/);
+    assert.equal(await p.locator('#alipayPaymentCreate').count(),0);
+    assert.deepEqual(await p.evaluate(()=>__alipayCalls),[]);
+    assert.deepEqual(p.errors,[]);
+  }finally{await p.close();}
+});
+test('original monthly and yearly orders stay queryable but cannot reopen the cashier on pack billing',async()=>{
+  const p=await open({alipayPayments:packs(),subscriptionStatus:packStatus});
+  try{
+    const old=order(),annual={...old,order_id:id+'annual',snapshot:{...old.snapshot,period:'year',months:12}};
+    await instrument(p,{requests:[old,annual],config:packs()});
+    await dialog(p);
+    assert.match(await p.locator('.manual-payment-quote').innerText(),/标准版.*月付/);
+    assert.equal(await p.locator('#alipayPaymentResume,#alipayPaymentCreate').count(),0);
+    await p.locator('#alipayPaymentHistory').selectOption(annual.order_id);
+    assert.match(await p.locator('.manual-payment-quote').innerText(),/标准版.*年付/);
+    assert.equal(await p.locator('#alipayPaymentResume,#alipayPaymentCreate').count(),0);
+    assert.equal(await p.locator('#alipayPaymentQuery').isEnabled(),true);
+    assert.deepEqual(await p.evaluate(()=>__alipayCalls),[]);
+    assert.deepEqual(p.errors,[]);
+  }finally{await p.close();}
+});
+test('expired legacy balance is frozen independently and beta preserves pack credits in both languages',async()=>{
+  for(const en of [false,true]) {
+    const status={...packStatus,legacy_credit_balance:37,plan_expiry_notice:{expired:true,date:'2026-01-01'}};
+    if(en)status.beta_access={version:1,active:true,unlimited_credits:true,revoked:false,expires_at:null};
+    const p=await open({alipayPayments:packs(true),subscriptionStatus:status,settings:{theme:en?'paper':'dark',ui_language:en?'en':'zh-CN'}},en?{width:1280,height:840}:{width:860,height:760});
+    try{
+      const summary=await p.locator('#accountSummary').innerText();
+      assert.match(summary,/41\.7/);
+      assert.match(summary,en?/37 credits \(frozen\)/:/37 分（已冻结）/);
+      if(en){
+        assert.match(summary,/Beta.*no credit charges/);
+        assert.equal(await p.locator('#planExpiryNotice').isVisible(),false);
+        assert.doesNotMatch(await p.locator('#subscriptionPlansGroup').innerText(),/[\u4e00-\u9fff]/);
+      }else{
+        assert.match(await p.locator('#planExpiryNotice').innerText(),/积分包可继续使用/);
+        assert.doesNotMatch(await p.locator('#planExpiryNotice').innerText(),/托管整理已暂停|续购/);
+      }
+      assert.equal(await p.locator('.pack-grid').evaluate(node=>node.scrollWidth<=node.clientWidth+1),true);
+      assert.equal(await p.locator('.pack-grid button:enabled').count(),0);
+      await p.screenshot({path:path.join(shots,en?'pack-en-beta.png':'pack-860-expired.png')});
+      assert.deepEqual(p.errors,[]);
+    }finally{await p.close();}
+  }
+});
 test('payment entry stays hidden without explicit capabilities and a valid full login',async()=>{
   for(const options of [
     {alipayPayments:{}},{alipayPayments:{...capability,configured:'true',processing_enabled:false}},

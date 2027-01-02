@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from engine.agent_client import (
+    AgentError,
     AgentStage,
     VERIFY_PROMPT_VERSION,
     WRITER_PROMPT_VERSION,
@@ -138,7 +139,8 @@ def apply_agent_translation(
     original_title = str(manifest.get("original_source_title") or source_title or manifest.get("source_title") or "").strip()
     current_title = str(source_title or manifest.get("source_title") or original_title).strip()
     stage = AgentStage(settings, "body", raw_text,
-                       str(settings.get("_agent_operation_id") or uuid.uuid4().hex), cancel_check)
+                       str(settings.get("_agent_operation_id") or uuid.uuid4().hex), cancel_check,
+                       include_title=bool(settings.get("title_optimization_enabled")))
     article_path = _run_output_path(raw_path.with_name(_article_filename(raw_path, current_title)), output_run_id)
     completed = False
     try:
@@ -153,6 +155,12 @@ def apply_agent_translation(
             if subtitle_anchor_text:
                 rewrite_kwargs["subtitle_anchor"] = subtitle_anchor_text
             result = rewrite_transcript(raw_text, stage.settings, **rewrite_kwargs)
+            if stage.charge == "pack" and getattr(result, "fidelity_fallback", False) is True:
+                # The model's draft was discarded. Leave any previous article intact,
+                # release this reservation and skip automatic follow-up requests.
+                error = AgentError("整理稿未通过保真检查，原文已保留")
+                error.code = "fidelity_fallback"
+                raise error
             if learned_out is not None:
                 raw_learned = getattr(result, "learned_corrections", ())
                 if isinstance(raw_learned, (list, tuple)):
@@ -518,6 +526,7 @@ def batch_apply_agent_translation(
         run_body = retry_stage != "title"
         run_title = bool(settings.get("title_optimization_enabled")) and retry_stage != "body"
         run_id = uuid.uuid4().hex
+        effective["title_optimization_enabled"] = run_title
         effective["_agent_operation_id"] = run_id
         effective["_agent_stage_settlements"] = settlements
         stage_manifest = dict(manifest)
@@ -552,6 +561,7 @@ def batch_apply_agent_translation(
                     updated["body_status"] = "done"
                 except Exception as exc:
                     body_failed = type(exc).__name__
+                    effective["_agent_body_failed"] = True
                     updated = {**stage_manifest, "body_status": "skipped",
                         "body_quota_exceeded": getattr(exc, "code", "") == "quota_exceeded",
                         **getattr(exc, "stage_metadata", {}), **agent_failure_metadata(exc, "body")}

@@ -25,6 +25,7 @@ from functools import lru_cache
 from typing import Any, Mapping
 
 from engine import ed25519
+from engine.usage import is_credit_amount
 
 
 LOCAL_ALG = "HS256"
@@ -195,6 +196,17 @@ def verify_license(
     return copy.deepcopy(payload)
 
 
+def signed_credit_pack(payload: Mapping[str, Any]) -> int | float | None:
+    """None denotes a legacy license. Never infer pack access from a local preference."""
+    if "billing_version" not in payload or payload["billing_version"] == 1:
+        return None
+    amount = payload.get("credit_pack_balance")
+    if (type(payload["billing_version"]) is not int or payload["billing_version"] != 2
+            or not is_credit_amount(amount)):
+        raise LicenseError("签名积分包金额无效")
+    return amount
+
+
 def signed_max_concurrency(payload: Mapping[str, Any]) -> int:
     """Derive a bounded cap from an already verified license, never local flags.
 
@@ -202,7 +214,7 @@ def signed_max_concurrency(payload: Mapping[str, Any]) -> int:
     the free cap until refreshed. A signed legacy cap above the new plan cap is
     bounded by the current 1/2/4 contract.
     """
-    caps = {"free": 1, "standard": 2, "advanced": 4}
+    caps = {"free": 2 if signed_credit_pack(payload) else 1, "standard": 2, "advanced": 4}
     value = payload.get("max_concurrency")
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         return 1

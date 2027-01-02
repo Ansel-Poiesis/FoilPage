@@ -35,7 +35,7 @@
 
 支持浏览器扩展与 Agent CLI / MCP。
 
-源码版本 **0.4.1**，自有源码采用 **MPL-2.0** 开源许可。
+源码版本 **0.4.2**，自有源码采用 **MPL-2.0** 开源许可。
 
 ## 核心能力
 
@@ -80,7 +80,7 @@
 开源发行包暂未购买商业代码签名证书，Windows 首次运行时可能提示「Windows 已保护你的电脑」。建议先核对发布页同版本的 `SHA256SUMS.txt`：
 
 ```powershell
-Get-FileHash .\FoilPage-Setup-0.4.1.exe -Algorithm SHA256
+Get-FileHash .\FoilPage-Setup-0.4.2.exe -Algorithm SHA256
 ```
 
 确认哈希与官方发行页一致后，在 SmartScreen 窗口点击 **「更多信息」→「仍要运行」** 即可完成安装。也可以直接在下方按步骤从公开源码自行构建。
@@ -105,7 +105,7 @@ Get-FileHash .\FoilPage-Setup-0.4.1.exe -Algorithm SHA256
 ```powershell
 git clone https://github.com/Ansel-Poiesis/FoilPage.git
 cd FoilPage
-git checkout v0.4.1
+git checkout v0.4.2
 
 py -3.11 -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-base.lock.txt

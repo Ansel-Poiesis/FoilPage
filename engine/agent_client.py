@@ -20,7 +20,8 @@ from urllib.parse import urlsplit
 
 from engine import service_http
 from engine.glossary import glossary_prompt_block
-from engine.usage import estimate_agent_units
+from engine.subscription import status as subscription_status
+from engine.usage import estimate_agent_units, estimate_pack_units, is_credit_amount
 from engine.video_frames import (
     MAX_FRAME_COUNT,
     build_targeted_timestamps,
@@ -76,6 +77,8 @@ _AGENT_FAILURE_MESSAGES = {
     "agent_request_failed": "AI 请求被拒绝，请检查服务配置",
     "model_unavailable": "所选托管模型当前不可用，请到设置的托管模型里重新选择",
     "concurrency_limit": "云端任务已达到并发上限，请等正在处理的任务完成后再试",
+    "fidelity_fallback": "整理稿未通过保真检查，原文已保留，可重新整理",
+    "companion_body_failed": "正文未完成，已跳过随稿拟题",
     "subscription_required": "当前账号没有有效的云端托管权益",
     "hosted_input_too_long": "转写过长，托管单次整理不支持，请改用自带密钥或分段整理",
     "quota_exceeded": "云端积分不足，请到订阅页检查额度",
@@ -108,10 +111,12 @@ class AgentStage:
     settle only after the caller has durably written and validated its output.
     """
 
-    def __init__(self, settings, stage, text, operation_id, cancel_check=None, *, metadata_prefix: str = ""):
+    def __init__(self, settings, stage, text, operation_id, cancel_check=None, *,
+                 metadata_prefix: str = "", include_title: bool = False):
         self.settings = dict(settings)
         self.stage = stage
         self.metadata_prefix = str(metadata_prefix or stage)
+        self.include_title = include_title
         self.cancel_check = cancel_check
         self.mode = str(settings.get("agent_billing_mode") or "byok")
         if self.mode not in ("byok", "hosted"):
@@ -131,9 +136,28 @@ class AgentStage:
         _check_cancel(self.cancel_check)
         if self.mode == "hosted":
             self._configure_hosted()
+            entitlement = subscription_status(self.settings, device_id=self.device)
+            # A long body may outlive its license snapshot. Never downgrade its
+            # included title into a separate charge while awaiting local persistence.
+            bundled_title = self.stage == "title" and any(
+                item.operation_id == self.operation_id and item.metadata_prefix == "body" and item.charge == "pack"
+                for item in self.settings.get("_agent_stage_settlements") or () if isinstance(item, AgentStage)
+            )
+            is_v2 = entitlement["billing_version"] == 2 or bundled_title
+            if entitlement["credit_pack_balance"] and self.stage == "title" and self.settings.get("_agent_body_failed"):
+                # A failed body must not turn a bundled title into a standalone purchase.
+                error = AgentError(_AGENT_FAILURE_MESSAGES["companion_body_failed"])
+                error.code = "companion_body_failed"
+                raise error
             try:
                 begin_payload = {"operation_id": self.operation_id,
                     "stage": self.stage, "input_text": self.text}
+                if is_v2:
+                    begin_payload["billing_version"] = 2
+                    if self.metadata_prefix == "verify":
+                        begin_payload["action"] = "verify"
+                    elif self.include_title:
+                        begin_payload["include_title"] = True
                 # 托管模型选择（1.3.12）：空=跟随服务端默认；显式选择由
                 # 服务端按已复核政策校验，旧服务端会忽略该字段。
                 preferred_model = str(self.settings.get("agent_hosted_model") or "").strip()
@@ -144,8 +168,17 @@ class AgentStage:
                 self.receipt = str(result.get("receipt") or "")
                 if not self.reservation or not self.receipt or result.get("status") != "pending":
                     raise AgentError("此 AI 阶段已结束，请重新执行任务")
-                self.units = int(result.get("units") or 0)
                 self.charge = str(result.get("charge") or "none")
+                units = result.get("units", 0)
+                if bundled_title and (self.charge not in ("included", "beta") or units != 0):
+                    raise AgentError("随稿拟题不应单独收费，已跳过")
+                if self.charge == "pack":
+                    if (not is_v2 or result.get("model") != "qwen-plus" or not is_credit_amount(units)
+                            or not 0 < units <= estimate_pack_units(self.text, self.stage)):
+                        raise AgentError("托管积分包用量无效")
+                    self.units = units
+                else:
+                    self.units = int(units or 0)
                 self.model = str(result.get("model") or "")
                 if preferred_model and preferred_model != self.model:
                     error = AgentError(_AGENT_FAILURE_MESSAGES["model_unavailable"])
@@ -186,7 +219,7 @@ class AgentStage:
         prefix = self.metadata_prefix
         return {prefix + "_billing_mode": self.mode,
                 prefix + "_request_count": self.request_count,
-                prefix + "_usage_units": self.units if self.charge == "credits" else 0}
+                prefix + "_usage_units": self.units if self.charge in ("credits", "pack") else 0}
 
     def _configure_hosted(self):
         self.base = str(self.settings.get("subscription_server_url") or "").strip().rstrip("/")
@@ -302,7 +335,7 @@ def settle_agent_stages(stages: list, *, success: bool) -> dict[str, object]:
             stage_meta[prefix + "_usage_units"] = 0
         for key, value in stage_meta.items():
             if (key.endswith("_usage_units") or key.endswith("_request_count")) and key in metadata:
-                metadata[key] = int(metadata[key] or 0) + int(value or 0)
+                metadata[key] = round(metadata[key] + value, 1)
             else:
                 metadata[key] = value
         if not success:
@@ -318,7 +351,7 @@ class AgentResult:
     model: str
     title: str = ""
     tags: tuple[str, ...] = ()
-    usage_units: int = 0
+    usage_units: int | float = 0
     input_characters: int = 0
     request_count: int = 0
     vision_used: bool = False
@@ -611,7 +644,9 @@ def rewrite_transcript(
         model=model,
         title=title,
         tags=tags,
-        usage_units=estimate_agent_units(raw_text, model),
+        usage_units=(context.metadata()["body_usage_units"]
+                     if isinstance(context, AgentStage) and context.mode == "hosted" and context.metadata_prefix == "body"
+                     else estimate_agent_units(raw_text, model)),
         input_characters=len(raw_text),
         request_count=base_requests + (1 if cal_outcome.called else 0) + repair_calls,
         vision_used=bool(total_vision_frames),
@@ -681,15 +716,20 @@ def _bounded_verify_excerpt(text: str, limit: int = 9000) -> str:
     value = str(text or "").strip()
     if len(value) <= limit:
         return value
-    head_len = int(limit * 0.45)
-    mid_len = int(limit * 0.25)
-    tail_len = limit - head_len - mid_len
+    middle, tail = "\n\n[…… 中间节选 ……]\n\n", "\n\n[…… 末尾节选 ……]\n\n"
+    # The markers are also sent to the server and must fit the quoted limit.
+    budget = limit - len(middle) - len(tail)
+    if budget < 4:
+        return value[:limit]
+    head_len = int(budget * 0.45)
+    mid_len = int(budget * 0.25)
+    tail_len = budget - head_len - mid_len
     mid_start = max(head_len, (len(value) - mid_len) // 2)
     return (
         value[:head_len].rstrip()
-        + "\n\n[…… 中间节选 ……]\n\n"
+        + middle
         + value[mid_start:mid_start + mid_len].strip()
-        + "\n\n[…… 末尾节选 ……]\n\n"
+        + tail
         + value[-tail_len:].lstrip()
     )
 
@@ -1111,9 +1151,10 @@ def verify_transcript(
         user_parts.append("客观检测信号：\n- " + "\n- ".join(signals))
     sampled = False
     if timestamped:
-        if len(timestamped) > 7500:
+        raw_limit = 7500 if clean_final else 9000
+        if len(timestamped) > raw_limit:
             sampled = True
-        user_parts.append("【原始转写】\n" + _bounded_verify_excerpt(timestamped, 7500))
+        user_parts.append("【原始转写】\n" + _bounded_verify_excerpt(timestamped, raw_limit))
     if has_distinct_final:
         if len(final_for_verify) > 7500:
             sampled = True

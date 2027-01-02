@@ -75,7 +75,7 @@ def _has_real_method(obj: object, name: str) -> bool:
 ACTIVE_STATUSES = {"queued", "running", "retryable", "received", "resolving", "awaiting_browser", "downloading", "imported", "transcribing"}
 TERMINAL_STATUSES = {"done", "failed", "cancelled"}
 
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.4.2"
 RELEASE_CHANNEL = "formal"
 UPDATE_URL = "https://api.github.com/repos/Ansel-Poiesis/FoilPage/releases/latest"
 _DEFAULT_URLOPEN = urllib.request.urlopen
@@ -346,6 +346,54 @@ def _public_manual_payment_request(value: object) -> dict | None:
     return result
 
 
+_PACK_PLANS = {"light": (600, 100), "regular": (2400, 500)}  # offer v1: CNY minor units, credits
+
+
+def _pack_offer(quote: object) -> dict | None:
+    if not isinstance(quote, dict):
+        return None
+    plan = quote.get("plan_id")
+    if (not isinstance(plan, str) or plan not in _PACK_PLANS or quote.get("period") != "once"
+            or quote.get("product_kind") != "credit_pack" or quote.get("currency") != "CNY"
+            or type(quote.get("months")) is not int or quote["months"] != 0
+            or quote.get("id") != f"alipay-{plan}-once-v1"
+            or type(quote.get("credits")) is not int or type(quote.get("amount_minor")) is not int
+            or (quote["amount_minor"], quote["credits"]) != _PACK_PLANS[plan]
+            or quote.get("amount") != format(Decimal(quote["amount_minor"]) / 100, ".2f")):
+        return None
+    return {key: quote[key] for key in ("id", "plan_id", "product_kind", "period", "months",
+                                        "currency", "credits", "amount_minor", "amount")}
+
+
+def _public_pack_catalog(value: object, enabled: bool, limit: int | None) -> list[dict]:
+    if not isinstance(value, list) or len(value) > 10:
+        return []
+    catalog = []
+    for plan in _PACK_PLANS:
+        items = [p for p in value if isinstance(p, dict) and p.get("id") == plan]
+        if len(items) != 1:
+            continue
+        offers = items[0].get("offers")
+        if not isinstance(offers, list) or len(offers) != 1:
+            continue
+        offer = _pack_offer(offers[0])
+        if offer is None or offer["plan_id"] != plan:
+            continue
+        ready = (enabled and items[0].get("purchasable") is True and offers[0].get("purchasable") is True
+                 and offers[0].get("status") == "ready")
+        if limit is None:
+            state, reason = "unverified_limit", "单笔额度尚未核实"
+        elif offer["amount_minor"] > limit:
+            state, reason = "merchant_limit", "超过当前单笔收款额度"
+        elif ready:
+            state, reason = "ready", ""
+        else:
+            state, reason = "sales_closed", "购买暂未开放"
+        public = {"price": "¥" + offer["amount"], "status": state, "purchasable": state == "ready"}
+        catalog.append({"id": plan, **public, "offers": [{**offer, **public, "unavailable_reason": reason}]})
+    return catalog
+
+
 def _public_alipay_contract(value: object) -> dict:
     value = value if isinstance(value, dict) else {}
     maximum = value.get("max_order_amount_minor")
@@ -355,6 +403,10 @@ def _public_alipay_contract(value: object) -> dict:
             "processing_enabled": value.get("provider") == "alipay_page_pay" and value.get("processing_enabled") is True,
             "max_order_amount_minor": maximum,
             "provider": "alipay_page_pay", "catalog": _public_subscription_catalog(value.get("catalog")) if configured else []}
+    if type(value.get("billing_version")) is int and value["billing_version"] == 2:
+        result["billing_version"] = 2
+        result["enabled"] = result["enabled"] and result["processing_enabled"]
+        result["catalog"] = _public_pack_catalog(value.get("catalog"), result["enabled"], maximum)
     return result
 
 
@@ -368,7 +420,8 @@ def _public_alipay_order(value: object) -> dict | None:
             or isinstance(revision, bool) or not isinstance(revision, int) or revision < 0 or not isinstance(quote, dict)):
         return None
     amount, minor, credits, period = quote.get("amount"), quote.get("amount_minor"), quote.get("credits"), quote.get("period")
-    if (quote.get("plan_id") not in ("standard", "advanced") or period not in ("month", "year")
+    pack = _pack_offer(quote)
+    if not pack and (quote.get("plan_id") not in ("standard", "advanced") or period not in ("month", "year")
             or quote.get("product_kind", "cloud_credits") != "cloud_credits"
             or isinstance(quote.get("months"), bool) or quote.get("months") != (1 if period == "month" else 12)
             or quote.get("currency") != "CNY" or not isinstance(amount, str)
@@ -381,7 +434,9 @@ def _public_alipay_order(value: object) -> dict | None:
               "snapshot": {"plan_id": quote["plan_id"], "period": period, "months": quote["months"],
                            "amount": amount, "amount_minor": minor, "credits": credits, "currency": "CNY"},
               "created_at": str(value.get("created_at") or "")[:64], "updated_at": str(value.get("updated_at") or "")[:64]}
-    if quote.get("product_kind") == "cloud_credits":
+    if pack:
+        result["snapshot"] = pack
+    elif quote.get("product_kind") == "cloud_credits":
         result["snapshot"]["product_kind"] = "cloud_credits"
     if isinstance(value.get("receipt_last4"), str) and re.fullmatch(r"[0-9]{4}", value["receipt_last4"]):
         result["receipt_last4"] = value["receipt_last4"]
@@ -984,7 +1039,10 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 return error
             context = (base, token, str(self.controller.settings.get("account_user_id") or ""), self._account_revision)
             payload = {**(fields or {}), "login_token": token, "device_id": device_id(str(self.settings_store.base_dir))}
-        response = self._account_request(base, "/v1/alipay/orders/" + action, payload)
+            version = subscription_status(self.controller.settings, device_id=payload["device_id"])["billing_version"]
+            if action == "create" and (fields["period"] == "once") != (version == 2):
+                return {"ok": False, "error": "报价版本已变化，请刷新后重新选择"}
+        response = self._account_request(base, f"/v{version}/alipay/orders/" + action, payload)
         with self._lock:
             if (not self._account_context_current(base, token, management)
                     or context[2:] != (str(self.controller.settings.get("account_user_id") or ""), self._account_revision)
@@ -994,6 +1052,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
             if response.get("ok") is not True:
                 return {"ok": False, "error": str(response.get("error") or "支付操作未完成")[:300]}
             if action == "config":
+                if response.get("billing_version", 1) != version:
+                    return {"ok": False, "error": "请先同步账户，再重新获取报价"}
                 return {"ok": True, **_public_alipay_contract(response)}
             if action == "list":
                 if not isinstance(response.get("orders"), list):
@@ -1038,7 +1098,8 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
         return self._alipay_order_request("list", {"limit": 20})
 
     def create_alipay_order(self, plan_id: str, period: str, client_request_id: str) -> dict:
-        if plan_id not in ("standard", "advanced") or period not in ("month", "year"):
+        if not ((plan_id in ("standard", "advanced") and period in ("month", "year"))
+                or (isinstance(plan_id, str) and plan_id in _PACK_PLANS and period == "once")):
             return {"ok": False, "error": "请选择已开放的套餐与周期"}
         if not isinstance(client_request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", client_request_id):
             return {"ok": False, "error": "订单申请编号无效"}
@@ -1133,9 +1194,9 @@ class Bridge(AccountBridgeMixin, PostprocessBridgeMixin):
                 code, reason = "login_required", "云端托管 AI 需要先登录 FoilPage 账号"
             elif not base:
                 code, reason = "service_unconfigured", "尚未配置托管服务地址"
-            elif not (result["active"] or result["unlimited_credits"]):
+            elif not (result["active"] or result["unlimited_credits"] or result["billing_version"] == 2):
                 code, reason = "subscription_required", "当前账号没有有效的云端托管权益"
-            elif not result["unlimited_credits"] and result["credit_balance"] <= 0:
+            elif not result["unlimited_credits"] and result["agent_usage_remaining"] <= 0:
                 code, reason = "quota_exceeded", "可用积分为零，请到订阅页同步余额"
             elif not service:
                 code, reason = "service_unchecked", "尚未检查托管服务，首次使用时将自动检查"

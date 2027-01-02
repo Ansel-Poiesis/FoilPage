@@ -193,9 +193,17 @@ window.Settings = (() => {
   }
 
   /* 标题优化的计费规则确认（2026-11-25 先生）：必须勾选"我已知晓"才能继续。 */
-  function confirmTitleBilling(switching) {
+  const billingText = (zh,en) => window.I18n?.language==='en' ? en : zh;
+  const packTitleHint = () => billingText('积分包已含随稿首次拟题，单独拟题最多扣 1 分。','Your pack includes the first title with each draft. Standalone titles cost up to 1 credit.');
+  async function confirmTitleBilling(switching) {
+    const capability=await AppApi.subscriptionStatus();
+    if(AppState.currentView!=='settings' || section!=='agent')return false;
     const mask = openModal(
       "标题优化的计费规则",
+      capability?.billing_version===2 ?
+      '<div class="dlg-text dlg-billing"><p>'+packTitleHint()+'</p>'
+        + '<p>'+billingText('旧套餐余额足够时按原规则优先扣费，内测免扣期间保留积分。','Eligible legacy credits are used first at their original rates. During the beta waiver, your balance is preserved.')+'</p></div>'
+        + '<label class="dlg-check"><input type="checkbox" id="titleBillingAck"><span>'+billingText('我已了解拟题的计费规则','I understand title charges')+'</span></label>' :
       '<div class="dlg-text dlg-billing">'
         + (switching ? '<p>切换到 FoilPage 托管后，已开启的标题优化会按积分计费。</p>' : '')
         + '<p>标题优化会为每条转写额外发起一次独立请求，并另计积分：每条固定 <strong>1 次基数</strong>，不随转写字数增加；选择了倍率档位的托管模型时按倍率计算。</p>'
@@ -766,6 +774,7 @@ window.Settings = (() => {
     const g = group("文本整理");
     let relayReady = false;
     const hostedMode = s().agent_billing_mode === "hosted";
+    let packBilling = AppState.subscription?.billing_version === 2;
     const agentToggle = toggleEl(!!s().agent_enabled, () => {
       if (hostedMode && !relayReady && !s().agent_enabled) return;
       return save({ agent_enabled: !s().agent_enabled });
@@ -781,7 +790,9 @@ window.Settings = (() => {
       }
       return save({ title_optimization_enabled: false });
     }, "title_optimization_enabled");
-    g.appendChild(row("AI 优化标题", hostedMode ? "标题优化每条转写另计 1 次基数积分，随所选托管模型的倍率" : "每条转写额外请求一次，由你的模型服务商计费", titleToggle));
+    const titleHint=()=>packBilling ? packTitleHint() : "标题优化每条转写另计 1 次基数积分，随所选托管模型的倍率";
+    const titleRow=row("AI 优化标题", hostedMode ? titleHint() : "每条转写额外请求一次，由你的模型服务商计费", titleToggle);
+    g.appendChild(titleRow);
     const billingMode = selectEl(s().agent_billing_mode || "byok", [
       {value:"byok",label:"自带密钥（BYOK）"}, {value:"hosted",label:"FoilPage 托管（积分）"},
     ], value => {
@@ -834,6 +845,11 @@ window.Settings = (() => {
         return n === 1 ? "基础积分" : `${n} 倍积分`;
       };
       const updateHostedModelDescription = () => {
+        if(packBilling) {
+          hostedModelDesc.textContent=billingText('积分包按原稿每 200 字符扣 0.1 分，向上取整，每篇最低 0.5 分。','Packs charge 0.1 credit per 200 input characters, rounded up, with a 0.5-credit minimum per draft.');
+          hostedModelAdvice.textContent=billingText('核验另计，双稿最多按 7,500 字符，单稿最多按 9,000 字符。','Checks are billed separately, capped at 7,500 characters for two drafts or 9,000 for one.');
+          return;
+        }
         const selected = hostedCatalog.find(item => item.model === hostedModelSelect.value);
         if (hostedModelDesc) hostedModelDesc.textContent = selected
           ? `每次整理消耗 ${multiplierText(selected)}（每 2000 字符计 1 次基数）`
@@ -847,7 +863,7 @@ window.Settings = (() => {
         const options = [{ value: "", label: hostedCatalog.length ? "默认（服务端推荐）" : "默认（服务端仅此模型）" }];
         hostedCatalog.forEach(item => options.push({
           value: item.model,
-          label: item.label ? `${item.label}（${multiplierText(item)}）` : `${item.model}（${multiplierText(item)}）`,
+          label: packBilling ? item.label || item.model : item.label ? `${item.label}（${multiplierText(item)}）` : `${item.model}（${multiplierText(item)}）`,
         }));
         hostedModelSelect.replaceChildren(...options.map(opt => {
           const op = document.createElement("option"); op.value = opt.value; op.textContent = opt.label; return op;
@@ -875,6 +891,8 @@ window.Settings = (() => {
             capability = await AppApi.subscriptionStatus();
           }
           if (!controls.isConnected || !inSection("agent")) return;
+          packBilling=capability?.billing_version===2;
+          titleRow.querySelector('.set-hint').textContent=titleHint();
           relayReady = capability?.hosted_agent_ready === true;
           state.textContent = relayReady ? "托管已就绪" : capability?.hosted_agent_reason || "托管暂未开放，请检查服务配置";
           applyHostedModels(capability?.hosted_agent_models, relayReady || capability?.hosted_agent_state === 'model_unavailable');
@@ -3260,7 +3278,7 @@ window.Settings = (() => {
   function buildAbout() {
     const pane = document.createElement("div");
       let g = group("FoilPage");
-      const version = valueEl("v" + (window.APP_VERSION || "0.4.1"));
+      const version = valueEl("v" + (window.APP_VERSION || "0.4.2"));
       g.appendChild(row("版本", "", version));
       g.appendChild(row("产品", "", valueEl("FoilPage")));
       const updateBtn = document.createElement("button");

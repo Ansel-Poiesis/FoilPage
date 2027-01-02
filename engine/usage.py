@@ -38,6 +38,25 @@ def usage_period(now: datetime | None = None) -> str:
     return current.astimezone(timezone.utc).strftime("%Y-%m")
 
 
+def is_credit_amount(value: object) -> bool:
+    """Wire and manifest credits are nonnegative, exact to a tenth."""
+    return (type(value) in (int, float) and 0 <= value <= (2**53 - 1) // 10
+            and round(value, 1) == value)
+
+
+def estimate_pack_units(raw_text: str, stage: str = "body") -> float:
+    """Qwen Plus v2. Title inclusion and the choice of balance are server decisions."""
+    # Match JS String.trim(), including a leading BOM on imported Markdown.
+    text = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip(
+        " \t\n\v\f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
+        "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+    )
+    if not text:
+        raise UsageError("原始转写为空，无法估算积分包用量")
+    tenths = max(5, (len(text) + 199) // 200)
+    return (min(10, tenths) if stage == "title" else tenths) / 10
+
+
 def estimate_agent_units(raw_text: str, model: str = "") -> int:
     """按输入长度和模型成本估算一次托管 Agent 调用消耗的标准单位。"""
     text = str(raw_text or "")

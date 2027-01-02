@@ -1107,7 +1107,7 @@ class WebDesktopApp:
             from engine.device import device_id
 
             st = subscription_status(current_settings, device_id=device_id(self.settings_store.base_dir))
-            if st.get("active"):
+            if st.get("active") or st.get("credit_pack_balance"):
                 return int(st.get("max_concurrency") or FREE_CONCURRENCY)
         except Exception:
             pass

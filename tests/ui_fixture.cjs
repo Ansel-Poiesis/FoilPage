@@ -336,7 +336,7 @@ module.exports = function installMock(options = {}) {
         delete_task_videos:ids=>({ok:true,removed:Array.isArray(ids)?ids.slice():[],skipped:0,freed_bytes:0,tasks}),
         clean_failed_tasks:()=>({ok:true,removed:0,removed_jobs:0,removed_downloads:0,tasks}),
         clean_empty_shell_jobs:()=>({ok:true,removed:0,tasks}),
-        get_subscription_status:()=>({hosted_agent_ready:options.orderReview ? false : window.__fixtureHostedReady ?? options.hostedReady === true,hosted_agent_reason:'托管模型尚未配置',active:false,plan_id:'free',plan:null,monthly_agent_units:0,max_concurrency:1,credit_balance:options.orderReview ? 500 : 0,agent_usage_remaining:0,order_review:{paused:options.orderReview===true,paused_orders:options.orderReview?1:0},entitlements:['transcribe','byok_agent','local_batch']}),
+        get_subscription_status:()=>({hosted_agent_ready:options.orderReview ? false : window.__fixtureHostedReady ?? options.hostedReady === true,hosted_agent_reason:'托管模型尚未配置',active:false,plan_id:'free',plan:null,monthly_agent_units:0,max_concurrency:1,credit_balance:options.orderReview ? 500 : 0,agent_usage_remaining:0,order_review:{paused:options.orderReview===true,paused_orders:options.orderReview?1:0},entitlements:['transcribe','byok_agent','local_batch'],...options.subscriptionStatus}),
         get_trial_state:()=>({ok:true,active:true,days_left:5,started_at:'2026-09-21T00:00:00+00:00',expires_at:'2026-10-06T00:00:00+00:00',tampered:false}),
         get_software_access:()=>options.softwareAccess || {ok:true,status:'trial',allowed:true,trial_days:15,days_left:5,trial_expires_at:'2026-10-06T00:00:00+00:00',unlocked:false,price:'9.90',currency:'CNY',source:'signed_license'},
         create_software_unlock_order:()=>({ok:false,error:'测试不会创建真实解锁订单'}),
